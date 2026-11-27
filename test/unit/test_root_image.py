@@ -363,7 +363,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         for name in ("verify_protected_mounts", "verify_install_medium",
-                     "verify_root_image_layout", "verify_pre_mounted_root_empty"):
+                     "verify_root_image_layout", "verify_pre_mounted_root_empty", "_prepare_archinstall_config"):
             patch = mock.patch.object(
                 phases_impl, name, side_effect=lambda *a, _n=name, **k: self.calls.append(_n)
             )
@@ -386,7 +386,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def test_full_disk_checks_json_layout_then_image(self):
         ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
         phases_impl.prepare_install_target(ctx)
-        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium"])
+        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium", "_prepare_archinstall_config"])
 
     def test_an_install_that_would_not_be_encrypted_fails_before_the_disk(self):
         # Every install is encrypted: an autoinstall configuration that asks
@@ -417,7 +417,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
         self.assertEqual(
             self.calls,
             ["verify_protected_mounts", "_root_image_target_mounts",
-             "verify_pre_mounted_root_empty", "verify_install_medium"],
+             "verify_pre_mounted_root_empty", "verify_install_medium", "_prepare_archinstall_config"],
         )
 
 
@@ -437,7 +437,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         self.calls = []
-        for name in ("verify_protected_mounts", "verify_install_medium"):
+        for name in ("verify_protected_mounts", "verify_install_medium", "_prepare_archinstall_config"):
             patch = mock.patch.object(phases_impl, name)
             patch.start()
             self.addCleanup(patch.stop)
@@ -644,13 +644,20 @@ class TargetKeyringUnitTest(unittest.TestCase):
             state_dir=self.state_dir,
             state={},
             is_protected=False,
-            user_configuration={"disk_config": {"device_modifications": [{"device": "/dev/vda", "wipe": True}]}},
+            user_configuration={"disk_config": {
+                "device_modifications": [{"device": "/dev/vda", "wipe": True}],
+                "disk_encryption": {"encryption_type": "luks", "partitions": ["root"]},
+            }},
+            user_credentials={"encryption_password": "pw"},
+            omarchy_install={},
             arch_config_path=Path("/tmp/cfg.json"),
             creds_path=Path("/tmp/creds.json"),
         )
         with (
             mock.patch.object(phases_impl, "LIVE_KEYRINGS_DIR", live_keyrings),
             mock.patch.object(phases_impl, "_stage_qualcomm_firmware"),
+            mock.patch.object(phases_impl, "verify_install_medium"),
+            mock.patch.object(phases_impl, "verify_root_image_layout"),
             mock.patch.object(
                 phases_impl, "_start_target_keyring_init",
                 side_effect=lambda c, *, keyrings_dir=None: events.append(("keyring", keyrings_dir)),
@@ -663,6 +670,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
             mock.patch.object(phases_impl.arch, "make_mirror_handler", return_value=object(), create=True),
         ):
             phases_impl.prepare_live(ctx)
+            self.assertEqual(events, [("keyring", live_keyrings)])
+            phases_impl.prepare_install_target(ctx)
 
         self.assertEqual(events[0], ("keyring", live_keyrings))
         self.assertEqual(events[1][0], "cleanup")
@@ -677,13 +686,20 @@ class TargetKeyringUnitTest(unittest.TestCase):
             state_dir=self.state_dir,
             state={},
             is_protected=False,
-            user_configuration={"disk_config": {"device_modifications": [{"device": "/dev/vda", "wipe": True}]}},
+            user_configuration={"disk_config": {
+                "device_modifications": [{"device": "/dev/vda", "wipe": True}],
+                "disk_encryption": {"encryption_type": "luks", "partitions": ["root"]},
+            }},
+            user_credentials={"encryption_password": "pw"},
+            omarchy_install={},
             arch_config_path=Path("/tmp/cfg.json"),
             creds_path=Path("/tmp/creds.json"),
         )
         with (
             mock.patch.object(phases_impl, "LIVE_KEYRINGS_DIR", missing_keyrings),
             mock.patch.object(phases_impl, "_stage_qualcomm_firmware"),
+            mock.patch.object(phases_impl, "verify_install_medium"),
+            mock.patch.object(phases_impl, "verify_root_image_layout"),
             mock.patch.object(
                 phases_impl, "_start_target_keyring_init",
                 side_effect=lambda c, *, keyrings_dir=None: events.append(("keyring", keyrings_dir)),
@@ -696,6 +712,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
             mock.patch.object(phases_impl.arch, "make_mirror_handler", return_value=object(), create=True),
         ):
             phases_impl.prepare_live(ctx)
+            self.assertEqual(events, [])
+            phases_impl.prepare_install_target(ctx)
 
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][0], "cleanup")

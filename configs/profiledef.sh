@@ -56,6 +56,7 @@ file_permissions=(
   ["/usr/local/bin/omarchy-release-install-target"]="0:0:755"
   ["/usr/local/bin/omarchy-install-dashboard"]="0:0:755"
   ["/usr/local/bin/omarchy-install-diagnose-media"]="0:0:755"
+  ["/etc/systemd/system-generators/omarchy-luks-calibrate-order"]="0:0:755"
   ["/usr/local/bin/omarchy-luks-calibrate"]="0:0:755"
   ["/usr/local/bin/omarchy-installer-cpus"]="0:0:755"
   ["/usr/local/bin/omarchy-try"]="0:0:755"

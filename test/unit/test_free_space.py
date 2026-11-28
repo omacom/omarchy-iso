@@ -341,7 +341,7 @@ class InProcessLuksTests(unittest.TestCase):
         with mock.patch.object(luks, "cached_options", return_value=[
                 "--pbkdf-force-iterations", "11", "--pbkdf-memory", "1048576", "--pbkdf-parallel", "4"]),                 mock.patch.object(luks, "stop_calibration") as stop,                 mock.patch.object(luks.subprocess, "run", side_effect=fake_run):
             entry = luks.format_and_open_luks(str(image), "omarchy_root", b"secret-pw")
-        stop.assert_called_once_with(wait=0)
+        stop.assert_called_once_with()
         self.assertIsNotNone(entry)
         self.assertEqual(len(ran), 2)
         self.assertIn("--sector-size", ran[0][0])

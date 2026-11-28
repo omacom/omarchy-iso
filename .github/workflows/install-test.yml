@@ -215,7 +215,7 @@ jobs:
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot boot-switch secure-boot
+            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot boot-switch secure-boot amlogic-mbr
           # Heavy default-install scenarios in isolated jobs so default stays
           # fast and its timing numbers have no concurrent VM contention.
           - variant: default-factory-reset
@@ -249,6 +249,14 @@ jobs:
             ventoy: true
           - variant: live-discard
             scenarios: discard
+            live: true
+          # A disk whose start holds an Amlogic TV box's bootloader (a
+          # synthetic one): the install has to partition it with an MBR, leave
+          # the bootloader's bytes as they are, and boot and unlock from the
+          # MBR's ESP. It installs on a disk of its own, so it needs no shared
+          # install.
+          - variant: amlogic-mbr
+            scenarios: amlogic-mbr
             live: true
           # One keyboard variant, the harder case: de, not uk:
           # its y and z are swapped, so the passphrase omarchy only unlocks at

@@ -1,181 +1,500 @@
-#!/bin/bash
-#
-# Writes the install test's comment for a pull request: one table, a row per
-# measurement, the same rows for every architecture, next to quattro's numbers.
-#
-#   test/install-test-comment <pr_artifacts> <quattro_artifacts> <conclusion> <run_url> <head_sha>
-#
-# Each directory holds one folder per artifact of an "Install test" run, named
-# install-test-<run>-<attempt>-<arch>. The artifacts are read as data only.
-set -euo pipefail
-pr=$1 base=$2 conclusion=$3 run_url=$4 head_sha=$5
+#!/usr/bin/env python3
+"""Render the install test PR comment for every tested architecture next to quattro.
 
-# An artifact from before the test ran on two architectures has no suffix.
-arch_of() { case $1 in *-aarch64) echo aarch64 ;; *) echo x86_64 ;; esac; }
-# architecture, artifacts -> that architecture's folder, or nothing
-folder() {
-  local d
-  for d in "$2"/*/; do
-    [[ -d $d && $(arch_of "$(basename "$d")") == "$1" ]] && { echo "${d%/}"; return; }
-  done
-  true
-}
+Usage:
+    test/install-test-comment <pr_artifacts> <quattro_artifacts> <conclusion> <run_url> <head_sha>
+"""
 
-# Shared exact decimal reader and formatter (half-away-from-zero to tenths) so
-# summary cells, summary deltas, and phase rows agree on every boundary input
-# and untrusted timing JSON never passes through shell delimiters.
-py_timing() {
-  python3 - "$@" <<'PY'
+from __future__ import annotations
+
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 import json
+from pathlib import Path
 import re
 import sys
-from decimal import Decimal, ROUND_HALF_UP
 
-Q = Decimal("0.1")
+TENTH, HUNDREDTH, ONE = Decimal("0.1"), Decimal("0.01"), Decimal("1")
+MIB, GIB = Decimal(1024 * 1024), Decimal(1024 * 1024 * 1024)
+PHASE_THRESH, BYTES_THRESH_MIB = Decimal("0.5"), Decimal("50")
+MAX_SECONDS, MAX_BYTES = Decimal("1e9"), Decimal("1e15")
+
+STATUS_RANK = {
+    "failure": 8, "timed_out": 7, "startup_failure": 6, "cancelled": 5,
+    "action_required": 4, "stale": 3, "unknown": 2, "neutral": 1, "success": 0,
+}
+ALLOWED_STATUSES = frozenset(STATUS_RANK) | {"skipped"}
+FAILURE_STATUSES = frozenset(STATUS_RANK) - {"neutral", "success"}
+DEFAULT_JOB_NAME = {
+    "x86_64": "x86_64: default",
+    "aarch64": "aarch64: install it unattended, boot the result",
+}
+UNIT_SECONDS = {
+    "d": Decimal(86400), "h": Decimal(3600), "min": Decimal(60),
+    "s": Decimal(1), "ms": Decimal("0.001"), "us": Decimal("0.000001"),
+}
+ATTEMPT_RE = re.compile(r"^install-test-(?:encrypted-)?\d+-(\d+)(?:-(?:x86_64|aarch64))?$")
+RUN_DIR_PATTERNS = {
+    "boot": re.compile(r"^(?:\d{8}-\d{6}-boot|everyday-boot)$"),
+    "desktop": re.compile(r"^\d{8}-\d{6}-desktop$"),
+}
 
 
-def fmt_cell(val: Decimal | None) -> str:
-    if val is None:
-        return "–"
-    v = val.quantize(Q, rounding=ROUND_HALF_UP)
-    if v == 0:
-        v = Decimal("0.0")
-    return f"{v:.1f} s"
+def warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr)
 
 
-def fmt_delta(this: Decimal | None, was: Decimal | None, thresh: Decimal) -> str:
-    if this is None or was is None:
-        return "–"
-    d = (this - was).quantize(Q, rounding=ROUND_HALF_UP)
-    if d == 0:
-        d = Decimal("0.0")
-    s = f"{'+' if d >= 0 else '−'}{abs(d):.1f} s"
-    if d >= thresh:
-        return f"🔴 **{s}**"
-    if d <= -thresh:
-        return f"🟢 {s}"
-    return s
+def arch_of(name: str) -> str:
+    return "aarch64" if name.endswith("-aarch64") else "x86_64"
 
 
-def load_json(path: str):
-    with open(path, encoding="utf-8") as fh:
+def attempt_of(name: str) -> int:
+    m = ATTEMPT_RE.match(name)
+    return int(m.group(1)) if m else 0
+
+
+def find_folder(root: Path, arch: str, *, encrypted: bool = False) -> Path | None:
+    if not root.is_dir():
+        return None
+    matches = sorted(
+        (e for e in root.iterdir()
+         if e.is_dir() and e.name.startswith("install-test-")
+         and e.name.startswith("install-test-encrypted-") == encrypted
+         and arch_of(e.name) == arch),
+        key=lambda p: (attempt_of(p.name), p.name),
+    )
+    return matches[-1] if matches else None
+
+
+def find_file(folder: Path | None, name: str) -> Path | None:
+    if folder is None or not folder.is_dir():
+        return None
+    matches = sorted(p for p in folder.rglob(name) if p.is_file())
+    return matches[0] if matches else None
+
+
+def find_latest_run_file(folder: Path | None, scenario: str, filename: str) -> Path | None:
+    if folder is None or not folder.is_dir():
+        return None
+    pat = RUN_DIR_PATTERNS[scenario]
+    dirs = sorted(
+        (p for p in folder.rglob("*") if p.is_dir() and pat.fullmatch(p.name)),
+        key=lambda p: (p.name, str(p)),
+    )
+    candidate = (dirs[-1] / filename) if dirs else None
+    return candidate if candidate is not None and candidate.is_file() else None
+
+
+def load_json(path: Path) -> object:
+    with path.open(encoding="utf-8") as fh:
         return json.load(fh, parse_float=Decimal, parse_int=Decimal)
 
 
-def require_num(val, *, allow_none: bool = False) -> Decimal | None:
+def require_seconds(val: object, *, allow_none: bool = False) -> Decimal | None:
     if val is None and allow_none:
         return None
     if not isinstance(val, Decimal) or not val.is_finite():
         raise ValueError(f"expected finite number, got {type(val).__name__}")
+    if val < 0 or val > MAX_SECONDS:
+        raise ValueError(f"duration out of range: {val}")
     return val
 
 
-mode = sys.argv[1]
-if mode == "cell":
-    print(fmt_cell(Decimal(sys.argv[2])))
-elif mode == "delta":
-    print(fmt_delta(Decimal(sys.argv[2]), Decimal(sys.argv[3]), Decimal(sys.argv[4])))
-elif mode == "install":
+def opt_seconds(val: object, label: str) -> Decimal | None:
     try:
-        data = load_json(sys.argv[2])
-        if isinstance(data, dict):
-            s = require_num(data.get("started_at"))
-            e = require_num(data.get("finished_at"))
-            print(e - s)
-    except (OSError, ValueError):
-        pass
-elif mode == "phases":
-    pt_path, bt_path = sys.argv[2], sys.argv[3]
-    pr_data = load_json(pt_path)
-    if not isinstance(pr_data, dict) or not isinstance(pr_data.get("phases"), list):
-        raise ValueError("timing JSON missing phases list")
-    base_map: dict[str, Decimal | None] = {}
-    if bt_path:
-        base_data = load_json(bt_path)
-        if not isinstance(base_data, dict) or not isinstance(base_data.get("phases"), list):
-            raise ValueError("baseline timing JSON missing phases list")
-        for item in base_data["phases"]:
-            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-                raise ValueError("invalid baseline phase entry")
-            base_map[item["name"]] = require_num(item.get("elapsed"), allow_none=True)
-    thresh = Decimal("0.5")
-    for item in pr_data["phases"]:
+        return require_seconds(val, allow_none=True)
+    except (ValueError, DecimalException):
+        warn(f"ignoring invalid {label}")
+        return None
+
+
+def read_number_file(path: Path | None, *, integer: bool = False, zero_as_missing: bool = False) -> Decimal | None:
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        warn(f"ignoring unreadable {path.name}")
+        return None
+    if not text:
+        return None
+    pattern = r"\d+" if integer else r"\d+(?:\.\d+)?"
+    if not re.fullmatch(pattern, text):
+        warn(f"ignoring invalid {path.name}")
+        return None
+    try:
+        val = Decimal(text)
+        if integer:
+            if val == 0 and zero_as_missing:
+                return None
+            if val <= 0 or val > MAX_BYTES:
+                raise ValueError("out of range")
+            return val
+        return require_seconds(val)
+    except (ValueError, DecimalException):
+        warn(f"ignoring invalid {path.name}")
+        return None
+
+
+def read_json_object(path: Path | None, *, optional: bool = False) -> dict | None:
+    if path is None:
+        return None
+    try:
+        if path.stat().st_size == 0:
+            return None
+        loaded = load_json(path)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"JSON is not an object: {path.name}")
+        return loaded
+    except (OSError, ValueError, DecimalException):
+        if optional:
+            warn(f"ignoring unreadable {path.name}")
+            return None
+        raise
+
+
+def read_install_s(data: dict | None, *, optional: bool = False) -> Decimal | None:
+    if data is None:
+        return None
+    try:
+        if data.get("duration") is not None:
+            return require_seconds(data["duration"])
+        s, e = data.get("started_at"), data.get("finished_at")
+        if s is None or e is None:
+            return None
+        if any(not isinstance(v, Decimal) or not v.is_finite() for v in (s, e)):
+            raise ValueError("invalid started_at/finished_at timestamps")
+        return require_seconds(e - s)
+    except (ValueError, DecimalException):
+        if optional:
+            warn("ignoring invalid optional install duration")
+            return None
+        raise
+
+
+def parse_systemd_analyze(path: Path | None) -> Decimal | None:
+    """Sum loader + initrd + kernel + userspace from systemd-analyze, excluding firmware."""
+    if path is None:
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines or "finished in " not in lines[0]:
+        return None
+    body = lines[0].split("finished in ", 1)[1].split("=", 1)[0]
+    total, count = Decimal(0), 0
+    for segment in body.split("+"):
+        seg = segment.strip()
+        if not seg:
+            continue
+        m_seg = re.fullmatch(r"(.+?)\s*\(([^()]+)\)", seg)
+        if not m_seg:
+            return None
+        if "firmware" in m_seg.group(2).strip().lower():
+            continue
+        for token in m_seg.group(1).split():
+            if token == "0":
+                count += 1
+                continue
+            m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(d|h|min|ms|us|s)", token)
+            if not m:
+                return None
+            try:
+                total += Decimal(m.group(1)) * UNIT_SECONDS[m.group(2)]
+            except DecimalException:
+                return None
+            count += 1
+    return opt_seconds(total, path.name) if count else None
+
+
+def normalize_status(raw: str) -> str:
+    raw = raw.strip()
+    return "" if not raw else (raw if raw in ALLOWED_STATUSES else "unknown")
+
+
+def folder_status(folder: Path | None) -> str:
+    if folder is None:
+        return ""
+    try:
+        return normalize_status((folder / "status").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def load_jobs(path: Path) -> tuple[dict[str, tuple[int, str]], int, bool]:
+    """Read jobs.tsv -> (latest_jobs, max_att, has_jobs).
+
+    Earlier attempts pin GitHub-cloned rerun jobs (identical started_at) to
+    their original execution attempt; the newest attempt is authoritative.
+    """
+    if not path.is_file():
+        return {}, 0, False
+    records: list[tuple[int, str, str, str]] = []
+    header_att = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}, 0, False
+    for line in lines:
+        m = re.fullmatch(r"#\s*attempt=(\d+)", line.strip())
+        if m:
+            header_att = max(header_att, int(m.group(1)))
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0] and parts[1].strip().isdigit() and parts[2].strip():
+            records.append((int(parts[1].strip()), parts[0], normalize_status(parts[2]),
+                            parts[3].strip() if len(parts) >= 4 else ""))
+    if not records and header_att == 0:
+        return {}, 0, False
+    max_att = max([header_att, *(r[0] for r in records)])
+
+    earliest: dict[tuple[str, str], int] = {}
+    for att, name, _conc, started in sorted(records, key=lambda r: r[0]):
+        if started:
+            earliest.setdefault((name, started), att)
+    latest = {
+        name: (earliest[name, started] if started else att, conc)
+        for att, name, conc, started in records if att == max_att
+    }
+    return latest, max_att, True
+
+
+def worst_status(statuses: list[str]) -> str:
+    usable = [s for s in statuses if s and s != "skipped"]
+    return max(usable, key=STATUS_RANK.__getitem__) if usable else ""
+
+
+def format_status(status: str) -> str:
+    if status == "success":
+        return "✅ passed"
+    return f"❌ {status}" if status in FAILURE_STATUSES else (status or "–")
+
+
+def fmt_seconds(val: Decimal | None) -> str:
+    if val is None:
+        return "–"
+    v = val.quantize(TENTH, rounding=ROUND_HALF_UP)
+    return f"{(Decimal('0.0') if v == 0 else v):.1f} s"
+
+
+def fmt_delta(this: Decimal | None, was: Decimal | None, thresh: Decimal, *, bytes_mode: bool = False) -> str:
+    if this is None or was is None:
+        return "–"
+    if bytes_mode:
+        d = ((this - was) / MIB).quantize(ONE, rounding=ROUND_HALF_UP)
+        d = Decimal(0) if d == 0 else d
+        text = f"{'+' if d >= 0 else '−'}{int(abs(d))} MiB"
+    else:
+        d = (this - was).quantize(TENTH, rounding=ROUND_HALF_UP)
+        d = Decimal("0.0") if d == 0 else d
+        text = f"{'+' if d >= 0 else '−'}{abs(d):.1f} s"
+    if d >= thresh:
+        return f"🔴 **{text}**"
+    return f"🟢 {text}" if d <= -thresh else text
+
+
+def fmt_gib(val: Decimal | None) -> str:
+    return "–" if val is None else f"{(val / GIB).quantize(HUNDREDTH, rounding=ROUND_HALF_UP):.2f} GiB"
+
+
+def sanitize_name(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9 +&/().-]", "", raw)[:60]
+
+
+def is_nonzero_tenth(val: Decimal | None) -> bool:
+    return val is not None and val.quantize(TENTH, rounding=ROUND_HALF_UP) != 0
+
+
+def parse_phase_list(data: dict, label: str) -> list[dict]:
+    phases = data.get("phases")
+    if not isinstance(phases, list):
+        raise ValueError(f"{label} timing JSON missing phases list")
+    parsed: list[dict] = []
+    for item in phases:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            raise ValueError("invalid phase entry")
-        raw_name = item["name"]
-        # Phase names come from the pull request's installer: keep them to plain text.
-        name = re.sub(r"[^A-Za-z0-9 +&/().-]", "", raw_name)[:60]
-        this = require_num(item.get("elapsed"), allow_none=True)
-        was = base_map.get(raw_name)
-        print(f"| {name} | {fmt_cell(this)} | {fmt_cell(was)} | {fmt_delta(this, was, thresh)} |")
-PY
-}
+            raise ValueError(f"invalid {label} phase entry")
+        elapsed = require_seconds(item.get("elapsed"), allow_none=True)
+        steps: list[tuple[str, Decimal | None, bool]] = []
+        if item.get("steps") is not None:
+            if not isinstance(item["steps"], list):
+                raise ValueError(f"invalid {label} phase steps list")
+            for step in item["steps"]:
+                if not isinstance(step, dict) or not isinstance(step.get("name"), str):
+                    raise ValueError(f"invalid {label} step entry")
+                steps.append((step["name"], require_seconds(step.get("elapsed"), allow_none=True), step.get("parallel") is True))
+        parsed.append({"name": item["name"], "elapsed": elapsed, "steps": steps})
+    return parsed
 
-# Every lookup prints nothing rather than failing, so a missing number (no
-# baseline yet, or a test that stopped early) shows as "–".
-first() { [[ -n $1 ]] || return 0; { find "$1" -path "$2" 2>/dev/null || true; } | sort | head -1; }
-build_s() { local f; f=$(first "$1" '*/build-seconds'); [[ -z $f ]] || tr -dc 0-9. <"$f"; }
-install_s() { local f; f=$(first "$1" '*/omarchy-install-timing.json'); [[ -z $f ]] || py_timing install "$f"; }
-# "Startup finished in 2s (firmware) + 9s (loader) + 1min 3.2s (userspace) = …"
-# -> seconds, without the firmware's share: it is the VM's, and in the aarch64
-# VM it reads as the runner's uptime, minutes long.
-boot_s() {
-  local f; f=$(first "$1" "$2"); [[ -n $f ]] || return 0
-  head -1 "$f" | sed -e 's/.*finished in //' -e 's/ *=.*//' | tr '+' '\n' | grep -v firmware |
-    awk '{for (i = 1; i <= NF; i++) { if ($i ~ /^\(/) continue; n++
-           if ($i ~ /min$/) t += 60 * $i; else if ($i ~ /ms$/) t += $i / 1000; else t += $i }}
-         END {if (n) printf "%.3f", t}'
-}
-first_boot_s() { boot_s "$1" '*/first-boot-systemd-analyze.txt'; }
-everyday_boot_s() { boot_s "$1" '*-boot/systemd-analyze.txt'; }
-cell() { [[ -n $1 ]] && py_timing cell "$1" || echo "–"; }
-change() { [[ -n $1 && -n $2 ]] && py_timing delta "$1" "$2" "$3" || echo "–"; }
-result() {
-  case $(cat "$1/status" 2>/dev/null || true) in
-  success) echo "✅ passed" ;; "") echo "–" ;; *) echo "❌ $(cat "$1/status")" ;;
-  esac
-}
 
-arches=()
-for arch in x86_64 aarch64; do [[ -z $(folder "$arch" "$pr") ]] || arches+=("$arch"); done
+def render_phase_section(summary_label: str, pr_data: dict | None, base_data: dict | None, *, optional: bool = False) -> list[str]:
+    if pr_data is None:
+        return []
+    try:
+        pr_phases = parse_phase_list(pr_data, "PR")
+    except (ValueError, DecimalException):
+        if optional:
+            warn(f"ignoring invalid optional PR phase list ({summary_label})")
+            return []
+        raise
+    base_phases: list[dict] = []
+    if base_data is not None:
+        try:
+            base_phases = parse_phase_list(base_data, "baseline")
+        except (ValueError, DecimalException):
+            if optional:
+                warn(f"ignoring invalid optional baseline phase list ({summary_label})")
+            else:
+                raise
+    pr_map = {e["name"]: (e["elapsed"], e["steps"]) for e in pr_phases}
+    base_map = {e["name"]: (e["elapsed"], e["steps"]) for e in base_phases}
+    all_names = list(dict.fromkeys([e["name"] for e in pr_phases] + [e["name"] for e in base_phases]))
 
-status="passed"; [[ $conclusion == success ]] || status="**$conclusion**"
-echo '<!-- omarchy-install-test -->'
-echo "### Install test $status"
-echo
-head="| |" rule="| --- |" results="| Result |"
-for arch in "${arches[@]}"; do
-  head+=" \`$arch\` | vs quattro |" rule+=" ---: | ---: |" results+=" $(result "$(folder "$arch" "$pr")") | |"
-done
-printf '%s\n' "$head" "$rule" "$results"
-for row in \
-  "Build the ISO|build_s|10.0" \
-  "Install|install_s|1.0" \
-  "First boot|first_boot_s|0.5" \
-  "Everyday boot|everyday_boot_s|0.5"; do
-  IFS='|' read -r label fn thresh <<<"$row"
-  line="| $label |"
-  for arch in "${arches[@]}"; do
-    this=$("$fn" "$(folder "$arch" "$pr")") was=$("$fn" "$(folder "$arch" "$base")")
-    line+=" $(cell "$this") | $(change "$this" "$was" "$thresh") |"
-  done
-  echo "$line"
-done
-echo
-echo "Boots are loader, kernel and userspace, without the VM's firmware."
-for arch in "${arches[@]}"; do
-  pt=$(first "$(folder "$arch" "$pr")" '*/omarchy-install-timing.json')
-  bt=$(first "$(folder "$arch" "$base")" '*/omarchy-install-timing.json')
-  [[ -s $pt ]] || continue
-  [[ -s $bt ]] || bt=""
-  echo
-  echo "<details><summary>Install phases, $arch</summary>"
-  echo
-  echo "| Phase | This PR | quattro | vs quattro |"
-  echo "| --- | ---: | ---: | ---: |"
-  py_timing phases "$pt" "$bt"
-  echo
-  echo "</details>"
-done
-echo
-echo "[Run]($run_url) · ${head_sha:0:8}"
+    rows: list[str] = []
+    omitted = 0
+    for raw_name in all_names:
+        this, pr_steps = pr_map.get(raw_name, (None, []))
+        was, base_steps = base_map.get(raw_name, (None, []))
+        pr_smap = {n: (el, par) for n, el, par in pr_steps}
+        base_smap = {n: (el, par) for n, el, par in base_steps}
+        step_names = list(dict.fromkeys([n for n, _, _ in pr_steps] + [n for n, _, _ in base_steps]))
+        visible_steps = [
+            (sn, pr_smap.get(sn, (None, False))[0], base_smap.get(sn, (None, False))[0],
+             pr_smap.get(sn, (None, False))[1], base_smap.get(sn, (None, False))[1])
+            for sn in step_names
+            if is_nonzero_tenth(pr_smap.get(sn, (None, False))[0]) or is_nonzero_tenth(base_smap.get(sn, (None, False))[0])
+        ]
+        if not is_nonzero_tenth(this) and not is_nonzero_tenth(was) and not visible_steps:
+            omitted += 1
+            continue
+        rows.append(f"| {sanitize_name(raw_name)} | {fmt_seconds(this)} | {fmt_seconds(was)} | {fmt_delta(this, was, PHASE_THRESH)} |")
+        for s_raw, s_this, s_was, pr_par, base_par in visible_steps:
+            shared_par = (pr_par and base_par) or (s_this is not None and s_was is None and pr_par) or (s_this is None and s_was is not None and base_par)
+            suffix = " (parallel)" if shared_par else ""
+            this_txt = f"{fmt_seconds(s_this)}{' (parallel)' if pr_par and not shared_par and s_this is not None else ''}"
+            was_txt = f"{fmt_seconds(s_was)}{' (parallel)' if base_par and not shared_par and s_was is not None else ''}"
+            rows.append(f"| ↳ {sanitize_name(s_raw)}{suffix} | {this_txt} | {was_txt} | {fmt_delta(s_this, s_was, PHASE_THRESH)} |")
+
+    if not rows:
+        return []
+    out = [
+        "", f"<details><summary>{summary_label}</summary>", "",
+        "| Phase | This PR | quattro | vs quattro |", "| --- | ---: | ---: | ---: |", *rows,
+    ]
+    if omitted:
+        out.extend(["", f"*{omitted} {'phase' if omitted == 1 else 'phases'} under 0.05 s on both branches omitted.*"])
+    out.append("</details>")
+    return out
+
+
+def resolve_leg(folder: Path | None, job: tuple[int, str] | None, max_att: int, has_jobs: bool) -> tuple[Path | None, str]:
+    if not has_jobs:  # manual/standalone CLI runs without jobs.tsv
+        return folder, folder_status(folder)
+    if job is None or job[1] == "skipped":
+        if folder is not None and attempt_of(folder.name) < max_att:
+            return None, ""
+        return folder, ""
+    j_att, j_conc = job
+    return (None, j_conc) if (folder is not None and j_att > attempt_of(folder.name)) else (folder, j_conc)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 6:
+        sys.stderr.write("Usage: install-test-comment <pr_artifacts> <quattro_artifacts> <conclusion> <run_url> <head_sha>\n")
+        return 2
+
+    pr_dir, base_dir = Path(argv[1]), Path(argv[2])
+    conclusion, run_url, head_sha = argv[3], argv[4], argv[5]
+    jobs, max_att, has_jobs = load_jobs(pr_dir / "jobs.tsv")
+
+    pr_f, pr_e, enc_status, arch_status = {}, {}, {}, {}
+    for a in ("x86_64", "aarch64"):
+        pr_f[a], d_st = resolve_leg(find_folder(pr_dir, a), jobs.get(DEFAULT_JOB_NAME[a]), max_att, has_jobs)
+        pr_e[a], enc_status[a] = (
+            resolve_leg(find_folder(pr_dir, a, encrypted=True), jobs.get("x86_64: encrypted"), max_att, has_jobs)
+            if a == "x86_64" else (None, "")
+        )
+        arch_jobs = [conc for name, (_att, conc) in jobs.items() if name.startswith(f"{a}: ")]
+        arch_status[a] = worst_status(arch_jobs) if arch_jobs else worst_status([d_st, enc_status[a]])
+
+    arches = [a for a in ("x86_64", "aarch64") if pr_f[a] is not None or pr_e[a] is not None or arch_status[a]]
+    status = "passed" if conclusion == "success" else f"**{conclusion}**"
+    if not arches:
+        sys.stdout.write(f"<!-- omarchy-install-test -->\n### Install test {status}\n\n"
+                         f"No completed architecture results for this attempt.\n\n[Run]({run_url}) · {head_sha[:8]}\n")
+        return 0
+
+    b_jobs, b_max_att, b_has_jobs = load_jobs(base_dir / "jobs.tsv")
+    base_f, base_e = {}, {}
+    for a in arches:
+        bf, bf_st = resolve_leg(find_folder(base_dir, a), b_jobs.get(DEFAULT_JOB_NAME[a]), b_max_att, b_has_jobs)
+        base_f[a] = None if bf_st in FAILURE_STATUSES else bf
+        if a == "x86_64":
+            be, be_st = resolve_leg(find_folder(base_dir, a, encrypted=True), b_jobs.get("x86_64: encrypted"), b_max_att, b_has_jobs)
+            base_e[a] = None if be_st in FAILURE_STATUSES else be
+        else:
+            base_e[a] = None
+    pr_t = {a: read_json_object(find_file(pr_f[a], "omarchy-install-timing.json")) for a in arches}
+    pr_et = {a: read_json_object(find_file(pr_e[a], "omarchy-install-timing.json"), optional=True) for a in arches}
+    pr_d = {a: read_json_object(find_latest_run_file(pr_f[a], "desktop", "desktop-timing.json"), optional=True) for a in arches}
+    base_t = {a: read_json_object(find_file(base_f[a], "omarchy-install-timing.json")) for a in arches}
+    base_et = {a: read_json_object(find_file(base_e[a], "omarchy-install-timing.json"), optional=True) for a in arches}
+    base_d = {a: read_json_object(find_latest_run_file(base_f[a], "desktop", "desktop-timing.json"), optional=True) for a in arches}
+
+    head = "| |" + "".join(f" `{a}` | vs quattro |" for a in arches)
+    rule = "| --- |" + "".join(" ---: | ---: |" for _ in arches)
+    results = "| Result |" + "".join(f" {format_status(arch_status[a])} | |" for a in arches)
+    lines = ["<!-- omarchy-install-test -->", f"### Install test {status}", "", head, rule, results]
+
+    def enc_cell(a: str, t: Decimal | None, w: Decimal | None) -> tuple[str, str]:
+        st = enc_status[a]
+        if st in FAILURE_STATUSES:
+            return (f"❌ {st}" if t is None else f"{fmt_seconds(t)} (❌ {st})"), "–"
+        return fmt_seconds(t), fmt_delta(t, w, Decimal("1.0"))
+
+    sec = lambda thresh: (lambda _a, t, w: (fmt_seconds(t), fmt_delta(t, w, Decimal(thresh))))
+    gib = lambda _a, t, w: (fmt_gib(t), fmt_delta(t, w, BYTES_THRESH_MIB, bytes_mode=True))
+
+    rows = [
+        ("Build the ISO", True, sec("10.0"), lambda f, e, _t, _et, _d: read_number_file(find_file(f, "build-seconds") or find_file(e, "build-seconds"))),
+        ("ISO size", False, gib, lambda f, e, _t, _et, _d: read_number_file(find_file(f, "iso-bytes") or find_file(e, "iso-bytes"), integer=True)),
+        ("Live boot", False, sec("0.5"), lambda _f, _e, t, _et, _d: None if t is None else opt_seconds(t.get("live_boot_seconds"), "live_boot_seconds")),
+        ("Medium read", False, gib, lambda f, _e, _t, _et, _d: read_number_file(find_file(f, "medium-read-bytes.txt"), integer=True, zero_as_missing=True)),
+        ("Install", True, sec("1.0"), lambda _f, _e, t, _et, _d: read_install_s(t)),
+        ("Install (encrypted)", False, enc_cell, lambda _f, _e, _t, et, _d: read_install_s(et, optional=True)),
+        ("First boot (OS)", True, sec("0.5"), lambda f, _e, _t, _et, _d: parse_systemd_analyze(find_file(f, "first-boot-systemd-analyze.txt"))),
+        ("Everyday boot (OS)", True, sec("0.5"), lambda f, _e, _t, _et, _d: parse_systemd_analyze(find_latest_run_file(f, "boot", "systemd-analyze.txt"))),
+        ("Login to Hyprland", False, sec("0.5"), lambda _f, _e, _t, _et, d: None if d is None else opt_seconds(d.get("login_to_hyprland_s"), "login_to_hyprland_s")),
+        ("Login to desktop", False, sec("0.5"), lambda _f, _e, _t, _et, d: None if d is None else opt_seconds(d.get("login_to_desktop_s"), "login_to_desktop_s")),
+        ("Login to settled desktop", False, sec("0.5"), lambda _f, _e, _t, _et, d: None if d is None else opt_seconds(d.get("login_to_settled_s"), "login_to_settled_s")),
+    ]
+
+    shown: set[str] = set()
+    for label, always, render_cell, getter in rows:
+        vals = [(a, getter(pr_f[a], pr_e[a], pr_t[a], pr_et[a], pr_d[a]),
+                 getter(base_f[a], base_e[a], base_t[a], base_et[a], base_d[a])) for a in arches]
+        enc_fail = label == "Install (encrypted)" and any(enc_status[a] in FAILURE_STATUSES for a in arches)
+        if not always and not enc_fail and all(t is None and w is None for _, t, w in vals):
+            continue
+        shown.add(label)
+        cells = "".join(f" {v} | {d} |" for a, t, w in vals for v, d in [render_cell(a, t, w)])
+        lines.append(f"| {label} |{cells}")
+
+    notes = ["OS boots sum `systemd-analyze`'s loader, initrd (when present), kernel, and userspace startup time, without the VM's firmware."]
+    if "Live boot" in shown:
+        notes.append("Live boot is live-ISO kernel uptime when the greeter is ready (or when unattended install starts).")
+    if {"Login to Hyprland", "Login to desktop", "Login to settled desktop"} & shown:
+        notes.append("Login timings start right before password submit over SSH: Login to desktop stops at visible bar with startup cover gone; Login to settled desktop waits for `omarchy-provision-first-run`.")
+    lines.extend(["", " ".join(notes)])
+
+    for arch in arches:
+        lines.extend(render_phase_section(f"Install phases, {arch}", pr_t[arch], base_t[arch]))
+        enc_base = None if enc_status[arch] in FAILURE_STATUSES else base_et[arch]
+        lines.extend(render_phase_section(f"Install phases, {arch} (encrypted)", pr_et[arch], enc_base, optional=True))
+
+    lines.extend(["", f"[Run]({run_url}) · {head_sha[:8]}"])
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

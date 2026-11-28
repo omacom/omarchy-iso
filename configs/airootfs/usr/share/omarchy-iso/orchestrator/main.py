@@ -34,6 +34,7 @@ def build_phases(ctx: InstallContext):
         prepare_install_target,
         arch_install_system,
         run_system_finalizer,
+        needs_provisioning_staging,
         stage_provisioning_state,
         finalize_boot_and_user,
         configure_dns_resolver,
@@ -54,17 +55,17 @@ def build_phases(ctx: InstallContext):
         ("Installing Arch + Omarchy",  arch_install_system),
         ("Configuring system",         run_system_finalizer),
         # Before finalize_limine_boot: the deferred-provisioning cryptkey drop-in and keyfile
-        # must be in place for the final UKI build.
-        ("Staging provisioning",          stage_provisioning_state),
+        # must be in place for the final UKI build. Listed only when needed.
+        *([("Staging provisioning", stage_provisioning_state)] if needs_provisioning_staging(ctx) else []),
         # Limine (ESP, UKI, boot entry) and the user's own setup (home,
         # theme, mise) touch disjoint parts of the target and run together;
         # OMARCHY_SERIAL_FINALIZE=1 runs them one after the other.
         ("Finalizing boot and user",   finalize_boot_and_user),
         ("Configuring login",          configure_login),
-        ("Configuring SSH access",     configure_ssh_access),
+        *([("Configuring SSH access", configure_ssh_access)] if ctx.authorized_keys_path is not None else []),
         # DEV ONLY (N1x bring-up): listed only on images that carry the script.
         *([("DEV ONLY: N1x debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
-        ("Configuring Tailscale",      configure_tailscale),
+        *([("Configuring Tailscale", configure_tailscale)] if ctx.tailscale_authkey_path is not None else []),
         ("Configuring DNS resolver",   configure_dns_resolver),
         # Listed only where an OEM ISO's build was given scripts. Last before
         # the checks, so they run in the finished system and it is still

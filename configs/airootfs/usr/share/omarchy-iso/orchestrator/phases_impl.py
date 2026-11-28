@@ -63,7 +63,7 @@ from .free_space import (
     validate_free_space_plan,
 )
 from .keyboard import configure_keyboard
-from .phases import write_state
+from .phases import record_step, time_substep, write_state
 from .region import GLOBAL
 from .ui import error, info
 
@@ -685,7 +685,7 @@ def arch_install_system(ctx: InstallContext) -> None:
 
     if free_space_plan(ctx) is not None:
         info("› partitioning + formatting + encrypting (free space)")
-        with _time_step("STEP.perform_filesystem_operations"):
+        with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             execute_free_space_plan(ctx)
     elif not pre_mounted:
         replaced_guids: set[str] = set()
@@ -699,7 +699,7 @@ def arch_install_system(ctx: InstallContext) -> None:
         ctx.state["replaced_partition_guids"] = replaced_guids
 
         info("› partitioning + formatting + encrypting")
-        with _time_step("STEP.perform_filesystem_operations"):
+        with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             # The btrfs archinstall makes here is overwritten by the root
             # image a moment later, so it need not TRIM the device first.
             with arch.defer_argon2_keyslot() as deferred_keyslots:
@@ -728,7 +728,7 @@ def arch_install_system(ctx: InstallContext) -> None:
         # it still overlaps boot/system setup and finishes before @factory.
         if (getattr(ctx, "state", None) or {}).get("luks_deferred_keyslots") and _can_overlap_luks_with_image_write():
             _start_luks_keyslot_enroll(ctx)
-        with _time_step("STEP.install_root_image"):
+        with _time_step("STEP.install_root_image"), time_substep(ctx, "Write root image"):
             _install_root_image(ctx)
         _start_luks_keyslot_enroll(ctx)
         if config.auth_config and config.auth_config.users:
@@ -834,45 +834,46 @@ def arch_install_system(ctx: InstallContext) -> None:
         _mask_mkinitcpio_pacman_hooks(ctx)
         try:
             info("› installing per-machine packages (mkinitcpio deferred to final Limine UKI build)")
-            with _time_step("STEP.install_base_delta"):
-                arch.install_base_delta(
-                    installer,
-                    config,
-                    hostname=config.hostname,
-                    locale_config=(
-                        replace(config.locale_config, kb_layout="")
-                        if config.locale_config else None
-                    ),
-                )
+            with time_substep(ctx, "Install packages"):
+                with _time_step("STEP.install_base_delta"):
+                    arch.install_base_delta(
+                        installer,
+                        config,
+                        hostname=config.hostname,
+                        locale_config=(
+                            replace(config.locale_config, kb_layout="")
+                            if config.locale_config else None
+                        ),
+                    )
 
-            # Headers are optional kernel dependencies. Install them before any
-            # DKMS package so generic installs have them too, and module builds
-            # use the target kernel instead of the live ISO's kernel.
-            # The root image carries the default kernel's headers, so this
-            # is a pacman run only for a kernel the image does not hold (linux-t2).
-            missing_headers = arch.target_missing_packages(
-                installer.target, [f"{kernel}-headers" for kernel in config.kernels])
-            if missing_headers:
-                with _time_step(f"STEP.kernel_headers ({' '.join(missing_headers)})"):
-                    installer.add_additional_packages(missing_headers)
+                # Headers are optional kernel dependencies. Install them before any
+                # DKMS package so generic installs have them too, and module builds
+                # use the target kernel instead of the live ISO's kernel.
+                # The root image carries the default kernel's headers, so this
+                # is a pacman run only for a kernel the image does not hold (linux-t2).
+                missing_headers = arch.target_missing_packages(
+                    installer.target, [f"{kernel}-headers" for kernel in config.kernels])
+                if missing_headers:
+                    with _time_step(f"STEP.kernel_headers ({' '.join(missing_headers)})"):
+                        installer.add_additional_packages(missing_headers)
 
-            # The image holds the plain default set. A board with a default set
-            # of its own (the N1x, the Snapdragon laptops) gets what that set
-            # adds, in this masked-hooks transaction like the rest of the delta.
-            platform_packages = _platform_delta_packages(installer.target)
-            if platform_packages:
-                with _time_step(f"STEP.platform_packages ({_base_package_file().name})"):
-                    installer.add_additional_packages(platform_packages)
-            elif _base_package_file().name != "omarchy-base.packages":
-                # The platform layer installed the set; still name it in the log.
-                info(f"› {_base_package_file().name}: all installed")
+                # The image holds the plain default set. A board with a default set
+                # of its own (the N1x, the Snapdragon laptops) gets what that set
+                # adds, in this masked-hooks transaction like the rest of the delta.
+                platform_packages = _platform_delta_packages(installer.target)
+                if platform_packages:
+                    with _time_step(f"STEP.platform_packages ({_base_package_file().name})"):
+                        installer.add_additional_packages(platform_packages)
+                elif _base_package_file().name != "omarchy-base.packages":
+                    # The platform layer installed the set; still name it in the log.
+                    info(f"› {_base_package_file().name}: all installed")
 
             with _time_step("STEP.configure_limine_boot (Limine EFI + config)"):
                 _configure_limine_boot(ctx, installer, config)
 
             info("› creating user (with /etc/skel populated)")
             if config.auth_config and config.auth_config.users:
-                with _time_step("STEP.create_users"):
+                with _time_step("STEP.create_users"), time_substep(ctx, "Create user"):
                     _create_users_with_reflink_skel(ctx, installer, config.auth_config.users)
             _run_layer_scriptlets(ctx)
 
@@ -3767,6 +3768,14 @@ PROVISION_KEY_DROPIN = "etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
 NODE_PACKAGES_DIR = Path("/opt/packages")
 
 
+def _node_tarballs() -> list[Path]:
+    return sorted(NODE_PACKAGES_DIR.glob("node-v*.tar.gz"))
+
+
+def needs_provisioning_staging(ctx: InstallContext) -> bool:
+    return bool(ctx.defer_provisioning or _node_tarballs())
+
+
 def stage_provisioning_state(ctx: InstallContext) -> None:
     # World-readable: first-boot finalization reads the Node tarball as the
     # new user. The only secret inside (luks-key) is itself 0600 root.
@@ -3892,7 +3901,7 @@ def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
 # build-iso.sh bundles the build for the CPU the ISO runs on, and only for a
 # runtime whose setup unpacks it; with none bundled there is nothing to keep.
 def _stage_node_tarball(provisioning_dir) -> None:
-    tarballs = sorted(NODE_PACKAGES_DIR.glob("node-v*.tar.gz"))
+    tarballs = _node_tarballs()
     if not tarballs:
         return
 
@@ -4928,30 +4937,44 @@ def finalize_boot_and_user(ctx: InstallContext) -> None:
     The user finalizer's chroot runs in a private mount namespace so the two
     arch-chroots do not tear down each other's /proc, /sys and /dev."""
     if ctx.defer_provisioning or os.environ.get("OMARCHY_SERIAL_FINALIZE") == "1":
-        finalize_boot(ctx)
-        run_chroot_finalizer(ctx)
+        with time_substep(ctx, "Finalize boot"):
+            finalize_boot(ctx)
+        with time_substep(ctx, "Provision user"):
+            run_chroot_finalizer(ctx)
         return
 
     from concurrent.futures import ThreadPoolExecutor
+
+    branch_elapsed: dict[str, float] = {}
+
+    def _timed(step_name: str, fn: Callable[[], None]) -> None:
+        started = time.monotonic()
+        try:
+            fn()
+        finally:
+            branch_elapsed[step_name] = time.monotonic() - started
 
     user_log: list[bytes] = []
 
     def _run_user_buffered() -> None:
         _THREAD_LOG_BUFFER.chunks = user_log
         try:
-            run_chroot_finalizer(ctx, private_mounts=True)
+            _timed("Provision user", lambda: run_chroot_finalizer(ctx, private_mounts=True))
         finally:
             _THREAD_LOG_BUFFER.chunks = None
 
     errors: list[BaseException] = []
     with ThreadPoolExecutor(max_workers=2) as pool:
-        boot = pool.submit(finalize_boot, ctx)
+        boot = pool.submit(_timed, "Finalize boot", lambda: finalize_boot(ctx))
         user = pool.submit(_run_user_buffered)
         for future in (boot, user):
             try:
                 future.result()
             except BaseException as exc:  # noqa: BLE001 - re-raised below
                 errors.append(exc)
+    for step_name in ("Finalize boot", "Provision user"):
+        if step_name in branch_elapsed:
+            record_step(ctx, step_name, branch_elapsed[step_name], parallel=True)
     if user_log:
         # Refresh the target's saved log BEFORE flushing user_log to stdout so
         # we don't race the dashboard's stdout pipe: target_log gets everything

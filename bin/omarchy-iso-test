@@ -407,9 +407,12 @@ DSL
 
 ocr_screen() {
   local shot="$RUN_DIR/.screen.ppm" prepped="$RUN_DIR/.screen.png"
+  local fail_rc=0
+  [[ ${OCR_STRICT:-0} == 1 ]] && fail_rc=1
 
+  rm -f "$shot" "$prepped"
   screendump "$shot"
-  [[ -s $shot ]] || return 0
+  [[ -s $shot ]] || return "$fail_rc"
   # Black on white: the negated grays alone read the focused button on the
   # finished install, dark text on a light bar, as "Reboot Nou".
   # Gray by the brightest channel, not by luminance: kmscon draws the form's
@@ -417,8 +420,8 @@ ocr_screen() {
   # brightened them to its palette, and by luminance they fall with the dim
   # hints the harness must not read. --psm 4, a column of lines: as one block
   # of text (6) a lone thin prompt under the logo is dropped.
-  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return 0
-  tesseract "$prepped" - --psm 4 2>/dev/null || true
+  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return "$fail_rc"
+  tesseract "$prepped" - --psm 4 2>/dev/null || return "$fail_rc"
 }
 
 # Wait until the console shows the given text. Saves the offending screen as
@@ -1215,11 +1218,37 @@ wait_for_install() {
     text=$(ocr_screen)
 
     # The button, or the line above it: dark on its light bar, the button is
-    # the one thing on the screen OCR drops in some fonts.
+    # the one thing on the screen OCR drops in some fonts. "Installed Omarchy in"
+    # renders before ttfx finishes and gum draws Reboot Now, so keep pressing
+    # Enter until the finish screen clears on two consecutive reads.
     if grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
       log "Install finished. Confirming the reboot prompt."
       capture_console "success-installer-15-reboot"
+      local confirm_waited=0 cleared=0
       press ret
+      while ((cleared < 2)); do
+        if ((confirm_waited >= 20)); then
+          capture_console "failure-installer-reboot-stuck"
+          echo "Timed out waiting for the reboot prompt to clear" >&2
+          return 1
+        fi
+        sleep 2
+        ((confirm_waited += 2))
+        local ocr_ok=0
+        text=$(OCR_STRICT=1 ocr_screen) || ocr_ok=$?
+        if ! vm_running; then
+          echo "VM exited while confirming the reboot prompt" >&2
+          return 1
+        fi
+        if ((ocr_ok != 0)); then
+          cleared=0
+        elif grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
+          cleared=0
+          press ret
+        else
+          ((cleared += 1))
+        fi
+      done
       return 0
     fi
 

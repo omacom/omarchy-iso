@@ -720,14 +720,27 @@ class KeyslotEnrollmentCpusTest(unittest.TestCase):
 
     def test_can_overlap_image_write_requires_image_plus_headroom(self):
         four_gib = 4 * 1024 * 1024 * 1024
-        # 16 GiB laptop (~13.5 GiB available): plenty of room for 4 GiB image + 1 GiB Argon2id.
-        with mock.patch.object(luks, "memory_available", return_value=13500 * 1024):
+        avail_boundary = 4 * 1024 * 1024 + luks.ASYNC_MIN_MEMORY
+        # 16 GiB laptop (~13.5 GiB available, ~6.5 GiB free): plenty of room for 4 GiB image + 1 GiB Argon2id.
+        with mock.patch.object(luks, "memory_available", return_value=13500 * 1024), \
+             mock.patch.object(luks, "memory_free", return_value=6500 * 1024):
             self.assertTrue(luks.can_overlap_image_write(four_gib))
-        # 8 GiB laptop (~5.5 GiB available): overlapping Argon2id would evict cached image pages.
-        with mock.patch.object(luks, "memory_available", return_value=5500 * 1024):
+        # 8 GiB laptop with GPU carveout (~5.5 GiB available): fails MemAvailable alone even with high MemFree.
+        with mock.patch.object(luks, "memory_available", return_value=5500 * 1024), \
+             mock.patch.object(luks, "memory_free", return_value=luks.FREE_HEADROOM):
             self.assertFalse(luks.can_overlap_image_write(four_gib))
-        # Exactly at boundary (4 GiB + ASYNC_MIN_MEMORY): allowed.
-        with mock.patch.object(luks, "memory_available", return_value=4 * 1024 * 1024 + luks.ASYNC_MIN_MEMORY):
+        # 8 GiB laptop/VM after verify (~7.3 GiB available because page cache is reclaimable,
+        # but only ~250 MiB MemFree): faulting 1 GiB Argon2id could evict cached root image pages.
+        with mock.patch.object(luks, "memory_available", return_value=7300 * 1024), \
+             mock.patch.object(luks, "memory_free", return_value=250 * 1024):
+            self.assertFalse(luks.can_overlap_image_write(four_gib))
+        # Boundary: MemFree one KiB below FREE_HEADROOM must hold Argon2id until after image write.
+        with mock.patch.object(luks, "memory_available", return_value=avail_boundary), \
+             mock.patch.object(luks, "memory_free", return_value=luks.FREE_HEADROOM - 1):
+            self.assertFalse(luks.can_overlap_image_write(four_gib))
+        # Exactly at both boundaries (4 GiB + ASYNC_MIN_MEMORY available, FREE_HEADROOM free): allowed.
+        with mock.patch.object(luks, "memory_available", return_value=avail_boundary), \
+             mock.patch.object(luks, "memory_free", return_value=luks.FREE_HEADROOM):
             self.assertTrue(luks.can_overlap_image_write(four_gib))
 
     def test_an_installer_that_was_not_moved_runs_it_as_before(self):

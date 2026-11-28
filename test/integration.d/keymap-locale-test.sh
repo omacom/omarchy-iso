@@ -14,9 +14,9 @@
 #     while the UKI initramfs had us.map.gz and no vconsole.conf. A passphrase
 #     enrolled under a non-US layout is then untypeable at the prompt, locking
 #     the owner out of a fresh install with no recovery but reinstalling
-#     (upstream omarchy#8196). Such an install writes its layout into the
-#     room the image reserved in the UKI's vconsole.conf, or builds its own
-#     UKI where there is none.
+#     (upstream omarchy#8196). Legacy Plymouth images write Latin layouts into
+#     the room reserved in the UKI's vconsole.conf; omarchy-splash images (and
+#     layouts without reserved room) rebuild the UKI on the target.
 #
 #   * build-root-image.sh pre-uncomments en_US.UTF-8 in locale.gen to skip
 #     0.77 s of locale-gen, but archinstall's set_locale only matches
@@ -47,11 +47,10 @@ boot_initramfs() {
 #
 # lsinitcpio, not objcopy | cpio. An initramfs is an uncompressed early cpio
 # (microcode) concatenated with the compressed main image, and plain cpio stops
-# at the first trailer: on a locally rebuilt UKI that lists ~500 microcode
+# at the first trailer: on a compressed UKI that lists ~500 microcode
 # entries, no /init, and no keymaps, indistinguishable from a UKI that genuinely
-# has none. It reads the pre-built UKI in full only because that one is
-# uncompressed throughout. lsinitcpio understands both segments and the
-# compression, and mkinitcpio ships it, so the guest always has it.
+# has none. lsinitcpio understands both segments and the compression, and
+# mkinitcpio ships it, so the guest always has it.
 boot_initramfs_manifest() {
   ssh_sudo "$(boot_initramfs)"'; \
     [ -n "$img" ] || exit 1; \
@@ -74,9 +73,9 @@ boot_initramfs_manifest() {
 # decoding kbd's binary format here.
 # lsinitcpio -x extracts to the current directory and has no -d. Both
 # archives, the early cpio and the main image, in the order the kernel unpacks
-# them: the pre-built UKI carries its vconsole.conf in the early one, where
-# the installer writes the install's layout in place (uki_vconsole.py), and a
-# UKI built on the target carries it in the main one.
+# them: a legacy Plymouth pre-built UKI carries its vconsole.conf in the early
+# one (uki_vconsole.py), while an omarchy-splash UKI or a UKI built on the
+# target carries it in the main one.
 initramfs_bundled_keymap() {
   ssh_sudo "$(boot_initramfs)"'; \
     [ -n "$img" ] || exit 1; \

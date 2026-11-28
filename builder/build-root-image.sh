@@ -45,21 +45,23 @@
 
 set -euo pipefail
 
+BUILDER_DIR=$(dirname -- "${BASH_SOURCE[0]}")
+
 # The pre-built UKI boots every install that keeps the defaults, so it has to
 # fit where the boot loader can place it (see the kms note at its config).
-# x86_64 keeps the 128 MiB Limine ceiling (omacom/omarchy#5980); aarch64 (and
-# explicit 256 MiB callers like N1x and Qualcomm, whose arm64 kernel alone is
-# ~63 MiB uncompressed) uses 256 MiB.
+# x86_64 keeps the 128 MiB Limine ceiling (omacom/omarchy#5980); aarch64
+# (generic, N1x, and Qualcomm, whose arm64 kernel alone is ~63 MiB
+# uncompressed) uses 256 MiB.
 prebuilt_uki_size_ok() {
-  local file=$1 limit_mib=${2:-} label=${3:-pre-built UKI} bytes limit
-  if [[ -z $limit_mib ]]; then
-    limit_mib=128
-    [[ $(uname -m) == aarch64 ]] && limit_mib=256
+  local file=$1 label=${2:-pre-built UKI} limit_mib=128 ref=" (omacom/omarchy#5980)" bytes limit
+  if [[ $(uname -m) == aarch64 ]]; then
+    limit_mib=256
+    ref=""
   fi
   limit=$((limit_mib * 1024 * 1024))
-  bytes=$(stat -c %s "$file")
+  bytes=$(stat -c %s "$file") || return 1
   if ((bytes > limit)); then
-    echo "ERROR: the $label is $bytes bytes, over the $limit limit (omacom/omarchy#5980)" >&2
+    echo "ERROR: the $label is $bytes bytes, over the $limit limit$ref" >&2
     return 1
   fi
 }
@@ -72,28 +74,100 @@ n1x_module_lines() {
 
 install_uki_tmp_files() {
   local dst=$1
-  install -Dm0755 "$uki_tmp/omarchy-vconsole-room" "$dst/usr/lib/initcpio/install/omarchy-vconsole-room" || return 1
-  install -Dm0644 "$uki_tmp/vconsole.conf.prebuilt-uki" "$dst/etc/vconsole.conf.prebuilt-uki" || return 1
+  if (( ! ${splash_uki:-0} )); then
+    install -Dm0755 "$uki_tmp/omarchy-vconsole-room" "$dst/usr/lib/initcpio/install/omarchy-vconsole-room" || return 1
+    install -Dm0644 "$uki_tmp/vconsole.conf.prebuilt-uki" "$dst/etc/vconsole.conf.prebuilt-uki" || return 1
+  fi
   install -Dm0644 "$uki_tmp/mkinitcpio-prebuilt-uki.conf" "$dst/etc/mkinitcpio-prebuilt-uki.conf" || return 1
   install -Dm0644 "$uki_tmp/cmdline.prebuilt-uki" "$dst/etc/kernel/cmdline.prebuilt-uki" || return 1
 }
 
-build_generic_uki_in() {
-  local merged=$1 _upper=$2 out_dir=$3 hooks_desc="systemd and sd-encrypt hooks"
+# Derive the busybox omarchy-splash MODULES, BINARIES, FILES, and HOOKS arrays
+# from the image's own /etc/mkinitcpio.conf and mkinitcpio.conf.d/*.conf
+# drop-ins in LC_ALL=C order (minus autodetect and kms) and verify every hook
+# exists in the image so upstream config additions never silently diverge from
+# the pre-built UKI.
+derive_splash_uki_config() {
+  local target_root=$1
+  arch-chroot "$target_root" env LC_ALL=C KERNELVERSION="${image_kver:-}" bash -eo pipefail -c '
+    shopt -s nullglob
+    confs=(/etc/mkinitcpio.conf.d/*.conf)
+    shopt -u nullglob
+    HOOKS=()
+    MODULES=()
+    FILES=()
+    BINARIES=()
+    if [[ -f /etc/mkinitcpio.conf ]]; then
+      bash -n /etc/mkinitcpio.conf || exit 1
+      # shellcheck source=/dev/null
+      source /etc/mkinitcpio.conf >&2 || true
+    fi
+    for conf in "${confs[@]}"; do
+      bash -n "$conf" || exit 1
+      # shellcheck source=/dev/null
+      source "$conf" >&2 || true
+    done
+    out_hooks=()
+    has_splash=0
+    has_encrypt=0
+    for h in "${HOOKS[@]}"; do
+      case $h in
+        autodetect|kms) continue ;;
+        omarchy-splash) has_splash=1 ;;
+        encrypt) has_encrypt=1 ;;
+      esac
+      [[ -f /etc/initcpio/install/$h || -f /usr/lib/initcpio/install/$h ]] || exit 1
+      out_hooks+=("$h")
+    done
+    (( has_splash && has_encrypt )) || exit 1
+    out_modules=()
+    for m in "${MODULES[@]}"; do
+      if [[ -n ${KERNELVERSION:-} ]]; then
+        fn=$(modinfo -k "$KERNELVERSION" -F filename "${m%\?}" 2>/dev/null | head -n1 || true)
+        [[ $fn == /* || $fn == "(builtin)" ]] || continue
+      fi
+      out_modules+=("$m")
+    done
+    emit_array() {
+      local name=$1 first=1 item
+      shift
+      printf "%s=(" "$name"
+      for item in "$@"; do
+        (( first )) || printf " "
+        printf "%q" "$item"
+        first=0
+      done
+      printf ")\n"
+    }
+    emit_array MODULES "${out_modules[@]}"
+    emit_array BINARIES "${BINARIES[@]}"
+    emit_array FILES "${FILES[@]}"
+    emit_array HOOKS "${out_hooks[@]}"
+  '
+}
+
+run_generic_uki_mkinitcpio() {
+  local target_root=$1 hooks_desc="systemd and sd-encrypt hooks"
   local -a mkinitcpio_env=()
-  [[ -n ${prebuilt_uki_locale:-} ]] && mkinitcpio_env+=(LOCALE="$prebuilt_uki_locale")
   if (( ${splash_uki:-0} )); then
     hooks_desc="busybox omarchy-splash and encrypt hooks"
-    mkinitcpio_env+=(OMARCHY_SPLASH_NO_KMS=1)
+    # Arch's install/keymap only creates /keymap.utf8 (UTF-8 console fallback)
+    # when LOCALE names UTF-8.
+    mkinitcpio_env+=(OMARCHY_SPLASH_NO_KMS=1 LOCALE=en_US.UTF-8)
   fi
-  install_uki_tmp_files "$merged" || return 1
   echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, $hooks_desc, no autodetect)"
-  if arch-chroot "$merged" env "${mkinitcpio_env[@]}" mkinitcpio \
-       -k "/usr/lib/modules/${image_kver}/vmlinuz" \
-       -c /etc/mkinitcpio-prebuilt-uki.conf \
-       --cmdline /etc/kernel/cmdline.prebuilt-uki \
-       -U /var/lib/omarchy-iso/prebuilt-uki.efi \
-       -S autodetect 2>&1 | tail -25 ; then
+  arch-chroot "$target_root" env "${mkinitcpio_env[@]}" mkinitcpio \
+    -k "/usr/lib/modules/${image_kver}/vmlinuz" \
+    -c /etc/mkinitcpio-prebuilt-uki.conf \
+    --cmdline /etc/kernel/cmdline.prebuilt-uki \
+    -U /var/lib/omarchy-iso/prebuilt-uki.efi \
+    -S autodetect 2>&1 | tail -25
+}
+
+build_generic_uki_in() {
+  local merged=$1 _upper=$2 out_dir=$3
+  install_uki_tmp_files "$merged" || return 1
+  if run_generic_uki_mkinitcpio "$merged"; then
     if [[ -f "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" ]]; then
       echo "Pre-built UKI: $(du -h "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
       prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" || return 2
@@ -209,11 +283,11 @@ _with_image_overlay() {
     child_pid=$!
     wait "$child_pid" || status=$?
     child_pid=""
-    umount -R "$overlay/merged" || status=1
+    umount -R "$overlay/merged" || (( status == 2 )) || status=1
   else
     status=1
   fi
-  umount "$overlay/rw" || status=1
+  umount "$overlay/rw" || (( status == 2 )) || status=1
   exit "$status"
 }
 
@@ -316,14 +390,14 @@ build_hardware_layers() {
 # the N1x packages (from install_layer_packages), writing outputs to $2.
 build_n1x_uki_stage() {
   local merged=$1 out_dir=${2:-$root/var/lib/omarchy-iso} line
-  local -a modules=(thunderbolt) line_modules
+  local -a modules=() line_modules
 
   if [[ -n ${uki_tmp:-} && -d ${uki_tmp:-} ]]; then
     install_uki_tmp_files "$merged" || return 1
   fi
 
   # As n1x.sh sets up an N1x whose GPU drives the panel: nvidia-drm's fbdev
-  # draws the console and Plymouth's LUKS prompt.
+  # draws the console and the boot splash's LUKS prompt.
   printf '%s\n' 'options nvidia_drm modeset=1 fbdev=1' >"$merged/etc/modprobe.d/nvidia.conf" || return 1
 
   # n1x.sh lights the dim power-on panel for the LUKS prompt with a busybox
@@ -340,31 +414,33 @@ build() {
 }
 help() {
     cat <<HELPEOF
-Light the NVIDIA N1x panel for Plymouth's LUKS prompt.
+Light the NVIDIA N1x panel for the LUKS unlock prompt.
 HELPEOF
 }
 INSTALL
 
-  # The generic UKI's config, with the N1x modules and the brightness hook.
+  # The generic UKI's config, with the N1x modules appended and the brightness hook.
   for line in "${n1x_lines[@]}"; do
     eval "line_modules=${line#*=}"
     modules+=("${line_modules[@]}")
   done
   sed -E \
-    -e "s/^MODULES=.*/MODULES=(${modules[*]})/" \
     -e 's/ (plymouth|omarchy-splash) / \1 sd-omarchy-n1x-boot-brightness /' \
     "$merged/etc/mkinitcpio-prebuilt-uki.conf" >"$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
+  printf 'MODULES+=(%s)\n' "${modules[*]}" >>"$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
   grep -Eq " (plymouth|omarchy-splash) sd-omarchy-n1x-boot-brightness " "$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
 
+  local -a mkinitcpio_env=()
+  (( ${splash_uki:-0} )) && mkinitcpio_env+=(LOCALE=en_US.UTF-8)
   echo "Pre-building the N1x UKI (modules: ${modules[*]})"
-  arch-chroot "$merged" env ${prebuilt_uki_locale:+LOCALE="$prebuilt_uki_locale"} mkinitcpio \
+  arch-chroot "$merged" env "${mkinitcpio_env[@]}" mkinitcpio \
     -k "/usr/lib/modules/${image_kver}/vmlinuz" \
     -c /etc/mkinitcpio-prebuilt-uki-n1x.conf \
     --cmdline /etc/kernel/cmdline.prebuilt-uki \
     -U /var/lib/omarchy-iso/prebuilt-uki-n1x.efi \
     -S autodetect 2>&1 | tail -25 || return 1
   [[ -f "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" ]] || return 1
-  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" 256 "N1x pre-built UKI" || return 1
+  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "N1x pre-built UKI" || return 1
   install -m 0644 "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.efi" || return 1
   echo "Pre-built N1x UKI: $(du -h "$out_dir/prebuilt-uki-n1x.efi" | cut -f1)"
   # The lines an N1x install will have: the image's own and n1x.sh's.
@@ -422,7 +498,9 @@ _build_n1x_stacked_overlay() {
   write_layer "$overlay/rw/upper" aarch64-n1x >"$overlay/layer.log" 2>&1 &
   layer_pid=$!
 
-  if mount -t tmpfs -o size=4G omarchy-n1x-uki "$overlay/uki-rw" &&
+  if (( ! prebuilt_ukis )); then
+    :
+  elif mount -t tmpfs -o size=4G omarchy-n1x-uki "$overlay/uki-rw" &&
      mkdir -p "$overlay/uki-rw/upper" "$overlay/uki-rw/work" &&
      mount -t overlay omarchy-n1x-uki \
        -o "lowerdir=$overlay/rw/upper:$root,upperdir=$overlay/uki-rw/upper,workdir=$overlay/uki-rw/work,index=off,metacopy=off" \
@@ -622,6 +700,29 @@ build_qualcomm_uki_in() {
   done
   ((${#dtbs[@]} > 0)) || { echo "WARNING: no Qualcomm DTBs in $dtb_dir; skipping Qualcomm pre-built UKI" >&2; return 1; }
 
+  # Include any modules evaluated into the generic pre-built UKI config (e.g.
+  # dynamically computed splash drop-ins). If the base image itself resolved
+  # qcom_q6v5_pas, skip the Qualcomm pre-built UKI rather than silently dropping it.
+  if [[ -f $merged/etc/mkinitcpio-prebuilt-uki.conf ]]; then
+    local derived_mod
+    while IFS= read -r derived_mod; do
+      derived_mod=${derived_mod%\?}
+      derived_mod=${derived_mod//-/_}
+      [[ -n $derived_mod ]] || continue
+      if [[ $derived_mod == qcom_q6v5_pas ]]; then
+        echo "WARNING: base image requests qcom_q6v5_pas; skipping Qualcomm pre-built UKI" >&2
+        return 1
+      fi
+      if [[ " ${qcom_modules[*]} " != *" $derived_mod "* ]]; then
+        qcom_modules+=("$derived_mod")
+      fi
+    done < <(
+      # shellcheck source=/dev/null
+      MODULES=(); source "$merged/etc/mkinitcpio-prebuilt-uki.conf" 2>/dev/null || true
+      printf '%s\n' "${MODULES[@]}"
+    )
+  fi
+
   # Resolve inside $merged against $image_kver in a single chroot invocation
   # (rather than one arch-chroot mount/unmount cycle per module), preserving
   # exact per-module modinfo -F filename semantics for loadable, builtin, and
@@ -674,9 +775,10 @@ build_qualcomm_uki_in() {
   if (( ${splash_uki:-0} )); then
     # Busybox initramfs mounts efivarfs before QSEECOM loads from the real root;
     # reuse the live ISO's quiet-efivars hook under omarchy's installed hook name.
-    install -Dm0755 "$(dirname -- "${BASH_SOURCE[0]}")/qualcomm/quiet-efivars-install" \
+    install -Dm0755 "$BUILDER_DIR/qualcomm/quiet-efivars-install" \
       "$merged/etc/initcpio/install/omarchy-quiet-efivars" || return 1
-    sed -i -E 's/^HOOKS=\(base /HOOKS=(base omarchy-quiet-efivars /' "$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
+    sed -i -E 's/^(HOOKS=\(([^)]* )?)base([ )])/\1base omarchy-quiet-efivars\3/' "$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
+    grep -Eq '^HOOKS=\(([^)]* )?base omarchy-quiet-efivars[ )]' "$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
   fi
   if ((${#firmware_files[@]} > 0)); then
     printf 'FILES+=(%s)\n' "${firmware_files[*]}" >>"$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
@@ -686,8 +788,10 @@ build_qualcomm_uki_in() {
   printf '[UKI]\nStub=%s\nHWIDs=%s\nDeviceTreeAuto=%s\n' "$stub" "$hwids" "${dtbs[*]}" \
     >"$merged/etc/kernel/uki-prebuilt-qualcomm.conf" || return 1
 
+  local -a mkinitcpio_env=()
+  (( ${splash_uki:-0} )) && mkinitcpio_env+=(LOCALE=en_US.UTF-8)
   echo "Pre-building the Qualcomm Snapdragon UKI (${#loadable_modules[@]} modules, ${#firmware_files[@]} firmware files, ${#dtbs[@]} DTBs)"
-  arch-chroot "$merged" env ${prebuilt_uki_locale:+LOCALE="$prebuilt_uki_locale"} mkinitcpio \
+  arch-chroot "$merged" env "${mkinitcpio_env[@]}" mkinitcpio \
     -k "/usr/lib/modules/${image_kver}/vmlinuz" \
     -c /etc/mkinitcpio-prebuilt-uki-qualcomm.conf \
     --cmdline /etc/kernel/cmdline.prebuilt-uki \
@@ -705,7 +809,7 @@ build_qualcomm_uki_in() {
     return 1
   fi
 
-  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" 256 "Qualcomm pre-built UKI" || return 1
+  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" "Qualcomm pre-built UKI" || return 1
   install -m 0644 "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" \
     "$out_dir/prebuilt-uki-qualcomm.efi" || return 1
   echo "Pre-built Qualcomm UKI: $(du -h "$out_dir/prebuilt-uki-qualcomm.efi" | cut -f1)"
@@ -1021,13 +1125,13 @@ fi
 
 # Package names no repository offers any more: follow the known renames in the
 # image's install scripts, refuse to ship one that still asks for a dropped name.
-bash "$(dirname -- "${BASH_SOURCE[0]}")/follow-renamed-packages.sh" "$root/usr/share/omarchy/install" \
+bash "$BUILDER_DIR/follow-renamed-packages.sh" "$root/usr/share/omarchy/install" \
   "${OMARCHY_RENAMED_PACKAGES:-}" "${OMARCHY_UNRESOLVED_PACKAGES:-}"
 
 # The online repositories' indexes, so the installed system can install
 # software before its first update (see ship-sync-databases.sh).
 if [[ -n ${OMARCHY_IMAGE_SYNC_DBS:-} ]]; then
-  bash "$(dirname -- "${BASH_SOURCE[0]}")/ship-sync-databases.sh" "$root" "$OMARCHY_IMAGE_SYNC_DBS"
+  bash "$BUILDER_DIR/ship-sync-databases.sh" "$root" "$OMARCHY_IMAGE_SYNC_DBS"
 fi
 
 if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
@@ -1037,9 +1141,10 @@ fi
 # Build the UKI here, once, so the installer copies it to the ESP and skips
 # the ~4 s of mkinitcpio, ukify and limine-entry-tool on the target.
 #
-# Its cmdline is generic, with no root= and no resume=: the initramfs has the
-# systemd hook, so systemd-gpt-auto-generator finds the root by its partition
-# type GUID.
+# Its cmdline is generic, with no root= and no resume=: the installer embeds
+# the target's real cmdline into .cmdline in place (uki_cmdline.py). Legacy
+# Plymouth images use the systemd hook (with gpt-auto fallback); splash images
+# use busybox omarchy-splash and require embedded root=/cryptdevice=.
 #
 # /boot/EFI/Linux inside the image is shadowed by the ESP mount at install
 # time, so the UKI is kept in /var/lib/omarchy-iso, where nothing mounts over
@@ -1066,37 +1171,68 @@ else
   # selected kernel other than this one first.
   image_kernel=$(<"$root/usr/lib/modules/${image_kver}/pkgbase")
   echo "$image_kernel" >"$root/var/lib/omarchy-iso/prebuilt-uki.kernel"
+  echo "$image_kver" >"$root/var/lib/omarchy-iso/prebuilt-uki.kver"
 
   # Images carrying omarchy-splash build a busybox pre-built UKI with the
-  # omarchy-splash hook (and encrypt + snapshot/restore hooks) so every default
-  # install skips mkinitcpio and still shows the Omarchy boot splash from first
-  # boot. Older images without omarchy-splash keep the systemd + Plymouth UKI.
+  # config derived from /etc/mkinitcpio.conf and mkinitcpio.conf.d/*.conf so
+  # every default install skips mkinitcpio and still shows the Omarchy boot
+  # splash from first boot. Older images without omarchy-splash keep the
+  # systemd + Plymouth UKI.
+  prebuilt_ukis=1
   splash_uki=0
+  splash_uki_config=""
   if [[ -f $root/etc/initcpio/install/omarchy-splash ]]; then
-    splash_uki=1
-    if [[ -x $root/usr/share/omarchy/default/splash/layouts ]]; then
-      "$root/usr/share/omarchy/default/splash/layouts" "$root/etc/vconsole.conf"         >"$root/var/lib/omarchy-iso/prebuilt-uki.splash" || : >"$root/var/lib/omarchy-iso/prebuilt-uki.splash"
+    if [[ ! -x $root/usr/share/omarchy/default/splash/layouts ]]; then
+      prebuilt_ukis=0
+      echo "WARNING: omarchy-splash is present without default/splash/layouts; skipping pre-built UKIs" >&2
+    elif ! splash_uki_config=$(derive_splash_uki_config "$root"); then
+      prebuilt_ukis=0
+      echo "WARNING: could not derive omarchy-splash config from mkinitcpio.conf and mkinitcpio.conf.d/*.conf; skipping pre-built UKIs" >&2
+    elif ! arch-chroot "$root" /usr/share/omarchy/default/splash/layouts /etc/vconsole.conf \
+        >"$root/var/lib/omarchy-iso/prebuilt-uki.splash"; then
+      prebuilt_ukis=0
+      echo "WARNING: default/splash/layouts failed; skipping pre-built UKIs" >&2
     else
-      : >"$root/var/lib/omarchy-iso/prebuilt-uki.splash"
+      splash_uki=1
     fi
-  else
+  fi
+  if (( ! splash_uki )); then
     rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.splash"
   fi
 
-  # The early-loading modules configured when this UKI is built. A machine whose
-  # hardware scripts add to them (nvidia.sh, fix-t2.sh) builds its own UKI.
+  # The early-loading modules and mkinitcpio config hashes configured when this
+  # UKI is built (/etc/mkinitcpio.conf and mkinitcpio.conf.d/*.conf). A machine
+  # whose hardware or install setup adds early modules (nvidia.sh, fix-t2.sh)
+  # or changes mkinitcpio configs (e.g. resume) builds its own UKI.
   { grep -hE '^\s*MODULES\s*\+?=' "$root"/etc/mkinitcpio.conf.d/*.conf 2>/dev/null || true; } |
     sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$root/var/lib/omarchy-iso/prebuilt-uki.modules"
-  # The console keymap this UKI is built with. omarchy_hooks.conf runs the
-  # `keymap` hook, which compiles the keymap named by /etc/vconsole.conf into
-  # the initramfs at build time, and bundles vconsole.conf itself for Plymouth.
-  # Both are fixed here, at image build, to whatever this image has: in
-  # practice nothing, so mkinitcpio falls back to us. The installer writes the
-  # user's choice into the target's /etc/vconsole.conf afterwards, which cannot
-  # reach an initramfs that is only copied, so an install picking another
-  # layout writes it into the room reserved below, or builds its own UKI
-  # where an image has none. Recording the value is what lets the installer
-  # tell the difference.
+  if ! (
+    cd "$root/etc" 2>/dev/null || exit 1
+    shopt -s nullglob
+    LC_ALL=C
+    files=()
+    [[ -f mkinitcpio.conf ]] && files+=(mkinitcpio.conf)
+    files+=(mkinitcpio.conf.d/*.conf)
+    if (( ${#files[@]} )); then
+      sha256sum -- "${files[@]}"
+    fi
+  ) >"$root/var/lib/omarchy-iso/prebuilt-uki.dropins"; then
+    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.dropins"
+    if (( splash_uki )); then
+      prebuilt_ukis=0
+      splash_uki=0
+      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.splash"
+      echo "WARNING: could not hash mkinitcpio configs; skipping pre-built UKIs" >&2
+    fi
+  fi
+  # The console keymap this UKI is built with. mkinitcpio's `keymap` hook
+  # (and `omarchy-splash` / Plymouth) compiles whatever /etc/vconsole.conf names
+  # at image build time: in practice nothing, so it falls back to us. The
+  # installer writes the user's choice into the target's /etc/vconsole.conf
+  # afterwards, which cannot reach a copied UKI. Legacy Plymouth images write
+  # Latin layouts into the room reserved below; omarchy-splash images rebuild
+  # on the target whenever the chosen keyboard layout differs from the baked
+  # one. Recording the value lets the installer tell the difference.
   #
   # The LUKS passphrase prompt runs from this initramfs, so a stale `us` makes
   # a passphrase enrolled under another layout untypeable and locks the owner
@@ -1106,25 +1242,43 @@ else
     >"$root/var/lib/omarchy-iso/prebuilt-uki.keymap"
 
   # The pre-built UKI's own config. Naming a config with -c makes mkinitcpio
-  # skip /etc/mkinitcpio.conf.d, which is where omarchy_hooks.conf sets the
-  # busybox hook list (udev ... encrypt): that list needs cryptdevice= and
-  # root= on the cmdline, which a build-time UKI cannot know. The systemd
-  # hook set needs neither: systemd-gpt-auto-generator finds the root
-  # partition by its GPT type, and if it is LUKS, sd-encrypt unlocks it at a
-  # passphrase prompt (plymouth draws it). One UKI for plain and encrypted
-  # installs; the first kernel update rebuilds it from the drop-ins as usual.
-  # Persistent dm-crypt flags (discards, no read workqueue) come from the LUKS2
-  # header, written by the installer at open time, not from the cmdline.
-  # limine-snapper-sync boots read-only snapshots through its busybox
-  # `btrfs-overlayfs` hook (an overlay with a tmpfs upper over the snapshot).
-  # The systemd initramfs has no equivalent, so a snapshot booted with the
-  # pre-built UKI would come up read-only. This is the same
-  # logic as a oneshot in the initrd: after sysroot.mount, before
-  # initrd-root-fs.target, mount an overlay on top of /sysroot when it is a
-  # read-only btrfs snapshot subvolume. Installed as an ordinary mkinitcpio
-  # hook so a systemd-hook rebuild would keep it too.
-  install -d "$root/usr/lib/initcpio/install" "$root/usr/lib/omarchy"
-  cat >"$root/usr/lib/omarchy/snapshot-overlay" <<'SCRIPT'
+  # skip /etc/mkinitcpio.conf.d so generic UKIs omit autodetect and kms.
+  # Splash images derive MODULES/BINARIES/FILES/HOOKS from /etc/mkinitcpio.conf and mkinitcpio.conf.d/*.conf
+  # and receive cryptdevice= and root= via in-place cmdline embedding at install
+  # time. Legacy Plymouth images keep the systemd + sd-encrypt hook set (with
+  # systemd-gpt-auto-generator fallback) and install the oneshot snapshot-overlay
+  # hook below because limine-snapper-sync's busybox btrfs-overlayfs hook does
+  # not run in a systemd initramfs. Persistent dm-crypt flags (discards, no
+  # read workqueue) come from the LUKS2 header, not from the cmdline.
+  #
+  # No kms hook. With autodetect skipped it would add every DRM driver and its
+  # firmware (nouveau's GSP firmware alone is ~110 MB): the UKI measured 247 MiB
+  # with it. Limine boots a UKI as an EFI chainload into one contiguous block
+  # below 4 GiB, and UKIs that size panic it on some laptops
+  # (omacom/omarchy#5980), as a 241 MiB initramfs does GRUB (#128). Without
+  # kms, the boot splash's LUKS prompt draws on the firmware framebuffer
+  # (simpledrm); the installed system's own rebuilds autodetect and keep kms.
+  if (( splash_uki )); then
+    # zstd -19 keeps the x86_64 busybox + sway/Quickshell splash UKI ~121 MiB
+    # (under the 128 MiB Limine ceiling); aarch64 (256 MiB ceiling, including
+    # N1x and Qualcomm) keeps default zstd compression for faster ISO builds.
+    # Generic splash UKIs omit kms and pass OMARCHY_SPLASH_NO_KMS=1 so
+    # omarchy's install/omarchy-splash hook emits no-kms and session draws on
+    # simpledrm immediately (N1x and Qualcomm bundle GPU drivers and leave it unset).
+    splash_zstd_opts="-T0"
+    [[ $(uname -m) == x86_64 ]] && splash_zstd_opts="-T0 -19"
+    cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<CONF
+$splash_uki_config
+COMPRESSION="zstd"
+COMPRESSION_OPTIONS=($splash_zstd_opts)
+CONF
+  else
+    # Legacy Plymouth systemd initramfs: after sysroot.mount, before
+    # initrd-root-fs.target, mount an overlay on top of /sysroot when it is a
+    # read-only btrfs snapshot subvolume. Installed as an ordinary mkinitcpio
+    # hook so a systemd-hook rebuild would keep it too.
+    install -d "$root/usr/lib/initcpio/install" "$root/usr/lib/omarchy"
+    cat >"$root/usr/lib/omarchy/snapshot-overlay" <<'SCRIPT'
 #!/bin/bash
 # Mount an overlay over /sysroot when it is a read-only btrfs snapshot, so a
 # snapshot chosen from the boot menu is writable for the session (changes go
@@ -1139,8 +1293,8 @@ mkdir -p "$ram" && mount -t tmpfs cowspace "$ram" && mkdir -p "$ram/upper" "$ram
 mount -t overlay overlay -o "lowerdir=$root,upperdir=$ram/upper,workdir=$ram/work" "$root"   && echo "[snapshot-overlay] overlay mounted on $root"
 exit 0
 SCRIPT
-  chmod 0755 "$root/usr/lib/omarchy/snapshot-overlay"
-  cat >"$root/usr/lib/initcpio/install/sd-btrfs-overlayfs" <<'INSTALL'
+    chmod 0755 "$root/usr/lib/omarchy/snapshot-overlay"
+    cat >"$root/usr/lib/initcpio/install/sd-btrfs-overlayfs" <<'INSTALL'
 #!/usr/bin/env bash
 build() {
     add_module btrfs
@@ -1162,9 +1316,9 @@ read-only btrfs snapshot with a tmpfs overlay so it is writable for the session.
 HELPEOF
 }
 INSTALL
-  chmod 0755 "$root/usr/lib/initcpio/install/sd-btrfs-overlayfs"
-  install -d "$root/usr/lib/systemd/system"
-  cat >"$root/usr/lib/systemd/system/omarchy-snapshot-overlay.service" <<'UNIT'
+    chmod 0755 "$root/usr/lib/initcpio/install/sd-btrfs-overlayfs"
+    install -d "$root/usr/lib/systemd/system"
+    cat >"$root/usr/lib/systemd/system/omarchy-snapshot-overlay.service" <<'UNIT'
 [Unit]
 Description=Overlay for a read-only btrfs snapshot root (initrd)
 DefaultDependencies=no
@@ -1179,67 +1333,28 @@ RemainAfterExit=yes
 ExecStart=/usr/lib/omarchy/snapshot-overlay
 UNIT
 
-  # No kms hook. With autodetect skipped it would add every DRM driver and its
-  # firmware (nouveau's GSP firmware alone is ~110 MB): the UKI measured 247 MiB
-  # with it. Limine boots a UKI as an EFI chainload into one contiguous block
-  # below 4 GiB, and UKIs that size panic it on some laptops
-  # (omacom/omarchy#5980), as a 241 MiB initramfs does GRUB (#128). Without
-  # kms, Plymouth's LUKS prompt draws on the firmware framebuffer (simpledrm);
-  # the installed system's own rebuilds autodetect and keep kms.
-  # Room for the installer to write the install's keyboard layout into the
-  # UKI in place (orchestrator/uki_vconsole.py), as for the cmdline below: an
-  # install on another layout than us then has no UKI to build, 4.7 s of the
-  # install. The initramfs gets every console keymap (1.3 MB), since
-  # sd-vconsole adds only the one vconsole.conf names at build time, and an
-  # /etc/vconsole.conf of one 512-byte comment line. add_file_early puts that
-  # file in the early cpio, the uncompressed archive at the start of the
-  # initramfs, where the installer finds its bytes and overwrites them. Until
-  # then it is a comment, and the initramfs comes up in us as before.
-  cat >"$root/usr/lib/initcpio/install/omarchy-vconsole-room" <<'INSTALL'
+    # Room for the installer to write the install's keyboard layout into the
+    # legacy Plymouth UKI in place (orchestrator/uki_vconsole.py), as for the
+    # cmdline below: an install on another layout than us then has no UKI to
+    # build, 4.7 s of the install. The initramfs gets every console keymap
+    # (1.3 MB), since sd-vconsole adds only the one vconsole.conf names at
+    # build time, and an /etc/vconsole.conf of one 512-byte comment line.
+    # add_file_early puts that file in the early cpio, the uncompressed archive
+    # at the start of the initramfs, where the installer finds its bytes and
+    # overwrites them. Until then it is a comment, and the initramfs comes up
+    # in us as before.
+    cat >"$root/usr/lib/initcpio/install/omarchy-vconsole-room" <<'INSTALL'
 #!/usr/bin/env bash
 build() {
     add_full_dir /usr/share/kbd/keymaps
     add_file_early /etc/vconsole.conf.prebuilt-uki /etc/vconsole.conf 644
 }
 INSTALL
-  chmod 0755 "$root/usr/lib/initcpio/install/omarchy-vconsole-room"
-  vconsole_room="# omarchy.vconsole_room "
-  printf '%s%s\n' "$vconsole_room" "$(printf '%*s' $((512 - ${#vconsole_room} - 1)) '' | tr ' ' '#')" \
-    >"$root/etc/vconsole.conf.prebuilt-uki"
+    chmod 0755 "$root/usr/lib/initcpio/install/omarchy-vconsole-room"
+    vconsole_room="# omarchy.vconsole_room "
+    printf '%s%s\n' "$vconsole_room" "$(printf '%*s' $((512 - ${#vconsole_room} - 1)) '' | tr ' ' '#')" \
+      >"$root/etc/vconsole.conf.prebuilt-uki"
 
-  prebuilt_uki_locale=""
-  if (( splash_uki )); then
-    # Bake UTF-8 keymap mode when /etc/locale.conf is absent (matching default
-    # en_US.UTF-8 installs) and record it so the installer matches mkinitcpio's
-    # keymap hook (-u + /keymap.utf8) or rebuilds for non-UTF-8 locales.
-    prebuilt_uki_locale=$(
-      unset LANG LOCALE
-      # shellcheck source=/dev/null
-      [[ -s $root/etc/vconsole.conf ]] && . "$root/etc/vconsole.conf"
-      # shellcheck source=/dev/null
-      [[ -s $root/etc/locale.conf ]] && . "$root/etc/locale.conf"
-      [[ -n ${LANG:-} ]] && LOCALE=$LANG
-      printf '%s\n' "${LOCALE:-en_US.UTF-8}"
-    )
-    if [[ $prebuilt_uki_locale == *[Uu][Tt][Ff]?(-)8 ]]; then
-      printf '1\n' >"$root/var/lib/omarchy-iso/prebuilt-uki.keymap-utf8"
-    else
-      printf '0\n' >"$root/var/lib/omarchy-iso/prebuilt-uki.keymap-utf8"
-    fi
-    # zstd -19 keeps the busybox + sway/Quickshell splash UKI ~121 MiB on
-    # x86_64 (under the 128 MiB Limine ceiling) at build time only.
-    # Generic splash UKIs omit kms and pass OMARCHY_SPLASH_NO_KMS=1 so
-    # omarchy's install/omarchy-splash hook emits no-kms and session draws on
-    # simpledrm immediately (N1x and Qualcomm bundle GPU drivers and leave it unset).
-    cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
-MODULES=(thunderbolt)
-BINARIES=()
-FILES=()
-HOOKS=(base udev omarchy-splash keyboard microcode modconf keymap consolefont block encrypt filesystems fsck omarchy-snapshot-overlay omarchy-restore)
-COMPRESSION="zstd"
-COMPRESSION_OPTIONS=(-T0 -19)
-CONF
-  else
     cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
 MODULES=(thunderbolt)
 BINARIES=()
@@ -1272,7 +1387,7 @@ CONF
 
   # Once the staging tree is ready, pre-built UKIs, hardware layers,
   # Try layers, and the parallel btrfs copy are all independent read-only
-  # consumers of $root. Stage the four temporary UKI build files outside $root
+  # consumers of $root. Stage the temporary UKI build files outside $root
   # and remove them from $root before mounting any overlay so $root stays
   # strictly read-only while every overlay and copy-tree-parallel.py overlap.
   stage_async=0
@@ -1303,8 +1418,10 @@ CONF
   if (( prebuilt_async )); then
     uki_tmp="$work/uki-tmp"
     mkdir -p "$uki_tmp" "$prebuilt_out"
-    cp -p "$root/usr/lib/initcpio/install/omarchy-vconsole-room" "$uki_tmp/omarchy-vconsole-room"
-    cp -p "$root/etc/vconsole.conf.prebuilt-uki" "$uki_tmp/vconsole.conf.prebuilt-uki"
+    if (( ! splash_uki )); then
+      cp -p "$root/usr/lib/initcpio/install/omarchy-vconsole-room" "$uki_tmp/omarchy-vconsole-room"
+      cp -p "$root/etc/vconsole.conf.prebuilt-uki" "$uki_tmp/vconsole.conf.prebuilt-uki"
+    fi
     cp -p "$root/etc/mkinitcpio-prebuilt-uki.conf" "$uki_tmp/mkinitcpio-prebuilt-uki.conf"
     cp -p "$root/etc/kernel/cmdline.prebuilt-uki" "$uki_tmp/cmdline.prebuilt-uki"
     rm -f "$root/etc/mkinitcpio-prebuilt-uki.conf" "$root/etc/kernel/cmdline.prebuilt-uki" \
@@ -1316,15 +1433,17 @@ CONF
       btrfs filesystem sync "$mnt"
     fi
     if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
-      if [[ $(uname -m) == aarch64 ]]; then
+      if [[ $(uname -m) == aarch64 ]] && (( prebuilt_ukis )); then
         build_qualcomm_prebuilt_uki "$prebuilt_out" >"$qcom_uki_log" 2>&1 &
         qcom_uki_pid=$!
         prebuilt_pids+=("$qcom_uki_pid")
       fi
     else
-      with_image_overlay build_generic_uki_in "$prebuilt_out" >"$generic_uki_log" 2>&1 &
-      generic_uki_pid=$!
-      prebuilt_pids+=("$generic_uki_pid")
+      if (( prebuilt_ukis )); then
+        with_image_overlay build_generic_uki_in "$prebuilt_out" >"$generic_uki_log" 2>&1 &
+        generic_uki_pid=$!
+        prebuilt_pids+=("$generic_uki_pid")
+      fi
       n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
       if [[ $(uname -m) == aarch64 && -f $n1x_script ]]; then
         n1x_overlay_direct=1 build_n1x_prebuilt_uki "$n1x_script" "$prebuilt_out" >"$n1x_uki_log" 2>&1 &
@@ -1334,8 +1453,14 @@ CONF
     fi
   fi
 
+  if (( ! ${prebuilt_async:-0} && ! prebuilt_ukis )); then
+    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules}
+  fi
+
   if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
-    if (( ! ${prebuilt_async:-0} )); then
+    if (( ! ${prebuilt_async:-0} && prebuilt_ukis )); then
       # A Snapdragon ISO installs only Snapdragon laptops, so skip the generic
       # UKI and pre-build the Snapdragon UKI (all Snapdragon DTBs via
       # DeviceTreeAuto + HWIDs + shared Qualcomm early modules + Adreno microcode)
@@ -1349,23 +1474,10 @@ CONF
       fi
     fi
   else
-    if (( ! ${prebuilt_async:-0} )); then
-      hooks_desc="systemd and sd-encrypt hooks"
-      mkinitcpio_env=()
-      [[ -n ${prebuilt_uki_locale:-} ]] && mkinitcpio_env+=(LOCALE="$prebuilt_uki_locale")
-      if (( splash_uki )); then
-        hooks_desc="busybox omarchy-splash and encrypt hooks"
-        mkinitcpio_env+=(OMARCHY_SPLASH_NO_KMS=1)
-      fi
-      echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, $hooks_desc, no autodetect)"
+    if (( ! ${prebuilt_async:-0} && prebuilt_ukis )); then
       # mkinitcpio is called directly: the preset flow (-P) runs Limine's install
       # hooks, which fail without a mounted ESP.
-      if arch-chroot "$root" env "${mkinitcpio_env[@]}" mkinitcpio \
-           -k "/usr/lib/modules/${image_kver}/vmlinuz" \
-           -c /etc/mkinitcpio-prebuilt-uki.conf \
-           --cmdline /etc/kernel/cmdline.prebuilt-uki \
-           -U /var/lib/omarchy-iso/prebuilt-uki.efi \
-           -S autodetect 2>&1 | tail -25 ; then
+      if run_generic_uki_mkinitcpio "$root"; then
         if [[ -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" ]]; then
           echo "Pre-built UKI: $(du -h "$root/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
           prebuilt_uki_size_ok "$root/var/lib/omarchy-iso/prebuilt-uki.efi" || exit 1
@@ -1379,7 +1491,7 @@ CONF
       fi
     fi
   fi
-  # N1x: its layer, and a second pre-built UKI where the image has the first.
+  # N1x: its layer, and a second pre-built UKI when pre-built UKIs are enabled.
   # Its hardware setup always adds the same early-loading modules, the NVIDIA
   # stack for early KMS and the I2C keyboard for the LUKS prompt, so the
   # generic UKI never fits it and every N1x built its own at install, about
@@ -1527,7 +1639,7 @@ if [[ ${OMARCHY_FAST_COMPRESSION:-} != 1 ]]; then
 
   echo "Populating btrfs root image with $IMAGE_COMPRESS across $(nproc) CPUs"
   copy_start=$(date +%s)
-  python3 "$(dirname -- "${BASH_SOURCE[0]}")/copy-tree-parallel.py" "$stage" "$mnt/$IMAGE_SUBVOLUME"
+  python3 "$BUILDER_DIR/copy-tree-parallel.py" "$stage" "$mnt/$IMAGE_SUBVOLUME"
   btrfs filesystem sync "$mnt"
   echo "Populated btrfs root image in $(( $(date +%s) - copy_start ))s"
 

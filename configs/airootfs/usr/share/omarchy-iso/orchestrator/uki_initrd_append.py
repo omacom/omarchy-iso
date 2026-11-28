@@ -173,45 +173,12 @@ def can_append_initrd(uki: Path) -> bool:
     return _parse_trailing_initrd(head, file_size) is not None
 
 
-def _planned_initrd_layout(info: dict, cpio_len: int) -> tuple[int, int, int, int, int]:
-    """Return (write_rel, new_vsize, new_rsize, new_file_size, new_size_of_image)."""
-    write_rel = _align_up(info["vsize"], 4)
-    new_vsize = write_rel + cpio_len
-    new_rsize = _align_up(new_vsize, info["file_align"])
-    new_file_size = info["rptr"] + new_rsize
-    new_size_of_image = _align_up(info["vaddr"] + new_vsize, info["section_align"])
-    return write_rel, new_vsize, new_rsize, new_file_size, new_size_of_image
-
-
-def appended_initrd_size(uki: Path, files: list[tuple[str, bytes]]) -> int | None:
-    """Return exact aligned UKI size after appending files, or None if invalid."""
-    try:
-        file_size = uki.stat().st_size
-        if not files:
-            return file_size
-        cpio_len = len(build_newc_cpio(files))
-        with uki.open("rb") as f:
-            head = f.read(min(file_size, 65536))
-    except (OSError, ValueError):
-        return None
-    info = _parse_trailing_initrd(head, file_size)
-    if info is None:
-        return None
-    return _planned_initrd_layout(info, cpio_len)[3]
-
-
-def append_files_to_initrd(
-    uki: Path,
-    files: list[tuple[str, bytes]],
-    *,
-    max_bytes: int | None = None,
-) -> bool:
+def append_files_to_initrd(uki: Path, files: list[tuple[str, bytes]]) -> bool:
     """Append an uncompressed newc CPIO carrying files to uki's trailing .initrd section.
 
     Updates VirtualSize, SizeOfRawData, SizeOfImage, and clears the PE CheckSum
     (matching ukify's unsigned UKI output). Returns True on success, False
-    without modifying uki if the binary layout does not satisfy the safety checks
-    or if max_bytes would be exceeded.
+    without modifying uki if the binary layout does not satisfy the safety checks.
     """
     if not files:
         return True
@@ -227,12 +194,12 @@ def append_files_to_initrd(
             # Place the appended CPIO on a 4-byte boundary after VirtualSize;
             # Linux's initramfs unpacker skips intervening NUL bytes between
             # concatenated archives.
-            write_rel, new_vsize, new_rsize, new_file_size, new_size_of_image = _planned_initrd_layout(
-                info, len(cpio_bytes)
-            )
+            write_rel = _align_up(info["vsize"], 4)
             write_abs = info["rptr"] + write_rel
-            if max_bytes is not None and new_file_size > max_bytes:
-                return False
+            new_vsize = write_rel + len(cpio_bytes)
+            new_rsize = _align_up(new_vsize, info["file_align"])
+            new_file_size = info["rptr"] + new_rsize
+            new_size_of_image = _align_up(info["vaddr"] + new_vsize, info["section_align"])
 
             # Zero any bytes between previous VirtualSize and write_rel (if any),
             # write CPIO, and pad to new_file_size.

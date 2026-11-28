@@ -167,20 +167,5 @@ class UkiInitrdAppendTests(unittest.TestCase):
         self.assertEqual(uki.read_bytes(), orig)
 
 
-    def test_appended_initrd_size_and_max_bytes_refuse_without_modifying(self):
-        from orchestrator.uki_initrd_append import append_files_to_initrd, appended_initrd_size
-        with tempfile.TemporaryDirectory() as tmp:
-            uki = Path(tmp) / "test.efi"
-            orig = _make_fake_uki(b"initrd")
-            uki.write_bytes(orig)
-            payload = [("usr/lib/omarchy-splash/vconsole.conf", b"XKBLAYOUT=de\n")]
-            exact = appended_initrd_size(uki, payload)
-            self.assertIsNotNone(exact)
-            self.assertFalse(append_files_to_initrd(uki, payload, max_bytes=exact - 1))
-            self.assertEqual(uki.read_bytes(), orig)
-            self.assertTrue(append_files_to_initrd(uki, payload, max_bytes=exact))
-            self.assertEqual(uki.stat().st_size, exact)
-
-
 if __name__ == "__main__":
     unittest.main()

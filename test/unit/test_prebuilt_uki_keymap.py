@@ -121,11 +121,13 @@ class PrebuiltUkiKeymapTest(unittest.TestCase):
         layouts.parent.mkdir(parents=True)
         layouts.write_text(
             "#!/bin/bash\n"
-            "unset KEYMAP XKBLAYOUT XKBVARIANT\n"
+            "unset KEYMAP XKBLAYOUT XKBMODEL XKBVARIANT XKBOPTIONS\n"
             ". \"$1\"\n"
             "if [[ -n ${XKBLAYOUT:-} ]]; then\n"
             "  echo \"XKBLAYOUT=${XKBLAYOUT}\"\n"
+            "  if [[ -n ${XKBMODEL:-} ]]; then echo \"XKBMODEL=${XKBMODEL}\"; fi\n"
             "  if [[ -n ${XKBVARIANT:-} ]]; then echo \"XKBVARIANT=${XKBVARIANT}\"; fi\n"
+            "  if [[ -n ${XKBOPTIONS:-} ]]; then echo \"XKBOPTIONS=${XKBOPTIONS}\"; fi\n"
             "elif [[ -n ${KEYMAP:-} ]]; then\n"
             "  echo \"KEYMAP=${KEYMAP}\"\n"
             "fi\n"
@@ -139,6 +141,16 @@ class PrebuiltUkiKeymapTest(unittest.TestCase):
 
         # Non-US layout (de) does not match baked plain US.
         (root / "etc/vconsole.conf").write_text("KEYMAP=de\nXKBLAYOUT=de\n")
+        self.assertFalse(phases_impl._splash_layout_matches(root, b"\n", "us"))
+
+        # systemd-firstboot --keymap=us defaults (pc105+inet + terminate:ctrl_alt_bksp) match baked plain US.
+        (root / "etc/vconsole.conf").write_text(
+            "KEYMAP=us\nXKBLAYOUT=us\nXKBMODEL=pc105+inet\nXKBOPTIONS=terminate:ctrl_alt_bksp\n"
+        )
+        self.assertTrue(phases_impl._splash_layout_matches(root, b"\n", "us"))
+
+        # Custom XKBOPTIONS (e.g. caps:escape) must rebuild instead of silently dropping the option.
+        (root / "etc/vconsole.conf").write_text("KEYMAP=us\nXKBLAYOUT=us\nXKBOPTIONS=caps:escape\n")
         self.assertFalse(phases_impl._splash_layout_matches(root, b"\n", "us"))
 
         # Console-only US matches baked plain US.
@@ -206,7 +218,7 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         self,
         *,
         cmdline: str = "root=UUID=dead-beef rw quiet splash",
-        vconsole: str = "KEYMAP=us\nXKBLAYOUT=us\n",
+        vconsole: str = "KEYMAP=us\nXKBLAYOUT=us\nXKBMODEL=pc105+inet\nXKBOPTIONS=terminate:ctrl_alt_bksp\n",
         locale: str = "LANG=en_US.UTF-8\n",
         baked_keymap: str = "\n",
         baked_utf8: str = "1\n",
@@ -231,11 +243,13 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         layouts.parent.mkdir(parents=True, exist_ok=True)
         layouts.write_text(
             "#!/bin/bash\n"
-            "unset KEYMAP XKBLAYOUT XKBVARIANT\n"
+            "unset KEYMAP XKBLAYOUT XKBMODEL XKBVARIANT XKBOPTIONS\n"
             ". \"$1\"\n"
             "if [[ -n ${XKBLAYOUT:-} ]]; then\n"
             "  echo \"XKBLAYOUT=${XKBLAYOUT}\"\n"
+            "  if [[ -n ${XKBMODEL:-} ]]; then echo \"XKBMODEL=${XKBMODEL}\"; fi\n"
             "  if [[ -n ${XKBVARIANT:-} ]]; then echo \"XKBVARIANT=${XKBVARIANT}\"; fi\n"
+            "  if [[ -n ${XKBOPTIONS:-} ]]; then echo \"XKBOPTIONS=${XKBOPTIONS}\"; fi\n"
             "elif [[ -n ${KEYMAP:-} ]]; then\n"
             "  echo \"KEYMAP=${KEYMAP}\"\n"
             "fi\n"

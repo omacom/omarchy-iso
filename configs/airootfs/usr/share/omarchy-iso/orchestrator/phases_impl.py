@@ -4280,7 +4280,32 @@ def _keymap_of(vconsole: Path) -> str:
     return ""
 
 
-_PLAIN_US_SPLASH_LAYOUTS = frozenset({"", "KEYMAP=us", "XKBLAYOUT=us"})
+def _is_plain_us_splash(rendered: str) -> bool:
+    """Return True when default/splash/layouts output is equivalent to plain US
+    defaults (including systemd-firstboot's default XKBMODEL=pc105+inet and
+    XKBOPTIONS=terminate:ctrl_alt_bksp, which do not change passphrase typing)."""
+    kv: dict[str, str] = {}
+    for raw in rendered.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            return False
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip().strip("'\"")
+    if set(kv) - {"KEYMAP", "XKBLAYOUT", "XKBMODEL", "XKBVARIANT", "XKBOPTIONS"}:
+        return False
+    if kv.get("KEYMAP", "us") not in ("", "us"):
+        return False
+    if kv.get("XKBLAYOUT", "us") not in ("", "us"):
+        return False
+    if kv.get("XKBVARIANT", ""):
+        return False
+    if kv.get("XKBMODEL", "") not in ("", "pc105", "pc105+inet"):
+        return False
+    if kv.get("XKBOPTIONS", "") not in ("", "terminate:ctrl_alt_bksp"):
+        return False
+    return True
 
 
 def _splash_layout_matches(target: Path, baked_splash: bytes, baked_keymap: str) -> bool:
@@ -4305,7 +4330,7 @@ def _splash_layout_matches(target: Path, baked_splash: bytes, baked_keymap: str)
     baked_norm = baked_splash.decode(errors="replace").strip()
     if rendered == baked_norm:
         return True
-    return baked_norm in _PLAIN_US_SPLASH_LAYOUTS and rendered in _PLAIN_US_SPLASH_LAYOUTS
+    return _is_plain_us_splash(baked_norm) and _is_plain_us_splash(rendered)
 
 
 def _target_locale_is_utf8(target: Path) -> bool:

@@ -99,4 +99,40 @@ else
   echo "FAIL: an install without an everyday boot fails the report step"; fails=1
 fi
 
+# Rich report: ISO size, medium read, parallel substeps, and desktop startup lines.
+dir="$work/rich-report"
+mkdir -p "$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop" \
+         "$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120300-firmware-boot"
+install_dir "$dir/test-runs/omarchy-9.9.9-integration"
+: >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120300-firmware-boot/boot-tree.txt"
+echo "6442450944" >"$dir/test-runs/iso-bytes"
+echo "4294967296" >"$dir/test-runs/omarchy-9.9.9-integration/medium-read-bytes.txt"
+cat >"$dir/test-runs/omarchy-9.9.9-integration/omarchy-install-timing.json" <<'JSON'
+{"duration": 102.3, "phases": [
+  {"name": "Finalizing boot and user", "elapsed": 7.4, "steps": [
+    {"name": "Finalize boot", "elapsed": 7.2, "parallel": true},
+    {"name": "Provision user", "elapsed": 1.1, "parallel": true}
+  ]}
+]}
+JSON
+echo '{"login_to_hyprland_s": 1.5, "login_to_desktop_s": 4.2, "login_to_settled_s": 6.8}' \
+  >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop/desktop-timing.json"
+rich_summary=$(cd "$dir" && VARIANT=default OPTIONS="" VARIANT_ENV="" GITHUB_STEP_SUMMARY="$dir/summary" \
+  bash -euo pipefail -c "$script" >/dev/null 2>&1; cat "$dir/summary" 2>/dev/null || true)
+for want in "**ISO size:** 6.00 GiB" "**Medium read:** 4.00 GiB" \
+  "**Install:** 102.3 s across 1 phases" "| ↳ Finalize boot (parallel) | 7.2 |" \
+  "**Desktop startup:** hyprland=1.5 s, desktop=4.2 s, settled=6.8 s"; do
+  if [[ $rich_summary != *"$want"* ]]; then
+    echo "FAIL: rich report summary lacks '$want'"; fails=1
+  fi
+done
+echo '{"login_to_hyprland_s": 1.5, "login_to_desktop_s": null, "login_to_settled_s": 6.8}' \
+  >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop/desktop-timing.json"
+null_summary=$(cd "$dir" && VARIANT=default OPTIONS="" VARIANT_ENV="" GITHUB_STEP_SUMMARY="$dir/summary-null" \
+  bash -euo pipefail -c "$script" >/dev/null 2>&1; cat "$dir/summary-null" 2>/dev/null || true)
+if [[ $null_summary != *"**Desktop startup:** hyprland=1.5 s, desktop=–, settled=6.8 s"* ]]; then
+  echo "FAIL: null desktop startup metric formatted poorly: $null_summary"; fails=1
+fi
+echo "ok: rich report prints ISO size, medium read, parallel substeps, and desktop startup"
+
 ((fails == 0))

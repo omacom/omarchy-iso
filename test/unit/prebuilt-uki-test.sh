@@ -23,7 +23,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 hooks=$(sed -n '/<<'"'"'CONF'"'"'$/,/^CONF$/p' "$builder" | sed -n 's/^HOOKS=(\(.*\))$/\1/p')
 [[ -n $hooks ]] || fail "no HOOKS line in the pre-built UKI's mkinitcpio config"
 grep -q -- '-S autodetect' "$builder" || fail "the pre-built UKI no longer skips autodetect; revisit this test"
-[[ " $hooks " != *" kms "* ]] || fail "the pre-built UKI keeps the kms hook without autodetect: every GPU's firmware lands in it"
+while IFS= read -r line; do
+  [[ " $line " != *" kms "* ]] || fail "a pre-built UKI config keeps the kms hook without autodetect: $line"
+done <<<"$hooks"
 echo "ok - the pre-built UKI leaves out kms, which without autodetect bundles every GPU's firmware"
 
 # And whatever goes into it, a UKI over the limit stops the build.
@@ -31,10 +33,19 @@ eval "$(sed -n '/^prebuilt_uki_size_ok() {$/,/^}$/p' "$builder")"
 declare -F prebuilt_uki_size_ok >/dev/null || fail "the builder has no prebuilt_uki_size_ok"
 truncate -s 96M "$work/small.efi"
 truncate -s 129M "$work/big.efi"
-prebuilt_uki_size_ok "$work/small.efi" >/dev/null 2>&1 || fail "a 96 MiB UKI is refused"
-if prebuilt_uki_size_ok "$work/big.efi" >/dev/null 2>"$work/err"; then fail "a 129 MiB UKI is accepted"; fi
+truncate -s 180M "$work/arm.efi"
+truncate -s 257M "$work/arm-big.efi"
+check_uki_size_for() {
+  local arch=$1 file=$2
+  # shellcheck disable=SC2329 # invoked indirectly by prebuilt_uki_size_ok
+  (uname() { echo "$arch"; }; prebuilt_uki_size_ok "$file")
+}
+check_uki_size_for x86_64 "$work/small.efi" >/dev/null 2>&1 || fail "a 96 MiB x86_64 UKI is refused"
+if check_uki_size_for x86_64 "$work/big.efi" >/dev/null 2>"$work/err"; then fail "a 129 MiB x86_64 UKI is accepted"; fi
 grep -q "over the" "$work/err" || fail "the refusal does not say why: $(cat "$work/err")"
-echo "ok - a pre-built UKI over 128 MiB stops the build"
+check_uki_size_for aarch64 "$work/arm.efi" >/dev/null 2>&1 || fail "a 180 MiB aarch64 UKI is refused"
+if check_uki_size_for aarch64 "$work/arm-big.efi" >/dev/null 2>&1; then fail "a 257 MiB aarch64 UKI is accepted"; fi
+echo "ok - pre-built UKI size ceilings (128 MiB x86_64, 256 MiB aarch64) stop oversized builds"
 
 # The N1x UKI is built with the MODULES lines omarchy's n1x.sh writes, read out
 # of its heredocs and normalized the way the installer reads the target's
@@ -56,22 +67,20 @@ SCRIPT
   fail "n1x_module_lines read: $(n1x_module_lines "$work/n1x.sh" | paste -sd '|')"
 echo "ok - the N1x UKI takes its modules from n1x.sh, as the installer will read them"
 
-# The N1x's 61 MiB kernel and NVIDIA firmware put its UKI past 128 MiB; the N1x
-# boots one that size on every installed system, so it has its own ceiling.
-eval "$(sed -n '/^n1x_prebuilt_uki_size_ok() {$/,/^}$/p' "$builder")"
+# N1x and Qualcomm UKIs share prebuilt_uki_size_ok with a 256 MiB ceiling.
 truncate -s 190M "$work/n1x.efi"
 truncate -s 257M "$work/n1x-big.efi"
-n1x_prebuilt_uki_size_ok "$work/n1x.efi" >/dev/null 2>&1 || fail "a 190 MiB N1x UKI is refused"
-if n1x_prebuilt_uki_size_ok "$work/n1x-big.efi" >/dev/null 2>&1; then fail "a 257 MiB N1x UKI is accepted"; fi
-echo "ok - the N1x UKI has a ceiling of its own"
+prebuilt_uki_size_ok "$work/n1x.efi" 256 "N1x pre-built UKI" >/dev/null 2>&1 || fail "a 190 MiB N1x UKI is refused"
+if prebuilt_uki_size_ok "$work/n1x-big.efi" 256 "N1x pre-built UKI" >/dev/null 2>&1; then fail "a 257 MiB N1x UKI is accepted"; fi
+echo "ok - N1x and Qualcomm UKIs share prebuilt_uki_size_ok with a 256 MiB ceiling"
 
 # Snapdragon ISOs install only Snapdragon laptops, which always build their own
 # UKI with board firmware and device trees; skip the unused generic UKI so it
 # does not bloat the root image, while ordinary builds still invoke mkinitcpio.
-# An image with Omarchy's boot splash gets no pre-built UKI, only the N1x
-# layer: its hook runs only in the busybox initramfs each install builds.
+# An image with Omarchy's boot splash gets busybox pre-built UKIs (generic,
+# N1x, and Qualcomm) alongside the N1x layer.
 splash_gate=$(awk '
-  !in_block && /^  prebuilt_ukis=1$/ { in_block = 1 }
+  !in_block && /^  splash_uki=0$/ { in_block = 1 }
   in_block { print; if (/^  fi$/) exit }
 ' "$builder")
 [[ $splash_gate == *omarchy-splash* ]] || fail "could not extract the boot splash's pre-built UKI gate"
@@ -165,11 +174,15 @@ echo "ok - Snapdragon builds remove stale generic UKI without calling mkinitcpio
 
 for parallel in 0 1; do
   run_uki_build "splash-snapdragon-$parallel" 1 1 "$parallel"
-  expect_builds "splash-snapdragon-$parallel" ""
+  expect_builds "splash-snapdragon-$parallel" qualcomm
+  [[ -f "$work/root-splash-snapdragon-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
+    fail "splash Snapdragon build did not record prebuilt-uki.splash"
   run_uki_build "splash-ordinary-$parallel" 1 "" "$parallel"
-  expect_builds "splash-ordinary-$parallel" n1x
+  expect_builds "splash-ordinary-$parallel" "generic n1x"
+  [[ -f "$work/root-splash-ordinary-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
+    fail "splash ordinary build did not record prebuilt-uki.splash"
 done
-echo "ok - an image with the boot splash gets no generic or Qualcomm UKI, and still builds the N1x layer"
+echo "ok - an image with the boot splash pre-builds generic, Qualcomm, and N1x UKIs and records prebuilt-uki.splash"
 
 # The builder invokes mkinitcpio -c/-U directly and never through a preset.
 # Leaving an orphaned mkinitcpio preset pointing at prebuilt-uki.efi caused

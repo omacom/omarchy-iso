@@ -25,7 +25,7 @@ sys.modules.setdefault(
     types.ModuleType("orchestrator.archinstall_adapter"),
 )
 from orchestrator import phases_impl  # noqa: E402
-from orchestrator.uki_cmdline import PLACEHOLDER, embed_cmdline  # noqa: E402
+from orchestrator.uki_cmdline import PLACEHOLDER, cmdline_fits, embed_cmdline  # noqa: E402
 
 SECTION = 0x400  # where the synthesised image's .cmdline starts
 ROOM = 1800
@@ -196,6 +196,16 @@ class PrebuiltUkiNameTest(unittest.TestCase):
         ]:
             with self.subTest(config=config):
                 self.assertEqual(phases_impl._uki_prefix(target, config), prefix)
+
+
+    def test_cmdline_fits_checks_room_without_modifying_uki(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.efi"
+            orig = with_room()
+            path.write_bytes(orig)
+            self.assertTrue(cmdline_fits(path, REAL))
+            self.assertFalse(cmdline_fits(path, "x" * (ROOM + 1)))
+            self.assertEqual(path.read_bytes(), orig)
 
 
 if __name__ == "__main__":

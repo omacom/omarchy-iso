@@ -46,6 +46,22 @@ def _cmdline_section(header: bytes) -> tuple[int, int] | None:
     return None
 
 
+def cmdline_fits(uki: Path, cmdline: str) -> bool:
+    """Return True if cmdline fits in uki's reserved .cmdline room."""
+    data = " ".join(cmdline.split()).encode()
+    try:
+        with uki.open("rb") as image:
+            found = _cmdline_section(image.read(4096))
+            if found is None:
+                return False
+            offset, room = found
+            image.seek(offset)
+            section = image.read(room)
+    except OSError:
+        return False
+    return len(section) >= room and PLACEHOLDER.encode() in section and len(data) <= room
+
+
 def embed_cmdline(uki: Path, cmdline: str) -> bool:
     """Overwrite the UKI's embedded cmdline. False (UKI untouched) if it cannot."""
     data = " ".join(cmdline.split()).encode()

@@ -26,6 +26,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -111,6 +112,58 @@ class PrebuiltUkiKeymapTest(unittest.TestCase):
         root = self.target(recorded="\n")
         (root / "etc/vconsole.conf").write_text("#KEYMAP=fr\nFONT=default8x16\n")
         self.assertEqual(phases_impl._prebuilt_uki_keymap_stale(root), "")
+
+
+
+    def test_splash_vconsole_bytes_uses_layouts_helper_for_xkb_and_rejects_console_only(self):
+        root = self.target(recorded="\n", chosen="de-latin1", xkblayout="de")
+        layouts = root / "usr/share/omarchy/default/splash/layouts"
+        layouts.parent.mkdir(parents=True)
+        layouts.write_text(
+            "#!/bin/bash\n"
+            "unset KEYMAP XKBLAYOUT\n"
+            ". \"$1\"\n"
+            "if [[ -n ${XKBLAYOUT:-} ]]; then\n"
+            "  echo \"XKBLAYOUT=${XKBLAYOUT},us\"\n"
+            "else\n"
+            "  echo \"KEYMAP=${KEYMAP:-}\"\n"
+            "fi\n"
+        )
+        layouts.chmod(0o755)
+        self.assertEqual(phases_impl._splash_vconsole_bytes(root), b"XKBLAYOUT=de,us\n")
+
+        # Console-only keymap with no XKBLAYOUT returns None so finalize_limine_boot
+        # falls back to building the UKI on the machine with keymap hook.
+        (root / "etc/vconsole.conf").write_text("KEYMAP=dvorak\n")
+        self.assertIsNone(phases_impl._splash_vconsole_bytes(root))
+
+
+
+    def test_compile_console_keymap_matches_mkinitcpio_utf8_flag(self):
+        root = self.target(recorded="\n", chosen="de-latin1")
+        with mock.patch.object(
+            phases_impl.subprocess,
+            "run",
+            return_value=types.SimpleNamespace(returncode=0, stdout=b"MAPDATA"),
+        ) as run_mock:
+            self.assertEqual(phases_impl._compile_console_keymap(root, "de-latin1", utf8=True), b"MAPDATA")
+            self.assertEqual(run_mock.call_args.args[0], ["arch-chroot", str(root), "loadkeys", "-q", "-u", "de-latin1", "-b"])
+            self.assertEqual(phases_impl._compile_console_keymap(root, "de-latin1", utf8=False), b"MAPDATA")
+            self.assertEqual(run_mock.call_args.args[0], ["arch-chroot", str(root), "loadkeys", "-q", "de-latin1", "-b"])
+        with mock.patch.object(phases_impl.subprocess, "run", side_effect=OSError("missing")):
+            self.assertIsNone(phases_impl._compile_console_keymap(root, "de-latin1"))
+        self.assertIsNone(phases_impl._compile_console_keymap(root, ""))
+        self.assertIsNone(phases_impl._compile_console_keymap(root, "@kernel"))
+
+    def test_target_locale_is_utf8_matches_mkinitcpio(self):
+        root = self.target(recorded="\n", chosen="de-latin1")
+        self.assertFalse(phases_impl._target_locale_is_utf8(root))
+        (root / "etc/locale.conf").write_text("LANG=en_US.UTF-8\n")
+        self.assertTrue(phases_impl._target_locale_is_utf8(root))
+        (root / "etc/locale.conf").write_text("LANG=de_DE.utf8\n")
+        self.assertTrue(phases_impl._target_locale_is_utf8(root))
+        (root / "etc/locale.conf").write_text("LANG=C\n")
+        self.assertFalse(phases_impl._target_locale_is_utf8(root))
 
 
 if __name__ == "__main__":

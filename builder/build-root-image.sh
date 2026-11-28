@@ -47,26 +47,19 @@ set -euo pipefail
 
 # The pre-built UKI boots every install that keeps the defaults, so it has to
 # fit where the boot loader can place it (see the kms note at its config).
-# 128 MiB, the live initramfs's limit, is well over the 87 MiB it measures
-# without kms.
+# x86_64 keeps the 128 MiB Limine ceiling (omacom/omarchy#5980); aarch64 (and
+# explicit 256 MiB callers like N1x and Qualcomm, whose arm64 kernel alone is
+# ~63 MiB uncompressed) uses 256 MiB.
 prebuilt_uki_size_ok() {
-  local bytes limit=$((128 * 1024 * 1024))
-  bytes=$(stat -c %s "$1")
-  if ((bytes > limit)); then
-    echo "ERROR: the pre-built UKI is $bytes bytes, over the $limit limit (omacom/omarchy#5980)" >&2
-    return 1
+  local file=$1 limit_mib=${2:-} label=${3:-pre-built UKI} bytes limit
+  if [[ -z $limit_mib ]]; then
+    limit_mib=128
+    [[ $(uname -m) == aarch64 ]] && limit_mib=256
   fi
-}
-
-# The N1x UKI boots a laptop whose kernel alone is 61 MiB (arm64 kernels are
-# not compressed) and whose NVIDIA firmware is most of 100 MiB more. The N1x
-# boots such a UKI on every installed system, so it gets its own ceiling; the
-# 128 MiB one is for the x86 laptops of omacom/omarchy#5980.
-n1x_prebuilt_uki_size_ok() {
-  local bytes limit=$((256 * 1024 * 1024))
-  bytes=$(stat -c %s "$1")
+  limit=$((limit_mib * 1024 * 1024))
+  bytes=$(stat -c %s "$file")
   if ((bytes > limit)); then
-    echo "ERROR: the N1x pre-built UKI is $bytes bytes, over the $limit limit" >&2
+    echo "ERROR: the $label is $bytes bytes, over the $limit limit (omacom/omarchy#5980)" >&2
     return 1
   fi
 }
@@ -86,10 +79,16 @@ install_uki_tmp_files() {
 }
 
 build_generic_uki_in() {
-  local merged=$1 _upper=$2 out_dir=$3
+  local merged=$1 _upper=$2 out_dir=$3 hooks_desc="systemd and sd-encrypt hooks"
+  local -a mkinitcpio_env=()
+  [[ -n ${prebuilt_uki_locale:-} ]] && mkinitcpio_env+=(LOCALE="$prebuilt_uki_locale")
+  if (( ${splash_uki:-0} )); then
+    hooks_desc="busybox omarchy-splash and encrypt hooks"
+    mkinitcpio_env+=(OMARCHY_SPLASH_NO_KMS=1)
+  fi
   install_uki_tmp_files "$merged" || return 1
-  echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, systemd and sd-encrypt hooks, no autodetect)"
-  if arch-chroot "$merged" mkinitcpio \
+  echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, $hooks_desc, no autodetect)"
+  if arch-chroot "$merged" env "${mkinitcpio_env[@]}" mkinitcpio \
        -k "/usr/lib/modules/${image_kver}/vmlinuz" \
        -c /etc/mkinitcpio-prebuilt-uki.conf \
        --cmdline /etc/kernel/cmdline.prebuilt-uki \
@@ -353,19 +352,19 @@ INSTALL
   done
   sed -E \
     -e "s/^MODULES=.*/MODULES=(${modules[*]})/" \
-    -e 's/ plymouth / plymouth sd-omarchy-n1x-boot-brightness /' \
+    -e 's/ (plymouth|omarchy-splash) / \1 sd-omarchy-n1x-boot-brightness /' \
     "$merged/etc/mkinitcpio-prebuilt-uki.conf" >"$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
-  grep -q " plymouth sd-omarchy-n1x-boot-brightness " "$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
+  grep -Eq " (plymouth|omarchy-splash) sd-omarchy-n1x-boot-brightness " "$merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" || return 1
 
   echo "Pre-building the N1x UKI (modules: ${modules[*]})"
-  arch-chroot "$merged" mkinitcpio \
+  arch-chroot "$merged" env ${prebuilt_uki_locale:+LOCALE="$prebuilt_uki_locale"} mkinitcpio \
     -k "/usr/lib/modules/${image_kver}/vmlinuz" \
     -c /etc/mkinitcpio-prebuilt-uki-n1x.conf \
     --cmdline /etc/kernel/cmdline.prebuilt-uki \
     -U /var/lib/omarchy-iso/prebuilt-uki-n1x.efi \
     -S autodetect 2>&1 | tail -25 || return 1
   [[ -f "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" ]] || return 1
-  n1x_prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" || return 1
+  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" 256 "N1x pre-built UKI" || return 1
   install -m 0644 "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.efi" || return 1
   echo "Pre-built N1x UKI: $(du -h "$out_dir/prebuilt-uki-n1x.efi" | cut -f1)"
   # The lines an N1x install will have: the image's own and n1x.sh's.
@@ -423,9 +422,7 @@ _build_n1x_stacked_overlay() {
   write_layer "$overlay/rw/upper" aarch64-n1x >"$overlay/layer.log" 2>&1 &
   layer_pid=$!
 
-  if (( ! prebuilt_ukis )); then
-    :
-  elif mount -t tmpfs -o size=4G omarchy-n1x-uki "$overlay/uki-rw" &&
+  if mount -t tmpfs -o size=4G omarchy-n1x-uki "$overlay/uki-rw" &&
      mkdir -p "$overlay/uki-rw/upper" "$overlay/uki-rw/work" &&
      mount -t overlay omarchy-n1x-uki \
        -o "lowerdir=$overlay/rw/upper:$root,upperdir=$overlay/uki-rw/upper,workdir=$overlay/uki-rw/work,index=off,metacopy=off" \
@@ -453,20 +450,12 @@ _build_n1x_stacked_overlay() {
     umount "$overlay/uki-rw" || status=1
   fi
   umount "$overlay/rw" || status=1
-  (( layer_rc == 0 && uki_rc == 0 )) || status=1
-  exit "$status"
-}
-
-# The Snapdragon UKI carries the arm64 kernel (63 MiB), the Qualcomm early
-# modules, Adreno microcode and all Snapdragon device trees (~15 MiB), so it
-# uses the same 256 MiB ceiling as the N1x UKI.
-qualcomm_prebuilt_uki_size_ok() {
-  local bytes limit=$((256 * 1024 * 1024))
-  bytes=$(stat -c %s "$1")
-  if ((bytes > limit)); then
-    echo "ERROR: the Qualcomm pre-built UKI is $bytes bytes, over the $limit limit" >&2
-    return 1
+  if (( uki_rc != 0 )); then
+    echo "WARNING: no N1x pre-built UKI; N1x installs will build their own" >&2
+    rm -f "$out_dir/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.modules"
   fi
+  (( layer_rc == 0 )) || status=1
+  exit "$status"
 }
 
 # Every early-loading module name named by the image's own mkinitcpio drop-ins
@@ -679,8 +668,16 @@ build_qualcomm_uki_in() {
     done
   done
 
-  sed -E "s/^MODULES=.*/MODULES=(${loadable_modules[*]})/" \
+  sed -E \
+    -e "s/^MODULES=.*/MODULES=(${loadable_modules[*]})/" \
     "$merged/etc/mkinitcpio-prebuilt-uki.conf" >"$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
+  if (( ${splash_uki:-0} )); then
+    # Busybox initramfs mounts efivarfs before QSEECOM loads from the real root;
+    # reuse the live ISO's quiet-efivars hook under omarchy's installed hook name.
+    install -Dm0755 "$(dirname -- "${BASH_SOURCE[0]}")/qualcomm/quiet-efivars-install" \
+      "$merged/etc/initcpio/install/omarchy-quiet-efivars" || return 1
+    sed -i -E 's/^HOOKS=\(base /HOOKS=(base omarchy-quiet-efivars /' "$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
+  fi
   if ((${#firmware_files[@]} > 0)); then
     printf 'FILES+=(%s)\n' "${firmware_files[*]}" >>"$merged/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" || return 1
   fi
@@ -690,7 +687,7 @@ build_qualcomm_uki_in() {
     >"$merged/etc/kernel/uki-prebuilt-qualcomm.conf" || return 1
 
   echo "Pre-building the Qualcomm Snapdragon UKI (${#loadable_modules[@]} modules, ${#firmware_files[@]} firmware files, ${#dtbs[@]} DTBs)"
-  arch-chroot "$merged" mkinitcpio \
+  arch-chroot "$merged" env ${prebuilt_uki_locale:+LOCALE="$prebuilt_uki_locale"} mkinitcpio \
     -k "/usr/lib/modules/${image_kver}/vmlinuz" \
     -c /etc/mkinitcpio-prebuilt-uki-qualcomm.conf \
     --cmdline /etc/kernel/cmdline.prebuilt-uki \
@@ -708,7 +705,7 @@ build_qualcomm_uki_in() {
     return 1
   fi
 
-  qualcomm_prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" || return 1
+  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" 256 "Qualcomm pre-built UKI" || return 1
   install -m 0644 "$merged/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" \
     "$out_dir/prebuilt-uki-qualcomm.efi" || return 1
   echo "Pre-built Qualcomm UKI: $(du -h "$out_dir/prebuilt-uki-qualcomm.efi" | cut -f1)"
@@ -1070,15 +1067,20 @@ else
   image_kernel=$(<"$root/usr/lib/modules/${image_kver}/pkgbase")
   echo "$image_kernel" >"$root/var/lib/omarchy-iso/prebuilt-uki.kernel"
 
-  # Omarchy's boot splash (omarchy-settings' omarchy-splash hook) runs only in
-  # a busybox initramfs, and these UKIs' are systemd ones, with Plymouth. An
-  # image with the splash gets no generic, Snapdragon or N1x UKI here, only
-  # the N1x layer: each install builds its own, so the splash is there from
-  # the first boot.
-  prebuilt_ukis=1
+  # Images carrying omarchy-splash build a busybox pre-built UKI with the
+  # omarchy-splash hook (and encrypt + snapshot/restore hooks) so every default
+  # install skips mkinitcpio and still shows the Omarchy boot splash from first
+  # boot. Older images without omarchy-splash keep the systemd + Plymouth UKI.
+  splash_uki=0
   if [[ -f $root/etc/initcpio/install/omarchy-splash ]]; then
-    prebuilt_ukis=0
-    echo "No pre-built UKI: the image draws the unlock prompt with omarchy-splash"
+    splash_uki=1
+    if [[ -x $root/usr/share/omarchy/default/splash/layouts ]]; then
+      "$root/usr/share/omarchy/default/splash/layouts" "$root/etc/vconsole.conf"         >"$root/var/lib/omarchy-iso/prebuilt-uki.splash" || : >"$root/var/lib/omarchy-iso/prebuilt-uki.splash"
+    else
+      : >"$root/var/lib/omarchy-iso/prebuilt-uki.splash"
+    fi
+  else
+    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.splash"
   fi
 
   # The early-loading modules configured when this UKI is built. A machine whose
@@ -1205,7 +1207,40 @@ INSTALL
   printf '%s%s\n' "$vconsole_room" "$(printf '%*s' $((512 - ${#vconsole_room} - 1)) '' | tr ' ' '#')" \
     >"$root/etc/vconsole.conf.prebuilt-uki"
 
-  cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
+  prebuilt_uki_locale=""
+  if (( splash_uki )); then
+    # Bake UTF-8 keymap mode when /etc/locale.conf is absent (matching default
+    # en_US.UTF-8 installs) and record it so the installer matches mkinitcpio's
+    # keymap hook (-u + /keymap.utf8) or rebuilds for non-UTF-8 locales.
+    prebuilt_uki_locale=$(
+      unset LANG LOCALE
+      # shellcheck source=/dev/null
+      [[ -s $root/etc/vconsole.conf ]] && . "$root/etc/vconsole.conf"
+      # shellcheck source=/dev/null
+      [[ -s $root/etc/locale.conf ]] && . "$root/etc/locale.conf"
+      [[ -n ${LANG:-} ]] && LOCALE=$LANG
+      printf '%s\n' "${LOCALE:-en_US.UTF-8}"
+    )
+    if [[ $prebuilt_uki_locale == *[Uu][Tt][Ff]?(-)8 ]]; then
+      printf '1\n' >"$root/var/lib/omarchy-iso/prebuilt-uki.keymap-utf8"
+    else
+      printf '0\n' >"$root/var/lib/omarchy-iso/prebuilt-uki.keymap-utf8"
+    fi
+    # zstd -19 keeps the busybox + sway/Quickshell splash UKI ~121 MiB on
+    # x86_64 (under the 128 MiB Limine ceiling) at build time only.
+    # Generic splash UKIs omit kms and pass OMARCHY_SPLASH_NO_KMS=1 so
+    # omarchy's install/omarchy-splash hook emits no-kms and session draws on
+    # simpledrm immediately (N1x and Qualcomm bundle GPU drivers and leave it unset).
+    cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
+MODULES=(thunderbolt)
+BINARIES=()
+FILES=()
+HOOKS=(base udev omarchy-splash keyboard microcode modconf keymap consolefont block encrypt filesystems fsck omarchy-snapshot-overlay omarchy-restore)
+COMPRESSION="zstd"
+COMPRESSION_OPTIONS=(-T0 -19)
+CONF
+  else
+    cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
 MODULES=(thunderbolt)
 BINARIES=()
 FILES=()
@@ -1214,15 +1249,16 @@ COMPRESSION="zstd"
 COMPRESSION_OPTIONS=(-T0)
 CONF
 
-  # Bundle the mount-event burst override into the pre-built systemd initramfs:
-  # mkinitcpio's systemd hook does not copy /etc/systemd/system.conf.d/, so PID 1
-  # in the initrd otherwise hits the default 5/s mount-monitor-dispatch rate
-  # limit and stalls sysroot.mount for 1.0 s (systemd/systemd#28264). The N1x
-  # UKI derives its config from this file and inherits FILES automatically.
-  if [[ -f $root/etc/systemd/system.conf.d/20-mount-events.conf ]]; then
-    echo 'FILES+=(/etc/systemd/system.conf.d/20-mount-events.conf)' >>"$root/etc/mkinitcpio-prebuilt-uki.conf"
-  else
-    echo "WARNING: /etc/systemd/system.conf.d/20-mount-events.conf missing from image; initrd mount rate limit override skipped"
+    # Bundle the mount-event burst override into the pre-built systemd initramfs:
+    # mkinitcpio's systemd hook does not copy /etc/systemd/system.conf.d/, so PID 1
+    # in the initrd otherwise hits the default 5/s mount-monitor-dispatch rate
+    # limit and stalls sysroot.mount for 1.0 s (systemd/systemd#28264). The N1x
+    # UKI derives its config from this file and inherits FILES automatically.
+    if [[ -f $root/etc/systemd/system.conf.d/20-mount-events.conf ]]; then
+      echo 'FILES+=(/etc/systemd/system.conf.d/20-mount-events.conf)' >>"$root/etc/mkinitcpio-prebuilt-uki.conf"
+    else
+      echo "WARNING: /etc/systemd/system.conf.d/20-mount-events.conf missing from image; initrd mount rate limit override skipped"
+    fi
   fi
 
   # Room for the installer to write the real cmdline into the UKI in place
@@ -1280,17 +1316,15 @@ CONF
       btrfs filesystem sync "$mnt"
     fi
     if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
-      if [[ $(uname -m) == aarch64 ]] && (( prebuilt_ukis )); then
+      if [[ $(uname -m) == aarch64 ]]; then
         build_qualcomm_prebuilt_uki "$prebuilt_out" >"$qcom_uki_log" 2>&1 &
         qcom_uki_pid=$!
         prebuilt_pids+=("$qcom_uki_pid")
       fi
     else
-      if (( prebuilt_ukis )); then
-        with_image_overlay build_generic_uki_in "$prebuilt_out" >"$generic_uki_log" 2>&1 &
-        generic_uki_pid=$!
-        prebuilt_pids+=("$generic_uki_pid")
-      fi
+      with_image_overlay build_generic_uki_in "$prebuilt_out" >"$generic_uki_log" 2>&1 &
+      generic_uki_pid=$!
+      prebuilt_pids+=("$generic_uki_pid")
       n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
       if [[ $(uname -m) == aarch64 && -f $n1x_script ]]; then
         n1x_overlay_direct=1 build_n1x_prebuilt_uki "$n1x_script" "$prebuilt_out" >"$n1x_uki_log" 2>&1 &
@@ -1301,7 +1335,7 @@ CONF
   fi
 
   if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
-    if (( ! ${prebuilt_async:-0} && prebuilt_ukis )); then
+    if (( ! ${prebuilt_async:-0} )); then
       # A Snapdragon ISO installs only Snapdragon laptops, so skip the generic
       # UKI and pre-build the Snapdragon UKI (all Snapdragon DTBs via
       # DeviceTreeAuto + HWIDs + shared Qualcomm early modules + Adreno microcode)
@@ -1315,11 +1349,18 @@ CONF
       fi
     fi
   else
-    if (( ! ${prebuilt_async:-0} && prebuilt_ukis )); then
-      echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, systemd and sd-encrypt hooks, no autodetect)"
+    if (( ! ${prebuilt_async:-0} )); then
+      hooks_desc="systemd and sd-encrypt hooks"
+      mkinitcpio_env=()
+      [[ -n ${prebuilt_uki_locale:-} ]] && mkinitcpio_env+=(LOCALE="$prebuilt_uki_locale")
+      if (( splash_uki )); then
+        hooks_desc="busybox omarchy-splash and encrypt hooks"
+        mkinitcpio_env+=(OMARCHY_SPLASH_NO_KMS=1)
+      fi
+      echo "Pre-building the UKI in the image (kver=$image_kver, generic cmdline, $hooks_desc, no autodetect)"
       # mkinitcpio is called directly: the preset flow (-P) runs Limine's install
       # hooks, which fail without a mounted ESP.
-      if arch-chroot "$root" mkinitcpio \
+      if arch-chroot "$root" env "${mkinitcpio_env[@]}" mkinitcpio \
            -k "/usr/lib/modules/${image_kver}/vmlinuz" \
            -c /etc/mkinitcpio-prebuilt-uki.conf \
            --cmdline /etc/kernel/cmdline.prebuilt-uki \
@@ -1350,10 +1391,9 @@ CONF
   # layer, which the installer extracts on an N1x, so the driver in the UKI is
   # the one on disk.
   n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
-  if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]] &&
-    { (( ! prebuilt_ukis )) || [[ -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" ]]; }; then
+  if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]]; then
     build_n1x_prebuilt_uki "$n1x_script" || {
-      echo "WARNING: no N1x pre-built UKI or layer; N1x installs build their own and pacstrap the NVIDIA stack"
+      echo "WARNING: no N1x layer; N1x installs pacstrap the NVIDIA stack and build their own UKI"
       rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.modules" \
         "$(layer_path aarch64-n1x)"
     }
@@ -1456,11 +1496,8 @@ join_prebuilt_boot_images() {
     wait "$n1x_uki_pid" || n1x_status=$?
     [[ -f $n1x_uki_log ]] && cat "$n1x_uki_log"
     rm -f "$n1x_uki_log"
-    if (( prebuilt_ukis )) && [[ ! -f $prebuilt_out/prebuilt-uki.efi ]]; then
-      rm -f "$prebuilt_out/prebuilt-uki-n1x.efi" "$prebuilt_out/prebuilt-uki-n1x.modules" \
-        "$(layer_path aarch64-n1x)"
-    elif (( n1x_status != 0 )); then
-      echo "WARNING: no N1x pre-built UKI or layer; N1x installs build their own and pacstrap the NVIDIA stack"
+    if (( n1x_status != 0 )); then
+      echo "WARNING: no N1x layer; N1x installs pacstrap the NVIDIA stack and build their own UKI"
       rm -f "$prebuilt_out/prebuilt-uki-n1x.efi" "$prebuilt_out/prebuilt-uki-n1x.modules" \
         "$(layer_path aarch64-n1x)"
     fi

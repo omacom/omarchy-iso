@@ -4280,6 +4280,84 @@ def _keymap_of(vconsole: Path) -> str:
     return ""
 
 
+def _splash_vconsole_bytes(target: Path) -> bytes | None:
+    """Render /usr/lib/omarchy-splash/vconsole.conf using the target's own
+    default/splash/layouts helper. Returns None if layouts cannot run or emits
+    no XKBLAYOUT= (a console-only keymap that needs mkinitcpio's keymap hook)."""
+    layouts = target / "usr" / "share" / "omarchy" / "default" / "splash" / "layouts"
+    vconsole = target / "etc" / "vconsole.conf"
+    if not layouts.is_file() or not vconsole.is_file():
+        return None
+    try:
+        res = subprocess.run([str(layouts), str(vconsole)], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    output = res.stdout.strip()
+    if not any(line.startswith("XKBLAYOUT=") for line in output.splitlines()):
+        return None
+    return (output + "\n").encode()
+
+
+def _target_locale_is_utf8(target: Path) -> bool:
+    """Match mkinitcpio's install/keymap locale check against vconsole.conf and locale.conf."""
+    locale = ""
+    lang = ""
+    for rel in ("etc/vconsole.conf", "etc/locale.conf"):
+        cfg = target / rel
+        if not cfg.is_file():
+            continue
+        try:
+            lines = cfg.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip("'\"")
+            if key == "LOCALE":
+                locale = val
+            elif key == "LANG":
+                lang = val
+    effective = lang or locale
+    return bool(re.search(r"utf-?8$", effective, re.IGNORECASE))
+
+
+def _baked_keymap_is_utf8(target: Path) -> bool:
+    """Whether the pre-built splash UKI was baked with /keymap.utf8."""
+    marker = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.keymap-utf8"
+    if not marker.is_file():
+        return False
+    try:
+        return marker.read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def _compile_console_keymap(target: Path, keymap: str, *, utf8: bool = True) -> bytes | None:
+    """Compile a binary busybox console keymap (/keymap.bin) matching mkinitcpio's
+    keymap hook so console fallback types with the same layout and UTF-8 mode."""
+    if not keymap or keymap == "@kernel":
+        return None
+    cmd = ["arch-chroot", str(target), "loadkeys", "-q"]
+    if utf8:
+        cmd.append("-u")
+    cmd.extend([keymap, "-b"])
+    try:
+        res = subprocess.run(cmd, capture_output=True, check=False)
+    except OSError:
+        return None
+    return res.stdout if res.returncode == 0 and res.stdout else None
+
+
+def _prebuilt_uki_size_limit() -> int:
+    return (256 if platform.machine() == "aarch64" else 128) * 1024 * 1024
+
+
 def _prebuilt_uki_keymap_stale(target: Path) -> str:
     """The chosen console keymap when it differs from the one baked into the
     image's UKI, else "".
@@ -4520,14 +4598,15 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
 
 
 
-    # With a pre-built UKI in the image, copy it to the ESP and skip the ~4 s
-    # of limine-mkinitcpio. Without one, build it here as before. An image
-    # whose Omarchy draws the unlock prompt with its boot splash has none
-    # (build-root-image.sh): the splash needs the busybox initramfs built here.
+    # With a pre-built UKI in the image, copy it to the ESP and skip the ~4–6 s
+    # of limine-mkinitcpio. Without one, build it here as before. Images with
+    # Omarchy's boot splash pre-build a busybox + omarchy-splash UKI (requiring
+    # embedded root=/cryptdevice= via embed_cmdline); legacy Plymouth images
+    # pre-build a systemd + sd-encrypt UKI.
     #
-    # Encrypted installs take the pre-built path too. build-root-image.sh
-    # builds the UKI with the systemd hook set plus sd-encrypt, and Limine
-    # passes it the install's cmdline from its entry: rd.luks.name= names the
+    # Encrypted installs take the pre-built path too, and Limine passes the
+    # install's cmdline from its entry (while embed_cmdline writes it in place
+    # for direct EFI / Secure Boot): rd.luks.name= or cryptdevice= names the
     # LUKS partition and root=/dev/mapper/root the filesystem, so sd-encrypt
     # unlocks it at a passphrase prompt. The same cmdline goes to
     # /etc/default/limine and /etc/kernel/cmdline, where cryptdevice= serves
@@ -4551,7 +4630,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
     # An N1x always adds the same ones, and the image carries a UKI built with
     # them: it takes that one instead.
-    n1x_uki = _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx)) if prebuilt_uki.is_file() else None
+    n1x_uki = _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
     if n1x_uki:
         info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
         prebuilt_uki = n1x_uki
@@ -4573,14 +4652,58 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
              "building the UKI on this machine instead of using the pre-built one")
 
     # The console keymap is the image's too, and the LUKS prompt types with
-    # it. An image that reserved room for it takes this install's keyboard
-    # settings in place (uki_vconsole.py); one that did not is built here.
+    # it. A splash pre-built UKI reads /usr/lib/omarchy-splash/vconsole.conf
+    # (generated by default/splash/layouts) and takes any XKB layout via a tiny
+    # appended CPIO overlay; a legacy Plymouth UKI writes into its reserved
+    # room (uki_vconsole.py). Console-only keymaps without XKB fall back here.
+    splash_marker = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.splash"
+    is_splash_uki = splash_marker.is_file()
     stale_keymap = _prebuilt_uki_keymap_stale(ctx.target)
     vconsole = ctx.target / "etc" / "vconsole.conf"
     keymap_fits = False
+    splash_needs_rebuild = False
+    splash_overlay: list[tuple[str, bytes]] = []
     if prebuilt_uki.is_file():
         from .uki_vconsole import vconsole_fits, vconsole_is_nonlatin
-        if stale_keymap:
+        if is_splash_uki:
+            from .uki_cmdline import cmdline_fits
+            baked_splash = splash_marker.read_bytes()
+            rendered = _splash_vconsole_bytes(ctx.target) if vconsole.is_file() else baked_splash
+            splash_differs = vconsole.is_file() and (rendered is None or rendered != baked_splash)
+            baked_km_file = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.keymap"
+            baked_keymap = (baked_km_file.read_text().strip() if baked_km_file.is_file() else "") or "us"
+            effective_keymap = "us" if vconsole_is_nonlatin(vconsole) else (_keymap_of(vconsole) or "us")
+            console_keymap_differs = effective_keymap != baked_keymap
+            target_utf8 = _target_locale_is_utf8(ctx.target)
+            baked_utf8 = _baked_keymap_is_utf8(ctx.target)
+            utf8_differs = target_utf8 != baked_utf8
+            if not cmdline_fits(prebuilt_uki, cmdline):
+                splash_needs_rebuild = True
+                info("› kernel cmdline does not fit in the pre-built splash UKI; "
+                     "building the UKI on this machine so direct EFI and Secure Boot have root=")
+            elif console_keymap_differs or splash_differs or utf8_differs:
+                from .uki_initrd_append import can_append_initrd
+                # Appending a CPIO archive can add /keymap.utf8 but cannot delete
+                # one already baked into the UKI, and KEYMAP=@kernel skips keymap.bin.
+                if baked_utf8 and not target_utf8:
+                    keymap_bin = None
+                elif console_keymap_differs or utf8_differs:
+                    keymap_bin = _compile_console_keymap(ctx.target, effective_keymap, utf8=target_utf8)
+                else:
+                    keymap_bin = b""
+                if rendered is not None and keymap_bin is not None and can_append_initrd(prebuilt_uki):
+                    if rendered != baked_splash:
+                        splash_overlay.append(("usr/lib/omarchy-splash/vconsole.conf", rendered))
+                    if keymap_bin:
+                        splash_overlay.append(("keymap.bin", keymap_bin))
+                    if target_utf8 and not baked_utf8:
+                        splash_overlay.append(("keymap.utf8", b""))
+                    keymap_fits = True
+                else:
+                    splash_needs_rebuild = True
+                    info("› keyboard layout or locale mode could not be appended to the pre-built splash UKI; "
+                         "building the UKI on this machine so the LUKS prompt uses it")
+        elif stale_keymap:
             keymap_fits = vconsole_fits(prebuilt_uki, vconsole)
             if not keymap_fits:
                 reason = (
@@ -4598,7 +4721,26 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     if prebuilt_uki.is_file() and provisioning_key:
         info("› the first boot unlocks with the provisioning key; "
              "building the UKI on this machine so its initramfs carries it")
-    skip_prebuilt = bool(added_modules) or (bool(stale_keymap) and not keymap_fits) or provisioning_key
+    extra_fw = _qualcomm_qcom_firmware_files(ctx.target) or [] if qualcomm_uki else []
+    append_payload: list[tuple[str, bytes]] = list(splash_overlay)
+    if extra_fw:
+        append_payload.extend((arc, path.read_bytes()) for arc, path in extra_fw)
+    # Compute the exact aligned UKI size before choosing the pre-built path so
+    # an oversized overlay falls back cleanly to building on the machine.
+    oversized_overlay = False
+    if prebuilt_uki.is_file() and append_payload:
+        from .uki_initrd_append import appended_initrd_size
+        projected_size = appended_initrd_size(prebuilt_uki, append_payload)
+        if projected_size is None or projected_size > _prebuilt_uki_size_limit():
+            oversized_overlay = True
+            info("› appended overlay would exceed the pre-built UKI size ceiling; building the UKI on this machine")
+    skip_prebuilt = (
+        bool(added_modules)
+        or (bool(stale_keymap) and not keymap_fits)
+        or splash_needs_rebuild
+        or provisioning_key
+        or oversized_overlay
+    )
 
     # A selected kernel other than the image's boots first, as in omarchy's own
     # kernel migration. Written before any UKI is built so the entries sort by it.
@@ -4644,36 +4786,47 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             daemon=True,
         )
         limine_thread.start()
+        esp_uki_stage = esp_uki.with_name(f".{esp_uki.name}.staging")
         try:
             with _time_step("LIMINE.deploy_prebuilt_uki (copy from image)"):
                 esp_uki.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(prebuilt_uki, esp_uki)
+                shutil.copy2(prebuilt_uki, esp_uki_stage)
                 info(f"› deployed pre-built UKI ({prebuilt_uki.stat().st_size >> 20} MiB)")
             # Before --add-uki: the Limine entry pins the UKI's BLAKE2B hash.
-            if stale_keymap:
+            # Modify the non-.efi staging copy and rename into place only once
+            # every layout/firmware/cmdline write succeeds so a failed install
+            # never leaves an incomplete discoverable EFI/Linux/*.efi binary.
+            if stale_keymap and not is_splash_uki:
                 with _time_step("LIMINE.embed_vconsole (keyboard layout into the pre-built UKI)"):
                     from .uki_vconsole import embed_vconsole
                     # It fit a moment ago, in the copy's source. A prompt in the
                     # wrong layout locks the owner out, so nothing boots without it.
-                    if not embed_vconsole(esp_uki, vconsole):
+                    if not embed_vconsole(esp_uki_stage, vconsole):
                         raise RuntimeError(f"could not write keyboard layout {stale_keymap} into {esp_uki}")
                     info(f"› UKI carries keyboard layout {stale_keymap} for the console and the LUKS prompt")
-            if qualcomm_uki:
-                extra_fw = _qualcomm_qcom_firmware_files(ctx.target) or []
-                if extra_fw:
-                    with _time_step("LIMINE.append_initrd_firmware (early Qualcomm DRM firmware)"):
-                        from .uki_initrd_append import append_files_to_initrd
-                        payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
-                        if not append_files_to_initrd(esp_uki, payload):
-                            raise RuntimeError(f"could not append early Qualcomm firmware into {esp_uki}")
-                        info(f"› UKI carries {len(payload)} board firmware file(s) in appended initrd overlay")
+            if append_payload:
+                with _time_step("LIMINE.append_initrd_overlay (splash layout / board firmware)"):
+                    from .uki_initrd_append import append_files_to_initrd
+                    if not append_files_to_initrd(esp_uki_stage, append_payload, max_bytes=_prebuilt_uki_size_limit()):
+                        raise RuntimeError(f"could not append initrd overlay into {esp_uki}")
+                    if splash_overlay:
+                        info("› UKI carries keyboard layout for the Omarchy boot splash")
+                    if extra_fw:
+                        info(f"› UKI carries {len(extra_fw)} board firmware file(s) in appended initrd overlay")
             with _time_step("LIMINE.embed_cmdline (pre-built UKI boots without a loader)"):
                 from .uki_cmdline import embed_cmdline
-                if embed_cmdline(esp_uki, cmdline):
+                if embed_cmdline(esp_uki_stage, cmdline):
                     info("› UKI carries this install's cmdline; bootable from any loader")
+                elif is_splash_uki:
+                    raise RuntimeError(f"could not embed kernel cmdline into splash UKI {esp_uki}")
                 else:
                     info("› WARNING: UKI cmdline not embedded; only the Limine entry can boot it")
+            os.replace(esp_uki_stage, esp_uki)
         finally:
+            try:
+                esp_uki_stage.unlink(missing_ok=True)
+            except OSError:
+                pass
             limine_thread.join()
         if limine_err:
             raise limine_err[0]

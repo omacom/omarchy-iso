@@ -163,8 +163,58 @@ class UkiInitrdAppendTests(unittest.TestCase):
         uki = Path(self.tmp.name) / "trav.efi"
         orig = _make_fake_uki()
         uki.write_bytes(orig)
+        self.assertFalse(self.mod.can_append_initrd(uki, [("../etc/evil", b"x")]))
         self.assertFalse(self.mod.append_files_to_initrd(uki, [("../etc/evil", b"x")]))
         self.assertEqual(uki.read_bytes(), orig)
+
+    def test_enforces_exact_projected_size_ceiling(self):
+        uki = Path(self.tmp.name) / "ceiling.efi"
+        orig = _make_fake_uki()
+        uki.write_bytes(orig)
+        files = [("usr/lib/firmware/qcom/zap.mbn", b"Z" * 1024)]
+        info = self.mod._parse_trailing_initrd(orig, len(orig))
+        assert info is not None
+        # Independent expected size: rptr (0x600) + FileAlignment-rounded (0x200)
+        # trailing .initrd after appending the 1 KiB newc CPIO entry = 3584 bytes.
+        exact_size = 3584
+
+        # One byte below exact projected size must fail both preflight and append, leaving UKI untouched.
+        self.assertFalse(self.mod.can_append_initrd(uki, files, max_bytes=exact_size - 1))
+        self.assertFalse(self.mod.append_files_to_initrd(uki, files, max_bytes=exact_size - 1))
+        self.assertEqual(uki.read_bytes(), orig)
+
+        # Empty payload with max_bytes must agree between preflight and append (including signed UKIs).
+        self.assertFalse(self.mod.can_append_initrd(uki, [], max_bytes=len(orig) - 1))
+        self.assertFalse(self.mod.append_files_to_initrd(uki, [], max_bytes=len(orig) - 1))
+        self.assertTrue(self.mod.can_append_initrd(uki, [], max_bytes=len(orig)))
+        self.assertTrue(self.mod.append_files_to_initrd(uki, [], max_bytes=len(orig)))
+        signed = Path(self.tmp.name) / "signed_empty.efi"
+        signed.write_bytes(_make_fake_uki(signed=True))
+        self.assertFalse(self.mod.can_append_initrd(signed, [], max_bytes=signed.stat().st_size))
+        self.assertFalse(self.mod.append_files_to_initrd(signed, [], max_bytes=signed.stat().st_size))
+        self.assertTrue(self.mod.append_files_to_initrd(signed, []))
+
+        # High .initrd virtual address causing SizeOfImage > 0xFFFFFFFF must fail cleanly untouched.
+        high_va = bytearray(orig)
+        struct.pack_into("<I", high_va, info["hdr_off"] + 12, 0xFFFFF000)
+        uki.write_bytes(bytes(high_va))
+        self.assertFalse(self.mod.can_append_initrd(uki, files, max_bytes=exact_size))
+        self.assertFalse(self.mod.append_files_to_initrd(uki, files, max_bytes=exact_size))
+        self.assertEqual(uki.read_bytes(), bytes(high_va))
+
+        # High SizeOfInitializedData causing uint32 wrap must fail cleanly untouched.
+        high_init = bytearray(orig)
+        struct.pack_into("<I", high_init, info["opt_off"] + 8, 0xFFFFFFFF)
+        uki.write_bytes(bytes(high_init))
+        self.assertFalse(self.mod.can_append_initrd(uki, files, max_bytes=exact_size))
+        self.assertFalse(self.mod.append_files_to_initrd(uki, files, max_bytes=exact_size))
+        self.assertEqual(uki.read_bytes(), bytes(high_init))
+        uki.write_bytes(orig)
+
+        # Exact projected size must pass both preflight and append.
+        self.assertTrue(self.mod.can_append_initrd(uki, files, max_bytes=exact_size))
+        self.assertTrue(self.mod.append_files_to_initrd(uki, files, max_bytes=exact_size))
+        self.assertEqual(uki.stat().st_size, exact_size)
 
 
 if __name__ == "__main__":

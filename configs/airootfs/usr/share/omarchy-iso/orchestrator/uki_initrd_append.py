@@ -13,6 +13,8 @@ Safety invariants (returns False, leaving the UKI untouched, if any fail):
     disk (PointerToRawData + SizeOfRawData == file size) and in virtual address
     space, so extending it moves no other section or header.
   - Every archive path is normalized, relative, and free of traversal segments.
+  - Updated PE32+ 32-bit size fields stay within uint32, and the projected file
+    size stays within max_bytes when a ceiling is supplied.
 """
 
 from __future__ import annotations
@@ -150,11 +152,13 @@ def _parse_trailing_initrd(blob: bytes, file_size: int) -> dict | None:
     if vsize > rsize:
         return None
 
+    init_data_size = struct.unpack_from("<I", blob, opt_off + 8)[0]
     return {
         "opt_off": opt_off,
         "hdr_off": hdr_off,
         "section_align": section_align,
         "file_align": file_align,
+        "init_data_size": init_data_size,
         "vsize": vsize,
         "vaddr": vaddr,
         "rsize": rsize,
@@ -162,26 +166,76 @@ def _parse_trailing_initrd(blob: bytes, file_size: int) -> dict | None:
     }
 
 
-def can_append_initrd(uki: Path) -> bool:
-    """Return True if uki is an unsigned PE32+ UKI with .initrd as its final section."""
+def _projected_layout(info: dict, cpio_len: int) -> tuple[int, int, int, int, int, int] | None:
+    """Compute exact aligned PE layout after appending cpio_len bytes to .initrd,
+    or None if any updated 32-bit PE header field would overflow."""
+    # Place the appended CPIO on a 4-byte boundary after VirtualSize;
+    # Linux's initramfs unpacker skips intervening NUL bytes between
+    # concatenated archives.
+    write_rel = _align_up(info["vsize"], 4)
+    new_vsize = write_rel + cpio_len
+    new_rsize = _align_up(new_vsize, info["file_align"])
+    new_file_size = info["rptr"] + new_rsize
+    new_init_data = info["init_data_size"] + (new_vsize - info["vsize"])
+    new_size_of_image = _align_up(info["vaddr"] + new_vsize, info["section_align"])
+    if (
+        new_vsize > 0xFFFFFFFF
+        or new_rsize > 0xFFFFFFFF
+        or new_init_data > 0xFFFFFFFF
+        or new_size_of_image > 0xFFFFFFFF
+    ):
+        return None
+    return write_rel, new_vsize, new_rsize, new_file_size, new_init_data, new_size_of_image
+
+
+def can_append_initrd(
+    uki: Path,
+    files: list[tuple[str, bytes]] | None = None,
+    *,
+    max_bytes: int | None = None,
+) -> bool:
+    """Return True if uki is an unsigned PE32+ UKI with .initrd as its final
+    section, files (when given) have valid archive paths and fit 32-bit PE
+    fields, and (when max_bytes is given) the resulting file stays within max_bytes."""
     try:
         file_size = uki.stat().st_size
         with uki.open("rb") as f:
             head = f.read(min(file_size, 65536))
-    except OSError:
+        info = _parse_trailing_initrd(head, file_size)
+        if info is None:
+            return False
+        if files:
+            cpio_bytes = build_newc_cpio(files)
+            projected = _projected_layout(info, len(cpio_bytes))
+            if projected is None:
+                return False
+            projected_size = projected[3]
+        else:
+            projected_size = file_size
+        if max_bytes is not None and projected_size > max_bytes:
+            return False
+        return True
+    except (OSError, ValueError):
         return False
-    return _parse_trailing_initrd(head, file_size) is not None
 
 
-def append_files_to_initrd(uki: Path, files: list[tuple[str, bytes]]) -> bool:
+def append_files_to_initrd(
+    uki: Path,
+    files: list[tuple[str, bytes]],
+    *,
+    max_bytes: int | None = None,
+) -> bool:
     """Append an uncompressed newc CPIO carrying files to uki's trailing .initrd section.
 
     Updates VirtualSize, SizeOfRawData, SizeOfImage, and clears the PE CheckSum
     (matching ukify's unsigned UKI output). Returns True on success, False
-    without modifying uki if the binary layout does not satisfy the safety checks.
+    without modifying uki if the binary layout does not satisfy the safety checks
+    or if the projected file size exceeds max_bytes.
     """
     if not files:
-        return True
+        if max_bytes is None:
+            return True
+        return can_append_initrd(uki, max_bytes=max_bytes)
     try:
         cpio_bytes = build_newc_cpio(files)
         file_size = uki.stat().st_size
@@ -191,15 +245,13 @@ def append_files_to_initrd(uki: Path, files: list[tuple[str, bytes]]) -> bool:
             if info is None:
                 return False
 
-            # Place the appended CPIO on a 4-byte boundary after VirtualSize;
-            # Linux's initramfs unpacker skips intervening NUL bytes between
-            # concatenated archives.
-            write_rel = _align_up(info["vsize"], 4)
+            projected = _projected_layout(info, len(cpio_bytes))
+            if projected is None:
+                return False
+            write_rel, new_vsize, new_rsize, new_file_size, new_init_data, new_size_of_image = projected
+            if max_bytes is not None and new_file_size > max_bytes:
+                return False
             write_abs = info["rptr"] + write_rel
-            new_vsize = write_rel + len(cpio_bytes)
-            new_rsize = _align_up(new_vsize, info["file_align"])
-            new_file_size = info["rptr"] + new_rsize
-            new_size_of_image = _align_up(info["vaddr"] + new_vsize, info["section_align"])
 
             # Zero any bytes between previous VirtualSize and write_rel (if any),
             # write CPIO, and pad to new_file_size.
@@ -221,10 +273,8 @@ def append_files_to_initrd(uki: Path, files: list[tuple[str, bytes]]) -> bool:
 
             # Update OptionalHeader.SizeOfInitializedData (+8), SizeOfImage (+56),
             # and clear CheckSum (+64) to match ukify.py exactly.
-            delta_vsize = new_vsize - info["vsize"]
-            old_init_data = struct.unpack_from("<I", head, info["opt_off"] + 8)[0]
             f.seek(info["opt_off"] + 8)
-            f.write(struct.pack("<I", (old_init_data + delta_vsize) & 0xFFFFFFFF))
+            f.write(struct.pack("<I", new_init_data))
             f.seek(info["opt_off"] + 56)
             f.write(struct.pack("<I", new_size_of_image))
             f.seek(info["opt_off"] + 64)

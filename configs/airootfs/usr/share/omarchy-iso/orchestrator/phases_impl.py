@@ -4265,6 +4265,8 @@ def _normalize_firmware_literal(token: str) -> str:
 
 _QUALCOMM_QCOM_FW_DROPIN = "qcom-firmware.conf"
 _QUALCOMM_EXTRA_FW_MAX_BYTES = 8 * 1024 * 1024
+# Keep in sync with prebuilt_uki_size_ok's aarch64 ceiling in builder/build-root-image.sh.
+_QUALCOMM_MAX_UKI_BYTES = 256 * 1024 * 1024
 
 
 def _read_prebuilt_kernel(target: Path, default: str) -> tuple[str, bool]:
@@ -4446,7 +4448,7 @@ def _qualcomm_prebuilt_uki(
     *,
     dt_compatible_path: Path = Path("/sys/firmware/devicetree/base/compatible"),
     live_chids: set[str] | None = None,
-) -> Path | None:
+) -> tuple[Path, list[tuple[str, bytes]]] | None:
     """The image's Snapdragon UKI, for a Qualcomm laptop whose hardware setup
     stays within what build-root-image.sh baked into it: covered early modules
     (never qcom_q6v5_pas), no board-specific initcpio hooks beyond
@@ -4527,13 +4529,21 @@ def _qualcomm_prebuilt_uki(
         return None
     allowed_literal_files = covered_files | {"/etc/vconsole.conf", "/etc/systemd/system.conf.d/20-mount-events.conf"}
 
+    extra_fw_payload: list[tuple[str, bytes]] = []
     conf_dir = target / "etc" / "mkinitcpio.conf.d"
     for conf in sorted(conf_dir.glob("*.conf")) if conf_dir.is_dir() else []:
         rel = f"mkinitcpio.conf.d/{conf.name}"
         # On splash images, hashed baseline drop-ins were evaluated and baked into
         # the UKI at image build time; only reject if they name qcom_q6v5_pas
-        # (excluded by the Qualcomm builder).
-        if is_splash and recorded_hashes is not None and rel in recorded_hashes:
+        # (excluded by the Qualcomm builder). Never skip qcom-firmware.conf: its
+        # lookup can resolve new Windows-extracted blobs on the target even when
+        # the config text itself is unchanged.
+        if (
+            conf.name != _QUALCOMM_QCOM_FW_DROPIN
+            and is_splash
+            and recorded_hashes is not None
+            and rel in recorded_hashes
+        ):
             uncommented = _strip_shell_comments(conf.read_text(errors="ignore"))
             if "qcom_q6v5_pas" in uncommented.replace("-", "_"):
                 return None
@@ -4553,8 +4563,13 @@ def _qualcomm_prebuilt_uki(
             extra_fw = _qualcomm_qcom_firmware_files(target)
             if extra_fw is None:
                 return None
-            if extra_fw and not can_append_initrd(uki):
-                return None
+            if extra_fw:
+                try:
+                    extra_fw_payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
+                except OSError:
+                    return None
+                if not can_append_initrd(uki, extra_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
+                    return None
             continue
         if conf.name not in system_dropins:
             if "<<" in text or _SHELL_INDIRECTION_RE.search(uncommented):
@@ -4616,7 +4631,7 @@ def _qualcomm_prebuilt_uki(
         remainder = _remove_spans(uncommented, validated_spans)
         if re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", remainder):
             return None
-    return uki
+    return uki, extra_fw_payload
 
 
 def _keymap_of(vconsole: Path) -> str | None:
@@ -5066,11 +5081,12 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             added_modules = []
         # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
         # (DeviceTreeAuto + HWIDs), shared Qualcomm early modules and Adreno microcode.
-        qualcomm_uki = (
+        qualcomm_plan = (
             _qualcomm_prebuilt_uki(ctx.target, hw_platform())
             if not n1x_uki and qualcomm_uki_candidate.is_file()
             else None
         )
+        qualcomm_uki, qualcomm_fw_payload = qualcomm_plan if qualcomm_plan else (None, [])
         if qualcomm_uki:
             info("› Qualcomm: using the image's Snapdragon UKI, built with shared Snapdragon modules and device trees")
             prebuilt_uki = qualcomm_uki
@@ -5214,15 +5230,12 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                     if not embed_vconsole(esp_uki_stage, vconsole):
                         raise RuntimeError(f"could not write keyboard layout {stale_keymap} into {esp_uki}")
                     info(f"› UKI carries keyboard layout {stale_keymap} for the console and the LUKS prompt")
-            if qualcomm_uki:
-                extra_fw = _qualcomm_qcom_firmware_files(ctx.target) or []
-                if extra_fw:
-                    with _time_step("LIMINE.append_initrd_firmware (early Qualcomm DRM firmware)"):
-                        from .uki_initrd_append import append_files_to_initrd
-                        payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
-                        if not append_files_to_initrd(esp_uki_stage, payload):
-                            raise RuntimeError(f"could not append early Qualcomm firmware into {esp_uki}")
-                        info(f"› UKI carries {len(payload)} board firmware file(s) in appended initrd overlay")
+            if qualcomm_fw_payload:
+                with _time_step("LIMINE.append_initrd_firmware (early Qualcomm DRM firmware)"):
+                    from .uki_initrd_append import append_files_to_initrd
+                    if not append_files_to_initrd(esp_uki_stage, qualcomm_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
+                        raise RuntimeError(f"could not append early Qualcomm firmware into {esp_uki}")
+                    info(f"› UKI carries {len(qualcomm_fw_payload)} board firmware file(s) in appended initrd overlay")
             with _time_step("LIMINE.embed_cmdline (pre-built UKI boots without a loader)"):
                 from .uki_cmdline import embed_cmdline
                 if embed_cmdline(esp_uki_stage, cmdline):

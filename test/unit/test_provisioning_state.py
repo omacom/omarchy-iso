@@ -228,6 +228,7 @@ def make_ctx(target, **overrides):
         user_credentials={"users": []},
         state_dir=target / "state",
         authorized_keys_path=None,
+        tailscale_authkey_path=None,
         oem_dir=None,
         state={},
     )

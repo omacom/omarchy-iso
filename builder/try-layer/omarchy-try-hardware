@@ -158,12 +158,15 @@ replay_add() {
 
 # The firmware a module names (modinfo, whose names can be globs), and the
 # modules it builds on name: ath12k's PCI driver (ath12k_wifi7) names none
-# itself, its core module ath12k does.
+# itself, its core module ath12k does. A module naming firmware in a folder
+# of its own name owns that folder, so a chip it drives but does not list
+# (QCC2072) counts; a shared vendor folder like intel/ never does.
 module_firmware() {
-  local dep
-  modinfo -F firmware "$1" 2>/dev/null
-  for dep in $(modinfo -F depends "$1" 2>/dev/null | tr ',' ' '); do
-    modinfo -F firmware "$dep" 2>/dev/null
+  local mod firmware
+  for mod in "$1" $(modinfo -F depends "$1" 2>/dev/null | tr ',' ' '); do
+    firmware=$(modinfo -F firmware "$mod" 2>/dev/null)
+    printf '%s\n' "$firmware"
+    [[ $'\n'$firmware == *$'\n'"$mod"/* ]] && printf '%s/*\n' "$mod"
   done
 }
 

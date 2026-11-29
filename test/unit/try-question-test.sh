@@ -554,6 +554,12 @@ if [[ -n ${CHANGE:-} ]]; then
     : >"$HW/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0/board-2.bin.zst"
     touch -d 2020-01-01 "$HW/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0/board-2.bin.zst"
   fi
+  if [[ -n ${QCC2072_FW:-} ]]; then
+    # The ASUS Zenbook A16's chip, which ath12k drives and does not name.
+    mkdir -p "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0"
+    : >"$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
+    touch -d 2020-01-01 "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
+  fi
   if [[ -n ${IPU:-} ]]; then
     mkdir -p "$HW/root/usr/lib/firmware/intel/ipu"
     : >"$HW/root/usr/lib/firmware/intel/ipu/ipu7ptl_fw.bin"
@@ -728,6 +734,12 @@ run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 FIRMWARE=1 bash "$LAYER_SCRIPTS/o
   fail "the Wi-Fi controller was not bound again after its board data came: '$(<"$sys/drivers/ath12k_wifi7_pci/unbind")'"
 [[ ! -s $sys/drivers/sof-audio-pci-intel-ptl/unbind ]] || fail "the audio controller was unbound for firmware that is not its own"
 grep -qx 'udevadm settle --timeout=30' "$hw/calls" || fail "a controller was bound again before udev settled: $(cat "$hw/calls")"
+: >"$sys/drivers/ath12k_wifi7_pci/unbind"
+: >"$sys/drivers/ath12k_wifi7_pci/bind"
+run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 QCC2072_FW=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||
+  fail "the session's hardware setup failed with QCC2072 firmware"
+[[ $(<"$sys/drivers/ath12k_wifi7_pci/unbind") == "0000:01:00.0" && $(<"$sys/drivers/ath12k_wifi7_pci/bind") == "0000:01:00.0" ]] ||
+  fail "QCC2072 Wi-Fi controller was not bound again after its board.bin came: '$(<"$sys/drivers/ath12k_wifi7_pci/unbind")'"
 : >"$sys/drivers/ath12k_wifi7_pci/unbind"
 : >"$sys/drivers/ath12k_wifi7_pci/bind"
 run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 IPU=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||

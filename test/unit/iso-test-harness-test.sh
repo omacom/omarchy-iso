@@ -135,7 +135,7 @@ naming=$(sed -n '/^BASE_NAME="/,/^BASE_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base image with BASE_NAME"
 base_name() { # [VAR=value | VAR+=(value)]...
   ISO="$work/omarchy.iso" KEYBOARD_LABEL="English (US)" REPO_DIR="$work"
-  ENCRYPT=false PROVISION=false FREE_SPACE=false
+  PROVISION=false FREE_SPACE=false
   FAKE_PCI=() SMBIOS=() CPU_ID="" BATTERY=false ACPI_HIDS=() NO_NETWORK=false
   local setting
   for setting; do eval "$setting"; done
@@ -144,7 +144,9 @@ base_name() { # [VAR=value | VAR+=(value)]...
   echo "$BASE_NAME"
 }
 
-[[ $(base_name) == omarchy ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
+# Every install is encrypted: its base image keeps the name encrypted ones had,
+# so a saved unencrypted one is never reused for it.
+[[ $(base_name) == omarchy-encrypted ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \

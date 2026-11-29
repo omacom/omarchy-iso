@@ -571,6 +571,14 @@ fi
         lines=with_notice.stdout.splitlines()
         self.assertEqual(lines.count('say --foreground 1 firmware.none'),1)
         self.assertLess(lines.index('say --foreground 1 firmware.none'),lines.index('say OVERWRITE_HEADING'))
+        # Ctrl+C (130), which once switched to an unencrypted install, aborts.
+        cancelled=self.run_bash('''
+          gum() { return 130; }
+          confirm_install "OVERWRITE_HEADING" "PROMPT"
+          echo "went on"
+        ''')
+        self.assertEqual(cancelled.returncode,99,cancelled.stderr)
+        self.assertNotIn('went on',cancelled.stdout)
         # Without with-firmware-notice (e.g. free-space install), the notice is omitted.
         without_notice=self.run_bash('''
           stage_qualcomm_firmware

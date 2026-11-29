@@ -50,7 +50,9 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
-# Every install is encrypted; false only reproduces an older, unencrypted one.
+# Every install is encrypted. false is for the jobs that boot the install
+# themselves with nobody to unlock it: the nightly VM images and the upgrade
+# test.
 ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-true}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the

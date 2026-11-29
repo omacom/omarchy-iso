@@ -4892,9 +4892,9 @@ def _prebuilt_uki_keymap_stale(target: Path) -> str:
     if not chosen:
         return ""
     # omarchy_hooks.conf and omarchy_vconsole.conf keep vconsole.conf out of the
-    # initramfs when the leading XKB layout is non-Latin, so the LUKS prompt
-    # stays on US. A pre-built UKI baked with us already matches that; embedding
-    # vconsole.conf into it would put Plymouth into Cyrillic/Greek/Hebrew until
+    # initramfs for layouts in the US-prompt list (non-Latin, and all of rs), so
+    # the LUKS prompt stays on US. A pre-built UKI baked with us already matches
+    # that; embedding vconsole.conf into it would mismatch the initramfs after
     # the first kernel update strips it.
     from .uki_vconsole import vconsole_is_nonlatin
     if vconsole_is_nonlatin(vconsole):
@@ -5272,15 +5272,14 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                 elif stale_keymap:
                     keymap_fits = vconsole_fits(prebuilt_uki, vconsole)
                     if not keymap_fits:
-                        reason = (
-                            "uses a non-Latin layout that cannot be embedded in place"
-                            if vconsole_is_nonlatin(vconsole)
-                            else "differs from the pre-built UKI's, which has no room for it"
-                        )
-                        info(f"› keyboard layout {stale_keymap} {reason}; "
-                             "building the UKI on this machine so the LUKS prompt uses it")
+                        if vconsole_is_nonlatin(vconsole):
+                            info(f"› keyboard layout {stale_keymap} uses US at the LUKS prompt, "
+                                 "but the pre-built UKI does not; building the UKI on this machine")
+                        else:
+                            info(f"› keyboard layout {stale_keymap} differs from the pre-built UKI's, "
+                                 "which has no room for it; building the UKI on this machine so the LUKS prompt uses it")
                 elif vconsole_is_nonlatin(vconsole):
-                    info("› non-Latin keyboard layout; keeping pre-built UKI on US for the LUKS prompt")
+                    info("› keyboard layout uses US at the LUKS prompt")
         # And for an encrypted deferred install: its first boot unlocks with the
         # provisioning key, which only an initramfs built here carries.
         provisioning_key = _initramfs_carries_provisioning_key(ctx.target)

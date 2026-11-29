@@ -266,6 +266,13 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the installer's order was answered as: $(tr '\n' ' ' <"$work/actions")"
 
+  cities="Timezone > Filter... Chicago, United States (Central) Abidjan, Cote d'Ivoire"
+  drive "Linux by DHH" "Language" "Select keyboard layout" "$cities" "Username>" "Password>" "Confirm>" "Does this look right?" "desktop" "desktop"
+  driven_ok
+  expected="press ret,press ret,press down,press ret,press ret,type owner,press ret,type secret,press ret,type secret,press ret,press ret,"
+  [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
+    fail "a timezone list of cities was answered as: $(tr '\n' ' ' <"$work/actions")"
+
   # The older runtime names the step in a heading while it fetches its guess;
   # a Return then is lost, so only the picker itself is answered.
   drive "Linux by DHH" "Select keyboard layout" "Username>" "Password>" "Confirm>" \

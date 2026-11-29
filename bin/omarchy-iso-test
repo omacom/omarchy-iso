@@ -1135,9 +1135,10 @@ drive_provision_owner() {
       prompt=password
     elif grep -qi "Username" <<<"$screen"; then
       prompt=username
-    elif grep -q "[A-Z][a-z]\+/[A-Z][a-z]" <<<"$screen"; then
-      # The picker's list of zones, not a heading that names the step while
-      # the guess is still being fetched: a Return sent then is lost.
+    elif grep -q "[A-Z][a-z]\+\(/\|, \)[A-Z][a-z]" <<<"$screen"; then
+      # The picker's list, of cities or in older releases of zone names, not a
+      # heading that names the step while the guess is still being fetched: a
+      # Return sent then is lost.
       prompt=timezone
     fi
 

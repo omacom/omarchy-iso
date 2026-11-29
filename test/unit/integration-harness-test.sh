@@ -156,10 +156,10 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the logo"
-((status == 1)) || fail "a boot stuck at the logo did not time out (status $status): $(tail -n3 "$work/out")"
-grep -q "Timed out after ${INSTALL_TIMEOUT}s" "$work/out" || fail "no timeout message: $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s"
-echo "ok - typing the passphrase blind counts against the install timeout"
+((status == 1)) || fail "a boot stuck at the logo did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a stuck logo prompt did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a boot stuck at the logo fails fast after repeated unlock attempts"
 
 # The same for a passphrase prompt OCR can read, typed into again and again
 # (a passphrase the guest keeps refusing).
@@ -170,9 +170,10 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the prompt"
-((status == 1)) || fail "a refused passphrase did not time out (status $status): $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s at the passphrase prompt"
-echo "ok - typing at the passphrase prompt counts against the install timeout"
+((status == 1)) || fail "a refused passphrase did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a refused passphrase did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a refused passphrase fails fast without burning the install timeout"
 
 # Wall-clock budget: each poll's SSH/OCR time counts against INSTALL_TIMEOUT,
 # not only the loop's sleep 10. (ssh_guest runs directly in the loop rather
@@ -594,20 +595,26 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 take wait_for_ssh answer_luks_prompt type_text
 KB_LAYOUT=uk TYPE_LAYOUT=uk
 ssh_guest() { [[ $(paste -sd' ' "$work/pressed") == *"o m a r c h y ret"* ]]; }
-for screen in "OMARCHY" "A password is required to access the root volume:"; do
-  ocr_screen() { echo "$screen"; }
+for screen in "OMARCHY" "nmaeryy" "nmAgray" "$(printf 'nmAgray\nDE')" "" "A password is required to access the root volume:"; do
+  ocr_screen() { printf '%s' "$screen"; }
+  echo 0 >"$work/slept"
   : >"$work/pressed"
   run wait_for_ssh 300
+  slept=$(<"$work/slept")
   ((status == 0)) || fail "a boot at the prompt reading \"$screen\" was not unlocked: $(tail -n3 "$work/out")"
+  limit=6; [[ -n $screen ]] || limit=10
+  ((slept <= limit)) || fail "wait_for_ssh took ${slept}s to unlock \"$screen\" (expected <= ${limit}s)"
 done
-echo "ok - wait_for_ssh types the passphrase at a logo-only prompt and a readable one"
+echo "ok - wait_for_ssh unlocks shaded/garbled logo prompts fast (<= 6s)"
 
-ocr_screen() { echo "omarchy-test login:"; }
-: >"$work/pressed"
-run wait_for_ssh 60
-((status == 1)) || fail "a booted console without SSH did not time out (status $status): $(tail -n3 "$work/out")"
-[[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into a booted console: $(paste -sd' ' "$work/pressed")"
-echo "ok - wait_for_ssh types nothing into a booted console"
+for non_luks in "omarchy-test login:" "login:" "Reboot Now" "Booting"; do
+  ocr_screen() { echo "$non_luks"; }
+  : >"$work/pressed"
+  run wait_for_ssh 20
+  ((status == 1)) || fail "non-LUKS screen \"$non_luks\" did not time out (status $status): $(tail -n3 "$work/out")"
+  [[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into \"$non_luks\": $(paste -sd' ' "$work/pressed")"
+done
+echo "ok - wait_for_ssh never types into login, reboot, or boot screens"
 
 # ------------------------------------------ --reuse-base and the settings
 #

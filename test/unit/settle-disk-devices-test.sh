@@ -126,7 +126,7 @@ fn_def=$(awk '/^write_free_space_config\(\) \{/,/^disk_form\(\) \{/' "$configura
   say() { printf '%s\n' "$*"; }
   # shellcheck disable=SC2034 # consumed by eval'd write_free_space_config
   keyboard_input_method=none keyboard_xkb_layout="" language=en \
-    esp_mount_in_target=/boot limine_efi_binary=BOOTX64.EFI \
+    limine_efi_binary=BOOTX64.EFI \
     kernel_choice=linux-cachyos disk=/dev/nvme0n1 needs_mklabel=false \
     EFI_START_B=216895881216 EFI_END_B=219043364864 \
     ROOT_START_B=219044413440 ROOT_END_B=1024208502784 \
@@ -163,7 +163,6 @@ assert oi["free_space_plan"] == {
     "efi_end_b": 219043364864,
     "root_start_b": 219044413440,
     "root_end_b": 1024208502784,
-    "encrypt": True,
 }
 assert cfg["disk_config"] == {"config_type": "pre_mounted_config", "mountpoint": "/mnt"}
 EOF

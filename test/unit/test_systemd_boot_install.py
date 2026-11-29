@@ -38,7 +38,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         (self.mirror / "omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst").write_text("package")
         self.ctx = types.SimpleNamespace(
             target=self.root, state={}, omarchy_install={"storage": {"kernel": "linux-omarchy"}},
-            user_configuration={}, encrypt=True, is_protected=False, defer_provisioning=False,
+            user_configuration={}, is_protected=False, defer_provisioning=False,
         )
         self.has_uefi = True
         self.apple = False

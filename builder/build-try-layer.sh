@@ -534,8 +534,8 @@ WantedBy=multi-user.target
 EOF
 in_try systemctl enable omarchy-try-keyring.service >/dev/null 2>&1
 
-# greetd logs the user in at boot, as configure_login has it do for an
-# encrypted install. When the session ends, Omarchy's login screen asks for
+# greetd logs the user in at boot, as configure_login has it do for every
+# install. When the session ends, Omarchy's login screen asks for
 # the user's password, and Enter, with none, logs back in.
 in_try omarchy-system-login "$TRY_USER" --autologin
 

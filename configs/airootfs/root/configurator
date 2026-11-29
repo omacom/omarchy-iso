@@ -924,15 +924,12 @@ else
             {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
 fi
 
-# Save the configurator answers the installer consumes: that the install is
-# encrypted (every one is) as a plain file, account details as archinstall
-# credentials. The git identity is asked for after first login rather than
-# here.
-# Deferred-provisioning installs defer the user to first boot: no credentials, and on encrypted
-# targets the orchestrator generates a throwaway LUKS passphrase itself.
+# Save the account details the installer consumes as archinstall credentials,
+# the LUKS passphrase among them. The git identity is asked for after first
+# login rather than here.
+# Deferred-provisioning installs defer the user to first boot: no credentials, and the
+# orchestrator generates a throwaway LUKS passphrase itself.
 write_user_files() {
-  printf 'true\n' >user_encrypt_installation.txt
-
   if $defer_provisioning; then
     cat <<-_EOF_ >user_credentials.json
 {
@@ -971,10 +968,7 @@ print_dry_run_files() {
   echo -e "\n\nUser Credentials:"
   cat user_credentials.json
 
-  echo -e "\n\nDisk Encryption:"
-  cat user_encrypt_installation.txt
-
-  rm -f user_configuration.json user_credentials.json user_encrypt_installation.txt
+  rm -f user_configuration.json user_credentials.json
 }
 
 # Shared error screen for every "can't fit Omarchy here" outcome of the
@@ -1036,7 +1030,7 @@ confirm_install() {
 }
 
 # Plan half of the free-space install: checks, free-space analysis, and the
-# encryption confirm. Sets the globals write_free_space_config needs. Returns 1
+# install confirm. Sets the globals write_free_space_config needs. Returns 1
 # to fall back to the install-mode picker.
 run_partition_decide() {
   step "$(t bitlocker.checking "$disk")"
@@ -1057,9 +1051,9 @@ run_partition_decide() {
   # Omarchy always creates its own dedicated ESP in free space and never
   # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
   # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, and a shared
-  # ESP forces the install unencrypted. A separate Linux ESP keeps Windows
-  # and Omarchy fully isolated and keeps LUKS on the table.
+  # Windows ESP is far too small for our Unified Kernel Images, which an
+  # encrypted install boots from. A separate Linux ESP keeps Windows and
+  # Omarchy fully isolated.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
@@ -1126,8 +1120,6 @@ run_partition_decide() {
     "$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")" \
     "$(t freeSpace.prompt "$disk")" || return 1
 
-  esp_mount_in_target=/boot
-
   kernel_choice=$(detect_kernel)
 
 }
@@ -1166,7 +1158,7 @@ write_free_space_config() {
         "mode": "protected",
         "target_mount": "/mnt",
         "boot": {
-            "esp_mount": "$esp_mount_in_target",
+            "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
             "efi_binary": "$limine_efi_binary",
             "enable_fallback": true
@@ -1184,8 +1176,7 @@ write_free_space_config() {
             "efi_start_b": $EFI_START_B,
             "efi_end_b": $EFI_END_B,
             "root_start_b": $ROOT_START_B,
-            "root_end_b": $ROOT_END_B,
-            "encrypt": true
+            "root_end_b": $ROOT_END_B
         }
     },
     "disk_config": {
@@ -1459,8 +1450,8 @@ fi
 if $defer_provisioning; then
   # Deferred provisioning: no user setup, and the keyboard is deferred to the machine's first
   # boot. A defined default keymap so it boots before then; the owner picks
-  # their real layout in the OOBE, which re-keys the console and, on encrypted
-  # installs, rebuilds the initramfs so the LUKS prompt matches.
+  # their real layout in the OOBE, which re-keys the console and rebuilds
+  # the initramfs so the LUKS prompt matches.
   keyboard="us"
   keyboard_input_method="none"
   keyboard_xkb_layout=""

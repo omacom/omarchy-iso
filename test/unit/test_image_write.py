@@ -204,11 +204,21 @@ class OverlapLuksWithImageWriteTest(unittest.TestCase):
             sized.write_bytes(b"\0" * 4096)
             with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
                  mock.patch.object(luks_calibration, "memory_available",
-                                   return_value=luks_calibration.ASYNC_MIN_MEMORY + 4):
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY + 4), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM):
                 self.assertTrue(phases_impl._can_overlap_luks_with_image_write())
             with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
                  mock.patch.object(luks_calibration, "memory_available",
-                                   return_value=luks_calibration.ASYNC_MIN_MEMORY):
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY + 4), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM - 1):
+                self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
+            with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
+                 mock.patch.object(luks_calibration, "memory_available",
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM):
                 self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
 
 

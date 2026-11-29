@@ -28,7 +28,7 @@ KEY_SIZE = 512
 MIN_MEMORY = 65536
 MAX_MEMORY = 1048576
 PRETOUCH_MEMORY = MAX_MEMORY + 128 * 1024  # 1152 MiB: clears 1 GiB + kswapd watermark headroom
-FREE_HEADROOM = MAX_MEMORY + 384 * 1024    # 1408 MiB: skip pretouch when MemFree already exceeds this
+FREE_HEADROOM = MAX_MEMORY + 384 * 1024    # 1408 MiB: free RAM needed for 1 GiB Argon2id + watermarks (pretouch & write overlap)
 SECTOR_SIZE = 4096
 VOLUME_KEY_DIR = Path("/run")
 ASYNC_MIN_CPUS = 4
@@ -445,16 +445,24 @@ def can_defer_keyslot() -> bool:
 
 
 def can_overlap_image_write(image_bytes: int) -> bool:
-    """Whether MemAvailable can hold the root image cache alongside Argon2id's
-    1 GiB memory arena without evicting cached image pages back to slow media.
+    """Heuristic for whether RAM can hold the root image cache alongside
+    Argon2id's 1 GiB memory arena with low risk of evicting cached image
+    pages back to slow media.
 
-    Linux's MemAvailable includes reclaimable page cache (including the cached
-    root image), so requiring image_bytes + ASYNC_MIN_MEMORY keeps 16+ GiB
-    machines starting Argon2id before the image write while holding low-RAM
-    machines (e.g. 8 GiB) until right after F1.image_write finishes."""
+    Linux's MemAvailable counts reclaimable page cache, including both the
+    cached root image and the offline mirror (and the live squashfs pages it
+    is read through). On an 8 GiB machine MemAvailable can still exceed
+    image_bytes + ASYNC_MIN_MEMORY while MemFree is only a few hundred MiB, so
+    faulting Argon2id's 1 GiB arena can trigger reclaim of cached
+    omarchy-root.sfs pages mid-write. Also requiring MemFree >= FREE_HEADROOM
+    holds Argon2id until after F1.image_write when unused pages cannot absorb
+    its 1 GiB arena plus kernel watermark headroom."""
     try:
         image_kib = max(0, image_bytes) // 1024
-        return memory_available() >= image_kib + ASYNC_MIN_MEMORY
+        return (
+            memory_available() >= image_kib + ASYNC_MIN_MEMORY
+            and memory_free() >= FREE_HEADROOM
+        )
     except OSError:
         return False
 

@@ -230,9 +230,10 @@ PKG_TAIL_PM=40         # band held back so stalled progress has somewhere to go
 POS=10                 # position, per-mille, monotonic
 PROGRESS_PM=10
 NOW=0                  # monotonic seconds, refreshed once per frame
+NOW_CS=0               # monotonic centiseconds for sub-second phase tracking
 DASH_T0=0
 PHASE_NAME=""          # last phase this process observed
-PHASE_T0=0             # NOW when it was first observed
+PHASE_T0_CS=0          # NOW_CS when it was first observed
 PHASE_LO=10            # POS on entry, for an unknown phase with no index
 PKG_DB_DIR=""
 PKG_COUNT=0
@@ -246,10 +247,12 @@ SIGNAL_BASE=-1         # POS when this phase's phase_progress first arrived
 # mid-install, which would jump every time-driven band to its ceiling.
 set_now() {
   local up rest
-  if read -r up rest </proc/uptime 2>/dev/null && [[ $up == [0-9]* ]]; then
+  if read -r up rest <"${OMARCHY_UPTIME_FILE:-/proc/uptime}" 2>/dev/null && [[ $up =~ ^[0-9]+\.[0-9]{2}$ ]]; then
     NOW=${up%%.*}
+    NOW_CS=$(( 10#${up/./} ))
   else
     NOW=$EPOCHSECONDS
+    NOW_CS=$(( EPOCHSECONDS * 100 ))
   fi
   return 0
 }
@@ -318,26 +321,29 @@ count_packages() {
 # here would land on the TTY between the cursor escape and the drawing.
 install_progress() {
   local phase finished index total target
-  local lo hi tau span t pos work top gap n pkg_signal=0 progress_pm
+  local lo hi tau span t_cs tau_cs pos work top gap n pkg_signal=0 progress_pm
   local -a state
 
   PROGRESS_PM=$POS
-  [[ -f $STATE_FILE ]] || return 0
-
-  mapfile -t state < <(jq -r '
-    (.current_phase // "Starting installation"),
-    ((.finished_at // 0) | tonumber? // 0 | floor),
-    ((.current_index // -1) | tonumber? // -1 | floor),
-    ((.total_phases // 0) | tonumber? // 0 | floor),
-    (.target // "/mnt"),
-    ((.phase_progress // -1) | tonumber? // -1 | . * 1000 | floor)
-  ' "$STATE_FILE" 2>/dev/null)
-  (( ${#state[@]} == 6 )) || return 0
-  phase="${state[0]}" finished="${state[1]}"
-  index="${state[2]}" total="${state[3]}" target="${state[4]}"
-  progress_pm="${state[5]}"
-  [[ $progress_pm =~ ^-?[0-9]+$ ]] || progress_pm=-1
-  [[ -n $target ]] || target="/mnt"
+  if [[ -f $STATE_FILE ]]; then
+    mapfile -t state < <(jq -r '
+      (.current_phase // "Starting installation"),
+      ((.finished_at // 0) | tonumber? // 0 | floor),
+      ((.current_index // -1) | tonumber? // -1 | floor),
+      ((.total_phases // 0) | tonumber? // 0 | floor),
+      (.target // "/mnt"),
+      ((.phase_progress // -1) | tonumber? // -1 | . * 1000 | floor)
+    ' "$STATE_FILE" 2>/dev/null)
+    (( ${#state[@]} == 6 )) || return 0
+    phase="${state[0]}" finished="${state[1]}"
+    index="${state[2]}" total="${state[3]}" target="${state[4]}"
+    progress_pm="${state[5]}"
+    [[ $progress_pm =~ ^-?[0-9]+$ ]] || progress_pm=-1
+    [[ -n $target ]] || target="/mnt"
+  else
+    # Advance smoothly while the Python orchestrator boots before its first write.
+    phase="Starting installation" finished=0 index=-1 total=0 target="/mnt" progress_pm=-1
+  fi
 
   if (( finished > 0 )) || [[ $phase == "Installation complete" ]]; then
     POS=1000
@@ -349,7 +355,7 @@ install_progress() {
   # keeps wall clock out of the dashboard entirely.
   if [[ $phase != "$PHASE_NAME" ]]; then
     PHASE_NAME="$phase"
-    PHASE_T0=$NOW
+    PHASE_T0_CS=$NOW_CS
     PHASE_LO=$POS
     PKG_BASE=-1
     PKG_SEEN=0
@@ -358,31 +364,29 @@ install_progress() {
     SIGNAL_BASE=-1
   fi
 
-  # Bands in per-mille, plus tau, sized to where an install spends its time.
-  # An encrypted install measured 34 s in the VM test: preparing the target
-  # (waiting out the boot-time hash of the medium) 7.7 s, installing 17.2 s
-  # (LUKS format and open 11.7 s, the image write 3.7 s), finalizing boot and
-  # user 5.7 s. On a USB stick the hash wait and the image write are longer
-  # still. tau is about the time a phase takes, so the floor keeps moving
-  # through steps that publish nothing, like the LUKS format; where a phase
-  # publishes progress, that leads (see below). Over-allotting costs a step at
-  # a boundary; under-allotting costs a stall.
+  # Bands in per-mille, plus tau (seconds), sized to where installs spend time
+  # with prebuilt UKIs (~0.4-0.5 s finalize) and overlapped LUKS (~3.8-3.9 s
+  # warm on NVMe, ~10-20 s cold/VM). tau delays the cap through steps that
+  # publish no progress (synchronous LUKS or dd fallback in Installing, DKMS
+  # builds in Configuring, and local limine-mkinitcpio on BIOS/T2/NVIDIA/OEM
+  # in Finalizing); where a phase publishes progress, that leads (see below).
+  # Over-allotting costs a step at a boundary; under-allotting costs a stall.
   case "$phase" in
-    "Starting installation")      lo=10  hi=20   tau=2   ;;
-    "Preparing live environment") lo=20  hi=40   tau=2   ;;
-    "Preparing install target")   lo=40  hi=260  tau=8   ;;
-    "Installing Arch + Omarchy")  lo=260 hi=760  tau=18  pkg_signal=1 ;;
-    "Configuring system")         lo=760 hi=830  tau=3   ;;
-    "Staging provisioning")       lo=830 hi=835  tau=2   ;;
-    "Finalizing boot and user")   lo=835 hi=978  tau=3   ;;
-    "Configuring login")          lo=978 hi=985  tau=5   ;;
+    "Starting installation")      lo=15  hi=50   tau=2   ;;
+    "Preparing live environment") lo=50  hi=80   tau=1   ;;
+    "Preparing install target")   lo=80  hi=240  tau=6   ;;
+    "Installing Arch + Omarchy")  lo=240 hi=835  tau=18  pkg_signal=1 ;;
+    "Configuring system")         lo=835 hi=920  tau=3   ;;
+    "Staging provisioning")       lo=920 hi=925  tau=1   ;;
+    "Finalizing boot and user")   lo=925 hi=980  tau=3   ;;
+    "Configuring login")          lo=980 hi=985  tau=2   ;;
     "Configuring SSH access")     lo=985 hi=988  tau=2   ;;
     "DEV ONLY: N1x debug SSH")    lo=988 hi=990  tau=2   ;;
     "Configuring Tailscale")      lo=990 hi=992  tau=2   ;;
     "Configuring DNS resolver")   lo=992 hi=994  tau=2   ;;
     "Running OEM setup")          lo=994 hi=996  tau=60  ;;
-    "Validating boot setup")      lo=996 hi=998  tau=5   ;;
-    "Creating factory snapshot")  lo=998 hi=1000 tau=5   ;;
+    "Validating boot setup")      lo=996 hi=998  tau=2   ;;
+    "Creating factory snapshot")  lo=998 hi=1000 tau=2   ;;
     *)
       # Unknown names used to inherit a 1->99 sweep. Derive an even band from
       # the published index instead; with no index, a bounded slice, so a
@@ -399,13 +403,14 @@ install_progress() {
   esac
 
 
-  t=$(( NOW - PHASE_T0 ))
-  (( t < 0 )) && t=0
+  t_cs=$(( NOW_CS - PHASE_T0_CS ))
+  (( t_cs < 0 )) && t_cs=0
   span=$(( hi - lo ))
   (( span < 2 )) && span=2
   (( tau < 1 )) && tau=1
+  tau_cs=$(( tau * 100 ))
 
-  pos=$(( lo + (span - 1) * t / (t + tau) ))
+  pos=$(( lo + (span - 1) * t_cs / (t_cs + tau_cs) ))
 
   # Until the install phase publishes anything (the LUKS format comes before
   # the image write does), the clock covers at most 40% of its band, so the
@@ -964,7 +969,7 @@ printf '%s' "$HIDE_CURSOR" >"$TTY_PATH"
 render_static >"$TTY_PATH"
 set_now
 DASH_T0=$NOW
-PHASE_T0=$NOW
+PHASE_T0_CS=$NOW_CS
 PKG_LAST_CHANGE=$NOW
 launch_child
 

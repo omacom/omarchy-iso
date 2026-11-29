@@ -1528,7 +1528,7 @@ else
   select_installation
 fi
 
-clear
+[[ ${1:-} == "dry" ]] && clear
 
 write_user_files
 

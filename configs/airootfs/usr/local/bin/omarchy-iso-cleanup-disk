@@ -2,7 +2,7 @@
 #
 # Release the install disk before archinstall wipes it, and refuse to go on
 # while anything still holds it. Idempotent — called once per install attempt
-# from the orchestrator's prepare_live phase.
+# from the orchestrator's prepare_install_target phase, after its checks.
 #
 # A disk that has had a life before Omarchy arrives with that life switched on:
 # the live ISO's udev assembles an old RAID member and activates an old LVM

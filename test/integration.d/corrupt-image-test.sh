@@ -6,8 +6,8 @@
 # Flip one byte inside the root image on a copy of the ISO (a badly
 # flashed stick's damage, for real), autoinstall from it, and assert: the
 # unit fails, the install halts in "Preparing install target" telling the
-# user to re-flash, nothing after that phase ran, and the target disk still
-# has no partition table. Damaging the artifact rather than the recorded
+# user to re-flash, nothing after that phase ran, and the target disk, which
+# holds a filesystem, is unchanged. Damaging the artifact rather than the recorded
 # digest proves the digest is sensitive to the shipped bytes at that
 # offset; the fixture separately proves the pristine image matches its
 # recorded digest host-side, so a build hashing the wrong or a stale file

@@ -14,7 +14,7 @@ x86_64=false aarch64=false
 while IFS= read -r path; do
   [[ -n $path ]] || continue
   case $path in
-    *.md | LICENSE | plans/* | test/unit/* | test/vm-image/* | \
+    *.md | LICENSE | .greptile/* | plans/* | test/unit/* | test/vm-image/* | \
       .github/workflows/unit-test.yml | .github/workflows/nightly-build.yml)
       ;;
     # test/arm64-install takes its cloud-init and package detection from it.

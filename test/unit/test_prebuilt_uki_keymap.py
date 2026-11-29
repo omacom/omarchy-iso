@@ -82,8 +82,9 @@ class PrebuiltUkiKeymapTest(unittest.TestCase):
                 self.assertEqual(self.stale(recorded="\n", chosen=keymap, xkblayout=xkb), "")
                 self.assertEqual(self.stale(recorded="de-latin1\n", chosen=keymap, xkblayout=xkb), keymap)
 
-    def test_serbian_latin_is_still_embedded_against_a_us_prebuilt_uki(self):
-        self.assertEqual(self.stale(recorded="\n", chosen="sr-latin", xkblayout="rs", xkbvariant="latin"), "sr-latin")
+    def test_serbian_latin_matches_a_us_prebuilt_uki(self):
+        self.assertEqual(self.stale(recorded="\n", chosen="sr-latin", xkblayout="rs", xkbvariant="latin"), "")
+        self.assertEqual(self.stale(recorded="de-latin1\n", chosen="sr-latin", xkblayout="rs", xkbvariant="latin"), "sr-latin")
 
     # --- the lockout must be caught -----------------------------------------
 

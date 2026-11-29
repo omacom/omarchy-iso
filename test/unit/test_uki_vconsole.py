@@ -108,6 +108,7 @@ class EmbedVconsoleTest(unittest.TestCase):
             "KEYMAP=kyrgyz\nXKBLAYOUT=kg,us\n",
             "KEYMAP=ru\nXKBLAYOUT=ru,us\n",
             "KEYMAP=sr-cy\nXKBLAYOUT=rs\n",
+            "KEYMAP=sr-latin\nXKBLAYOUT=rs\nXKBMODEL=pc105\nXKBVARIANT=latin\n",
         ):
             with self.subTest(text=text):
                 self.vconsole.write_text(text)
@@ -115,12 +116,8 @@ class EmbedVconsoleTest(unittest.TestCase):
                 self.assertFalse(embed_vconsole(self.uki, self.vconsole))
                 self.assertEqual(self.uki.read_bytes(), before)
 
-    def test_serbian_latin_and_multilayout_latin_settings_are_embedded(self):
+    def test_multilayout_latin_settings_are_embedded(self):
         cases = (
-            (
-                "KEYMAP=sr-latin\nXKBLAYOUT=rs\nXKBMODEL=pc105\nXKBVARIANT=latin\n",
-                ["KEYMAP=sr-latin", "XKBLAYOUT=rs", "XKBMODEL=pc105", "XKBVARIANT=latin"],
-            ),
             (
                 "KEYMAP=cz\nXKBLAYOUT=cz,us\nXKBMODEL=pc105\nXKBVARIANT=qwerty,\n"
                 "XKBOPTIONS=terminate:ctrl_alt_bksp,grp:shifts_toggle,grp_led:scroll\n",

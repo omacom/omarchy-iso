@@ -587,13 +587,14 @@ wait_for_ssh() {
     # timing does not absorb 15-30 s of harness sleep, cool down for 15 s after
     # typing so LUKS has time to unlock, and fail fast if it never unlocks.
     if ((SECONDS - started >= next_unlock)); then
+      if ((unlock_attempts >= 5)); then
+        capture_console "$failure_name"
+        capture_vm_state "$failure_name"
+        echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+        return 1
+      fi
       if answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt; then
-        if ((++unlock_attempts >= 5)); then
-          capture_console "$failure_name"
-          capture_vm_state "$failure_name"
-          echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
-          return 1
-        fi
+        ((++unlock_attempts))
         next_unlock=$((SECONDS - started + 15))
       fi
     fi
@@ -1109,8 +1110,8 @@ wait_for_unattended_install() {
       # The install reboots into a passphrase prompt, which nothing else in
       # an unattended run is there to answer. Cool down 15 s after typing and
       # fail fast if repeated unlocks never leave the prompt.
-      if ((elapsed >= next_unlock)) && answer_luks_prompt "$text" blank_screens install-luks-prompt; then
-        if ((++unlock_attempts >= 5)); then
+      if ((elapsed >= next_unlock)); then
+        if ((unlock_attempts >= 5)); then
           capture_console "failure-$prefix-luks-stuck"
           if declare -F capture_vm_state >/dev/null; then
             capture_vm_state "failure-$prefix-luks-stuck" || true
@@ -1118,9 +1119,12 @@ wait_for_unattended_install() {
           echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
           return 1
         fi
-        next_unlock=$((SECONDS - started + 15))
-        sleep 2
-        continue
+        if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+          ((++unlock_attempts))
+          next_unlock=$((SECONDS - started + 15))
+          sleep 2
+          continue
+        fi
       fi
     fi
 

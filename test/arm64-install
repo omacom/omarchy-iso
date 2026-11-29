@@ -209,12 +209,15 @@ until guest true 2>/dev/null; do
     if grep -qiE 'Tip:|Installing|Start boot option|Reboot Now' <<<"$text"; then
       installing=true
     fi
-    if [[ $installing == true ]] && (( elapsed >= next_unlock )) && unlock_disk "$text"; then
-      if (( ++unlock_attempts >= 5 )); then
+    if [[ $installing == true ]] && (( elapsed >= next_unlock )); then
+      if (( unlock_attempts >= 5 )); then
         cp "$shot" "$out/shots/luks-stuck.png"
         echo "arm64-install: LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2; exit 1
       fi
-      next_unlock=$(( elapsed + 15 ))
+      if unlock_disk "$text"; then
+        (( ++unlock_attempts ))
+        next_unlock=$(( elapsed + 15 ))
+      fi
     fi
   fi
   if [[ -n $first_boot_at ]]; then
@@ -296,17 +299,20 @@ mkdir -p "$out/runs/everyday-boot"
 booted=$(guest 'cat /proc/sys/kernel/random/boot_id')
 guest "echo $GUEST_PASSWORD | sudo -S -p '' systemctl reboot" >/dev/null 2>&1 || true
 eb_start=$(date +%s) eb_next_unlock=0 eb_unlock_attempts=0
-for _ in $(seq 1 150); do
+while (( $(date +%s) - eb_start < boot_timeout )); do
   sleep 2
   kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null || break
   now=$(guest 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ $now != "$booted" ]] && break
   eb_elapsed=$(( $(date +%s) - eb_start ))
-  if (( eb_elapsed >= eb_next_unlock )) && unlock_disk "$(screen "$out/shots/everyday-boot.png")"; then
-    if (( ++eb_unlock_attempts >= 5 )); then
+  if (( eb_elapsed >= eb_next_unlock )); then
+    if (( eb_unlock_attempts >= 5 )); then
       echo "arm64-install: everyday boot LUKS prompt did not unlock after ${eb_unlock_attempts} attempts" >&2
       break
     fi
-    eb_next_unlock=$(( eb_elapsed + 15 ))
+    if unlock_disk "$(screen "$out/shots/everyday-boot.png")"; then
+      (( ++eb_unlock_attempts ))
+      eb_next_unlock=$(( eb_elapsed + 15 ))
+    fi
   fi
 done
 guest 'timeout 180 systemctl is-system-running --wait; systemd-analyze' 2>/dev/null |

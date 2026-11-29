@@ -476,7 +476,7 @@ fi
             tar.addfile(info,io.BytesIO(desc))
         code=(ROOT/'configs/airootfs/root/configurator').read_text()
         functions=''.join(re.search(r'^'+name+r'\(\) \{\n.*?^\}\n', code, re.S|re.M).group(0)
-                          for name in ('qualcomm_firmware_uncovered','stage_qualcomm_firmware','render_firmware_notice','confirm_install_encryption'))
+                          for name in ('qualcomm_firmware_uncovered','stage_qualcomm_firmware','render_firmware_notice','confirm_install'))
         for old,new in (('/var/cache/omarchy/mirror/offline',str(self.root/'mirror')),('/run/omarchy',str(self.root/'run/omarchy')),
                         ('/sys/firmware/devicetree/base',str(self.root/'dt'))):
             functions=functions.replace(old,new)
@@ -556,27 +556,34 @@ fi
             ],
         )
 
-    def test_confirm_install_encryption_renders_firmware_notice_inline_and_on_toggle(self):
-        # confirm_disk_overwrite passes with-firmware-notice to confirm_install_encryption.
+    def test_confirm_install_renders_firmware_notice_inline(self):
+        # confirm_disk_overwrite passes with-firmware-notice to confirm_install.
         code=(ROOT/'configs/airootfs/root/configurator').read_text()
         overwrite_fn=re.search(r'^confirm_disk_overwrite\(\) \{\n.*?^\}\n', code, re.S|re.M).group(0)
         self.assertIn('with-firmware-notice',overwrite_fn)
-        # Ctrl+C (130) toggles encryption and redraws the firmware notice above the heading.
+        # The firmware notice is drawn above the heading.
         with_notice=self.run_bash('''
           stage_qualcomm_firmware
-          gum_calls=0
-          gum() { gum_calls=$((gum_calls + 1)); (( gum_calls == 1 )) && return 130 || return 0; }
-          confirm_install_encryption "OVERWRITE_HEADING" "PROMPT" with-firmware-notice
+          gum() { return 0; }
+          confirm_install "OVERWRITE_HEADING" "PROMPT" with-firmware-notice
         ''')
         self.assertEqual(with_notice.returncode,0,with_notice.stderr)
         lines=with_notice.stdout.splitlines()
-        self.assertEqual(lines.count('say --foreground 1 firmware.none'),2)
+        self.assertEqual(lines.count('say --foreground 1 firmware.none'),1)
         self.assertLess(lines.index('say --foreground 1 firmware.none'),lines.index('say OVERWRITE_HEADING'))
+        # Ctrl+C (130), which once switched to an unencrypted install, aborts.
+        cancelled=self.run_bash('''
+          gum() { return 130; }
+          confirm_install "OVERWRITE_HEADING" "PROMPT"
+          echo "went on"
+        ''')
+        self.assertEqual(cancelled.returncode,99,cancelled.stderr)
+        self.assertNotIn('went on',cancelled.stdout)
         # Without with-firmware-notice (e.g. free-space install), the notice is omitted.
         without_notice=self.run_bash('''
           stage_qualcomm_firmware
           gum() { return 0; }
-          confirm_install_encryption "FREESPACE_HEADING" "PROMPT"
+          confirm_install "FREESPACE_HEADING" "PROMPT"
         ''')
         self.assertEqual(without_notice.returncode,0,without_notice.stderr)
         self.assertNotIn('firmware.none',without_notice.stdout)

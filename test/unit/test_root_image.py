@@ -376,17 +376,41 @@ class PrepareInstallTargetTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_full_disk_checks_json_layout_then_image(self):
-        ctx = types.SimpleNamespace(
-            is_protected=False, target=Path("/mnt"),
-            user_configuration={"disk_config": btrfs_root_layout()},
+    def full_disk(self, disk_encryption, user_credentials):
+        return types.SimpleNamespace(
+            is_protected=False, target=Path("/mnt"), omarchy_install={},
+            user_configuration={"disk_config": {**btrfs_root_layout(), "disk_encryption": disk_encryption}},
+            user_credentials=user_credentials,
         )
+
+    def test_full_disk_checks_json_layout_then_image(self):
+        ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
         phases_impl.prepare_install_target(ctx)
         self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium"])
 
+    def test_an_install_that_would_not_be_encrypted_fails_before_the_disk(self):
+        # Every install is encrypted: an autoinstall configuration that asks
+        # for none, or gives archinstall no passphrase to format with, stops.
+        for disk_encryption, credentials in (
+            (None, {"encryption_password": "pw"}),
+            ({"encryption_type": "no_encryption", "partitions": ["root"]}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": []}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": ["root"]}, {}),
+        ):
+            with self.subTest(disk_encryption=disk_encryption, credentials=credentials):
+                with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+                    phases_impl.prepare_install_target(self.full_disk(disk_encryption, credentials))
+        protected = types.SimpleNamespace(
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": None}},
+            user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+            phases_impl.prepare_install_target(protected)
+        self.assertEqual(self.calls, ["verify_root_image_layout"] * 4)
+
     def test_protected_checks_real_mounts_then_image(self):
         ctx = types.SimpleNamespace(
-            is_protected=True, target=Path("/mnt"),
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         phases_impl.prepare_install_target(ctx)
@@ -409,6 +433,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.ctx = types.SimpleNamespace(
             is_protected=True, target=Path("/mnt"), state_dir=Path(tmp.name) / "state",
+            omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         self.calls = []

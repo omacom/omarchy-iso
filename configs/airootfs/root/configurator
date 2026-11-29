@@ -924,14 +924,12 @@ else
             {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
 fi
 
-# Save the configurator answers the installer consumes: encryption choice as a
-# plain file, account details as archinstall credentials. The git identity is
-# asked for after first login rather than here.
-# Deferred-provisioning installs defer the user to first boot: no credentials, and on encrypted
-# targets the orchestrator generates a throwaway LUKS passphrase itself.
+# Save the account details the installer consumes as archinstall credentials,
+# the LUKS passphrase among them. The git identity is asked for after first
+# login rather than here.
+# Deferred-provisioning installs defer the user to first boot: no credentials, and the
+# orchestrator generates a throwaway LUKS passphrase itself.
 write_user_files() {
-  printf '%s\n' "$encrypt_installation" >user_encrypt_installation.txt
-
   if $defer_provisioning; then
     cat <<-_EOF_ >user_credentials.json
 {
@@ -946,14 +944,9 @@ _EOF_
   password_hash_escaped=$(echo -n "$password_hash" | jq -Rsa)
   username_escaped=$(echo -n "$username" | jq -Rsa)
 
-  local credentials_encryption_line=""
-  if [[ $encrypt_installation == true ]]; then
-    credentials_encryption_line="    \"encryption_password\": $password_escaped,"
-  fi
-
   cat <<-_EOF_ >user_credentials.json
 {
-$credentials_encryption_line
+    "encryption_password": $password_escaped,
     "root_enc_password": $password_hash_escaped,
     "users": [
         {
@@ -975,10 +968,7 @@ print_dry_run_files() {
   echo -e "\n\nUser Credentials:"
   cat user_credentials.json
 
-  echo -e "\n\nDisk Encryption:"
-  cat user_encrypt_installation.txt
-
-  rm -f user_configuration.json user_credentials.json user_encrypt_installation.txt
+  rm -f user_configuration.json user_credentials.json
 }
 
 # Shared error screen for every "can't fit Omarchy here" outcome of the
@@ -1018,50 +1008,29 @@ largest_free_region() {
       }'
 }
 
-# Confirm installation with LUKS encryption enabled by default and Ctrl+C
-# toggling between encrypted and unencrypted. Sets encrypt_installation and
-# returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
-confirm_install_encryption() {
-  local heading="$1" prompt="$2" notice="${3:-}"
-  local mode="encrypted" affirmative confirm_status
+# Confirm the install. Every install is encrypted: a machine that should boot
+# with nobody there turns on Passwordless Login (Setup > Security) instead.
+# Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
+confirm_install() {
+  local heading="$1" prompt="$2" notice="${3:-}" confirm_status
 
-  while true; do
-    clear_logo
-    echo
-    [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
-    say "$heading"
+  clear_logo
+  echo
+  [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  say "$heading"
+  echo
+  gum confirm --affirmative "$(t install.yes)" --negative "$(t common.change)" "$prompt"
+  confirm_status=$?
 
-    if [[ $mode == "encrypted" ]]; then
-      say --foreground 8 "$(t encryption.hint)"
-      affirmative="$(t install.yes)"
-    else
-      affirmative="$(t install.yesUnencrypted)"
-    fi
-
-    echo
-    gum confirm --affirmative "$affirmative" --negative "$(t common.change)" "$prompt"
-    confirm_status=$?
-
-    case $confirm_status in
-      0)
-        [[ $mode == "encrypted" ]] && encrypt_installation=true || encrypt_installation=false
-        return 0
-        ;;
-      1)
-        return 1
-        ;;
-      130)
-        [[ $mode == "encrypted" ]] && mode="unencrypted" || mode="encrypted"
-        ;;
-      *)
-        abort
-        ;;
-    esac
-  done
+  case $confirm_status in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) abort ;;
+  esac
 }
 
 # Plan half of the free-space install: checks, free-space analysis, and the
-# encryption confirm. Sets the globals write_free_space_config needs. Returns 1
+# install confirm. Sets the globals write_free_space_config needs. Returns 1
 # to fall back to the install-mode picker.
 run_partition_decide() {
   step "$(t bitlocker.checking "$disk")"
@@ -1082,9 +1051,9 @@ run_partition_decide() {
   # Omarchy always creates its own dedicated ESP in free space and never
   # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
   # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, and a shared
-  # ESP forces the install unencrypted. A separate Linux ESP keeps Windows
-  # and Omarchy fully isolated and keeps LUKS on the table.
+  # Windows ESP is far too small for our Unified Kernel Images, which an
+  # encrypted install boots from. A separate Linux ESP keeps Windows and
+  # Omarchy fully isolated.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
@@ -1147,18 +1116,9 @@ run_partition_decide() {
     return $?
   fi
 
-  # Default to encrypted and hide the unencrypted path behind Ctrl+C,
-  # matching the full-disk flow. The dedicated Omarchy ESP always supports
-  # LUKS, so encryption is always on the table here.
-  confirm_install_encryption \
+  confirm_install \
     "$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")" \
     "$(t freeSpace.prompt "$disk")" || return 1
-
-  if [[ "$encrypt_installation" == "true" ]]; then
-    esp_mount_in_target=/boot
-  else
-    esp_mount_in_target=/efi
-  fi
 
   kernel_choice=$(detect_kernel)
 
@@ -1173,7 +1133,7 @@ write_free_space_config() {
     $needs_mklabel && say "[dry] would initialize GPT on $disk"
     say "[dry] would create an EFI partition and a root partition in the free region"
     say "[dry] partition numbers are assigned by parted at creation, then read back"
-    say "[dry] encrypted=$encrypt_installation kernel=$kernel_choice"
+    say "[dry] kernel=$kernel_choice"
   fi
 
   # enable_fallback writes the loader to EFI/BOOT/BOOTX64.EFI as well as
@@ -1198,7 +1158,7 @@ write_free_space_config() {
         "mode": "protected",
         "target_mount": "/mnt",
         "boot": {
-            "esp_mount": "$esp_mount_in_target",
+            "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
             "efi_binary": "$limine_efi_binary",
             "enable_fallback": true
@@ -1216,8 +1176,7 @@ write_free_space_config() {
             "efi_start_b": $EFI_START_B,
             "efi_end_b": $EFI_END_B,
             "root_start_b": $ROOT_START_B,
-            "root_end_b": $ROOT_END_B,
-            "encrypt": $encrypt_installation
+            "root_end_b": $ROOT_END_B
         }
     },
     "disk_config": {
@@ -1378,11 +1337,11 @@ confirm_disk_overwrite() {
   # machine with one disk now reaches without seeing that list. It is what the
   # confirmation names.
   disk_details=$(get_disk_info "$disk")
-  confirm_install_encryption "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
 }
 
-# Decide what and how to install: sets install_target (full_disk|free_space)
-# and encrypt_installation. Nothing is written to disk yet — the configurator
+# Decide what and how to install: sets install_target (full_disk|free_space).
+# Nothing is written to disk yet — the configurator
 # only emits user_configuration.json for the orchestrator. (Deferred
 # provisioning never reaches here; it is always a full-disk install.)
 select_installation() {
@@ -1491,8 +1450,8 @@ fi
 if $defer_provisioning; then
   # Deferred provisioning: no user setup, and the keyboard is deferred to the machine's first
   # boot. A defined default keymap so it boots before then; the owner picks
-  # their real layout in the OOBE, which re-keys the console and, on encrypted
-  # installs, rebuilds the initramfs so the LUKS prompt matches.
+  # their real layout in the OOBE, which re-keys the console and rebuilds
+  # the initramfs so the LUKS prompt matches.
   keyboard="us"
   keyboard_input_method="none"
   keyboard_xkb_layout=""
@@ -1505,11 +1464,10 @@ if $defer_provisioning; then
   hostname="omarchy"
   timezone=${preset_timezone:-UTC}
 
-  # Jump straight to disk selection + overwrite confirmation (encrypted by
-  # default, Ctrl+C toggles unencrypted). deferred provisioning is always a full-disk install.
+  # Jump straight to disk selection + overwrite confirmation. Deferred
+  # provisioning is always a full-disk install.
   if $oem_install; then
     disk=$(python3 /usr/share/omarchy-iso/oem-disk.py) || exit 1
-    encrypt_installation=true
     clear_logo
     say "OEM install: preparing $disk for another owner"
     stage_qualcomm_firmware
@@ -1556,16 +1514,15 @@ main_partition_size=$((disk_size_in_mib - main_partition_start - gpt_backup_rese
 
 kernel_choice=$(detect_kernel)
 
-if [[ $encrypt_installation == true ]]; then
-  # Deferred-provisioning installs carry no password: the orchestrator generates a throwaway
-  # LUKS passphrase and stages it for the first-boot re-key.
-  if $defer_provisioning; then
-    encryption_password_line=""
-  else
-    encryption_password_line=",
+# Deferred-provisioning installs carry no password: the orchestrator generates a throwaway
+# LUKS passphrase and stages it for the first-boot re-key.
+if $defer_provisioning; then
+  encryption_password_line=""
+else
+  encryption_password_line=",
             \"encryption_password\": $(echo -n "$password" | jq -Rsa)"
-  fi
-  disk_encryption_config=$(cat <<-_EOF_
+fi
+disk_encryption_config=$(cat <<-_EOF_
 ,
         "disk_encryption": {
             "encryption_type": "luks",
@@ -1575,9 +1532,6 @@ if [[ $encrypt_installation == true ]]; then
         }
 _EOF_
 )
-else
-  disk_encryption_config=""
-fi
 
 cat <<-_EOF_ >user_configuration.json
 {

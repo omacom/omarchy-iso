@@ -6,13 +6,20 @@
 #   vm-seal <installed_dir> <sealed_dir>
 #
 # installed_dir holds base.qcow2, OVMF_VARS.4m.fd and id_ed25519, which is
-# what test/integration leaves in test-runs/<iso>-integration once its install
-# has passed. sealed_dir gets a standalone, zstd-compressed base.qcow2, which
-# boots by itself through UEFI, and the UKI's vmlinuz, initrd and cmdline for
-# booting it directly. It holds no key: each boot is handed one (see vm-boot).
+# what test/integration leaves in test-runs/<iso>-integration-luks once its
+# install has passed. sealed_dir gets a standalone, zstd-compressed
+# base.qcow2, which boots by itself through UEFI, and the UKI's vmlinuz,
+# initrd and cmdline for booting it directly. It holds no SSH key: each boot
+# is handed one (see vm-boot).
 #
 # The image keeps the installer's user and password (GUEST_PASSWORD, default
 # omarchy) for the desktop and sudo. SSH takes keys only.
+#
+# The disk is encrypted, as every install is, with that password as its
+# passphrase. vm-seal types it at the first boot, then turns on Passwordless
+# Login, which puts a key in the initramfs: the sealed image, and the initrd
+# it boots directly with, unlock by themselves. Every download shares that
+# passphrase and key, so the encryption guards nothing on this image.
 set -euo pipefail
 [[ $# -eq 2 ]] || { echo "Usage: vm-seal <installed_dir> <sealed_dir>" >&2; exit 2; }
 in=$(realpath "$1") out=$(realpath -m "$2")
@@ -55,13 +62,48 @@ qemu-system-x86_64 -cpu host -enable-kvm -machine q35,accel=kvm -smp 4 -m 4G \
   -drive if=pflash,format=raw,file="$state/vars.fd" \
   -drive "file=$state/edit.qcow2,format=qcow2,if=virtio,discard=unmap" -display none \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0 \
-  -pidfile "$state/qemu.pid" -daemonize
-for i in $(seq 1 150); do
-  ssh_vm true 2>/dev/null && break
-  (( i < 150 )) || { echo "vm-seal: no ssh on the installed disk" >&2; exit 1; }
-  sleep 2
-done
+  -qmp "unix:$state/qmp.sock,server,nowait" -pidfile "$state/qemu.pid" -daemonize
+# Types the passphrase and Enter, as the owner would at the LUKS prompt.
+type_passphrase() {
+  python3 - "$state/qmp.sock" "$pw" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect(sys.argv[1]); f = s.makefile("rw"); f.readline()
+def run(command):
+    f.write(json.dumps(command) + "\n"); f.flush()
+    while "return" not in (reply := json.loads(f.readline())):
+        if "error" in reply: sys.exit(reply["error"]["desc"])
+run({"execute": "qmp_capabilities"})
+for key in list(sys.argv[2]) + ["ret"]:
+    run({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": key}]}})
+PY
+}
+# Waits for SSH. With unlock, types the passphrase every 16 s or so: the
+# splash before the prompt drops what it is sent, and a boot past the prompt
+# takes it as keys pressed at a desktop nobody uses.
+wait_ssh() { # unlock|no-unlock
+  local i
+  for i in $(seq 1 150); do
+    ssh_vm true 2>/dev/null && return 0
+    if [[ $1 == unlock ]] && (( i % 4 == 0 )); then type_passphrase || true; fi
+    sleep 2
+  done
+  return 1
+}
+wait_ssh unlock || { echo "vm-seal: no ssh on the installed disk" >&2; exit 1; }
 # Let first-boot work finish before taking it apart.
+ssh_vm 'timeout 180 systemctl is-system-running --wait >/dev/null 2>&1 || true'
+
+# Passwordless Login, as Setup > Security turns it on: the passphrase goes on
+# stdin, after the line sudo reads (-k: it always reads one). The rebuild it
+# ends with puts the key in the UKI, so the UKI and the cmdline are read below,
+# from the boot after it, which has to come up with nobody typing.
+root 'command -v omarchy-setup-security-passwordless-login >/dev/null' ||
+  { echo "vm-seal: this Omarchy has no Passwordless Login, so its image would stop at the LUKS prompt" >&2; exit 1; }
+printf '%s\n%s' "$pw" "$pw" |
+  ssh_vm "sudo -k -S -p '' omarchy-setup-security-passwordless-login __enable always"
+root '(sleep 1; systemctl reboot) >/dev/null 2>&1 &'
+for _ in $(seq 1 60); do ssh_vm true 2>/dev/null || break; sleep 1; done
+wait_ssh no-unlock || { echo "vm-seal: the disk did not unlock by itself after Passwordless Login" >&2; exit 1; }
 ssh_vm 'timeout 180 systemctl is-system-running --wait >/dev/null 2>&1 || true'
 
 mkdir -p "$out"
@@ -85,10 +127,10 @@ ssh_vm 'cat /proc/cmdline' >"$state/cmdline"
 # A quoted here-document, not a single-quoted string: an apostrophe in a
 # comment ended that string, and this host ran the rest of the script itself.
 root "$(cat <<'GUEST'
-  # The ISO sets autologin only for encrypted installs; a test has nobody at
-  # the login screen, and a desktop check that skips for want of a session
-  # reads as a pass. Older releases (such as stable 4.5.0) still use SDDM and
-  # do not ship omarchy-system-login.
+  # The install autologins, but a test has nobody at the login screen, and a
+  # desktop check that skips for want of a session reads as a pass, so make
+  # sure of it. Older releases (such as stable 4.5.0) still use SDDM and do
+  # not ship omarchy-system-login.
   if command -v omarchy-system-login >/dev/null 2>&1; then
     omarchy-system-login omarchy --autologin
   elif command -v sddm >/dev/null 2>&1; then

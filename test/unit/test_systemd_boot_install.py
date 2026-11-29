@@ -38,7 +38,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         (self.mirror / "omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst").write_text("package")
         self.ctx = types.SimpleNamespace(
             target=self.root, state={}, omarchy_install={"storage": {"kernel": "linux-omarchy"}},
-            user_configuration={}, encrypt=True, is_protected=False, defer_provisioning=False,
+            user_configuration={}, is_protected=False, defer_provisioning=False,
         )
         self.has_uefi = True
         self.apple = False
@@ -201,7 +201,7 @@ class SystemdBootInstallTest(unittest.TestCase):
             self.commands,
         )
 
-    def test_a_free_space_install_s_esp_at_efi_reaches_the_install(self):
+    def test_a_pre_mounted_install_s_esp_at_efi_reaches_the_install(self):
         self.write("etc/snapper/configs/root", "")
         self.write("etc/kernel/cmdline", CMDLINE + "\n")
         self.ctx.omarchy_install["boot"] = {"esp_mount": "/efi"}

@@ -73,17 +73,16 @@ report() { # desc, variant, options, variant env, install folder suffix, [pxe fo
   echo "ok: $desc"
 }
 
-report "default reports its install, not the PXE run's -bios folder" default "" "" "" "-bios"
-report "encrypted reports its install, not the PXE run's -bios-encrypted-luks folder" \
-  encrypted "" "OMARCHY_INTEGRATION_ENCRYPT=true" "-encrypted-luks" "-bios-encrypted-luks"
+# Every install is encrypted, so every install folder ends in -luks.
+report "default reports its install, not the PXE run's -bios folder" default "" "" "-luks" "-bios-luks"
 # --bios: the PXE run, if any, shares the install's own folder.
-report "bios reports its own -bios-bios folder" bios "--bios" "" "-bios-bios"
-report "a keyboard variant reports its -kb folder" encrypted-kb-uk "" \
-  "OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_INTEGRATION_KB_LAYOUT=uk" "-encrypted-kb-uk-kbuk-luks" "-bios-encrypted-kb-uk-kbuk-luks"
-report "a no-AES variant reports its -cpu-aes folder" encrypted-no-aes "" \
-  "OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_INTEGRATION_CPU_FLAGS=-aes" "-encrypted-no-aes-luks-cpu-aes"
-report "a small disk reports its -24g folder" small-disk "" "OMARCHY_INTEGRATION_DISK_GB=24" "-small-disk-24g"
-report "the UKI variant reports its -uki folder" uki "" "OMARCHY_INTEGRATION_UKI=true" "-uki-uki"
+report "bios reports its own -bios-bios folder" bios "--bios" "" "-bios-bios-luks"
+report "a keyboard variant reports its -kb folder" kb-uk "" \
+  "OMARCHY_INTEGRATION_KB_LAYOUT=uk" "-kb-uk-kbuk-luks" "-bios-kb-uk-kbuk-luks"
+report "a no-AES variant reports its -cpu-aes folder" no-aes "" \
+  "OMARCHY_INTEGRATION_CPU_FLAGS=-aes" "-no-aes-luks-cpu-aes"
+report "a small disk reports its -24g folder" small-disk "" "OMARCHY_INTEGRATION_DISK_GB=24" "-small-disk-luks-24g"
+report "the UKI variant reports its -uki folder" uki "" "OMARCHY_INTEGRATION_UKI=true" "-uki-luks-uki"
 
 # A variant that runs no everyday boot (usb2-4g runs only noop) leaves no
 # -boot folder; the step still succeeds and reports the install.
@@ -92,7 +91,7 @@ mkdir -p "$dir/test-runs"
 install_dir "$dir/test-runs/omarchy-9.9.9-integration-usb2-4g-luks"
 rm -rf "$dir/test-runs/omarchy-9.9.9-integration-usb2-4g-luks/runs"
 if (cd "$dir" && VARIANT=usb2-4g OPTIONS="" GITHUB_STEP_SUMMARY="$dir/summary" \
-  VARIANT_ENV="OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_ISO_THROTTLE_BPS=31457280" \
+  VARIANT_ENV="OMARCHY_ISO_THROTTLE_BPS=31457280" \
   bash -euo pipefail -c "$script" >/dev/null 2>&1) && grep -qF "**Install:** 312.4 s" "$dir/summary"; then
   echo "ok: an install without an everyday boot still reports"
 else
@@ -101,13 +100,13 @@ fi
 
 # Rich report: ISO size, medium read, parallel substeps, and desktop startup lines.
 dir="$work/rich-report"
-mkdir -p "$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop" \
-         "$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120300-firmware-boot"
-install_dir "$dir/test-runs/omarchy-9.9.9-integration"
-: >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120300-firmware-boot/boot-tree.txt"
+mkdir -p "$dir/test-runs/omarchy-9.9.9-integration-luks/runs/20261022-120100-desktop" \
+         "$dir/test-runs/omarchy-9.9.9-integration-luks/runs/20261022-120300-firmware-boot"
+install_dir "$dir/test-runs/omarchy-9.9.9-integration-luks"
+: >"$dir/test-runs/omarchy-9.9.9-integration-luks/runs/20261022-120300-firmware-boot/boot-tree.txt"
 echo "6442450944" >"$dir/test-runs/iso-bytes"
-echo "4294967296" >"$dir/test-runs/omarchy-9.9.9-integration/medium-read-bytes.txt"
-cat >"$dir/test-runs/omarchy-9.9.9-integration/omarchy-install-timing.json" <<'JSON'
+echo "4294967296" >"$dir/test-runs/omarchy-9.9.9-integration-luks/medium-read-bytes.txt"
+cat >"$dir/test-runs/omarchy-9.9.9-integration-luks/omarchy-install-timing.json" <<'JSON'
 {"duration": 102.3, "phases": [
   {"name": "Finalizing boot and user", "elapsed": 7.4, "steps": [
     {"name": "Finalize boot", "elapsed": 7.2, "parallel": true},
@@ -116,7 +115,7 @@ cat >"$dir/test-runs/omarchy-9.9.9-integration/omarchy-install-timing.json" <<'J
 ]}
 JSON
 echo '{"login_to_hyprland_s": 1.5, "login_to_desktop_s": 4.2, "login_to_settled_s": 6.8}' \
-  >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop/desktop-timing.json"
+  >"$dir/test-runs/omarchy-9.9.9-integration-luks/runs/20261022-120100-desktop/desktop-timing.json"
 rich_summary=$(cd "$dir" && VARIANT=default OPTIONS="" VARIANT_ENV="" GITHUB_STEP_SUMMARY="$dir/summary" \
   bash -euo pipefail -c "$script" >/dev/null 2>&1; cat "$dir/summary" 2>/dev/null || true)
 for want in "**ISO size:** 6.00 GiB" "**Medium read:** 4.00 GiB" \
@@ -127,7 +126,7 @@ for want in "**ISO size:** 6.00 GiB" "**Medium read:** 4.00 GiB" \
   fi
 done
 echo '{"login_to_hyprland_s": 1.5, "login_to_desktop_s": null, "login_to_settled_s": 6.8}' \
-  >"$dir/test-runs/omarchy-9.9.9-integration/runs/20261022-120100-desktop/desktop-timing.json"
+  >"$dir/test-runs/omarchy-9.9.9-integration-luks/runs/20261022-120100-desktop/desktop-timing.json"
 null_summary=$(cd "$dir" && VARIANT=default OPTIONS="" VARIANT_ENV="" GITHUB_STEP_SUMMARY="$dir/summary-null" \
   bash -euo pipefail -c "$script" >/dev/null 2>&1; cat "$dir/summary-null" 2>/dev/null || true)
 if [[ $null_summary != *"**Desktop startup:** hyprland=1.5 s, desktop=–, settled=6.8 s"* ]]; then

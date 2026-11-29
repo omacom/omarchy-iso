@@ -41,7 +41,7 @@ OVMF_VARS_TEMPLATE="$work/OVMF_VARS.template"
 RUN_DIR="$work"
 ISO="$work/omarchy.iso"
 BOOT_TIMEOUT=60
-FREE_SPACE=false PROVISION=false ENCRYPT=false NO_NETWORK=true
+FREE_SPACE=false PROVISION=false NO_NETWORK=true
 OEM=false
 touch "$SSH_KEY" "$OVMF_VARS_TEMPLATE"
 
@@ -49,6 +49,7 @@ log() { :; }
 qemu-img() { :; }
 start_vm() { :; }
 drive_configurator() { :; }
+unlock_luks() { :; }
 wait_for_install() { :; } # pressed Reboot Now and returned, as it does
 bootstrap_ssh() { fail "bootstrap_ssh needs a network"; }
 vm_running() { true; }
@@ -134,7 +135,7 @@ naming=$(sed -n '/^BASE_NAME="/,/^BASE_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base image with BASE_NAME"
 base_name() { # [VAR=value | VAR+=(value)]...
   ISO="$work/omarchy.iso" KEYBOARD_LABEL="English (US)" REPO_DIR="$work"
-  ENCRYPT=false PROVISION=false FREE_SPACE=false
+  PROVISION=false FREE_SPACE=false
   FAKE_PCI=() SMBIOS=() CPU_ID="" BATTERY=false ACPI_HIDS=() NO_NETWORK=false
   local setting
   for setting; do eval "$setting"; done
@@ -143,7 +144,9 @@ base_name() { # [VAR=value | VAR+=(value)]...
   echo "$BASE_NAME"
 }
 
-[[ $(base_name) == omarchy ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
+# Every install is encrypted: its base image keeps the name encrypted ones had,
+# so a saved unencrypted one is never reused for it.
+[[ $(base_name) == omarchy-encrypted ]] || fail "the install's base image moved to $(base_name), so existing ones are not reused"
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \
@@ -360,7 +363,7 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
   take drive_configurator
   source "$ROOT/configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh"
   mapfile -t modes < <(install_mode_choices true false)
-  FREE_SPACE=true PROVISION=false ENCRYPT=true
+  FREE_SPACE=true PROVISION=false
   KEYBOARD_LABEL="English (US)" GUEST_USER=omarchy GUEST_PASSWORD=omarchy
   picking=false selected=0 choice=""
   type_text() { :; }

@@ -50,7 +50,6 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
-ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-false}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase
@@ -86,9 +85,12 @@ kb_layout_typeable "$KB_LAYOUT" || exit 1
 TYPE_LAYOUT=$KB_LAYOUT
 
 # Every setting that changes what is installed names the base folder, so
-# --reuse-base never boots an install made another way; with the defaults
-# it is the plain name, which the nightly and upgrade workflows look for.
-# install-test.yml's "Report times" step names it the same way.
+# --reuse-base never boots an install made another way. Every install is
+# encrypted, and the folder ends in -luks as encrypted ones always did, so a
+# saved unencrypted base from before is never reused as one. With the
+# defaults it is <iso>-integration-luks, which the nightly and upgrade
+# workflows look for. install-test.yml's "Report times" step names it the
+# same way.
 BASE_DIR="$ROOT/test-runs/$(basename "$ISO" .iso)-integration"
 if [[ $FIRMWARE == bios ]]; then
   BASE_DIR+="-bios"
@@ -102,9 +104,7 @@ fi
 if [[ $KB_LAYOUT != us ]]; then
   BASE_DIR="$BASE_DIR-kb$KB_LAYOUT"
 fi
-if [[ $ENCRYPT == true ]]; then
-  BASE_DIR+="-luks"
-fi
+BASE_DIR+="-luks"
 if [[ $UKI == true ]]; then
   BASE_DIR+="-uki"
 fi
@@ -352,9 +352,9 @@ start_vm_from_base() {
 # of it, it changes nothing.
 #
 # A console login did this before. The setup ends by starting the display
-# manager, which takes the screen, and on an unencrypted install it did so
-# between the login prompt and the username in every run: the username went
-# to the desktop and the harness read the desktop for 60 s.
+# manager, which takes the screen, and on an install without autologin it
+# did so between the login prompt and the username in every run: the
+# username went to the desktop and the harness read the desktop for 60 s.
 ssh_authorize_smbios() {
   local key script unit dropin
   key=$(<"$SSH_KEY.pub")
@@ -578,9 +578,9 @@ wait_for_ssh() {
       return 1
     fi
 
-    # Every boot of an encrypted install stops in the initramfs asking for the
+    # Every boot of an install stops in the initramfs asking for the
     # passphrase, scenario overlays included.
-    if [[ ${ENCRYPT:-false} == true ]] && ((SECONDS - started >= next_unlock)); then
+    if ((SECONDS - started >= next_unlock)); then
       ((next_unlock += 15))
       answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt || true
     fi
@@ -801,7 +801,7 @@ cidata_cloud_init() {
 }
 
 build_cidata() {
-  local dir="$BASE_DIR/cidata" hash encryption_config="" credentials_encryption=""
+  local dir="$BASE_DIR/cidata" hash encryption_config credentials_encryption
   local disk_bytes=$((DISK_GB * 1024 * 1024 * 1024))
   local mib=$((1024 * 1024)) gib=$((1024 * 1024 * 1024))
   local boot_start=$mib boot_size=$((2 * gib))
@@ -817,11 +817,10 @@ build_cidata() {
   # partitions by identity, not by path. The passphrase also has to be in the
   # credentials, exactly where the configurator puts it: archinstall reads the
   # encryption password from there, and a disk_encryption block without one
-  # installs unencrypted while the orchestrator still believes it is encrypted.
-  if [[ $ENCRYPT == true ]]; then
-    credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
-    encryption_config=$(
-      cat <<EOF
+  # would format no LUKS at all, so the installer refuses it.
+  credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
+  encryption_config=$(
+    cat <<EOF
 ,
         "disk_encryption": {
             "encryption_type": "luks",
@@ -831,8 +830,7 @@ build_cidata() {
             "encryption_password": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v')
         }
 EOF
-    )
-  fi
+  )
 
   cat >"$dir/user_credentials.json" <<EOF
 {
@@ -943,7 +941,9 @@ EOF
 }
 EOF
 
-  echo "$ENCRYPT" >"$dir/user_encrypt_installation.txt"
+  # This tree's installer ignores it. A released ISO (--release-iso) reads it
+  # to know the install is encrypted, for its autologin and boot checks.
+  echo true >"$dir/user_encrypt_installation.txt"
   cp "$SSH_KEY.pub" "$dir/authorized_keys"
 
   cidata_cloud_init "$dir"
@@ -1082,9 +1082,9 @@ wait_for_unattended_install() {
     else
       greeter_screens=0
 
-      # An encrypted install reboots into a passphrase prompt, which nothing
-      # else in an unattended run is there to answer.
-      if [[ $ENCRYPT == true ]] && answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+      # The install reboots into a passphrase prompt, which nothing else in
+      # an unattended run is there to answer.
+      if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
         sleep 10
         continue
       fi

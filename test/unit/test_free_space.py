@@ -84,7 +84,6 @@ class FreeSpaceValidationTests(unittest.TestCase):
             "efi_end_b": 212 * GIB,
             "root_start_b": 212 * GIB,
             "root_end_b": 999 * GIB,
-            "encrypt": True,
         }
         self.sfdisk_out = SFDISK_DUAL_BOOT.replace("/dev/nvme0n1", str(self.fake_disk))
         self.enterContext(mock.patch.object(fs, "_is_block_device", return_value=True))
@@ -142,7 +141,6 @@ class FreeSpaceValidationTests(unittest.TestCase):
             {"root_start_b": 211 * GIB},
             {"root_end_b": self.disk_size + 1},
             {"efi_start_b": True},
-            {"encrypt": "yes"},
             {"needs_mklabel": 0},
         ):
             bad = dict(self.plan, **overrides)
@@ -182,9 +180,9 @@ class FreeSpaceValidationTests(unittest.TestCase):
         ):
             fs.validate_free_space_plan(make_ctx(self.tmp, blank))
 
-    def test_rejects_encrypt_without_password(self):
+    def test_rejects_a_plan_without_password(self):
         ctx = make_ctx(self.tmp, self.plan, password="")
-        with self.assertRaisesRegex(RuntimeError, "encryption_password is missing"):
+        with self.assertRaisesRegex(RuntimeError, "needs encryption_password"):
             fs.validate_free_space_plan(ctx)
 
 
@@ -433,7 +431,7 @@ class PhasesIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ctx = make_ctx(Path(tmpdir), {"disk": "/dev/nvme0n1", "needs_mklabel": False,
                                           "efi_start_b": 1, "efi_end_b": 2,
-                                          "root_start_b": 2, "root_end_b": 3, "encrypt": True})
+                                          "root_start_b": 2, "root_end_b": 3})
             order = []
             with mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")),                     mock.patch.object(phases, "validate_free_space_plan", side_effect=lambda _: order.append("plan")),                     mock.patch.object(phases, "verify_protected_mounts", side_effect=AssertionError("must not run")):
                 phases.prepare_install_target(ctx)
@@ -443,6 +441,7 @@ class PhasesIntegrationTests(unittest.TestCase):
         phases = self._load_phases()
         with tempfile.TemporaryDirectory() as tmpdir:
             ctx = make_ctx(Path(tmpdir), None)
+            ctx.omarchy_install["storage"]["luks_uuid"] = "dead-beef"
             order = []
             with mock.patch.object(phases, "verify_protected_mounts", side_effect=lambda _: order.append("mounts")),                     mock.patch.object(phases, "_root_image_target_mounts", return_value=([], "/dev/mapper/omarchy_root")),                     mock.patch.object(phases, "verify_pre_mounted_root_empty", side_effect=lambda *_: order.append("empty")),                     mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")):
                 phases.prepare_install_target(ctx)
@@ -487,7 +486,6 @@ class PhasesIntegrationTests(unittest.TestCase):
                 "efi_end_b": 212 * GIB,
                 "root_start_b": 212 * GIB,
                 "root_end_b": 999 * GIB,
-                "encrypt": True,
             }
             ctx = make_ctx(tmp, plan, esp_mount="/boot")
             cmds = []

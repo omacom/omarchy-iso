@@ -35,7 +35,7 @@ Both install the same Omarchy. Only the dev image opens remote access, so do not
    ```
 
 2. Plug the stick into the laptop, power it on, open the firmware's boot menu and pick the stick. It boots straight into the installer; the internal keyboard works there.
-3. Install as usual. Disk encryption is supported; you then type the passphrase at every boot.
+3. Install as usual. The disk is encrypted, as every install is, so you type the passphrase at every boot.
 4. Remove the stick when asked and reboot.
 
 The first boot lands on the Omarchy login screen, drawn by the NVIDIA GPU.

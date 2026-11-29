@@ -34,7 +34,6 @@ def validate_language(language: Any, registry: Path | None = None) -> None:
 class InstallContext:
     config_path: Path
     creds_path: Path
-    encrypt: bool
     authorized_keys_path: Path | None
     tailscale_authkey_path: Path | None
 
@@ -112,7 +111,7 @@ class InstallContext:
                 user_credentials["encryption_password"] = encryption_password
 
         if defer_provisioning:
-            # Encrypted deferred-provisioning installs have no user password to protect LUKS
+            # Deferred-provisioning installs have no user password to protect LUKS
             # with. Generate a throwaway passphrase (staged for first-boot
             # re-key by the stage_provisioning_state phase) and hand it to archinstall
             # through both places it may look: the disk_encryption block and
@@ -148,7 +147,6 @@ class InstallContext:
         ctx = cls(
             config_path=config_path,
             creds_path=creds_path,
-            encrypt=_read_text(os.environ.get("OMARCHY_INSTALL_ENCRYPT_FILE")).lower() in ("true", "yes", "1"),
             authorized_keys_path=_optional_path(os.environ.get("OMARCHY_INSTALL_AUTHORIZED_KEYS_FILE")),
             tailscale_authkey_path=_optional_path(os.environ.get("OMARCHY_INSTALL_TAILSCALE_AUTHKEY_FILE")),
             user_configuration=user_configuration,
@@ -228,11 +226,13 @@ def _canonicalize_install_devices(arch_configuration: dict) -> None:
 
 
 def _inject_provisioning_encryption_password(user_configuration: dict, user_credentials: dict) -> None:
-    """Ensure an encrypted deferred-provisioning install has a LUKS passphrase archinstall can
+    """Ensure a full-disk deferred-provisioning install has a LUKS passphrase archinstall can
     use. Reuse one the input already carries (an autoinstall rig may supply
     its own); otherwise generate a throwaway. Mutates user_configuration before
     arch_configuration is copied from it, so both archinstall and
-    stage_provisioning_state see the effective passphrase."""
+    stage_provisioning_state see the effective passphrase. A pre-mounted
+    target has no disk_encryption block: its LUKS volume exists already, and
+    the rig hands over the passphrase it was formatted with."""
     disk_encryption = (user_configuration.get("disk_config") or {}).get("disk_encryption")
     if disk_encryption is None:
         return
@@ -317,12 +317,3 @@ def _optional_path(path: str | None) -> Path | None:
         return None
     p = Path(path)
     return p if p.exists() else None
-
-
-def _read_text(path: str | None) -> str:
-    if not path:
-        return ""
-    p = Path(path)
-    if not p.exists():
-        return ""
-    return p.read_text().strip()

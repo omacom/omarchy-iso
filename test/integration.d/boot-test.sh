@@ -45,6 +45,45 @@ if [[ $ENCRYPT == true ]]; then
     >"$RUN_DIR/luks-dump.txt" 2>/dev/null || true
   sector=$(awk '$1 == "sector:" { print $2; exit }' "$RUN_DIR/luks-dump.txt")
   check "the root's LUKS sectors are 4096 bytes (got: ${sector:-nothing})" test "$sector" = 4096
+
+  cipher=$(awk '$1 == "cipher:" { print $2; exit }' "$RUN_DIR/luks-dump.txt")
+  key_bits=$(awk '$1 == "Key:" { print $2; exit }' "$RUN_DIR/luks-dump.txt")
+  guest_has_aes=false
+  if ssh_guest 'grep -qE "^(flags|Features)[[:space:]]*:.*\baes\b" /proc/cpuinfo'; then
+    guest_has_aes=true
+  fi
+  if [[ ",$CPU_FLAGS," == *,-aes,* ]]; then
+    check "the guest CPU has no AES flag in /proc/cpuinfo" test "$guest_has_aes" = false
+  fi
+  if [[ $guest_has_aes == true ]]; then
+    check "the root's LUKS cipher is aes-xts-plain64 with hardware AES (got: ${cipher:-nothing})" \
+      test "$cipher" = aes-xts-plain64
+    check "the root's LUKS key size is 512 bits for AES-XTS (got: ${key_bits:-nothing})" \
+      test "$key_bits" = 512
+  else
+    check "the root's LUKS cipher is xchacha12,aes-adiantum-plain64 without hardware AES (got: ${cipher:-nothing})" \
+      test "$cipher" = xchacha12,aes-adiantum-plain64
+    check "the root's LUKS key size is 256 bits for Adiantum (got: ${key_bits:-nothing})" \
+      test "$key_bits" = 256
+  fi
+
+  # TRIM has to reach the drive through dm-crypt, which drops every discard
+  # unless the mapping allows them (omacom/omarchy#5332). The installer stores
+  # allow-discards in the LUKS2 header, so every activation applies it; the
+  # live table shows it took effect, the root then advertises a discard
+  # granularity, and btrfs turns on discard=async by itself only for a device
+  # that does. The VM's virtio disk accepts discards, so each of these fails
+  # only when the encryption layer blocks them.
+  ssh_sudo 'root=$(findmnt -no SOURCE / | sed "s/\[.*//"); echo "source $root"
+    echo "table $(dmsetup table "${root#/dev/mapper/}")"
+    echo "granularity $(lsblk -dno DISC-GRAN "$root" | tr -d " ")"
+    echo "options $(findmnt -no OPTIONS /)"' >"$RUN_DIR/trim.txt" 2>/dev/null || true
+  flags=$(awk '$1 == "Flags:" { $1 = ""; print; exit }' "$RUN_DIR/luks-dump.txt" | xargs)
+  granularity=$(awk '$1 == "granularity" { print $2 }' "$RUN_DIR/trim.txt")
+  check "the root's LUKS2 header allows discards (flags: ${flags:-none})" grep -qw allow-discards <<<"$flags"
+  check "the open root mapping passes discards (dm-crypt allow_discards)" grep -q '^table .* allow_discards' "$RUN_DIR/trim.txt"
+  check "the root advertises a discard granularity (got: ${granularity:-nothing})" test -n "$granularity" -a "$granularity" != 0B
+  check "btrfs discards freed space on the root (discard=async)" grep -q '^options .*discard=async' "$RUN_DIR/trim.txt"
 fi
 capture_console "success-boot"
 

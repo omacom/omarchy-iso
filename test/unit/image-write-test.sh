@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # Unit tests for builder/omarchy-image-write.c, the tool that packs the root
-# image into independent zstd frames at build time and writes it to the target
-# with parallel O_DIRECT writes at install time. It is compiled here with the
+# image into independent zstd frames (or reads the blocks of the squashfs the
+# ISO ships it in) and writes it to the target with parallel O_DIRECT writes at
+# install time. It is compiled here with the
 # address and undefined-behaviour sanitizers, so a memory error fails the test
 # even where the output happens to come out right.
 #
@@ -118,6 +119,44 @@ grep -q "(11 frames, 2 zero, 11 cached, 8 threads)" "$work/stderr" ||
   fail "write reports what it did" "$(cat "$work/stderr")"
 pass "write reports what it did"
 
+# The installer's progress bar reads the frames taken while the tool writes.
+target "$work/target" 0
+OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress" run write "$image" "$work/target" 2
+[[ $status == 0 && $(cat "$work/progress" 2>/dev/null) == "11 11" ]] ||
+  fail "write reports its progress to OMARCHY_IMAGE_WRITE_PROGRESS" "status $status, progress '$(cat "$work/progress" 2>/dev/null)'"
+pass "write reports its progress to OMARCHY_IMAGE_WRITE_PROGRESS"
+
+# The progress reporter must not keep the tool alive once the frames are
+# written: it used to sleep out its quarter second first, every time. So the
+# frames of a write with a reporter take as long as those of a write without
+# one, however slow the disk under $work is. Five tries, so that a stalled
+# test machine does not fail this.
+frames_took() {
+  sed -n 's/.* frames \([0-9.]*\) s .*/\1/p' "$work/stderr"
+}
+
+prompt=no
+for _ in 1 2 3 4 5; do
+  target "$work/target" 0
+  run write "$image" "$work/target" 2
+  [[ $status == 0 ]] || fail "write without progress succeeds" "$(cat "$work/stderr")"
+  plain=$(frames_took)
+
+  target "$work/target" 0
+  OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress" run write "$image" "$work/target" 2
+  [[ $status == 0 ]] || fail "write with progress succeeds" "$(cat "$work/stderr")"
+  reported=$(frames_took)
+
+  if awk -v p="$plain" -v r="$reported" 'BEGIN { exit !(p != "" && r != "" && r - p < 0.1) }'; then
+    prompt=yes
+    break
+  fi
+done
+[[ $prompt == yes ]] ||
+  fail "write ends when its frames are written, not at the reporter's next sample" \
+    "frames took ${reported}s with the reporter and ${plain}s without"
+pass "write ends when its frames are written, not at the reporter's next sample"
+
 # The split the installer log keeps: wall time by stage, and the workers'
 # thread-seconds by activity, which cannot add up to more than the threads had.
 python3 - "$work/stderr" <<'PY' || fail "write reports where its time went" "$(cat "$work/stderr")"
@@ -138,7 +177,7 @@ disk=$(mktemp -d -p /var/tmp)
 trap 'rm -rf "$work" "$disk"' EXIT
 cp "$image" "$disk/image.zst"
 cache() {
-  python3 - "$disk/image.zst" "$1" <<'PY'
+  python3 - "${2:-$disk/image.zst}" "$1" <<'PY'
 import os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY)
 os.fsync(fd)
@@ -163,6 +202,75 @@ for state in none half all; do
   ((ok)) || fail "with $state of the image cached, write counts $cached frames as cached" "$(cat "$work/stderr")"
   pass "with $state of the image cached, write reproduces the image and counts $cached cached"
 done
+
+# Uncached and partially cached runs also report final progress and fail cleanly
+# (without deadlocking the reader/worker pool) on corrupt frames.
+for state in none half; do
+  cache "$state"
+  target "$work/target" 0
+  rm -f "$work/progress-$state"
+  OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-$state" run write "$disk/image.zst" "$work/target" 3
+  [[ $status == 0 && $(cat "$work/progress-$state" 2>/dev/null) == "11 11" ]] ||
+    fail "write with $state cached reports final progress" "status $status, progress '$(cat "$work/progress-$state" 2>/dev/null)'"
+  cmp -s "$work/target" "$raw" || fail "write with $state cached and progress reproduces the raw image"
+done
+pass "uncached and partially cached writes report final progress cleanly"
+
+cp "$image" "$disk/corrupt.zst"
+printf '\xff' | dd of="$disk/corrupt.zst" bs=1 seek=1000 conv=notrunc status=none
+for state in none half; do
+  cache "$state" "$disk/corrupt.zst"
+  target "$work/target" 0
+  run write "$disk/corrupt.zst" "$work/target" 4
+  [[ $status == 1 ]] || fail "$state-cached corrupt frame fails cleanly without hanging" "status $status: $(cat "$work/stderr")"
+  grep -q "frame 0:" "$work/stderr" || fail "$state-cached corrupt frame names frame 0" "$(cat "$work/stderr")"
+done
+pass "cold and partial-cache corrupt frames fail cleanly without deadlocking"
+
+# Partial-cache runs drop source page cache (POSIX_FADV_DONTNEED) so low-RAM
+# machines do not fill RAM with already-consumed image pages; fully cached runs
+# take the fast path without touching page cache eviction.
+resident_pages() {
+  python3 - "$1" <<'PY'
+import ctypes, mmap, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+size = os.fstat(fd).st_size
+page = os.sysconf("SC_PAGE_SIZE")
+npages = (size + page - 1) // page
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+assert addr != ctypes.c_void_p(-1).value
+vec = (ctypes.c_ubyte * npages)()
+assert libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec) == 0
+resident = sum(b & 1 for b in vec)
+libc.munmap(ctypes.c_void_p(addr), size)
+os.close(fd)
+print(resident, npages)
+PY
+}
+
+cache half
+target "$work/target" 0
+run write "$disk/image.zst" "$work/target" 3
+[[ $status == 0 ]] || fail "partial-cache write for cache-drop check succeeds" "$(cat "$work/stderr")"
+read -r res tot < <(resident_pages "$disk/image.zst")
+# POSIX_FADV_DONTNEED uses folio_trylock and skips pages still locked by
+# in-flight POSIX_FADV_SEQUENTIAL async readahead on virtualized disks; require
+# at most 10% residency so a few in-flight readahead pages do not flake while
+# broken cache eviction still fails.
+((res * 10 <= tot)) || fail "partial-cache write drops consumed source pages" "got $res/$tot resident"
+pass "partial-cache write drops consumed source pages"
+
+cache all
+target "$work/target" 0
+run write "$disk/image.zst" "$work/target" 3
+[[ $status == 0 ]] || fail "full-cache write for residency check succeeds" "$(cat "$work/stderr")"
+read -r res tot < <(resident_pages "$disk/image.zst")
+((res == tot)) || fail "full-cache fast path leaves cached pages untouched" "got $res/$tot resident"
+pass "full-cache fast path leaves cached pages untouched"
 
 # Frames 4-5 decode to zeros and are never written, like dd conv=sparse:
 # whatever the target held there survives. Everything else must match.
@@ -305,3 +413,204 @@ run write "$work/zero-altered.zst" "$work/target" 1
 [[ $status == 1 ]] || fail "a zero frame that is not byte-identical is decoded, not skipped" "status $status: $(cat "$work/stderr")"
 grep -q "frame 4:" "$work/stderr" || fail "names the altered zero frame" "$(cat "$work/stderr")"
 pass "a zero frame that is not byte-identical is decoded, not skipped"
+
+# --- write-squashfs -------------------------------------------------------
+# The raw image as the ISO ships it: the one file of a squashfs. With 256 KiB
+# blocks each frame of the synthetic image is one block: 0-3 random, which
+# mksquashfs stores uncompressed; 4-5 zeros, which it does not store at all
+# (sparse); 6-9 text, compressed; 10 the short last block, which
+# -no-fragments keeps a block.
+
+command -v mksquashfs >/dev/null || fail "write-squashfs tests need mksquashfs (squashfs-tools)"
+squashfs() { # output, mksquashfs options
+  local out="$1" dir
+  shift
+  dir=$(mktemp -d -p "$work")
+  cp "$raw" "$dir/omarchy-root.img"
+  mksquashfs "$dir" "$out" -noappend -no-xattrs -quiet -no-progress "$@" >/dev/null
+}
+sfs="$work/image.sfs"
+squashfs "$sfs" -comp zstd -b 256K -no-fragments
+
+for threads in 1 3 8; do
+  target "$work/target" 0
+  run write-squashfs "$sfs" "$work/target" "$threads"
+  [[ $status == 0 ]] || fail "write-squashfs with $threads threads succeeds" "$(cat "$work/stderr")"
+  cmp -s "$work/target" "$raw" || fail "write-squashfs with $threads threads reproduces the raw image"
+  pass "write-squashfs with $threads threads reproduces the raw image"
+done
+
+grep -q "(11 frames, 2 zero, .* cached, 8 threads)" "$work/stderr" ||
+  fail "write-squashfs reports what it did" "$(cat "$work/stderr")"
+pass "write-squashfs reports what it did"
+
+# The progress bar reads the blocks taken from the squashfs as it does the
+# frames of a .zst.
+target "$work/target" 0
+rm -f "$work/progress-squashfs"
+OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-squashfs" run write-squashfs "$sfs" "$work/target" 2
+[[ $status == 0 && $(cat "$work/progress-squashfs" 2>/dev/null) == "11 11" ]] ||
+  fail "write-squashfs reports its progress to OMARCHY_IMAGE_WRITE_PROGRESS" "status $status, progress '$(cat "$work/progress-squashfs" 2>/dev/null)'"
+pass "write-squashfs reports its progress to OMARCHY_IMAGE_WRITE_PROGRESS"
+
+# The cache is the container's again: with all of it cached, every frame
+# counts as cached.
+cp "$sfs" "$disk/image.sfs"
+cat "$disk/image.sfs" >/dev/null
+target "$work/target" 0
+run write-squashfs "$disk/image.sfs" "$work/target" 3
+[[ $status == 0 ]] && grep -q "(11 frames, 2 zero, 11 cached, 3 threads)" "$work/stderr" ||
+  fail "write-squashfs orders by what the page cache holds of the squashfs" "$(cat "$work/stderr")"
+pass "write-squashfs orders by what the page cache holds of the squashfs"
+
+# Cold and partially cached SquashFS writes cover stored blocks (0-3), sparse
+# zero blocks (4-5), compressed blocks (6-10), final progress, timing bounds,
+# and POSIX_FADV_DONTNEED cache eviction through the two-stage reader path.
+for state in none half; do
+  cache "$state" "$disk/image.sfs"
+  target "$work/target" 170
+  rm -f "$work/progress-sfs-$state"
+  OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-sfs-$state" run write-squashfs "$disk/image.sfs" "$work/target" 4
+  [[ $status == 0 ]] || fail "write-squashfs with $state cached succeeds" "$(cat "$work/stderr")"
+  [[ $(cat "$work/progress-sfs-$state" 2>/dev/null) == "11 11" ]] ||
+    fail "write-squashfs with $state cached reports final progress" "progress '$(cat "$work/progress-sfs-$state" 2>/dev/null)'"
+  cached=$(sed -n 's/.* \([0-9]*\) cached,.*/\1/p' "$work/stderr")
+  ((cached < 11)) || fail "write-squashfs with $state cached enters uncached path" "$(cat "$work/stderr")"
+  python3 - "$work/target" "$raw" "$work/stderr" <<'PY' || fail "write-squashfs with $state cached output and timing valid" "$(cat "$work/stderr")"
+import re, sys
+frame = 256 * 1024
+target, raw, text = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read(), open(sys.argv[3]).read()
+assert target[4 * frame:6 * frame] == bytes([170]) * 2 * frame
+assert target[:4 * frame] == raw[:4 * frame] and target[6 * frame:] == raw[6 * frame:]
+m = re.search(r"thread-seconds decoding ([\d.]+), writing ([\d.]+), skipping ([\d.]+), of ([\d.]+)$", text, re.M)
+assert m, "no timing line"
+decoding, writing, skipping, available = map(float, m.groups())
+assert decoding + writing + skipping <= available + 0.02, m.group(0)
+PY
+  read -r res tot < <(resident_pages "$disk/image.sfs")
+  ((res * 10 <= tot)) || fail "write-squashfs with $state cached drops consumed pages" "got $res/$tot resident"
+done
+pass "cold and partial-cache write-squashfs reproduces stored/sparse blocks, reports progress, and drops cache"
+
+# Sparse blocks are left unwritten: over a target of 170s, frames 4 and 5 keep
+# the 170s and everything else is the image.
+target "$work/target" 170
+run write-squashfs "$sfs" "$work/target"
+[[ $status == 0 ]] || fail "write-squashfs over a non-zero target succeeds" "$(cat "$work/stderr")"
+python3 - "$work/target" "$raw" <<'PY' || fail "write-squashfs leaves the zero blocks unwritten"
+import sys
+frame = 256 * 1024
+target, raw = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()
+assert target[4 * frame:6 * frame] == bytes([170]) * 2 * frame
+assert target[:4 * frame] == raw[:4 * frame] and target[6 * frame:] == raw[6 * frame:]
+PY
+pass "write-squashfs leaves the zero blocks unwritten"
+
+# Squashfs it does not write, refused untouched so the installer mounts it
+# and uses dd instead.
+# mksquashfs packs a tail into a fragment only when told to.
+squashfs "$work/fragment.sfs" -comp zstd -b 256K -always-use-fragments
+target "$work/target" 170
+run write-squashfs "$work/fragment.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a file that ends in a fragment" "$work/target"
+grep -q "no-fragments" "$work/stderr" || fail "says to build it with -no-fragments" "$(cat "$work/stderr")"
+
+squashfs "$work/gzip.sfs" -comp gzip -b 256K -no-fragments
+target "$work/target" 170
+run write-squashfs "$work/gzip.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a squashfs not compressed with zstd" "$work/target"
+
+two=$(mktemp -d -p "$work")
+cp "$raw" "$two/omarchy-root.img"
+cp "$raw" "$two/other.img"
+mksquashfs "$two" "$work/two.sfs" -noappend -no-xattrs -quiet -no-progress -comp zstd -b 256K -no-fragments >/dev/null
+target "$work/target" 170
+run write-squashfs "$work/two.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a squashfs of more than one file" "$work/target"
+
+target "$work/target" 170
+run write-squashfs "$image" "$work/target"
+untouched 2 "write-squashfs refuses a file that is not a squashfs" "$work/target"
+
+head -c $(( $(stat -c %s "$sfs") - 4096 )) "$sfs" >"$work/truncated.sfs"
+target "$work/target" 170
+run write-squashfs "$work/truncated.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a truncated squashfs" "$work/target"
+
+printf 'tiny' >"$work/tiny.zst"
+target "$work/target" 170
+run write "$work/tiny.zst" "$work/target"
+untouched 2 "write refuses a file shorter than the seek-table footer" "$work/target"
+
+python3 - "$sfs" "$work/short-inodes.sfs" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], "rb").read())
+start = struct.unpack_from("<Q", data, 64)[0]
+struct.pack_into("<Q", data, 72, start + 1)
+open(sys.argv[2], "wb").write(data)
+PY
+target "$work/target" 170
+run write-squashfs "$work/short-inodes.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a 1-byte inode table" "$work/target"
+
+run write-squashfs "$work/missing.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a missing image" "$work/target"
+
+# An inode that lies about where its blocks are or how big the file is.
+# Built with -noI, so the inode table is stored as it is and the file's
+# inode can be patched in place: from a copy whose zeros are holes, so that
+# mksquashfs writes the extended inode (type 9) with 64-bit fields, as it
+# does for the root image.
+holes=$(mktemp -d -p "$work")
+cp --reflink=never --sparse=always "$raw" "$holes/omarchy-root.img"
+mksquashfs "$holes" "$work/plain-inodes.sfs" -noappend -no-xattrs -quiet -no-progress \
+  -comp zstd -b 256K -no-fragments -noI >/dev/null
+lying_inode() { # output, field offset in the inode, little-endian u64 value
+  python3 - "$work/plain-inodes.sfs" "$@" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], "rb").read())
+table = struct.unpack_from("<Q", data, 64)[0]
+inode = table + 2  # past the metadata block's header
+assert struct.unpack_from("<H", data, table)[0] & 0x8000, "inode table is not stored"
+assert struct.unpack_from("<H", data, inode)[0] == 9, "not an extended file inode"
+struct.pack_into("<Q", data, inode + int(sys.argv[3]), int(sys.argv[4], 0))
+open(sys.argv[2], "wb").write(data)
+PY
+}
+target "$work/target" 0
+run write-squashfs "$work/plain-inodes.sfs" "$work/target"
+[[ $status == 0 ]] && cmp -s "$work/target" "$raw" || fail "write-squashfs writes a squashfs with stored inodes" "$(cat "$work/stderr")"
+lying_inode "$work/wrapped-start.sfs" 16 0xfffffffffffff000
+target "$work/target" 170
+run write-squashfs "$work/wrapped-start.sfs" "$work/target"
+untouched 2 "write-squashfs refuses blocks that start outside the data" "$work/target"
+lying_inode "$work/wrapped-size.sfs" 24 0xfffffffffffff000
+target "$work/target" 170
+run write-squashfs "$work/wrapped-size.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a file size beyond off_t" "$work/target"
+
+target "$work/small" 170 $((raw_size - 4096))
+run write-squashfs "$sfs" "$work/small"
+untouched 1 "write-squashfs fails on a target smaller than the image, without writing" "$work/small"
+
+for args in "write-squashfs" "write-squashfs $sfs" "write-squashfs $sfs $work/target 0"; do
+  # shellcheck disable=SC2086
+  run $args
+  [[ $status == 2 ]] || fail "write-squashfs refuses bad arguments: '$args'" "status $status"
+done
+pass "write-squashfs refuses bad arguments"
+
+# The first compressed block (frame 6, the text) with its zstd magic broken
+# fails the write with status 1 and names the frame. Data blocks start right
+# after the 96-byte superblock; frames 0-3 are stored, 256 KiB each, and 4-5
+# take no space.
+start=$((96 + 4 * frame))
+[[ $(od -An -tx1 -j "$start" -N 4 "$sfs" | tr -d ' ') == 28b52ffd ]] ||
+  fail "the test squashfs has its first compressed block where expected" "$(od -An -tx1 -j "$start" -N 4 "$sfs")"
+cp "$sfs" "$work/corrupt.sfs"
+printf '\xff' | dd of="$work/corrupt.sfs" bs=1 seek="$start" conv=notrunc status=none
+target "$work/target" 0
+run write-squashfs "$work/corrupt.sfs" "$work/target" 1
+[[ $status == 1 ]] || fail "a corrupt squashfs block fails the write with status 1" "status $status: $(cat "$work/stderr")"
+grep -q "frame 6:" "$work/stderr" || fail "names the corrupt block" "$(cat "$work/stderr")"
+pass "a corrupt squashfs block fails the write with status 1 and names the frame"

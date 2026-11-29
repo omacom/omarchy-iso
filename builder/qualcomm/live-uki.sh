@@ -12,6 +12,7 @@ kernel=/boot/vmlinuz-$1
 initrd=/boot/initramfs-$1.img
 uki=/boot/omarchy-live.efi
 hwids=/usr/lib/systemd/boot/hwids/aa64
+stub=/usr/lib/systemd-stub-omarchy/linuxaa64.efi.stub
 
 # The kernel package keeps its Snapdragon device trees under its own name.
 dtb_dir=/boot/dtbs/$1/qcom
@@ -20,7 +21,7 @@ dtb_dir=/boot/dtbs/$1/qcom
 # EL2 variants share hardware IDs with their base DTBs and would be ambiguous.
 shopt -s nullglob
 dtbs=()
-for dtb in "$dtb_dir"/x1*.dtb "$dtb_dir"/hamoa*.dtb "$dtb_dir"/purwa*.dtb "$dtb_dir"/glymur*.dtb "$dtb_dir"/mahua*.dtb "$dtb_dir"/sc8280xp*.dtb; do
+for dtb in "$dtb_dir"/x1*.dtb "$dtb_dir"/hamoa*.dtb "$dtb_dir"/purwa*.dtb "$dtb_dir"/glymur*.dtb "$dtb_dir"/mahua*.dtb "$dtb_dir"/kalambo*.dtb "$dtb_dir"/sc8280xp*.dtb "$dtb_dir"/sc8180x*.dtb "$dtb_dir"/sdm850*.dtb "$dtb_dir"/msm8998-{asus,hp,lenovo}*.dtb "$dtb_dir"/sc7180-{acer,apcsilmic,ecs,lenovo,samsung,tcl}*.dtb "$dtb_dir"/sc7280-{hp,samsung}*.dtb; do
   [[ $dtb == *-el2.dtb ]] && continue
   dtbs+=("$dtb")
 done
@@ -46,27 +47,68 @@ fi
 
 # The direct-boot initramfs remains untouched. The Qualcomm UKI needs its
 # firmware drivers and DT-named blobs before it can find USB installation media.
+# Drop hooks that are never used on the Snapdragon live UKI (plymouth is
+# disabled on aarch64 cmdline; PXE hooks pull hundreds of datacenter NIC drivers)
+# and compress the initramfs at zstd -19 to minimize slow UEFI BlockIO load time.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+qcom_conf="$work/archiso-qcom.conf"
+(
+  HOOKS=()
+  # shellcheck source=/dev/null
+  source /etc/mkinitcpio.conf.d/archiso.conf
+  filtered_hooks=()
+  for hook in "${HOOKS[@]}"; do
+    case $hook in
+      plymouth|archiso_pxe_*) continue ;;
+      *) filtered_hooks+=("$hook") ;;
+    esac
+  done
+  grep -vE '^(HOOKS|COMPRESSION_OPTIONS)=' /etc/mkinitcpio.conf.d/archiso.conf || true
+  printf 'HOOKS=(%s)\nCOMPRESSION_OPTIONS=(-T0 -19)\n' "${filtered_hooks[*]}"
+) >"$qcom_conf"
 printf '%s\n' "${dtbs[@]}" >"$work/dtbs.list"
 OMARCHY_QCOM_DTBS_FILE="$work/dtbs.list" mkinitcpio \
-  -k "$kernel" -c /etc/mkinitcpio.conf.d/archiso.conf \
+  -k "$kernel" -c "$qcom_conf" \
   -A qcom_early_startup -g "$work/initramfs.img"
 initrd="$work/initramfs.img"
 
+# Prefer the zstd EFI zboot kernel image when the kernel package ships one
+# (~20 MiB vs ~62 MiB raw Image, fully compatible with systemd-stub & Secure
+# Boot), keeping raw $kernel for mkinitcpio version detection above.
+uki_linux="$kernel"
+if [[ -s /boot/vmlinuz-$1.efi ]]; then
+  uki_linux="/boot/vmlinuz-$1.efi"
+else
+  for pkgbase_file in /usr/lib/modules/*/pkgbase; do
+    if [[ -r $pkgbase_file && $(<"$pkgbase_file") == "$1" ]]; then
+      candidate="${pkgbase_file%/pkgbase}/vmlinuz.efi"
+      if [[ -s $candidate ]]; then
+        uki_linux="$candidate"
+        break
+      fi
+    fi
+  done
+fi
+
 # Each tree is a section of its own. ukify writes every section's header into
 # the room the stub leaves before its first section and stops with "Not enough
-# header space" once it is full. With systemd 262's aa64 stub that is 120
-# trees beside .linux, .initrd, .hwids, .osrel, .uname and .sbat. At about
-# 190 KB a tree, the size limit below leaves room for more than that.
+# header space" once it is full. Arch Linux ARM's systemd 262 aa64 stub has
+# room for about 119 trees beside .linux, .initrd, .hwids, .osrel, .uname and
+# .sbat, so the UKI is built on systemd-stub-omarchy's, the same release with
+# room for 1024. At about 190 KB a tree, the size limit below is the one that
+# binds.
 args=()
+if [[ -f $stub ]]; then
+  args+=("--stub=$stub")
+fi
 for dtb in "${dtbs[@]}"; do
   args+=("--devicetree-auto=$dtb")
 done
 
-echo "live-uki: wrapping $kernel and $initrd with ${#dtbs[@]} device trees"
+echo "live-uki: wrapping $uki_linux and $initrd with ${#dtbs[@]} device trees"
 ukify build \
-  --linux="$kernel" \
+  --linux="$uki_linux" \
   --initrd="$initrd" \
   --hwids="$hwids" \
   "${args[@]}" \

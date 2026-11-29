@@ -16,7 +16,7 @@ Both install the same Omarchy. Only the dev image opens remote access, so do not
 - **Kernel:** `linux-omarchy`, the `linux-omarchy` kernel with NVIDIA's N1x platform support and Omarchy's N1x patches (see `pkgbuilds/linux-omarchy` in omarchy-pkgs).
 - **GPU:** the NVIDIA open driver from Omarchy's aarch64 repository, loaded early so the disk passphrase prompt and the desktop are drawn by the GPU. On the Dell's pre-release firmware (0.x) the driver stays unloaded and the desktop renders in software.
 - **Console:** every boot entry carries `console=tty0 acpi=nospcr`. Without it the firmware's serial console takes over and the screen stays black, the disk passphrase prompt included.
-- **Boot splash:** Plymouth, as on every Omarchy machine, with the panel lit for the passphrase prompt.
+- **Boot splash:** Omarchy's own, as on every machine but Apple Silicon, with the panel lit for the passphrase prompt.
 - **Sleep:** suspend to idle. The firmware's deep sleep returns at once.
 - **USB4:** docks, displays and PCIe devices such as 10 GbE adapters work through the USB4 ports. A dock or adapter plugged in while you are logged in and unlocked is approved once, with a notification, and connects on every plug after that. One plugged in at the lock screen, or already connected at boot the first time, stays without its PCIe devices (a dock's Ethernet, for one) until it is plugged in again after unlocking. A dock's monitors light up again by themselves when the dock is plugged back in or a monitor drops out as it wakes from standby. On the ProArt P14 the three USB4 PCIe ports are kept out of runtime suspend, because a dock that comes up behind a suspended port never shows its PCIe devices; a kernel fix that wakes the port instead would give back their idle power.
 - **RAM:** most of the memory the firmware reserves for Windows' GPU is given to Linux, about 119 GiB of 128 on the ProArt P14. The 3.9 GiB next to the GPU firmware's own memory stay reserved, because the firmware writes into them when it drives a large external display.
@@ -44,13 +44,11 @@ The first boot lands on the Omarchy login screen, drawn by the NVIDIA GPU.
 
 The **USB stick** boots the installer without showing a menu. Press Esc while it starts for:
 
-- **Omarchy with speakup screen reader**.
 - **N1x recovery shell (hardware probe, no installer)**. Records the GPU, display, input and network state to `/var/log/omarchy-n1x-live-probe.log` and leaves you at a root prompt, without touching the disk.
 
 The **installed system** (Limine) offers:
 
 - **linux-omarchy**, the normal desktop. It boots by default.
-- **linux-omarchy-fallback**, the rescue entry. It boots the same system to a text login with the NVIDIA driver blocked and Plymouth off; use it if the desktop comes up black. It is rebuilt with every kernel update.
 - **Snapshots**, once Omarchy has taken some.
 
 `sudo omarchy-n1x-probe` records hardware and boot details to `/var/log/omarchy-n1x-probe.log` on demand.
@@ -59,11 +57,11 @@ The **installed system** (Limine) offers:
 
 The dev image carries the public key passed to `--dev-ssh` when it was built. Password and keyboard-interactive logins are refused everywhere; only that key works.
 
-**On the live USB**, sshd starts on boot and root accepts the key. Find the address on the laptop with `ip -4 -brief address` or from your router's DHCP leases. The live system is called `omarchy-n1x-rescue`, so this also works where mDNS reaches:
+**On the live USB**, sshd starts on boot and root accepts the key. Find the address on the laptop with `ip -4 -brief address` or from your router's DHCP leases. The live system is called `archiso`, so this also works where mDNS reaches:
 
 ```bash
 ssh root@<address>
-ssh root@omarchy-n1x-rescue.local
+ssh root@archiso.local
 ```
 
 **On a system installed from the dev image**, sshd is enabled, port 22 is open in the firewall, and both root and the user you created accept the key.

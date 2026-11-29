@@ -1,18 +1,29 @@
 [Unit]
 Description=Calibrate LUKS Argon2id while the installer wizard is open
-# Keep CPU/RAM calibration out of the boot-time hashing work. No installer
-# unit depends on this optional result; a quick install cancels it and uses
+# Run immediately after the live greeter draws, before the early target
+# keyring starts (gpg must never compete with Argon2id). On hosts with >= 6
+# physical cores and >= 11 GiB usable RAM (nominal 12+ GiB), single-threaded
+# Nice=19 medium verification runs concurrently; on smaller hosts, the
+# omarchy-luks-calibrate-order generator injects Before= on the verify units
+# so hashing never steals cores or triggers page-cache reclaim during
+# calibration. Type=oneshot (without RemainAfterExit) holds downstream After=
+# units until calibration exits and still transitions to inactive on
+# completion. No installer unit depends on this optional result; an install
+# that reaches its format while the benchmark runs waits for it
+# (luks_calibration.stop_calibration), and one it does not finish for uses
 # cryptsetup's ordinary calibration instead.
-After=omarchy-mirror-verify.service omarchy-root-image-verify.service
+After=omarchy-greeter-ready.service
 ConditionPathExists=/run/archiso/bootmnt
+ConditionPathExists=!/run/omarchy-iso/skip-luks-calibrate
 
 [Service]
-Type=exec
+Type=oneshot
 ExecStart=/usr/local/bin/omarchy-luks-calibrate calibrate
 RuntimeDirectory=omarchy-luks-calibration
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 UMask=0077
+TimeoutStartSec=60
 TimeoutStopSec=2
 # CPU/RAM only: the benchmark must not access the host's disks.
 PrivateDevices=yes

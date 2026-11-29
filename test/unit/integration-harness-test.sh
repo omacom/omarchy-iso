@@ -136,7 +136,7 @@ done
   fail "two boots left authorized_keys as: $(cat "$guest/home/.ssh/authorized_keys")"
 [[ $(stat -c %a "$guest/home/.ssh") == 700 && $(stat -c %a "$guest/home/.ssh/authorized_keys") == 600 ]] ||
   fail "the key is not private to the owner"
-grep -qx "install -d -m 700 -o $GUEST_USER -g staff $guest/home/.ssh" "$guest/calls" || fail "~/.ssh is not the owner's: $(cat "$guest/calls")"
+grep -qx "install -d -m 700 -o $GUEST_USER -g staff $guest/home/.ssh" "$guest/calls" || fail "the .ssh directory is not the owner's: $(cat "$guest/calls")"
 grep -qx "chown $GUEST_USER: $guest/home/.ssh/authorized_keys" "$guest/calls" || fail "the key file is not the owner's"
 grep -qx "ufw allow from 10.0.2.2 to any port 22 proto tcp" "$guest/calls" || fail "the firewall is not opened to the host"
 grep -qx "systemctl enable --now sshd.service" "$guest/calls" || fail "sshd is not started"
@@ -144,7 +144,7 @@ echo "ok - the guest's script waits for the owner, installs the key once and ope
 
 # --------------------------------------- the install wait keeps to its budget
 #
-# An encrypted BIOS install whose Plymouth prompt is typed into blind, sample
+# An encrypted BIOS install whose unlock prompt is typed into blind, sample
 # after sample, still times out after INSTALL_TIMEOUT, not later.
 
 take wait_for_unattended_install answer_luks_prompt
@@ -176,21 +176,176 @@ grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the prom
 ((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s at the passphrase prompt"
 echo "ok - typing at the passphrase prompt counts against the install timeout"
 
+# Wall-clock budget: each poll's SSH/OCR time counts against INSTALL_TIMEOUT,
+# not only the loop's sleep 10. (ssh_guest runs directly in the loop rather
+# than in a subshell, so advancing SECONDS via sleep 5 mirrors ConnectTimeout
+# and OCR latency in wall time.)
+ssh_guest() { sleep 5; false; }
+ocr_screen() { echo "Installing Omarchy"; }
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+run wait_for_unattended_install install
+slept=$(<"$work/slept")
+((status == 1)) || fail "a slow install wait did not time out (status $status): $(tail -n3 "$work/out")"
+grep -q "Timed out after ${INSTALL_TIMEOUT}s" "$work/out" || fail "no timeout message: $(tail -n3 "$work/out")"
+((slept <= INSTALL_TIMEOUT + 15)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s with 5 s polls"
+echo "ok - wait_for_unattended_install keeps to its wall-clock budget when polls take time"
+
+# Dropping to the interactive greeter (cidata drive missed) fails fast on two
+# consecutive polls, without typing the LUKS passphrase blind into the greeter.
+ssh_guest() { false; }
+ocr_screen() { printf '%s\n' "Beautiful, Fun & Agentic Linux by OHH" "Press Return to Start Install"; }
+capture_console() { echo "$1" >>"$work/shots"; }
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/shots"
+run wait_for_unattended_install install
+slept=$(<"$work/slept")
+((status == 1)) || fail "falling back to the interactive greeter did not fail (status $status): $(cat "$work/out")"
+((slept <= 20)) || fail "the greeter fallback waited ${slept}s instead of failing fast"
+[[ ! -s $work/pressed ]] || fail "the passphrase was typed into the interactive greeter: $(paste -sd' ' "$work/pressed")"
+grep -qx "failure-install-greeter" "$work/shots" || fail "no greeter failure screenshot captured: $(cat "$work/shots")"
+grep -q "Unattended install fell back to the interactive greeter" "$work/out" ||
+  fail "no greeter-fallback message: $(cat "$work/out")"
+echo "ok - wait_for_unattended_install fails fast on interactive greeter fallback without typing"
+
+# A single transient greeter screen on poll 0 (as after full-nvram restarts
+# the installer over a stale kmscon screen) does not abort the install.
+poll_count="$work/poll-count"
+rm -f "$poll_count"
+ssh_guest() {
+  local n
+  n=$(cat "$poll_count" 2>/dev/null || echo 0)
+  ((n >= 2))
+}
+ocr_screen() {
+  local n=$(($(cat "$poll_count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$poll_count"
+  if ((n == 1)); then
+    echo "Press Return to Start Install"
+  else
+    echo "Installing Omarchy"
+  fi
+}
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/shots"
+run wait_for_unattended_install install
+((status == 0)) || fail "a single transient greeter screen aborted the install (status $status): $(cat "$work/out")"
+! grep -qx "failure-install-greeter" "$work/shots" || fail "captured a greeter failure on a transient screen"
+grep -qx "success-install-first-boot" "$work/shots" || fail "did not reach first-boot success: $(cat "$work/shots")"
+capture_console() { :; }
+echo "ok - wait_for_unattended_install tolerates a single transient greeter screen"
+
+# Failure collection: pre-reboot timeout bounds live console bootstrap
+# (LIVE_CONSOLE_TIMEOUT=24, LIVE_SSH_ATTEMPTS=1) and saves all six diagnostic
+# files; greeter fallback collects unbounded; unreachable live SSH leaves no
+# empty files; and a post-reboot timeout skips live collection altogether.
+take collect_live_failure_artifacts installed_system_started
+RUN_DIR="$work/fail-artifacts"
+bootstrap_log="$work/bootstrap-calls"
+ssh_live_flag="$work/live-ssh-up"
+ssh_live_cmds="$work/live-ssh-cmds"
+ssh_live_root() {
+  if [[ ${1:-} == true ]]; then
+    [[ -e $ssh_live_flag ]]
+    return
+  fi
+  echo "$1" >>"$ssh_live_cmds"
+  printf 'collected: %s\n' "$1"
+}
+bootstrap_live_root_ssh() {
+  echo "timeout=${LIVE_CONSOLE_TIMEOUT:-default} attempts=${LIVE_SSH_ATTEMPTS:-default}" >>"$bootstrap_log"
+  if [[ ${BOOTSTRAP_SUCCEEDS:-1} == 1 ]]; then
+    : >"$ssh_live_flag"
+    return 0
+  fi
+  return 1
+}
+
+# 1) Pre-reboot timeout -> bounded bootstrap + all 6 diagnostic files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+INSTALL_TIMEOUT=30
+ssh_guest() { false; }
+ocr_screen() { echo "Installing Omarchy"; }
+run wait_for_unattended_install install
+((status == 1)) || fail "timeout collection test did not fail (status $status)"
+grep -qx "timeout=24 attempts=1" "$bootstrap_log" ||
+  fail "timeout did not bound live console bootstrap: $(cat "$bootstrap_log")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ -s $RUN_DIR/$artifact ]] || fail "timeout collection did not write $artifact"
+done
+grep -q "bash -c 'shopt -s nullglob;" "$ssh_live_cmds" ||
+  fail "USB diagnostic did not run under bash with nullglob: $(cat "$ssh_live_cmds")"
+echo "ok - timeout collects live failure artifacts with bounded console bootstrap"
+
+# 2) Greeter fallback -> unbounded bootstrap + all 6 diagnostic files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+ocr_screen() { printf '%s\n' "Beautiful, Fun & Agentic Linux by OHH" "Press Return to Start Install"; }
+run wait_for_unattended_install install
+((status == 1)) || fail "greeter collection test did not fail (status $status)"
+grep -qx "timeout=default attempts=default" "$bootstrap_log" ||
+  fail "greeter fallback did not use default bootstrap bounds: $(cat "$bootstrap_log")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ -s $RUN_DIR/$artifact ]] || fail "greeter collection did not write $artifact"
+done
+echo "ok - greeter fallback collects live failure artifacts"
+
+# 3) Unreachable live SSH -> returns early without creating empty files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+BOOTSTRAP_SUCCEEDS=0 run wait_for_unattended_install install
+((status == 1)) || fail "unreachable SSH collection test did not fail (status $status)"
+[[ ! -s $ssh_live_cmds ]] || fail "unreachable SSH still ran collection commands: $(cat "$ssh_live_cmds")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ ! -e $RUN_DIR/$artifact ]] || fail "unreachable SSH left an empty $artifact behind"
+done
+echo "ok - unreachable live SSH leaves no empty failure artifact files"
+
+# 4) Post-reboot timeout -> skips live collection entirely.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+serial_rebooted="$work/serial-rebooted.log"
+echo 'BdsDxe: starting Boot0001 "Limine"' >"$serial_rebooted"
+ocr_screen() { echo "Booting"; }
+run wait_for_unattended_install install "$serial_rebooted"
+((status == 1)) || fail "post-reboot timeout did not fail (status $status)"
+[[ ! -s $bootstrap_log && ! -s $ssh_live_cmds ]] ||
+  fail "post-reboot timeout tried to collect from the live ISO: $(cat "$bootstrap_log" "$ssh_live_cmds")"
+echo "ok - post-reboot timeout skips live failure artifact collection"
+
+unset -f collect_live_failure_artifacts installed_system_started ssh_live_root bootstrap_live_root_ssh
+unset RUN_DIR
+
 # -------------------------------------------- typing under the guest's layout
 #
 # type_text sends key positions, which the guest reads through the layout
 # being typed into: KB_LAYOUT on the installed system, us on the live ISO. A
 # layout whose keys type_text does not know is refused before a VM starts,
-# and on uk the two characters that move are typed on their uk keys.
+# on uk the two characters that move are typed on their uk keys, and on de
+# the letters are, y and z swapped, while its symbols are refused.
 
 take kb_layout_typeable
-for layout in us uk; do
+for layout in us uk de; do
   run kb_layout_typeable "$layout"
   ((status == 0)) || fail "the $layout layout was refused: $(cat "$work/out")"
 done
-run kb_layout_typeable de
-((status != 0)) || fail "the de layout was accepted, where the passphrase omarchy types as omarchz"
-grep -q "OMARCHY_INTEGRATION_KB_LAYOUT=de" "$work/out" || fail "the refusal does not name the setting: $(cat "$work/out")"
+run kb_layout_typeable fr
+((status != 0)) || fail "the fr layout was accepted, where the passphrase omarchy types as o,qrchy"
+grep -q "OMARCHY_INTEGRATION_KB_LAYOUT=fr" "$work/out" || fail "the refusal does not name the setting: $(cat "$work/out")"
 echo "ok - a layout the harness cannot type is refused"
 
 # What type_text pressed for each text, under each layout.
@@ -211,8 +366,17 @@ TYPE_LAYOUT=us
 [[ $(typed "cd ~") == "c d spc shift-grave_accent" ]] || fail "~ was typed under us as $(typed "cd ~")"
 echo "ok - type_text types @ and ~ on the keys of the layout being typed into"
 
+# de: the passphrase's y is on the z key, which is what makes an encrypted de
+# install's boot a test of the LUKS prompt's layout.
+TYPE_LAYOUT=de
+[[ $(typed omarchy) == "o m a r c h z" ]] || fail "the passphrase was typed under de as $(typed omarchy)"
+[[ $(typed "Zy 9") == "shift-y z spc 9" ]] || fail "letters were typed under de as $(typed "Zy 9")"
+[[ $(typed "a-b") == "a refusal: type_text: cannot type - on the de layout" ]] || fail "a de symbol was typed: $(typed "a-b")"
+TYPE_LAYOUT=us
+echo "ok - type_text types de's letters with y and z swapped and refuses its symbols"
+
 # The live ISO is us whatever the install was given.
-take bootstrap_live_root_ssh
+take bootstrap_live_root_ssh grub_menus_waiting
 FIRMWARE=uefi KB_LAYOUT=uk TYPE_LAYOUT=uk
 ocr_screen() { echo "archiso login:"; }
 wait_for_screen() { true; }
@@ -246,7 +410,7 @@ echo "ok - the live root bootstrap types only at a root prompt, retrying on the 
 # The root prompt is matched in what OCR makes of it: the red "root@" comes
 # out as noise, so the pattern rests on the rest, and the login banner alone
 # ("archiso login: root") must not pass for a shell.
-take bootstrap_live_root_ssh
+take bootstrap_live_root_ssh grub_menus_waiting
 ocr_screen() { echo "archiso login:"; }
 wait_for_screen() { grep -qi "$1" <<<"$screen"; }
 ssh_live_root() { grep -q curl "$work/typed"; }
@@ -275,6 +439,97 @@ slept=$(<"$work/slept")
 grep -q '^ctrl-alt-f5 curl' "$work/typed" || fail "the last attempt did not use tty5: $(cat "$work/typed")"
 ((slept <= 300)) || fail "three failed live root logins took ${slept}s"
 echo "ok - live root SSH that never comes up fails after three VTs"
+
+# A press that lands while GRUB shows its menu stops the countdown: on a
+# luks-calibration run the VM sat at the menu until the 300 s ran out. The
+# menu stays until something boots its entry.
+ocr_screen() {
+  if grep -qx ret "$work/pressed"; then
+    echo "archiso login:"
+  else
+    printf '%s\n' "GNU GRUB version 2:2. 18-1" "Try Qmarchy (xe 64, xf4 UEFTI"
+  fi
+}
+wait_for_screen() { true; }
+ssh_live_root() { true; }
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/typed"
+run bootstrap_live_root_ssh
+((status == 0)) || fail "a stopped GRUB countdown ended the scenario: $(cat "$work/out")"
+[[ $(sed -n 2p "$work/pressed") == ret ]] || fail "the menu was not booted at the first sight of it: $(paste -sd' ' "$work/pressed")"
+echo "ok - the live root bootstrap boots GRUB's entry when its countdown stopped"
+
+# OCR is no signal for that menu: on a live-misc run it read the header as
+# "GHU GRUE", and the VM sat at the menu for the 300 s. GRUB draws the menu
+# on the serial console too, and says there when it boots an entry.
+SERIAL_LOG="$work/serial.log"
+grub_serial() {
+  printf '%s\r\n' 'BdsDxe: starting Boot0002 "UEFI QEMU DVD-ROM QM00011 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x5,0xFFFF,0x0)' \
+    'GNU GRUB  version 2:2.16-1' '*Install' ' Just try' \
+    '   The highlighted entry will be executed automatically in 3s.' '   The highlighted entry will be executed automatically in 2s.' \
+    '   The highlighted entry will be executed automatically in 1s.' "$@" >"$SERIAL_LOG"
+}
+grub_serial
+# The menu, as OCR misread it, until Return boots its entry; then the boot,
+# which takes a while and leaves the serial console as it was, then the
+# login prompt.
+count="$work/ocr-count"
+ocr_screen() {
+  if ! grep -qx ret "$work/pressed"; then
+    printf '%s\n' "GHU GRUE wersion 2:2016-1" "Just tny"
+    return
+  fi
+  local n=$(($(cat "$count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$count"
+  if ((n > 3)); then
+    [[ -f $work/login-shown ]] || { touch "$work/login-shown"; echo "(login prompt)" >>"$work/pressed"; }
+    echo "archiso login:"
+  else
+    echo "OMARCHY"
+  fi
+}
+rm -f "$count" "$work/login-shown"
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/typed"
+run bootstrap_live_root_ssh
+((status == 0)) || fail "a stopped GRUB countdown OCR misread ended the scenario: $(cat "$work/out")"
+[[ $(sed -n 2p "$work/pressed") == ret ]] || fail "the menu on the serial console was not booted: $(paste -sd' ' "$work/pressed")"
+[[ $(sed '/^(login prompt)$/q' "$work/pressed" | grep -cx ret) == 1 ]] ||
+  fail "Return was pressed again while the entry booted: $(paste -sd' ' "$work/pressed")"
+echo "ok - the live root bootstrap boots GRUB's entry by what the serial console shows, once"
+
+# Once GRUB has booted its entry, or never drew a menu there (a hidden one),
+# Return would go to the live system instead: none is pressed, whatever OCR
+# makes of the boot.
+ocr_screen() {
+  local n=$(($(cat "$count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$count"
+  if ((n > 3)); then
+    [[ -f $work/login-shown ]] || { touch "$work/login-shown"; echo "(login prompt)" >>"$work/pressed"; }
+    echo "archiso login:"
+  else
+    echo "OMARCHY"
+  fi
+}
+for case in booted hidden; do
+  if [[ $case == booted ]]; then
+    grub_serial "Booting \`Install'"
+  else
+    printf '%s\r\n' 'BdsDxe: starting Boot0002 "UEFI QEMU DVD-ROM QM00011 "' >"$SERIAL_LOG"
+  fi
+  rm -f "$count" "$work/login-shown"
+  echo 0 >"$work/slept"
+  : >"$work/pressed"
+  : >"$work/typed"
+  run bootstrap_live_root_ssh
+  ((status == 0)) || fail "the live root login failed after a $case menu: $(cat "$work/out")"
+  sed '/^(login prompt)$/q' "$work/pressed" | grep -qx ret &&
+    fail "Return was pressed before the login prompt after a $case menu: $(paste -sd' ' "$work/pressed")"
+done
+echo "ok - no Return is pressed once GRUB has booted, or when its menu is hidden"
+unset SERIAL_LOG
 
 # pxe's NBD wait keeps to its 900 s when a load has failed and the return to
 # the menu takes the menu wait's whole time. (The first wait for the menu,
@@ -332,10 +587,11 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 # ------------------------------------------- the boot wait unlocks the disk
 #
 # Every boot of an encrypted install stops at the LUKS prompt, scenario
-# overlays included. An initramfs built on the machine (BIOS, or a layout
-# the pre-built UKI lacks) asks with Plymouth's lock field, which OCR reads
-# as the logo and nothing else; wait_for_ssh types into it as the install
-# wait does, and not into a booted console.
+# overlays included. A busybox initramfs (systemd-boot's, omarchy-splash
+# Limine installs, and legacy BIOS or rebuilt Limine installs) asks
+# with the splash's field or Plymouth's lock field, which OCR reads as the logo
+# and nothing else; wait_for_ssh types into it as the install wait does, and
+# not into a booted console.
 
 take wait_for_ssh answer_luks_prompt type_text
 ENCRYPT=true KB_LAYOUT=uk TYPE_LAYOUT=uk
@@ -359,8 +615,8 @@ echo "ok - wait_for_ssh types nothing into a booted console"
 #
 # --reuse-base boots the base image a saved install left in BASE_DIR, so
 # every setting that changes what was installed must give it its own folder:
-# the firmware, the variant, the keyboard, encryption, the UKI and the disk
-# size. The default settings keep the folder they always had, so the bases
+# the firmware, the variant, the keyboard, encryption, the UKI, the disk size
+# and the kernel. The default settings keep the folder they always had, so the bases
 # already saved are still found.
 
 # The naming is the top-level block from BASE_DIR= to RUN_DIR=.
@@ -368,7 +624,7 @@ naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    ENCRYPT=false UKI=false DISK_GB=40 SCENARIO=boot setting BASE_DIR RUN_DIR
+    ENCRYPT=false UKI=false DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
@@ -377,7 +633,7 @@ base_dir() { # [VAR=value]...
 [[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk ENCRYPT=true UKI=true DISK_GB=24; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk ENCRYPT=true UKI=true DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting
@@ -415,7 +671,7 @@ run wait_for_live_root_ssh 120
 slept=$(<"$work/slept")
 ((status == 1)) || fail "live root SSH that never came up did not time out (status $status)"
 ((slept <= 120 + 10)) || fail "a 120 s live-SSH wait took ${slept}s"
-take bootstrap_live_root_ssh
+take bootstrap_live_root_ssh grub_menus_waiting
 wait_for_screen() { true; }
 echo 0 >"$work/slept"
 : >"$work/typed"

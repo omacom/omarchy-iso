@@ -6,10 +6,12 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import types
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -36,6 +38,15 @@ sys.modules.setdefault("orchestrator.archinstall_adapter", types.ModuleType("orc
 
 from orchestrator import phases_impl  # noqa: E402
 from orchestrator.context import validate_language  # noqa: E402
+
+
+# Catalogs only kmscon draws, with real fonts (i18n_needs_kmscon); the console
+# font never has to carry them.
+KMSCON_ONLY = re.compile(r"^(zh-[A-Z]{2}|ja|ko)$")
+
+
+def columns(text):
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
 def catalogs():
@@ -76,8 +87,6 @@ class CatalogTest(unittest.TestCase):
                     self.assertTrue(text.strip(), "empty")
                     self.assertNotRegex(text, r"[\t\n\\]", "tabs, newlines and backslashes do not survive @tsv")
                     self.assertLessEqual(len(text), max(80, len(self.english[key]) + 10))
-                    if key.startswith("summary.") and key != "summary.prompt":
-                        self.assertNotIn(",", text, "the summary is a comma-separated gum table")
 
     def test_tips_fit_the_progress_screen_without_truncation(self):
         # The dashboard cuts the tip line at the logo's 81 columns.
@@ -86,7 +95,7 @@ class CatalogTest(unittest.TestCase):
             for key, tip in catalog.items():
                 if key.startswith("progress.tip."):
                     with self.subTest(code=code, key=key):
-                        self.assertLessEqual(len(line.replace("%1", tip)), 80)
+                        self.assertLessEqual(columns(line.replace("%1", tip)), 80)
 
     def test_codes_are_omarchy_languages(self):
         registry = omarchy_file("default/i18n/locales.json")
@@ -117,7 +126,7 @@ class LanguageDefaultsTest(unittest.TestCase):
                               for name in ("language_default", "set_form_language"))
         steps = "".join(f'language={code}; set_form_language; env | grep "^OMARCHY_FORM_" | sort; echo --;' for code in languages)
         output = subprocess.run(
-            ["bash", "-c", f"{functions}\n{steps}"],
+            ["bash", "-c", f"source {SHARE / 'i18n.sh'}\n{functions}\n{steps}"],
             env={"PATH": os.environ["PATH"], "LANGUAGE_DEFAULTS": str(SHARE / "language-defaults.json")},
             capture_output=True, text=True, check=True,
         ).stdout
@@ -130,7 +139,9 @@ class LanguageDefaultsTest(unittest.TestCase):
         # Picking again replaces the fallback. A language with no home country
         # falls back to UTC: with no fallback at all, an offline form opens
         # its timezone search, where Enter takes the first zone, Africa/Abidjan.
-        self.assertEqual(arabic, {"OMARCHY_FORM_LANGUAGE": "ar", "OMARCHY_FORM_KEYBOARD_DEFAULT": "English (US)",
+        # A script the console cannot draw keeps the form in English, as the
+        # rest of the installer is, rather than drawing its headers as boxes.
+        self.assertEqual(arabic, {"OMARCHY_FORM_LANGUAGE": "en", "OMARCHY_FORM_KEYBOARD_DEFAULT": "English (US)",
                                   "OMARCHY_FORM_TIMEZONE_FALLBACK": "UTC"})
         self.assertEqual(english["OMARCHY_FORM_TIMEZONE_FALLBACK"], "UTC")
         self.assertEqual(unknown["OMARCHY_FORM_KEYBOARD_DEFAULT"], "English (US)")
@@ -171,6 +182,134 @@ class LanguageDefaultsTest(unittest.TestCase):
                     self.assertIn(defaults["timezone"], zones)
 
 
+class LanguagePickerTest(unittest.TestCase):
+    def picker(self, responses, initial="en", visits=1, confirm_status=0):
+        # Exercise the real form without starting the rest of the installer.
+        configurator = SOURCES[0].read_text()
+        functions = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", configurator, re.MULTILINE | re.DOTALL).group(0)
+                              for name in ("language_default", "set_form_language", "language_label", "language_rows", "language_form"))
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "i18n").mkdir()
+            for code in ("en", "pl", "de"):
+                (work / "i18n" / f"{code}.json").write_text("{}")
+            (work / "locales.json").write_text(json.dumps({
+                "pl": {"name": "Polski", "englishName": "Polish"},
+                "zh-CN": {"name": "简体中文", "englishName": "Chinese (Simplified)"},
+                "de": {"name": "Deutsch", "englishName": "German"},
+                "en": {"name": "English", "englishName": "English"},
+            }))
+            (work / "responses").write_text("".join(f"{status}|{choice}\n" for status, choice in responses))
+            script = r"""
+source "$I18N_HELPERS"
+preset_language=""
+language=$INITIAL_LANGUAGE
+defer_provisioning=false
+OMARCHY_FORM_SIGNAL=130
+clear_logo() { :; }
+say() { :; }
+confirm_prepare_for_another_owner() { return "$CONFIRM_STATUS"; }
+gum() {
+  local call status reply
+  printf '%s\n' "$*" >> "$PICKER_WORK/calls"
+  call=$(wc -l < "$PICKER_WORK/calls")
+  cat > "$PICKER_WORK/input.$call"
+  IFS='|' read -r status reply < "$PICKER_WORK/responses" || exit 99
+  sed -i '1d' "$PICKER_WORK/responses"
+  [[ $reply != :first: ]] || reply=$(head -n1 "$PICKER_WORK/input.$call")
+  printf '%s' "$reply"
+  return "$status"
+}
+""" + functions + r"""
+for ((visit=0; visit<VISITS; visit++)); do language_form; done
+jq -n --arg language "$language" --arg deferred "$defer_provisioning" \
+  --arg formLanguage "${OMARCHY_FORM_LANGUAGE:-}" \
+  --arg keyboard "${OMARCHY_FORM_KEYBOARD_DEFAULT:-}" \
+  --arg timezone "${OMARCHY_FORM_TIMEZONE_FALLBACK:-}" \
+  '{language: $language, deferred: $deferred, formLanguage: $formLanguage, keyboard: $keyboard, timezone: $timezone}'
+"""
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=10,
+                env={"PATH": os.environ["PATH"], "PICKER_WORK": str(work), "INITIAL_LANGUAGE": initial,
+                     "VISITS": str(visits), "CONFIRM_STATUS": str(confirm_status),
+                     "I18N_HELPERS": str(SHARE / "i18n.sh"), "OMARCHY_ISO_I18N_DIR": str(work / "i18n"),
+                     "LANGUAGES_JSON": str(work / "locales.json"), "LANGUAGE_DEFAULTS": str(SHARE / "language-defaults.json")},
+            )
+            calls = (work / "calls").read_text().splitlines()
+            inputs = [(work / f"input.{number}").read_text().splitlines() for number in range(1, len(calls) + 1)]
+            return json.loads(result.stdout), calls, inputs
+
+    def test_a_visible_label_sets_the_language_code_and_defaults(self):
+        result, calls, inputs = self.picker([(0, "Polski")])
+        self.assertEqual(result, {"language": "pl", "deferred": "false", "formLanguage": "pl",
+                                  "keyboard": "Polish", "timezone": "Europe/Warsaw"})
+        self.assertTrue(calls[0].startswith("filter "))
+        self.assertNotIn("--selected", calls[0])
+        self.assertNotIn("--value", calls[0])
+        self.assertEqual(inputs[0][0], "English")
+        self.assertIn("Polski", inputs[0])
+        self.assertTrue(all("\t" not in label for label in inputs[0]))
+
+    def test_returning_to_the_picker_keeps_the_previous_language_as_default(self):
+        result, _, inputs = self.picker([(0, "Polski"), (0, ":first:")], visits=2)
+        self.assertEqual(inputs[1][0], "Polski")
+        self.assertEqual(result["language"], "pl")
+
+    def test_a_new_selection_replaces_the_previous_default(self):
+        result, _, inputs = self.picker([(0, "Deutsch")], initial="pl")
+        self.assertEqual(inputs[0][0], "Polski")
+        self.assertEqual(result["language"], "de")
+
+    def test_an_english_fallback_label_still_maps_to_its_language_code(self):
+        result, _, inputs = self.picker([(0, "Chinese (Simplified)")])
+        self.assertIn("Chinese (Simplified)", inputs[0])
+        self.assertNotIn("简体中文", inputs[0])
+        self.assertEqual(result["language"], "zh-CN")
+
+    def test_an_empty_or_cancelled_selection_reopens_the_picker(self):
+        for status in (0, 1, 130):
+            with self.subTest(status=status):
+                result, calls, _ = self.picker([(status, ""), (0, "Polski")], confirm_status=1)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(result["language"], "pl")
+                self.assertEqual(result["deferred"], "false")
+
+    def test_an_unmatched_label_reopens_the_picker(self):
+        result, calls, _ = self.picker([(0, "Not A Language"), (0, "Polski")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["language"], "pl")
+
+    def test_ctrl_c_can_defer_provisioning_without_changing_the_language(self):
+        result, calls, _ = self.picker([(130, "")], initial="pl")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["language"], "pl")
+        self.assertEqual(result["deferred"], "true")
+
+    def test_real_language_labels_are_unique_and_safe_for_lookup(self):
+        registry = omarchy_file("default/i18n/locales.json")
+        if registry is None:
+            self.skipTest("no Omarchy runtime to read the language registry from")
+        function = re.search(r"^language_rows\(\) \{\n.*?^\}\n", SOURCES[0].read_text(), re.MULTILINE | re.DOTALL).group(0)
+        for kmscon in ("0", "1"):
+            with self.subTest(kmscon=kmscon):
+                result = subprocess.run(
+                    ["bash", "-c", f'source "$I18N_HELPERS"\n{function}\nlanguage=en; language_rows'],
+                    capture_output=True, text=True, check=True,
+                    env={"PATH": os.environ["PATH"], "I18N_HELPERS": str(SHARE / "i18n.sh"),
+                         "OMARCHY_KMSCON": kmscon, "LANGUAGES_JSON": str(registry),
+                         "OMARCHY_ISO_I18N_DIR": str(I18N)},
+                )
+                rows = [line.split("\t") for line in result.stdout.splitlines()]
+                self.assertEqual(len(rows), len(json.loads(registry.read_text())))
+                for row in rows:
+                    self.assertEqual(len(row), 2)
+                labels = [row[0] for row in rows]
+                self.assertEqual(len(labels), len(set(labels)))
+                for label in labels:
+                    self.assertTrue(label.strip())
+                    self.assertNotRegex(label, r"[\t\n\\]")
+
+
 class ConsoleFontTest(unittest.TestCase):
     def test_the_live_console_font_draws_every_translated_string(self):
         registry = omarchy_file("default/i18n/locales.json")
@@ -186,6 +325,8 @@ class ConsoleFontTest(unittest.TestCase):
             module.patch(width, height, glyphs, table)
             drawable = {codepoint for codepoints in table for codepoint in codepoints}
             for code, catalog in catalogs().items():
+                if KMSCON_ONLY.match(code):
+                    continue
                 text = "".join(catalog.values()) + names.get(code, {}).get("name", "") + UI_GLYPHS
                 missing = sorted({c for c in text if ord(c) > 0x7E and ord(c) not in drawable})
                 with self.subTest(size=size, code=code):
@@ -271,6 +412,78 @@ class ShellLookupTest(unittest.TestCase):
             self.assertEqual(self.lookup('i18n_load ../da; t a.b x y', directory), "Disk x has y")
 
 
+class KmsconLanguageTest(unittest.TestCase):
+    def shell(self, script, **env):
+        return subprocess.run(
+            ["bash", "-c", f'source "{SHARE}/i18n.sh"; {script}'],
+            env={"PATH": os.environ["PATH"], "LANG": "C.UTF-8", **env},
+            capture_output=True, text=True, check=True,
+        ).stdout
+
+    def test_cjk_speaks_only_inside_kmscon(self):
+        # On the Linux console CJK would be boxes, so the installer stays English there.
+        for code, reboot in (("zh-CN", "立即重启"), ("zh-TW", "立即重啟"), ("ja", "今すぐ再起動"), ("ko", "지금 다시 시작")):
+            with self.subTest(code=code):
+                script = f"i18n_load {code}; t finish.reboot"
+                self.assertEqual(self.shell(script), "Reboot Now")
+                self.assertEqual(self.shell(script, OMARCHY_KMSCON="1"), reboot)
+        self.assertEqual(self.shell("i18n_load de; t common.yes"), "Ja")
+
+    def test_display_width_counts_cjk_as_two_columns(self):
+        # Centering uses it: by characters, Chinese lands half its width too far right.
+        self.assertEqual(self.shell('display_width "Omarchy 安装完成，用时 1m"'), "25")
+        self.assertEqual(self.shell('display_width "abc…—·"'), "6")
+        self.assertEqual(self.shell('display_width "今すぐ再起動 OK"'), "15")
+        self.assertEqual(self.shell('display_width "지금 다시 시작"'), "14")
+        # Icon-font glyphs (private use area) stay one column wide.
+        self.assertEqual(self.shell('display_width "\ue900ab"'), "3")
+
+    def test_a_kmscon_relaunch_resumes_after_the_keyboard_step(self):
+        # kmscon is relaunched for the layout and Han forms the keyboard step
+        # ends with, and the stages before it are not run again.
+        configurator = (ROOT / "configs/airootfs/root/configurator").read_text()
+        self.assertEqual(re.findall(r"^\s*switch_to_kmscon (\S+)$", configurator, re.MULTILINE), ["user"])
+        self.assertRegex(configurator, r"if \[\[ -z \$resume_stage \]\]; then\n(?:.*\n)*?\s+\$defer_provisioning \|\| keyboard_form\nfi")
+
+    def test_declining_the_summary_starts_over_from_the_language(self):
+        # The summary lists the language, so "No, change it" has to offer it
+        # again, ahead of the keyboard and the account. user_step as the
+        # configurator defines it, with each screen stubbed to record its turn
+        # and gum declining the summary once.
+        configurator = (ROOT / "configs/airootfs/root/configurator").read_text()
+        user_step = re.search(r"^user_step\(\) \{\n.*?^\}$", configurator, re.MULTILINE | re.DOTALL).group(0)
+        with tempfile.TemporaryDirectory() as directory:
+            stubs = Path(directory)
+            (stubs / "gum").write_text(
+                "#!/bin/bash\n"
+                'if [[ $1 == table ]]; then cat >/dev/null; echo summary; exit 0; fi\n'
+                f'[[ -e {stubs}/declined ]] && exit 0; touch {stubs}/declined; exit 1\n'
+            )
+            (stubs / "gum").chmod(0o755)
+            script = f"""
+                set -euo pipefail
+                PATH={stubs}:$PATH
+                preset_language="" preset_keyboard="" preset_timezone="" PADDING_LEFT_SPACES=""
+                language=en keyboard=us keyboard_label="" timezone=UTC username=dhh password=secret
+                defer_provisioning=false OMARCHY_FORM_BACK=1
+                t() {{ :; }}; language_label() {{ :; }}; abort() {{ exit 9; }}
+                language_form() {{ echo language; }}; keyboard_form() {{ echo keyboard; }}; user_form() {{ echo account; }}
+                {user_step}
+                user_step
+            """
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["account", "summary", "language", "keyboard", "account", "summary"])
+
+    def test_only_the_language_screen_picks_the_language(self):
+        # The language goes to the installed system, so nothing after the
+        # summary the user confirmed (a timezone, say) may change it. It starts
+        # as English, or as the language a preset ISO names.
+        configurator = (ROOT / "configs/airootfs/root/configurator").read_text()
+        assignments = re.findall(r"^\s*language=.*$", configurator, re.MULTILINE)
+        self.assertEqual([line.strip() for line in assignments], ["language=${preset_language:-en}", "language=$choice"])
+
+
 class ConsoleFontLoadTest(unittest.TestCase):
     def test_a_failing_font_probe_never_stops_a_strict_caller(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -284,6 +497,108 @@ class ConsoleFontLoadTest(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(result.stdout, "survived\n", result.stderr)
+
+    def run_with_runtime_font(self, routine):
+        # i18n.sh as the ISO lays it out: beside the runtime's console-font.sh
+        # when the bundled runtime ships one.
+        with tempfile.TemporaryDirectory() as directory:
+            share = Path(directory)
+            shutil.copy(SHARE / "i18n.sh", share / "i18n.sh")
+            (share / "console-font.sh").write_text(f"omarchy_console_font() {{ {routine}; }}\n")
+            for tool in ("showconsolefont", "setfont", "python3"):
+                (share / tool).write_text(f'#!/bin/bash\necho {tool} >>"{share}/own-path"\nexit 1\n')
+                (share / tool).chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-c", f'set -euo pipefail; source "{share}/i18n.sh"; i18n_console_font /dev/tty1; echo survived'],
+                env={**os.environ, "PATH": f"{share}:{os.environ['PATH']}", "OMARCHY_ISO_CONSOLE_FONT": f"{share}/run/console.psf"},
+                capture_output=True, text=True,
+            )
+            asked = (share / "asked").read_text() if (share / "asked").exists() else ""
+            return result, asked, (share / "own-path").exists()
+
+    def test_the_bundled_runtimes_font_routine_is_the_one_used(self):
+        result, asked, own_path = self.run_with_runtime_font('echo "$1" >"$(dirname "${BASH_SOURCE[0]}")/asked"')
+        self.assertEqual(result.stdout, "survived\n", result.stderr)
+        self.assertEqual(asked, "/dev/tty1\n")
+        self.assertFalse(own_path, "the installer built its own font beside the runtime's")
+
+    def test_the_runtimes_font_routine_failing_never_stops_a_strict_caller(self):
+        result, _, own_path = self.run_with_runtime_font("return 1")
+        self.assertEqual(result.stdout, "survived\n", result.stderr)
+        self.assertFalse(own_path)
+
+
+class PresetTest(unittest.TestCase):
+    """Every presets/<code>.json answers only what the installer can take: a
+    language of the registry, a keyboard of the setup form's list, a timezone
+    the list offers, and a region the runtime has a profile for."""
+
+    def setUp(self):
+        self.presets = {path.stem: json.loads(path.read_text()) for path in sorted((ROOT / "presets").glob("*.json"))}
+
+    def each(self, field):
+        return [(code, preset[field]) for code, preset in self.presets.items() if field in preset]
+
+    def test_a_preset_sets_only_what_the_installer_takes(self):
+        self.assertIn("cn", self.presets)
+        for code, preset in self.presets.items():
+            with self.subTest(code=code):
+                self.assertRegex(code, r"^[a-z]{2}$")
+                self.assertLessEqual(set(preset), {"language", "keyboard", "timezone", "region"})
+
+    def test_the_language_is_one_the_installer_offers(self):
+        languages = set(json.loads((SHARE / "language-defaults.json").read_text()))
+        for code, language in self.each("language"):
+            with self.subTest(code=code):
+                self.assertIn(language, languages)
+
+    def test_the_keyboard_is_a_row_of_the_setup_form(self):
+        form = omarchy_file("install/provisioning/setup-form.sh")
+        if form is None:
+            self.skipTest("no Omarchy runtime to read the setup form from")
+        rows = re.search(r"OMARCHY_KEYBOARD_LAYOUTS=\$'(.*?)'\n", form.read_text(), re.DOTALL).group(1).splitlines()
+        labels = {row.split("|")[0] for row in rows}
+        for code, keyboard in self.each("keyboard"):
+            with self.subTest(code=code):
+                self.assertIn(keyboard, labels)
+
+    def test_the_timezone_is_a_zone(self):
+        for code, timezone in self.each("timezone"):
+            with self.subTest(code=code):
+                self.assertTrue(Path("/usr/share/zoneinfo", timezone).is_file(), timezone)
+
+    def test_the_region_is_a_profile_of_the_runtime(self):
+        apply = omarchy_file("bin/omarchy-apply-pacman")
+        if apply is None:
+            self.skipTest("no Omarchy runtime with region profiles")
+        for code, region in self.each("region"):
+            with self.subTest(code=code):
+                self.assertTrue((apply.parents[1] / "default/regions" / region / "pacman").is_dir(), region)
+
+    def test_the_summary_leaves_out_what_the_preset_answered(self):
+        # The block that prints the summary, run as the configurator runs it,
+        # in a loop it can leave, with gum table standing in as cat.
+        configurator = SOURCES[0].read_text()
+        block = re.search(r"^ +# The answers the user gave.*?\| gum table[^\n]*\n", configurator, re.MULTILINE | re.DOTALL).group(0)
+
+        def rows(set="", **preset):
+            setup = set + "".join(f"preset_{name}={value!r}; " for name, value in preset.items())
+            return subprocess.run(
+                ["bash", "-c", f"source {SHARE / 'i18n.sh'}; i18n_load en; gum() {{ cat; }}; language_label() {{ printf %s \"$1\"; }}\n"
+                 f"language=da keyboard=dk-latin1 timezone=Europe/Copenhagen username=u password=p hostname=h {setup}\n"
+                 f"while true; do\n{block}\nbreak\ndone"],
+                capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+
+        everything = rows()
+        self.assertEqual([row.split("\t")[0] for row in everything],
+                         ["Field", "Language", "Keyboard", "Timezone", "Username", "Password"])
+        self.assertIn("Keyboard\tChinese (Simplified, Pinyin)",
+                      rows(set="keyboard_label='Chinese (Simplified, Pinyin)'; "), "a layout keeps its comma")
+        self.assertEqual(rows(language="da", keyboard="Danish", timezone="Europe/Copenhagen"), [],
+                         "a username and password alone are not reviewed")
+        preset = rows(language="da", keyboard="Danish")
+        self.assertEqual([row.split("\t")[0] for row in preset], ["Field", "Timezone", "Username", "Password"])
 
 
 class LanguageMarkerTest(unittest.TestCase):

@@ -115,14 +115,14 @@ class KernelSelectionTest(unittest.TestCase):
                     ctx = types.SimpleNamespace(
                         state={"arch_config_handler": types.SimpleNamespace(config=config), "mirror_handler": None},
                         target=Path("/unused"), tailscale_authkey_path=None, defer_provisioning=False,
-                        omarchy_install={},
+                        omarchy_install={}, region="global",
                     )
                     # _start_target_keyring_init starts a real systemd-run unit
                     # on whatever machine runs the tests, left running
                     # unjoined (ResourceWarning: subprocess is still running).
                     for name in ("_mount_offline_package_cache", "_mask_mkinitcpio_pacman_hooks",
                                  "_configure_limine_boot", "_write_pre_mounted_fstab", "_install_root_image",
-                                 "_start_target_keyring_init"):
+                                 "_start_target_keyring_init", "_start_library_warmup"):
                         stack.enter_context(mock.patch.object(phases_impl, name))
                     unmask = stack.enter_context(mock.patch.object(phases_impl, "_unmask_mkinitcpio_pacman_hooks"))
                     unmount = stack.enter_context(mock.patch.object(phases_impl, "_unmount_offline_package_cache"))

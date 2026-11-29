@@ -86,7 +86,9 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
                 slot = metadata['keyslots']['0']
                 kdf = slot['kdf']
                 assert kdf['type'] == 'argon2id'
-                assert slot['key_size'] == 64
+                assert slot['key_size'] == calibration.volume_key_size() // 8
+                if not calibration.has_aes_acceleration():
+                    assert metadata['segments']['0']['encryption'] == calibration.ADIANTUM_CIPHER
                 assert kdf['time'] >= 4 and 1 <= kdf['cpus'] <= 4
                 assert calibration.MIN_MEMORY <= kdf['memory'] <= calibration.MAX_MEMORY
                 if cache is not None:
@@ -110,11 +112,12 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
                 # The cost of a guess is the KDF's: memory and parallelism are
                 # the cache's in every mode (above), so compare iterations, not
                 # unlock seconds, which move with the CI host's speed between
-                # two unlocks. Against both ordinary calibrations, because one
-                # benchmark alone varies too: absent 13 and malformed 10 within
-                # a minute on one runner, where unlock seconds put the cache at
-                # 0.59 of ordinary. Keep raw timings; fail a material weakening.
-                ordinary = statistics.median([runs['absent']['kdf']['time'], runs['malformed']['kdf']['time']])
+                # two unlocks. Host CPU steal can only push an Argon2id count
+                # down, never up, so compare against the quieter of the two
+                # ordinary benchmarks (max): stricter against a weakened cache,
+                # and immune to a single noisy-neighbor steal burst dragging a
+                # two-sample mean below a quiet cache.
+                ordinary = max(runs['absent']['kdf']['time'], runs['malformed']['kdf']['time'])
                 report['cached_to_ordinary_iterations_ratio'] = runs['cached']['kdf']['time'] / ordinary
                 assert 0.70 <= report['cached_to_ordinary_iterations_ratio'] <= 1.40, report
                 assert report['format_saved_seconds'] > 1, report
@@ -124,6 +127,63 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
             state.unlink(missing_ok=True)
         else:
             state.write_bytes(saved)
+
+
+def exercise_volume_key(calibration, Luks2, report):
+    """Both callers open the volume they just formatted with the volume key
+    the format was given: no second key derivation, the open flags stored in
+    the header, the key file gone afterwards, and the passphrase still
+    opening the volume, as it must at every boot."""
+    flags = ['--persistent', '--allow-discards', '--perf-no_read_workqueue']
+    expected_key_bytes = calibration.volume_key_size() // 8
+    with tempfile.TemporaryDirectory(prefix='luks-volume-key-', dir='/var/tmp') as tmp:
+        tmp = Path(tmp)
+        password = b'only-a-disposable-vm-test'
+        key = tmp / 'test-key'
+        key.write_bytes(password)
+        key.chmod(0o600)
+
+        def image(name):
+            path = tmp / f'{name}.img'
+            with path.open('xb') as stream:
+                stream.truncate(64 * 1024 * 1024)
+            return path
+
+        def archinstall(path, name):
+            handler = Luks2(path, mapper_name=name, password=password)
+            handler.encrypt(iter_time=2000)
+            volume_key = handler.omarchy_volume_key
+            assert volume_key.stat().st_mode & 0o777 == 0o600 and volume_key.stat().st_size == expected_key_bytes, volume_key
+            start = time.monotonic()
+            handler.unlock()
+            return volume_key, time.monotonic() - start
+
+        def free_space(path, name):
+            result, _ = command(['omarchy-luks-calibrate', 'volume-key'], text=True)
+            volume_key = Path(result.stdout.strip())
+            assert volume_key.stat().st_mode & 0o777 == 0o600 and volume_key.stat().st_size == expected_key_bytes, volume_key
+            command(['omarchy-luks-calibrate', 'format', str(path), str(volume_key)], input=password)
+            _, seconds = command(['cryptsetup', 'open', *flags, '--volume-key-file', str(volume_key), str(path), name])
+            volume_key.unlink()
+            return volume_key, seconds
+
+        report['volume_key'] = {}
+        for caller in (archinstall, free_space):
+            name = f'omarchy-test-{caller.__name__.replace("_", "-")}'
+            path = image(caller.__name__)
+            volume_key, opened = caller(path, name)
+            try:
+                assert not volume_key.exists(), f'{caller.__name__} left {volume_key} behind'
+                status, _ = command(['cryptsetup', 'status', name], text=True)
+                assert 'discards' in status.stdout and 'no_read_workqueue' in status.stdout, status.stdout
+            finally:
+                command(['cryptsetup', 'close', name])
+            result, _ = command(['cryptsetup', 'luksDump', '--dump-json-metadata', str(path)])
+            stored = json.loads(result.stdout)['config'].get('flags', [])
+            assert {'allow-discards', 'no-read-workqueue'} <= set(stored), stored
+            _, by_passphrase = command(['cryptsetup', 'open', '--test-passphrase', '--key-file', str(key), str(path)])
+            report['volume_key'][caller.__name__] = dict(open_seconds=opened, passphrase_seconds=by_passphrase, flags=stored)
+            assert opened < by_passphrase / 2, report['volume_key']
 
 
 def main():
@@ -141,6 +201,7 @@ def main():
         from orchestrator import luks_tuning
         luks_tuning.apply()
         exercise_formats(calibration, Luks2, report, args.expect_no_cache)
+        exercise_volume_key(calibration, Luks2, report)
     finally:
         print(json.dumps(report, indent=2))
 

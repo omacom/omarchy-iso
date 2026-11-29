@@ -89,8 +89,8 @@ qcom_startup_firmware_present() {
     return 1
 }
 
-# The OEM packages' ADSP firmware is too big for the live UKI (GRUB has to
-# place the whole UKI in memory, omarchy-iso#128), so the ISO carries it as
+# The OEM packages' ADSP firmware is too big for the Qualcomm live initramfs
+# (capped at 128 MiB by omarchy-iso#128), so the ISO carries it as
 # plain files under <archisobasedir>/<arch>/qcom-firmware with a SHA256SUMS
 # list. Copy the files this board names into the initramfs before the
 # firmware driver loads. The medium is unmounted again before anything can
@@ -150,6 +150,13 @@ qcom_startup_record_usb_storage() {
 
 qcom_startup_fetch() {
     local uuid base arch device source deadline firmware status=0
+    # Booted from a Ventoy stick in normal mode, Ventoy maps /dev/mapper/ventoy
+    # only after every initcpio hook finishes. Waiting here would time out for
+    # 30 s; skip straight to legacy startup (ADSP stays off for this live
+    # session on boards whose firmware lives only on the medium).
+    if [ -d /ventoy ] && [ "$(getarg rdinit)" != /vtoy/vtoy ]; then
+        return 1
+    fi
     uuid=$(getarg archisosearchuuid)
     [ -n "$uuid" ] || return 1
     base=$(getarg archisobasedir arch)

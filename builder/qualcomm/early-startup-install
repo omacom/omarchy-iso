@@ -20,7 +20,7 @@ build() {
     # These drivers obtain firmware names from DT, so modinfo alone cannot
     # include the blobs. Request only --required (ADSP owner) blobs: optional
     # CDSP/SLPI/GPU/video blobs are never started in initramfs and bloat the
-    # live UKI that GRUB must read over slow UEFI BlockIO. Keep mkinitcpio's
+    # Qualcomm live initramfs that GRUB must read over slow UEFI BlockIO. Keep mkinitcpio's
     # normal updates/compression lookup.
     names=$(python3 /usr/lib/initcpio/qcom-early-firmware.py --required "$OMARCHY_QCOM_DTBS_FILE") || return 1
     while IFS= read -r firmware; do
@@ -28,7 +28,7 @@ build() {
         add_firmware "$firmware" || warning "Qualcomm device-tree firmware unavailable: $firmware"
     done <<<"$names"
     # Adreno X1 / X2 GPU microcode (~200 KiB compressed): msm requests these
-    # once when it binds early in boot, so keeping them in the live UKI ensures
+    # once when it binds early in boot, so keeping them in the Qualcomm live initramfs ensures
     # the GPU stays initialized across soft-reboot into Try Omarchy.
     for firmware in \
         qcom/gen70500_sqe.fw qcom/gen70500_gmu.bin \

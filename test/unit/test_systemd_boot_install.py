@@ -316,6 +316,19 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertFalse((self.root / "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf").exists())
         self.assertIn("etc/cmdline.d/99-omarchy-provisioning-unlock.conf", phases.FACTORY_SCRUB_PATHS)
 
+    def test_unreadable_prebuilt_kernel_record_still_finalizes_and_prefers_selected_kernel(self):
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", CMDLINE + "\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.kernel", b"linux\xe9\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        self.write("usr/lib/modules/7.3-t2/pkgbase", "linux-t2\n")
+        self.ctx.user_configuration["kernels"] = ["linux-t2"]
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+            phases.finalize_systemd_boot(self.ctx)
+        install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+        self.assertIn("--prefer", install_cmd)
+        self.assertEqual(install_cmd[install_cmd.index("--prefer") + 1], "linux-t2")
+
 
 if __name__ == "__main__":
     unittest.main()

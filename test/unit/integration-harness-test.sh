@@ -587,8 +587,8 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 # ------------------------------------------- the boot wait unlocks the disk
 #
 # Every boot of an encrypted install stops at the LUKS prompt, scenario
-# overlays included. A busybox initramfs (systemd-boot's, and Limine's with
-# Omarchy's boot splash, on BIOS, or for a layout the pre-built UKI lacks) asks
+# overlays included. A busybox initramfs (systemd-boot's, omarchy-splash
+# Limine installs, and legacy BIOS or rebuilt Limine installs) asks
 # with the splash's field or Plymouth's lock field, which OCR reads as the logo
 # and nothing else; wait_for_ssh types into it as the install wait does, and
 # not into a booted console.

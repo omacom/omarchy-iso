@@ -2819,17 +2819,17 @@ def _write_limine_defaults(
         cmdline = f"{cmdline} {CONSOLE_NO_ANSI_QUERY}"
     # And the sd-encrypt spelling of cryptdevice=. Added on the
     # archinstall-derived path only, it would leave an encrypted install into
-    # free space (the pre-mounted path) with an entry the pre-built UKI cannot
-    # unlock: no rd.luks.name=, no cryptsetup job, no passphrase prompt, and
-    # "A start job is running for /dev/mapper/omarchy_root" with no limit.
-    # No VM scenario installs into free space.
+    # free space (the pre-mounted path) with an entry a legacy Plymouth
+    # pre-built UKI cannot unlock: no rd.luks.name=, no cryptsetup job, no
+    # passphrase prompt, and "A start job is running for /dev/mapper/omarchy_root"
+    # with no limit. No VM scenario installs into free space.
     from .luks_tuning import with_cmdline_options
     cmdline = with_cmdline_options(cmdline)
     kernel_cmdline_val = with_cmdline_options(kernel_cmdline_val)
     if "cryptdevice=" in cmdline and "rd.luks.name=" not in cmdline:
         raise RuntimeError(
-            f"encrypted cmdline has cryptdevice= but no rd.luks.name=; the "
-            f"pre-built UKI could not unlock the root: {cmdline!r}"
+            f"encrypted cmdline has cryptdevice= but no rd.luks.name=; a "
+            f"legacy Plymouth pre-built UKI could not unlock the root: {cmdline!r}"
         )
 
     if _boot_loader(ctx) == "systemd-boot":
@@ -3967,8 +3967,8 @@ def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> No
 
 
 def _initramfs_carries_provisioning_key(target: Path) -> bool:
-    """Whether the initramfs has to carry the provisioning unlock key, which
-    the pre-built UKI (FILES=(), sd-encrypt, which ignores cryptkey=) lacks."""
+    """Whether the initramfs has to carry the per-machine provisioning unlock
+    key, which the pre-built UKI lacks."""
     return (target / PROVISION_KEY_DROPIN).is_file()
 
 
@@ -3976,7 +3976,10 @@ def _initramfs_module_lines(target: Path) -> set[str]:
     """The MODULES+= lines mkinitcpio will honour on this target."""
     lines = set()
     for conf in sorted((target / "etc" / "mkinitcpio.conf.d").glob("*.conf")):
-        for line in conf.read_text(errors="ignore").splitlines():
+        text = conf.read_text(encoding="utf-8", errors="backslashreplace")
+        if conf.name == INITRAMFS_MODULES_CONF and _is_installer_module_filter_dropin(text):
+            continue
+        for line in text.splitlines():
             if re.match(r"\s*MODULES\s*\+?=", line):
                 lines.add(" ".join(line.split()))
     return lines
@@ -3988,7 +3991,218 @@ def _prebuilt_module_lines(target: Path) -> set[str]:
     recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.modules"
     if not recorded.is_file():
         return set()
-    return {line for line in recorded.read_text().splitlines() if line}
+    return {line for line in recorded.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
+
+
+_N1X_GENERATED_DROPINS = frozenset({
+    "nvidia.conf",
+    "omarchy-n1x-input.conf",
+    "omarchy-n1x-nvidia-firmware.conf",
+    "zz-omarchy-n1x-boot-brightness.conf",
+})
+
+
+_SHELL_INDIRECTION_RE = re.compile(r"(?:^|[\s;&|(])(?:(?:source|eval)\b|\.(?=\s))", re.M)
+
+
+def _strip_shell_comments(text: str) -> str:
+    """Drop unquoted shell comments (# at line start or after whitespace/operators)
+    without truncating parameter expansions (${x##*/}), line continuations, or #
+    inside single/double/ANSI-C quotes (including multiline quoted strings)."""
+    out = []
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    continued = False
+    for line in text.splitlines():
+        escaped = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                if in_ansi_single:
+                    in_ansi_single = False
+                elif in_single:
+                    in_single = False
+                elif i > 0 and line[i - 1] == "$":
+                    in_ansi_single = True
+                else:
+                    in_single = True
+                continue
+            if ch == '"' and not in_single and not in_ansi_single:
+                in_double = not in_double
+                continue
+            if ch == "#" and not in_single and not in_ansi_single and not in_double:
+                prev = line[i - 1] if i > 0 else (out[-1][-1] if continued and out and out[-1] else "")
+                if prev == "" or prev.isspace() or prev in ";&|()":
+                    cut = i
+                    break
+        piece = line[:cut]
+        if escaped and cut == len(line):
+            # Unquoted trailing backslash continues directly onto the next line.
+            piece = piece[:-1]
+            if out and continued:
+                out[-1] += piece
+            else:
+                out.append(piece)
+            continued = True
+        else:
+            if continued and out:
+                out[-1] += piece
+                if not out[-1].strip():
+                    out.pop()
+            elif piece.strip():
+                out.append(piece)
+            continued = False
+    return "\n".join(out)
+
+
+_N1X_MODULE_ONLY_RE = re.compile(r"^\s*MODULES\s*\+=\([A-Za-z0-9_\s?-]*\)\s*$")
+
+_N1X_BRIGHTNESS_LINES = (
+    "_omarchy_n1x_hooks=()",
+    'for _omarchy_n1x_hook in "${HOOKS[@]}"; do',
+    '_omarchy_n1x_hooks+=("$_omarchy_n1x_hook")',
+    "[[ $_omarchy_n1x_hook == omarchy-splash || $_omarchy_n1x_hook == plymouth ]] &&",
+    "_omarchy_n1x_hooks+=(omarchy-n1x-boot-brightness)",
+    "done",
+    'HOOKS=("${_omarchy_n1x_hooks[@]}")',
+)
+
+
+def _n1x_body_matches_builder_contract(name: str, body: str) -> bool:
+    """Confirm that an n1x.sh heredoc body only configures what build_n1x_uki_stage
+    actually bakes, so a future upstream n1x.sh adding a hook or file rebuilds."""
+    uncommented = _strip_shell_comments(body)
+    if _SHELL_INDIRECTION_RE.search(uncommented):
+        return False
+    if name in ("nvidia.conf", "omarchy-n1x-input.conf"):
+        return bool(uncommented.strip()) and all(
+            _N1X_MODULE_ONLY_RE.match(line) for line in uncommented.splitlines() if line.strip()
+        )
+    if name == "omarchy-n1x-nvidia-firmware.conf":
+        return not re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", uncommented)
+    if name == "zz-omarchy-n1x-boot-brightness.conf":
+        lines = tuple(line.strip() for line in uncommented.splitlines() if line.strip())
+        return lines in (
+            _N1X_BRIGHTNESS_LINES,
+            (*_N1X_BRIGHTNESS_LINES, "unset _omarchy_n1x_hooks _omarchy_n1x_hook"),
+        )
+    return False
+
+
+def _expected_n1x_dropins(target: Path) -> dict[str, str]:
+    """Exact drop-in bodies that the image's own n1x.sh writes under
+    /etc/mkinitcpio.conf.d/, validated against what build_n1x_uki_stage bakes."""
+    script = target / "usr" / "share" / "omarchy" / "install" / "hardware" / "n1x.sh"
+    if not script.is_file():
+        return {}
+    try:
+        lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
+    except (OSError, UnicodeDecodeError):
+        return {}
+    expected: dict[str, str] = {}
+    i = 0
+    while i < len(lines):
+        m = re.match(
+            r"""^\s*cat\s*>\s*/etc/mkinitcpio\.conf\.d/([A-Za-z0-9_.-]+\.conf)\s*<<\s*['"]?([A-Za-z0-9_]+)['"]?\s*$""",
+            lines[i],
+        )
+        if not m:
+            i += 1
+            continue
+        name, delim = m.group(1), m.group(2)
+        i += 1
+        body: list[str] = []
+        while i < len(lines) and lines[i].rstrip("\r\n") != delim:
+            body.append(lines[i])
+            i += 1
+        if i < len(lines) and name in _N1X_GENERATED_DROPINS:
+            text = "".join(body)
+            if _n1x_body_matches_builder_contract(name, text):
+                expected[name] = text
+        i += 1
+    return expected
+
+
+def _recorded_mkinitcpio_hashes(target: Path) -> dict[str, str] | None:
+    """Parse prebuilt-uki.dropins (<sha256>  <relpath under /etc>), or None if
+    missing, empty, unreadable, or malformed."""
+    recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.dropins"
+    if not recorded.is_file():
+        return None
+    try:
+        text = recorded.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    baseline: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            return None
+        baseline[parts[1].lstrip("*")] = parts[0]
+    return baseline or None
+
+
+def _changed_initramfs_configs(target: Path, *, allow_n1x: bool = False) -> list[str]:
+    """Return any /etc/mkinitcpio.conf or /etc/mkinitcpio.conf.d/*.conf added,
+    edited, or removed after the splash pre-built UKI was built."""
+    baseline = _recorded_mkinitcpio_hashes(target)
+    if baseline is None:
+        return ["prebuilt-uki.dropins missing or malformed"]
+
+    expected_n1x = _expected_n1x_dropins(target) if allow_n1x else {}
+    etc = target / "etc"
+    current: dict[str, Path] = {}
+    main_conf = etc / "mkinitcpio.conf"
+    if main_conf.is_file():
+        current["mkinitcpio.conf"] = main_conf
+    conf_dir = etc / "mkinitcpio.conf.d"
+    if conf_dir.is_dir():
+        for conf in sorted(conf_dir.glob("*.conf")):
+            current[f"mkinitcpio.conf.d/{conf.name}"] = conf
+
+    changed = []
+    for rel, path in sorted(current.items()):
+        if rel in baseline:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != baseline[rel]:
+                changed.append(rel)
+            continue
+        # New drop-in added after image build.
+        if allow_n1x and path.name in expected_n1x:
+            try:
+                if path.read_text(encoding="utf-8") == expected_n1x[path.name]:
+                    continue
+            except (OSError, UnicodeDecodeError):
+                pass
+            changed.append(rel)
+            continue
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            changed.append(rel)
+            continue
+        if path.name == INITRAMFS_MODULES_CONF and _is_installer_module_filter_dropin(raw_text):
+            continue
+        if _strip_shell_comments(raw_text).strip():
+            changed.append(rel)
+
+    if allow_n1x and "zz-omarchy-n1x-boot-brightness.conf" in expected_n1x:
+        if "mkinitcpio.conf.d/zz-omarchy-n1x-boot-brightness.conf" not in current:
+            changed.append("mkinitcpio.conf.d/zz-omarchy-n1x-boot-brightness.conf (missing)")
+
+    for rel in sorted(baseline):
+        if rel not in current:
+            changed.append(f"{rel} (removed)")
+    return changed
 
 
 def _n1x_prebuilt_uki(target: Path, arm_platform: str) -> Path | None:
@@ -4001,7 +4215,7 @@ def _n1x_prebuilt_uki(target: Path, arm_platform: str) -> Path | None:
     recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.modules"
     if arm_platform != "n1x" or not uki.is_file() or not recorded.is_file():
         return None
-    lines = {line for line in recorded.read_text().splitlines() if line}
+    lines = {line for line in recorded.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
     return uki if _initramfs_module_lines(target) == lines else None
 
 
@@ -4023,8 +4237,8 @@ _SYSTEM_MKINITCPIO_DROPINS = frozenset({
 _QUALCOMM_ALLOWED_MODPROBE_DIFFS = frozenset({
     "etc/modprobe.d/omarchy-toprow.conf",
     # Written by install/hardware/qualcomm/initramfs.sh on every Qualcomm
-    # laptop; only patches busybox init_functions and is a no-op under the
-    # pre-built UKI's systemd hook set (already permitted in HOOKS+= below).
+    # laptop; baked into Qualcomm splash UKIs from builder/qualcomm/quiet-efivars-install
+    # and a no-op under legacy Plymouth systemd UKIs (already permitted in HOOKS+= below).
     "etc/initcpio/install/omarchy-quiet-efivars",
 })
 
@@ -4075,7 +4289,14 @@ def _qualcomm_hwid_matches(
 
     baked_compats_path = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.compatibles"
     if baked_compats_path.is_file():
-        baked_compats = {line.strip() for line in baked_compats_path.read_text().splitlines() if line.strip()}
+        try:
+            baked_compats = {
+                line.strip()
+                for line in baked_compats_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            }
+        except (OSError, UnicodeDecodeError):
+            return False
         if board_compatible not in baked_compats:
             return False
 
@@ -4175,6 +4396,19 @@ def _normalize_firmware_literal(token: str) -> str:
 
 _QUALCOMM_QCOM_FW_DROPIN = "qcom-firmware.conf"
 _QUALCOMM_EXTRA_FW_MAX_BYTES = 8 * 1024 * 1024
+# Keep in sync with prebuilt_uki_size_ok's aarch64 ceiling in builder/build-root-image.sh.
+_QUALCOMM_MAX_UKI_BYTES = 256 * 1024 * 1024
+
+
+def _read_prebuilt_kernel(target: Path, default: str) -> tuple[str, bool]:
+    """Return (kernel_name, readable) from var/lib/omarchy-iso/prebuilt-uki.kernel."""
+    kernel_file = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.kernel"
+    if not kernel_file.is_file():
+        return default, True
+    try:
+        return kernel_file.read_text(encoding="utf-8").strip() or default, True
+    except (OSError, UnicodeDecodeError):
+        return default, False
 
 
 def _qualcomm_target_kernel_lacks_module(target: Path, module: str) -> bool:
@@ -4183,8 +4417,9 @@ def _qualcomm_target_kernel_lacks_module(target: Path, module: str) -> bool:
     modules_root = target / "usr" / "lib" / "modules"
     if not modules_root.is_dir():
         return False
-    kernel_file = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.kernel"
-    wanted_kernel = kernel_file.read_text().strip() if kernel_file.is_file() else ""
+    wanted_kernel, kernel_ok = _read_prebuilt_kernel(target, "")
+    if not kernel_ok:
+        return False
     kdirs = [
         d for d in sorted(modules_root.iterdir())
         if d.is_dir() and (d / "modules.dep").is_file()
@@ -4206,6 +4441,45 @@ def _qualcomm_target_kernel_lacks_module(target: Path, module: str) -> bool:
     return True
 
 
+def _remove_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    parts = []
+    pos = 0
+    for start, end in sorted(spans):
+        if start > pos:
+            parts.append(text[pos:start])
+        pos = max(pos, end)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+_QCOM_FW_LOOP_LINES = (
+    'for _qcom_fw_i in "${!_qcom_fw_files[@]}"; do',
+    "_qcom_fw_found=${_qcom_fw_files[_qcom_fw_i]}",
+    "if [[ ! -f $_qcom_fw_found ]]; then",
+    "_qcom_fw_found=",
+    'for _qcom_fw_suffix in "${_qcom_fw_suffixes[@]}"; do',
+    'for _qcom_fw_dir in "${_qcom_fw_dirs[@]}"; do',
+    "_qcom_fw_file=$_qcom_fw_dir/${_qcom_fw_names[_qcom_fw_i]}$_qcom_fw_suffix",
+    "if [[ -z $_qcom_fw_found && -f $_qcom_fw_file ]]; then",
+    "_qcom_fw_found=$_qcom_fw_file",
+    "fi",
+    "done",
+    "done",
+    "fi",
+    "if [[ -n $_qcom_fw_found ]]; then",
+    'FILES+=("$_qcom_fw_found")',
+    "fi",
+    "done",
+)
+
+_QCOM_FW_UNSET_LINE = (
+    "unset _qcom_fw_files _qcom_fw_names _qcom_fw_suffixes _qcom_fw_dirs "
+    "_qcom_fw_i _qcom_fw_found _qcom_fw_suffix _qcom_fw_dir _qcom_fw_file"
+)
+
+
 def _qualcomm_qcom_firmware_files(target: Path) -> list[tuple[str, Path]] | None:
     """Resolve early DRM firmware files listed by qcom-firmware-extract's
     etc/mkinitcpio.conf.d/qcom-firmware.conf.
@@ -4220,34 +4494,42 @@ def _qualcomm_qcom_firmware_files(target: Path) -> list[tuple[str, Path]] | None
     if not conf.is_file():
         return []
     text = conf.read_text(errors="ignore")
-    uncommented = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
-    # Reject unexpected hooks/binaries/modules anywhere in qcom-firmware.conf.
-    if re.search(r"(?:^|[\s;&|(])(?:HOOKS|BINARIES|MODULES)\s*\+?=", uncommented, re.M):
-        return None
-    m_files = re.search(r"^\s*_qcom_fw_files=\(([^)]*)\)", uncommented, re.M | re.S)
-    m_names = re.search(r"^\s*_qcom_fw_names=\(([^)]*)\)", uncommented, re.M | re.S)
-    if not m_files and not m_names:
+    uncommented = _strip_shell_comments(text)
+    lines = [line.strip() for line in uncommented.splitlines() if line.strip()]
+    if not lines:
         return None
 
-    raw_files = [t.strip("'\"") for t in (m_files.group(1).split() if m_files else []) if t.strip("'\"")]
-    # Reject any FILES= / FILES+= assignment anywhere in the file (including
-    # inline conditionals like `[[ -f ... ]] && FILES+=(...)`) whose tokens fall
-    # outside the generated _qcom_fw_found loop or raw_files.
-    allowed_file_tokens = {"$_qcom_fw_found", "${_qcom_fw_found}", *raw_files}
-    for m_extra in re.finditer(r"(?:^|[\s;&|(])FILES(?:\[[^\]]*\])?\s*\+?=", uncommented, re.M):
-        rest = uncommented[m_extra.end():]
-        if rest.startswith("("):
-            close = rest.find(")")
-            if close < 0:
-                return None
-            body = rest[1:close]
-        else:
-            m_val = re.match(r"[^\s;&|]+", rest)
-            body = m_val.group(0) if m_val else ""
-        tokens = [tok.strip("'\"") for tok in body.split() if tok.strip("'\"")]
-        if not tokens or any(tok not in allowed_file_tokens for tok in tokens):
+    # Parse only the exact header declarations emitted by qcom-firmware-extract:
+    # _qcom_fw_files=(...), _qcom_fw_names=(...), optional _qcom_fw_suffixes=(...)
+    # and _qcom_fw_dirs=(...), followed optionally by its exact lookup loop.
+    decls: dict[str, str] = {}
+    idx = 0
+    while idx < len(lines):
+        m = re.fullmatch(r"(_qcom_fw_(?:files|names|suffixes|dirs))=\(([^)]*)\)", lines[idx])
+        if not m or m.group(1) in decls:
+            break
+        decls[m.group(1)] = m.group(2)
+        idx += 1
+
+    if "_qcom_fw_files" not in decls and "_qcom_fw_names" not in decls:
+        return None
+    if "_qcom_fw_suffixes" in decls:
+        suffix_tokens = tuple(t.strip("'\"") for t in decls["_qcom_fw_suffixes"].split())
+        if suffix_tokens != ("", ".zst", ".xz"):
             return None
-    raw_names = [t.strip("'\"") for t in (m_names.group(1).split() if m_names else []) if t.strip("'\"")]
+    if "_qcom_fw_dirs" in decls:
+        dir_tokens = tuple(t.strip("'\"") for t in decls["_qcom_fw_dirs"].split())
+        if dir_tokens != ("/usr/lib/firmware/updates", "/usr/lib/firmware"):
+            return None
+
+    tail = tuple(lines[idx:])
+    if tail not in ((), _QCOM_FW_LOOP_LINES, (*_QCOM_FW_LOOP_LINES, _QCOM_FW_UNSET_LINE)):
+        return None
+
+    raw_files = [t.strip("'\"") for t in decls.get("_qcom_fw_files", "").split() if t.strip("'\"")]
+    raw_names = [t.strip("'\"") for t in decls.get("_qcom_fw_names", "").split() if t.strip("'\"")]
+    if any(not re.fullmatch(r"[A-Za-z0-9_./+-]+", tok) for tok in (*raw_files, *raw_names)):
+        return None
     count = max(len(raw_files), len(raw_names))
     if count == 0:
         return []
@@ -4297,18 +4579,20 @@ def _qualcomm_prebuilt_uki(
     *,
     dt_compatible_path: Path = Path("/sys/firmware/devicetree/base/compatible"),
     live_chids: set[str] | None = None,
-) -> Path | None:
+) -> tuple[Path, list[tuple[str, bytes]]] | None:
     """The image's Snapdragon UKI, for a Qualcomm laptop whose hardware setup
     stays within what build-root-image.sh baked into it: covered early modules
     (never qcom_q6v5_pas), no board-specific initcpio hooks beyond
-    omarchy-quiet-efivars (which is busybox-only), no extra BINARIES, no
+    omarchy-quiet-efivars (baked into splash UKIs and a no-op on legacy
+    Plymouth systemd UKIs), no extra BINARIES, no
     board-specific or Windows-extracted FILES beyond the baked Adreno
     microcode, no unexpected mkinitcpio.conf/initcpio/modprobe.d changes, no
     pinned DeviceTree= override, and a matching HWID + CHID + baked DTB entry.
 
     Any machine needing extra hooks (Galaxy Book4 Edge 14), early DSP loading
-    (Surface Laptop 8), board-specific initramfs files (Surface Pro 11,
-    qcom-firmware.conf zap shader), or a pinned DeviceTree= fallback returns
+    (Surface Laptop 8), unexpected board-specific initramfs files (Surface Pro 11
+    or unrecognized/oversized qcom-firmware.conf entries; valid qcom-firmware.conf
+    firmware is appended in place), or a pinned DeviceTree= fallback returns
     None and builds its own UKI via limine-mkinitcpio as before."""
     uki = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.efi"
     recorded_mods_path = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.modules"
@@ -4326,6 +4610,8 @@ def _qualcomm_prebuilt_uki(
 
     if recorded_inputs_path.is_file():
         recorded_inputs = _recorded_initramfs_inputs(recorded_inputs_path)
+        if recorded_inputs is None:
+            return None
         current_inputs = _qualcomm_initramfs_inputs(target)
         diffs = {
             k for k in set(recorded_inputs) | set(current_inputs)
@@ -4334,61 +4620,134 @@ def _qualcomm_prebuilt_uki(
         if diffs - _QUALCOMM_ALLOWED_MODPROBE_DIFFS:
             return None
 
-    system_dropins = (
-        frozenset(line.strip() for line in recorded_dropins_path.read_text().splitlines() if line.strip())
-        if recorded_dropins_path.is_file() else _SYSTEM_MKINITCPIO_DROPINS
-    )
-    covered_mods = {line.strip().replace("-", "_") for line in recorded_mods_path.read_text().splitlines() if line.strip()}
-    covered_files = (
-        {line.strip() for line in recorded_files_path.read_text().splitlines() if line.strip()}
-        if recorded_files_path.is_file() else set()
-    )
+    # Verify recorded baseline mkinitcpio.conf / drop-in hashes whenever
+    # prebuilt-uki.dropins is present, and require a valid non-empty manifest on
+    # splash images so edits or deletions to base configs always trigger a rebuild.
+    splash_marker = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.splash"
+    is_splash = splash_marker.exists() or splash_marker.is_symlink()
+    if is_splash and not splash_marker.is_file():
+        return None
+    dropins_manifest = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.dropins"
+    recorded_hashes = _recorded_mkinitcpio_hashes(target)
+    if (is_splash or dropins_manifest.is_file()) and recorded_hashes is None:
+        return None
+    if recorded_hashes is not None:
+        etc = target / "etc"
+        for rel, expected_digest in recorded_hashes.items():
+            cand = etc / rel
+            if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != expected_digest:
+                return None
+        if is_splash and "mkinitcpio.conf" in recorded_hashes:
+            main_text = _strip_shell_comments((etc / "mkinitcpio.conf").read_text(errors="ignore"))
+            if "qcom_q6v5_pas" in main_text.replace("-", "_") or re.search(r"\bMODULES\s*\+?=\([^)]*\$", main_text):
+                return None
+
+    try:
+        system_dropins = (
+            frozenset(line.strip() for line in recorded_dropins_path.read_text(encoding="utf-8").splitlines() if line.strip())
+            if recorded_dropins_path.is_file() else _SYSTEM_MKINITCPIO_DROPINS
+        )
+        covered_mods = {
+            line.strip().replace("-", "_")
+            for line in recorded_mods_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        covered_files = (
+            {line.strip() for line in recorded_files_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+            if recorded_files_path.is_file() else set()
+        )
+    except (OSError, UnicodeDecodeError):
+        return None
     allowed_literal_files = covered_files | {"/etc/vconsole.conf", "/etc/systemd/system.conf.d/20-mount-events.conf"}
 
+    extra_fw_payload: list[tuple[str, bytes]] = []
     conf_dir = target / "etc" / "mkinitcpio.conf.d"
     for conf in sorted(conf_dir.glob("*.conf")) if conf_dir.is_dir() else []:
-        text = conf.read_text(errors="ignore")
-        for match in re.finditer(r"^\s*MODULES\s*\+?=\(([^)]*)\)", text, re.M | re.S):
-            body = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
-            for tok in body.split():
-                tok = tok.strip("'\"")
-                if not tok or tok.startswith("$"):
-                    continue
-                optional = tok.endswith("?")
-                mod_name = tok.rstrip("?").replace("-", "_")
-                if mod_name not in covered_mods:
-                    if not (optional and _qualcomm_target_kernel_lacks_module(target, mod_name)):
-                        return None
+        rel = f"mkinitcpio.conf.d/{conf.name}"
+        # On splash images, hashed baseline drop-ins were evaluated and baked into
+        # the UKI at image build time; only reject if they name qcom_q6v5_pas
+        # (excluded by the Qualcomm builder). Never skip qcom-firmware.conf: its
+        # lookup can resolve new Windows-extracted blobs on the target even when
+        # the config text itself is unchanged.
+        if (
+            conf.name != _QUALCOMM_QCOM_FW_DROPIN
+            and is_splash
+            and recorded_hashes is not None
+            and rel in recorded_hashes
+        ):
+            uncommented = _strip_shell_comments(conf.read_text(errors="ignore"))
+            if "qcom_q6v5_pas" in uncommented.replace("-", "_"):
+                return None
+            continue
         if conf.name in system_dropins:
+            text = conf.read_text(errors="ignore")
+        else:
+            try:
+                text = conf.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None
+        uncommented = _strip_shell_comments(text)
+        if conf.name == INITRAMFS_MODULES_CONF and _is_installer_module_filter_dropin(text):
             continue
         if conf.name == _QUALCOMM_QCOM_FW_DROPIN:
             from .uki_initrd_append import can_append_initrd
             extra_fw = _qualcomm_qcom_firmware_files(target)
             if extra_fw is None:
                 return None
-            if extra_fw and not can_append_initrd(uki):
-                return None
+            if extra_fw:
+                try:
+                    extra_fw_payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
+                except OSError:
+                    return None
+                if not can_append_initrd(uki, extra_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
+                    return None
             continue
-        for match in re.finditer(r"^\s*HOOKS\s*\+?=\(([^)]*)\)", text, re.M | re.S):
-            body = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
-            for tok in body.split():
+        if conf.name not in system_dropins:
+            if "<<" in text or _SHELL_INDIRECTION_RE.search(uncommented):
+                return None
+        validated_spans: list[tuple[int, int]] = []
+        mod_pattern = (
+            r"(?:^|[\s;&|(])MODULES\s*\+?=\(([^)]*)\)"
+            if conf.name in system_dropins
+            else r"(?:^|[\s;&|(])MODULES\+=\(([^)]*)\)"
+        )
+        for match in re.finditer(mod_pattern, uncommented, re.M | re.S):
+            for tok in match.group(1).split():
+                tok = tok.strip("'\"")
+                if not tok:
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9_-]+\??", tok):
+                    return None
+                optional = tok.endswith("?")
+                mod_name = tok.rstrip("?").replace("-", "_")
+                if mod_name not in covered_mods:
+                    if not (optional and _qualcomm_target_kernel_lacks_module(target, mod_name)):
+                        return None
+            validated_spans.append(match.span())
+        if conf.name in system_dropins:
+            continue
+        for match in re.finditer(r"(?:^|[\s;&|(])HOOKS\+=\(([^)]*)\)", uncommented, re.M | re.S):
+            for tok in match.group(1).split():
                 tok = tok.strip("'\"")
                 if tok and tok != "omarchy-quiet-efivars":
                     return None
-        for match in re.finditer(r"^\s*BINARIES\s*\+?=\(([^)]*)\)", text, re.M | re.S):
-            body = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
-            if body.split():
+            validated_spans.append(match.span())
+        for match in re.finditer(r"(?:^|[\s;&|(])BINARIES\+=\(([^)]*)\)", uncommented, re.M | re.S):
+            if match.group(1).split():
                 return None
-        if "FILES" in text:
-            unwrapped = re.sub(r"\\\n", " ", text)
+            validated_spans.append(match.span())
+        if "FILES" in uncommented:
             loop_items: list[str] = []
-            for match in re.finditer(r"\bfor\s+firmware\s+in\s+([^;\n]+);", unwrapped):
+            loop_spans: list[tuple[int, int]] = []
+            for match in re.finditer(r"\bfor\s+firmware\s+in\s+([^;\n]+)(?:;|\s*\n\s*do\b)", uncommented):
                 loop_items.extend(t.strip("'\"") for t in match.group(1).split() if t.strip("'\""))
+                loop_spans.append(match.span())
+            if re.search(r"\bfor\s+firmware\b", _remove_spans(uncommented, loop_spans)):
+                return None
             if loop_items and not all(item in covered_files for item in loop_items):
                 return None
-            for match in re.finditer(r"^\s*FILES\s*\+?=\(([^)]*)\)", text, re.M | re.S):
-                body = "\n".join(line.split("#", 1)[0] for line in match.group(1).splitlines())
-                for tok in body.split():
+            for match in re.finditer(r"(?:^|[\s;&|(])FILES\+=\(([^)]*)\)", uncommented, re.M | re.S):
+                for tok in match.group(1).split():
                     tok = tok.strip("'\"")
                     if not tok:
                         continue
@@ -4397,23 +4756,107 @@ def _qualcomm_prebuilt_uki(
                             return None
                     elif tok not in allowed_literal_files and _normalize_firmware_literal(tok) not in covered_files:
                         return None
-    return uki
+                validated_spans.append(match.span())
+        # Reject any remaining unvalidated mention of MODULES/HOOKS/FILES/BINARIES
+        # (indexed, scalar, direct overwrites, unterminated arrays, etc.).
+        remainder = _remove_spans(uncommented, validated_spans)
+        if re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", remainder):
+            return None
+    return uki, extra_fw_payload
 
 
-def _keymap_of(vconsole: Path) -> str:
-    """KEYMAP= from a vconsole.conf, or "" when unset or unreadable."""
+def _keymap_of(vconsole: Path) -> str | None:
+    """KEYMAP= from a vconsole.conf, "" when absent/unset, or None when unreadable."""
     if not vconsole.is_file():
         return ""
-    for line in vconsole.read_text().splitlines():
+    try:
+        text = vconsole.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in text.splitlines():
         line = line.strip()
         if line.startswith("KEYMAP="):
             return line.partition("=")[2].strip().strip('"\'')
     return ""
 
 
+def _is_plain_us_splash(rendered: str) -> bool:
+    """Return True when default/splash/layouts output is equivalent to plain US
+    defaults (including systemd-firstboot's default XKBMODEL=pc105+inet and
+    XKBOPTIONS=terminate:ctrl_alt_bksp, which do not change passphrase typing)."""
+    kv: dict[str, str] = {}
+    for raw in rendered.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            return False
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip().strip("'\"")
+    if set(kv) - {"KEYMAP", "XKBLAYOUT", "XKBMODEL", "XKBVARIANT", "XKBOPTIONS"}:
+        return False
+    if kv.get("KEYMAP", "us") not in ("", "us"):
+        return False
+    if kv.get("XKBLAYOUT", "us") not in ("", "us"):
+        return False
+    if kv.get("XKBVARIANT", ""):
+        return False
+    if kv.get("XKBMODEL", "") not in ("", "pc105", "pc105+inet"):
+        return False
+    if kv.get("XKBOPTIONS", "") not in ("", "terminate:ctrl_alt_bksp"):
+        return False
+    return True
+
+
+def _splash_layout_matches(target: Path, baked_splash: bytes, baked_keymap: str | None) -> bool:
+    """Return True when the target's console keymap and splash XKB layout match
+    what was baked into the pre-built omarchy-splash UKI (plain US by default)."""
+    if baked_keymap is None:
+        return False
+    try:
+        baked_norm = baked_splash.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+    vconsole = target / "etc" / "vconsole.conf"
+    if not vconsole.is_file():
+        return baked_keymap == "us" and _is_plain_us_splash(baked_norm)
+    chosen_raw = _keymap_of(vconsole)
+    if chosen_raw is None:
+        return False
+    chosen_keymap = chosen_raw or "us"
+    if chosen_keymap != baked_keymap:
+        return False
+    layouts = target / "usr" / "share" / "omarchy" / "default" / "splash" / "layouts"
+    if not layouts.is_file():
+        return False
+    try:
+        res = subprocess.run([str(layouts), str(vconsole)], capture_output=True, check=False)
+    except OSError:
+        return False
+    if res.returncode != 0:
+        return False
+    try:
+        rendered = res.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+    if rendered == baked_norm:
+        return True
+    return _is_plain_us_splash(baked_norm) and _is_plain_us_splash(rendered)
+
+
+def _baked_keymap(target: Path) -> str | None:
+    recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.keymap"
+    if not recorded.is_file():
+        return "us"
+    try:
+        return recorded.read_text(encoding="utf-8").strip() or "us"
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _prebuilt_uki_keymap_stale(target: Path) -> str:
     """The chosen console keymap when it differs from the one baked into the
-    image's UKI, else "".
+    image's UKI, "(unreadable)" if keymap metadata cannot be decoded, else "".
 
     mkinitcpio's `keymap` hook compiles the keymap named by /etc/vconsole.conf
     at build time and omarchy_hooks.conf bundles vconsole.conf for Plymouth, so
@@ -4441,10 +4884,11 @@ def _prebuilt_uki_keymap_stale(target: Path) -> str:
     the record; being wrong that way costs the owner their disk, so unknown
     resolves to us, not to "skip the check".
     """
-    recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.keymap"
-    baked = (recorded.read_text().strip() if recorded.is_file() else "") or "us"
+    baked = _baked_keymap(target)
     vconsole = target / "etc" / "vconsole.conf"
     chosen = _keymap_of(vconsole)
+    if baked is None or chosen is None:
+        return "(unreadable)"
     if not chosen:
         return ""
     # omarchy_hooks.conf and omarchy_vconsole.conf keep vconsole.conf out of the
@@ -4475,6 +4919,36 @@ def _is_apple_t2_hardware() -> bool:
 INITRAMFS_MODULES_CONF = "zz-omarchy-kernel-modules.conf"
 
 
+def _render_installer_module_filter_dropin(missing: list[str]) -> str:
+    return (
+        "# Written by the Omarchy installer. Not every installed kernel has these\n"
+        "# modules, and mkinitcpio fails on a module it cannot find, so each is\n"
+        "# left out only of the image for a kernel that lacks it.\n"
+        f"_omarchy_absent=({' '.join(missing)})\n"
+        "_omarchy_kept=()\n"
+        'for _omarchy_module in "${MODULES[@]}"; do\n'
+        '  if [[ " ${_omarchy_absent[*]} " == *" $_omarchy_module "* ]] &&\n'
+        '    ! modinfo -k "${KERNELVERSION:-$(uname -r)}" "$_omarchy_module" &>/dev/null; then\n'
+        "    continue\n"
+        "  fi\n"
+        '  _omarchy_kept+=("$_omarchy_module")\n'
+        "done\n"
+        'MODULES=("${_omarchy_kept[@]}")\n'
+        "unset _omarchy_absent _omarchy_kept _omarchy_module\n"
+    )
+
+
+def _is_installer_module_filter_dropin(text: str) -> bool:
+    """Return True only if text is byte-for-byte what _drop_initramfs_modules_the_kernel_lacks wrote."""
+    m = re.search(r"^_omarchy_absent=\(([^)]+)\)$", text, re.M)
+    if not m:
+        return False
+    mods = m.group(1).split()
+    if not mods or not all(re.fullmatch(r"[A-Za-z0-9_-]+", mod) for mod in mods):
+        return False
+    return text == _render_installer_module_filter_dropin(mods)
+
+
 def _drop_initramfs_modules_the_kernel_lacks(ctx: InstallContext) -> None:
     """Keep mkinitcpio from failing on a module the installed kernel was built
     without.
@@ -4496,7 +4970,7 @@ def _drop_initramfs_modules_the_kernel_lacks(ctx: InstallContext) -> None:
     for conf in sorted(conf_dir.glob("*.conf")) if conf_dir.is_dir() else []:
         if conf.name == INITRAMFS_MODULES_CONF:
             continue
-        for match in re.finditer(r"^\s*MODULES\+?=\(([^)]*)\)", conf.read_text(), re.M):
+        for match in re.finditer(r"^\s*MODULES\+?=\(([^)]*)\)", conf.read_text(errors="ignore"), re.M):
             listed += [name.strip("\"'") for name in match.group(1).split()]
 
     missing: list[str] = []
@@ -4515,22 +4989,7 @@ def _drop_initramfs_modules_the_kernel_lacks(ctx: InstallContext) -> None:
         drop_in.unlink(missing_ok=True)
         return
     info(f"› leaving out of the initramfs of a kernel without them: {' '.join(missing)}")
-    drop_in.write_text(
-        "# Written by the Omarchy installer. Not every installed kernel has these\n"
-        "# modules, and mkinitcpio fails on a module it cannot find, so each is\n"
-        "# left out only of the image for a kernel that lacks it.\n"
-        f"_omarchy_absent=({' '.join(missing)})\n"
-        "_omarchy_kept=()\n"
-        'for _omarchy_module in "${MODULES[@]}"; do\n'
-        '  if [[ " ${_omarchy_absent[*]} " == *" $_omarchy_module "* ]] &&\n'
-        '    ! modinfo -k "${KERNELVERSION:-$(uname -r)}" "$_omarchy_module" &>/dev/null; then\n'
-        "    continue\n"
-        "  fi\n"
-        '  _omarchy_kept+=("$_omarchy_module")\n'
-        "done\n"
-        'MODULES=("${_omarchy_kept[@]}")\n'
-        "unset _omarchy_absent _omarchy_kept _omarchy_module\n"
-    )
+    drop_in.write_text(_render_installer_module_filter_dropin(missing))
 
 
 def finalize_boot(ctx: InstallContext) -> None:
@@ -4556,11 +5015,15 @@ def _systemd_boot_esp_mount(ctx: InstallContext) -> str:
     return ctx.state.get("boot_esp_mount") or _boot_intent(ctx)["esp_mount"]
 
 
-def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str]:
+def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     """A pre-built image's inputs as build-root-image.sh records them
-    (prebuilt-uki-qualcomm.inputs): "sha256  path" lines."""
+    (prebuilt-uki-qualcomm.inputs): "sha256  path" lines, or None if unreadable."""
+    try:
+        text = recorded.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
     inputs = {}
-    for line in recorded.read_text().splitlines():
+    for line in text.splitlines():
         digest, _, path = line.partition("  ")
         if path:
             inputs[path] = digest
@@ -4573,8 +5036,8 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     omarchy-boot-switch install does it in the target, the way a factory reset
     of this install will: the boot store, mkinitcpio, a UKI per kernel with
     snapshot profiles, loader.conf and the fallback loader. The pre-built UKI
-    is Limine's fast path and isn't used: the boot images carry Omarchy's own
-    snapshot and restore hooks, which it lacks."""
+    is Limine's fast path and isn't used here: omarchy-boot-switch builds
+    and registers per-kernel snapshot profiles in its own boot store."""
     _skip_unused_t2_preset(ctx)
 
     snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
@@ -4591,8 +5054,7 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     if not ctx.state.get("boot_fallback", True):
         command.append("--no-fallback")
     # A selected kernel other than the image's boots first, as on Limine.
-    prebuilt_kernel_file = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.kernel"
-    image_kernel = prebuilt_kernel_file.read_text().strip() if prebuilt_kernel_file.is_file() else "linux-omarchy"
+    image_kernel, _ = _read_prebuilt_kernel(ctx.target, "linux-omarchy")
     selected_kernels = ctx.user_configuration.get("kernels") or []
     selected = next((k for k in selected_kernels if k != image_kernel and k in _installed_kernels(ctx)), None)
     if selected:
@@ -4651,99 +5113,205 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
 
 
 
-    # With a pre-built UKI in the image, copy it to the ESP and skip the ~4 s
-    # of limine-mkinitcpio. Without one, build it here as before. An image
-    # whose Omarchy draws the unlock prompt with its boot splash has none
-    # (build-root-image.sh): the splash needs the busybox initramfs built here.
+    # With a pre-built UKI in the image, copy it to the ESP and skip the ~4–6 s
+    # of limine-mkinitcpio. Without one, build it here as before. Images with
+    # Omarchy's boot splash pre-build a busybox + omarchy-splash UKI (requiring
+    # embedded root=/cryptdevice= via embed_cmdline); legacy Plymouth images
+    # pre-build a systemd + sd-encrypt UKI.
     #
-    # Encrypted installs take the pre-built path too. build-root-image.sh
-    # builds the UKI with the systemd hook set plus sd-encrypt, and Limine
-    # passes it the install's cmdline from its entry: rd.luks.name= names the
-    # LUKS partition and root=/dev/mapper/root the filesystem, so sd-encrypt
-    # unlocks it at a passphrase prompt. The same cmdline goes to
-    # /etc/default/limine and /etc/kernel/cmdline, where cryptdevice= serves
-    # the busybox initramfs the first kernel update's limine-mkinitcpio builds.
+    # Encrypted installs take the pre-built path too, and Limine passes the
+    # install's cmdline from its entry (while embed_cmdline writes it in place
+    # for direct EFI / Secure Boot): cryptdevice= serves busybox splash UKIs
+    # (and later kernel rebuilds), while rd.luks.name= serves legacy Plymouth
+    # systemd + sd-encrypt UKIs, unlocking the LUKS partition at a passphrase
+    # prompt before mounting root=/dev/mapper/root.
     prebuilt_uki = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.efi"
     # Limine names a UKI after the kernel package it belongs to, and the image
     # records which one it was built with (stock linux on older images).
-    prebuilt_kernel_file = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.kernel"
-    prebuilt_kernel = prebuilt_kernel_file.read_text().strip() if prebuilt_kernel_file.is_file() else "linux"
+    prebuilt_kernel, prebuilt_kernel_ok = _read_prebuilt_kernel(ctx.target, "linux")
+    prebuilt_kernel_unreadable = not prebuilt_kernel_ok
     uki_name = f"{_uki_prefix(ctx.target, config_text)}_{prebuilt_kernel}.efi"
     esp_uki = esp_root / "EFI" / "Linux" / uki_name
     used_prebuilt_uki = False
 
-    # The pre-built UKI was made before any hardware script ran. nvidia.sh and
-    # fix-t2.sh add early-loading modules (MODULES+= in mkinitcpio.conf.d), and
-    # a UKI without them is not what omarchy configured: on an NVIDIA machine
-    # it carries nouveau, no nvidia module and none of nvidia-utils' nouveau
-    # blacklist. Such a machine gets its UKIs built here, the way upstream
-    # builds them for everyone; the pre-built one stays the fast path for
-    # every machine that adds nothing.
-    added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
-    # An N1x always adds the same ones, and the image carries a UKI built with
-    # them: it takes that one instead.
-    n1x_uki = _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx)) if prebuilt_uki.is_file() else None
-    if n1x_uki:
-        info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
-        prebuilt_uki = n1x_uki
-        added_modules = []
-    # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
-    # (DeviceTreeAuto + HWIDs), shared Qualcomm early modules and Adreno microcode.
+    # Apply the boot-mode gate before probing platform/splash UKI candidates so
+    # BIOS and ENABLE_UKI=no installs go straight to the local build path.
+    has_uefi = arch.has_uefi()
+    uki_enabled = _limine_uki_enabled(config_text)
+    n1x_uki_candidate = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.efi"
     qualcomm_uki_candidate = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.efi"
-    qualcomm_uki = (
-        _qualcomm_prebuilt_uki(ctx.target, hw_platform())
-        if not n1x_uki and qualcomm_uki_candidate.is_file()
-        else None
+    has_prebuilt_candidate = prebuilt_uki.is_file() or n1x_uki_candidate.is_file() or qualcomm_uki_candidate.is_file()
+    kernel_dirs = _kernel_directories(ctx)
+    installed_kernels = list(dict.fromkeys(name for _, name in kernel_dirs))
+    kver_file = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.kver"
+    baked_kver: str | None = None
+    if kver_file.exists() or kver_file.is_symlink():
+        if not kver_file.is_file():
+            prebuilt_kernel_unreadable = True
+        else:
+            try:
+                baked_kver = kver_file.read_text(encoding="utf-8").strip()
+                if not baked_kver:
+                    prebuilt_kernel_unreadable = True
+            except (OSError, UnicodeDecodeError):
+                prebuilt_kernel_unreadable = True
+    prebuilt_kernel_removed = (
+        not prebuilt_kernel_unreadable
+        and (
+            not any(d.name == baked_kver and name == prebuilt_kernel for d, name in kernel_dirs)
+            if baked_kver is not None
+            else prebuilt_kernel not in installed_kernels
+        )
     )
-    if qualcomm_uki:
-        info("› Qualcomm: using the image's Snapdragon UKI, built with shared Snapdragon modules and device trees")
-        prebuilt_uki = qualcomm_uki
-        added_modules = []
-    if prebuilt_uki.is_file() and added_modules:
-        info(f"› hardware setup added initramfs modules ({'; '.join(added_modules)}); "
+    if has_prebuilt_candidate and has_uefi and not uki_enabled:
+        info("› ENABLE_UKI=no; building kernel and initramfs on this machine instead of using the pre-built UKI")
+    elif has_prebuilt_candidate and has_uefi and prebuilt_kernel_unreadable:
+        info("› pre-built UKI kernel record is unreadable; building the UKI on this machine")
+    elif has_prebuilt_candidate and has_uefi and prebuilt_kernel_removed:
+        if not installed_kernels:
+            detail = "is not installed"
+        elif baked_kver is not None and prebuilt_kernel in installed_kernels:
+            installed_kvers = ", ".join(d.name for d, name in kernel_dirs if name == prebuilt_kernel)
+            detail = f"release changed ({baked_kver} -> {installed_kvers})"
+        else:
+            detail = f"was replaced ({', '.join(installed_kernels)})"
+        info(f"› image kernel {prebuilt_kernel} {detail}; "
              "building the UKI on this machine instead of using the pre-built one")
 
-    # The console keymap is the image's too, and the LUKS prompt types with
-    # it. An image that reserved room for it takes this install's keyboard
-    # settings in place (uki_vconsole.py); one that did not is built here.
-    stale_keymap = _prebuilt_uki_keymap_stale(ctx.target)
+    added_modules: list[str] = []
+    n1x_uki: Path | None = None
+    qualcomm_uki: Path | None = None
+    splash_marker = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.splash"
+    is_splash_uki = splash_marker.exists() or splash_marker.is_symlink()
+    stale_keymap = ""
     vconsole = ctx.target / "etc" / "vconsole.conf"
     keymap_fits = False
-    if prebuilt_uki.is_file():
-        from .uki_vconsole import vconsole_fits, vconsole_is_nonlatin
-        if stale_keymap:
-            keymap_fits = vconsole_fits(prebuilt_uki, vconsole)
-            if not keymap_fits:
-                reason = (
-                    "uses a non-Latin layout that cannot be embedded in place"
-                    if vconsole_is_nonlatin(vconsole)
-                    else "differs from the pre-built UKI's, which has no room for it"
-                )
-                info(f"› keyboard layout {stale_keymap} {reason}; "
-                     "building the UKI on this machine so the LUKS prompt uses it")
-        elif vconsole_is_nonlatin(vconsole):
-            info("› non-Latin keyboard layout; keeping pre-built UKI on US for the LUKS prompt")
-    # And for an encrypted deferred install: its first boot unlocks with the
-    # provisioning key, which only an initramfs built here carries.
-    provisioning_key = _initramfs_carries_provisioning_key(ctx.target)
-    if prebuilt_uki.is_file() and provisioning_key:
-        info("› the first boot unlocks with the provisioning key; "
-             "building the UKI on this machine so its initramfs carries it")
-    skip_prebuilt = bool(added_modules) or (bool(stale_keymap) and not keymap_fits) or provisioning_key
+    splash_needs_rebuild = False
+    provisioning_key = False
+
+    if has_uefi and uki_enabled and not prebuilt_kernel_unreadable and not prebuilt_kernel_removed:
+        # The pre-built UKI was made before any hardware script ran. nvidia.sh and
+        # fix-t2.sh add early-loading modules (MODULES+= in mkinitcpio.conf.d), and
+        # a UKI without them is not what omarchy configured: on an NVIDIA machine
+        # it carries nouveau, no nvidia module and none of nvidia-utils' nouveau
+        # blacklist. Such a machine gets its UKIs built here, the way upstream
+        # builds them for everyone; the pre-built one stays the fast path for
+        # every machine that adds nothing.
+        added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+        # An N1x always adds the same ones, and the image carries a UKI built with
+        # them: it takes that one instead. Check for the artifact before running
+        # the platform chroot so x86_64 and Snapdragon skip it.
+        n1x_uki = (
+            _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
+            if n1x_uki_candidate.is_file()
+            else None
+        )
+        if n1x_uki:
+            info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
+            prebuilt_uki = n1x_uki
+            added_modules = []
+        # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
+        # (DeviceTreeAuto + HWIDs), shared Qualcomm early modules and Adreno microcode.
+        qualcomm_plan = (
+            _qualcomm_prebuilt_uki(ctx.target, hw_platform())
+            if not n1x_uki and qualcomm_uki_candidate.is_file()
+            else None
+        )
+        qualcomm_uki, qualcomm_fw_payload = qualcomm_plan if qualcomm_plan else (None, [])
+        if qualcomm_uki:
+            info("› Qualcomm: using the image's Snapdragon UKI, built with shared Snapdragon modules and device trees")
+            prebuilt_uki = qualcomm_uki
+            added_modules = []
+        if prebuilt_uki.is_file() and added_modules:
+            info(f"› hardware setup added initramfs modules ({'; '.join(added_modules)}); "
+                 "building the UKI on this machine instead of using the pre-built one")
+
+        # The console keymap is the image's too, and the LUKS prompt types with
+        # it. A splash pre-built UKI is used as-is when the target matches its
+        # baked keyboard layout (plain US by default); any other keyboard layout
+        # rebuilds on the machine so the UKI carries native /etc/vconsole.conf,
+        # /keymap.bin, and splash layouts. A legacy Plymouth UKI writes into its
+        # reserved room (uki_vconsole.py).
+        if prebuilt_uki.is_file():
+            if is_splash_uki:
+                from .uki_cmdline import cmdline_fits
+                if not splash_marker.is_file():
+                    baked_splash = None
+                else:
+                    try:
+                        baked_splash = splash_marker.read_bytes()
+                    except OSError:
+                        baked_splash = None
+                baked_keymap = _baked_keymap(ctx.target)
+                changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
+                if baked_splash is None:
+                    splash_needs_rebuild = True
+                    info("› pre-built splash marker is unreadable; building the UKI on this machine")
+                elif changed_configs:
+                    splash_needs_rebuild = True
+                    info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "
+                         "building the UKI on this machine instead of using the pre-built one")
+                elif not cmdline_fits(prebuilt_uki, cmdline, require_boot_sections=True):
+                    splash_needs_rebuild = True
+                    info("› pre-built splash UKI is incomplete or lacks room for the kernel cmdline; "
+                         "building the UKI on this machine so direct EFI and Secure Boot have root=")
+                elif not _splash_layout_matches(ctx.target, baked_splash, baked_keymap):
+                    splash_needs_rebuild = True
+                    info("› keyboard layout differs from the pre-built splash UKI; "
+                         "building the UKI on this machine so the LUKS prompt uses it")
+            else:
+                from .uki_cmdline import uki_sections_intact
+                from .uki_vconsole import vconsole_fits, vconsole_is_nonlatin
+                stale_keymap = _prebuilt_uki_keymap_stale(ctx.target)
+                if not uki_sections_intact(prebuilt_uki):
+                    splash_needs_rebuild = True
+                    info("› pre-built UKI is truncated or malformed; building the UKI on this machine")
+                elif stale_keymap == "(unreadable)":
+                    splash_needs_rebuild = True
+                    info("› keyboard config is unreadable; building the UKI on this machine")
+                elif stale_keymap:
+                    keymap_fits = vconsole_fits(prebuilt_uki, vconsole)
+                    if not keymap_fits:
+                        reason = (
+                            "uses a non-Latin layout that cannot be embedded in place"
+                            if vconsole_is_nonlatin(vconsole)
+                            else "differs from the pre-built UKI's, which has no room for it"
+                        )
+                        info(f"› keyboard layout {stale_keymap} {reason}; "
+                             "building the UKI on this machine so the LUKS prompt uses it")
+                elif vconsole_is_nonlatin(vconsole):
+                    info("› non-Latin keyboard layout; keeping pre-built UKI on US for the LUKS prompt")
+        # And for an encrypted deferred install: its first boot unlocks with the
+        # provisioning key, which only an initramfs built here carries.
+        provisioning_key = _initramfs_carries_provisioning_key(ctx.target)
+        if prebuilt_uki.is_file() and provisioning_key:
+            info("› the first boot unlocks with the provisioning key; "
+                 "building the UKI on this machine so its initramfs carries it")
+
+    skip_prebuilt = (
+        not uki_enabled
+        or prebuilt_kernel_unreadable
+        or prebuilt_kernel_removed
+        or bool(added_modules)
+        or (bool(stale_keymap) and not keymap_fits)
+        or splash_needs_rebuild
+        or provisioning_key
+    )
 
     # A selected kernel other than the image's boots first, as in omarchy's own
     # kernel migration. Written before any UKI is built so the entries sort by it.
-    selected = next((k for k in selected_kernels if k != prebuilt_kernel and k in _installed_kernels(ctx)), None)
+    default_kernel = prebuilt_kernel if prebuilt_kernel_ok else "linux-omarchy"
+    selected = next((k for k in selected_kernels if k != default_kernel and k in installed_kernels), None)
     if selected:
         text = "\n".join(l for l in default_limine.read_text().splitlines() if not re.match(r"\s*BOOT_ORDER\s*=", l))
         default_limine.write_text(f'{text}\nBOOT_ORDER="{selected}, {selected}-*, *, *fallback, Snapshots"\n')
-        info(f"› {selected} boots first; the image's kernel is {prebuilt_kernel}")
+        info(f"› {selected} boots first; the image's kernel is {default_kernel}")
 
     # A UKI is a UEFI executable. On BIOS firmware Limine boots a kernel and
     # initramfs pair, and limine-entry-tool --add-uki refuses ("Your system is
     # not using EFI mode"), so such a machine builds its boot files the normal
     # way below.
-    if prebuilt_uki.is_file() and not skip_prebuilt and not arch.has_uefi():
+    if has_prebuilt_candidate and not has_uefi:
         info("› BIOS firmware; the pre-built UKI is UEFI-only, building the boot files on this machine")
 
     # A board with a platform of its own boots by its hardware scripts' rules,
@@ -4759,7 +5327,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                 check=True,
             )
 
-    if prebuilt_uki.is_file() and not skip_prebuilt and arch.has_uefi() and (n1x_uki or qualcomm_uki or not _arm_platform_boot()):
+    if prebuilt_uki.is_file() and not skip_prebuilt and has_uefi and (n1x_uki or qualcomm_uki or not _arm_platform_boot()):
         used_prebuilt_uki = True
         limine_err: list[BaseException] = []
 
@@ -4775,39 +5343,48 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             daemon=True,
         )
         limine_thread.start()
+        esp_uki_stage = esp_uki.with_name(f".{esp_uki.name}.staging")
         try:
             with _time_step("LIMINE.deploy_prebuilt_uki (copy from image)"):
                 esp_uki.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(prebuilt_uki, esp_uki)
+                shutil.copy2(prebuilt_uki, esp_uki_stage)
                 info(f"› deployed pre-built UKI ({prebuilt_uki.stat().st_size >> 20} MiB)")
             # Before --add-uki: the Limine entry pins the UKI's BLAKE2B hash.
+            # Modify the non-.efi staging copy and rename into place only once
+            # every layout/firmware/cmdline write succeeds so a failed install
+            # never leaves an incomplete discoverable EFI/Linux/*.efi binary.
             if stale_keymap:
                 with _time_step("LIMINE.embed_vconsole (keyboard layout into the pre-built UKI)"):
                     from .uki_vconsole import embed_vconsole
                     # It fit a moment ago, in the copy's source. A prompt in the
                     # wrong layout locks the owner out, so nothing boots without it.
-                    if not embed_vconsole(esp_uki, vconsole):
+                    if not embed_vconsole(esp_uki_stage, vconsole):
                         raise RuntimeError(f"could not write keyboard layout {stale_keymap} into {esp_uki}")
                     info(f"› UKI carries keyboard layout {stale_keymap} for the console and the LUKS prompt")
-            if qualcomm_uki:
-                extra_fw = _qualcomm_qcom_firmware_files(ctx.target) or []
-                if extra_fw:
-                    with _time_step("LIMINE.append_initrd_firmware (early Qualcomm DRM firmware)"):
-                        from .uki_initrd_append import append_files_to_initrd
-                        payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
-                        if not append_files_to_initrd(esp_uki, payload):
-                            raise RuntimeError(f"could not append early Qualcomm firmware into {esp_uki}")
-                        info(f"› UKI carries {len(payload)} board firmware file(s) in appended initrd overlay")
+            if qualcomm_fw_payload:
+                with _time_step("LIMINE.append_initrd_firmware (early Qualcomm DRM firmware)"):
+                    from .uki_initrd_append import append_files_to_initrd
+                    if not append_files_to_initrd(esp_uki_stage, qualcomm_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
+                        raise RuntimeError(f"could not append early Qualcomm firmware into {esp_uki}")
+                    info(f"› UKI carries {len(qualcomm_fw_payload)} board firmware file(s) in appended initrd overlay")
             with _time_step("LIMINE.embed_cmdline (pre-built UKI boots without a loader)"):
                 from .uki_cmdline import embed_cmdline
-                if embed_cmdline(esp_uki, cmdline):
+                if embed_cmdline(esp_uki_stage, cmdline):
                     info("› UKI carries this install's cmdline; bootable from any loader")
+                elif is_splash_uki:
+                    raise RuntimeError(f"could not embed kernel cmdline into splash UKI {esp_uki}")
                 else:
                     info("› WARNING: UKI cmdline not embedded; only the Limine entry can boot it")
-        finally:
             limine_thread.join()
-        if limine_err:
-            raise limine_err[0]
+            if limine_err:
+                raise limine_err[0]
+            os.replace(esp_uki_stage, esp_uki)
+        finally:
+            try:
+                esp_uki_stage.unlink(missing_ok=True)
+            except OSError:
+                pass
+            limine_thread.join()
         # Register the boot entry in limine.conf, which limine-mkinitcpio
         # would have done after building the UKI. Without it limine.conf has
         # no Omarchy entry and the firmware menu comes up instead. Mirrors
@@ -4827,7 +5404,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         # kernel, which has no driver for the T2's keyboard. Build those the
         # normal way; the selected kernel is put first, as omarchy's own
         # kernel migration does.
-        extra_kernels = [k for k in _installed_kernels(ctx) if k != prebuilt_kernel]
+        extra_kernels = [k for k in installed_kernels if k != prebuilt_kernel]
         for kernel in extra_kernels:
             with _time_step(f"LIMINE.limine-mkinitcpio {kernel} (not covered by the pre-built UKI)"):
                 subprocess.run(["arch-chroot", str(ctx.target), "limine-mkinitcpio", kernel], check=True)
@@ -4875,6 +5452,12 @@ def _limine_combined_config_text(ctx: InstallContext, default_text: str) -> str:
     # /etc/default/limine has highest priority in limine-entry-tool.
     chunks.append(default_text)
     return "\n".join(chunks)
+
+
+def _limine_uki_enabled(config_text: str) -> bool:
+    """Whether Limine is configured to build and boot UKIs (matches
+    limine-entry-tool's literal ENABLE_UKI=no check)."""
+    return _limine_setting(config_text, "ENABLE_UKI", "yes") != "no"
 
 
 def _limine_setting(config_text: str, name: str, fallback: str | None = None) -> str | None:
@@ -5378,7 +5961,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
         if not limine_binary.exists() or limine_binary.stat().st_size == 0:
             raise RuntimeError(f"{limine_binary} missing or empty")
 
-        if _limine_setting(config_text, "ENABLE_UKI", "yes") == "no":
+        if not _limine_uki_enabled(config_text):
             _validate_linux_boot_entry(esp_mount, limine_conf_text, ctx.encrypt)
         else:
             # Hardware packages (omarchy-hw-intel-ptl, …) can swap the configured

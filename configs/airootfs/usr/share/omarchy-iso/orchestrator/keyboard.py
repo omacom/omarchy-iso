@@ -76,10 +76,11 @@ def configure_keyboard(target: Path, language: str, input_method: str | None = N
     vconsole_path = target / "etc" / "vconsole.conf"
     font = None
     if vconsole_path.exists():
-        font = next(
-            (line for line in vconsole_path.read_text().splitlines() if line.startswith("FONT=")),
-            None,
-        )
+        try:
+            vconsole_lines = vconsole_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            vconsole_lines = []
+        font = next((line for line in vconsole_lines if line.startswith("FONT=")), None)
 
     result = capture(["systemd-firstboot", f"--root={target}", f"--keymap={language}", "--force"])
     if result.returncode != 0:

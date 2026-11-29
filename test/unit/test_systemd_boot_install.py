@@ -201,7 +201,7 @@ class SystemdBootInstallTest(unittest.TestCase):
             self.commands,
         )
 
-    def test_a_free_space_install_s_esp_at_efi_reaches_the_install(self):
+    def test_a_pre_mounted_install_s_esp_at_efi_reaches_the_install(self):
         self.write("etc/snapper/configs/root", "")
         self.write("etc/kernel/cmdline", CMDLINE + "\n")
         self.ctx.omarchy_install["boot"] = {"esp_mount": "/efi"}

@@ -146,7 +146,7 @@ base_name() { # [VAR=value | VAR+=(value)]...
 
 # Every install is encrypted: its base image keeps the name encrypted ones had,
 # so a saved unencrypted one is never reused for it.
-[[ $(base_name) == omarchy-encrypted ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
+[[ $(base_name) == omarchy-encrypted ]] || fail "the install's base image moved to $(base_name), so existing ones are not reused"
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \

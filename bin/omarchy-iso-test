@@ -100,8 +100,6 @@ GUEST_HOSTNAME="omarchy-vm"
 while (($#)); do
   case "$1" in
     --keyboard) KEYBOARD_LABEL="$2"; shift ;;
-    # Every install is encrypted now; the flag stays accepted for old callers.
-    --encrypt) ;;
     --provision) PROVISION=true ;;
     # An OEM install is a deferred-provisioning install nobody answers for:
     # always full-disk and encrypted (the configurator's --oem path).
@@ -1378,7 +1376,7 @@ EOF
 }
 
 # Get a freshly booted system to a running Hyprland session, typing at the
-# LUKS prompt and/or login screen exactly like a user would.
+# LUKS prompt exactly like a user would.
 establish_session() {
   local waited=0
   sleep 10

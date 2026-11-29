@@ -64,8 +64,8 @@ eval "$(sed -n '/^detect_packages() {$/,/^}$/p' "$ROOT/test/integration.d/base-t
 eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$ROOT/test/integration.d/base-test.sh"; echo '}')"
 eval "$(sed -n '/^cidata_cloud_init() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 # ... and the harness's settings, with its defaults, which build_cidata reads:
-# the disk it lays the partitions out for, the UKI, encryption and keyboard
-# choices. All of them, so a setting the harness adds later comes along too.
+# the disk it lays the partitions out for, the UKI and keyboard choices. All
+# of them, so a setting the harness adds later comes along too.
 eval "$(grep -E '^[A-Z_]+="\$\{OMARCHY_INTEGRATION_[A-Z_]+:-[^}]*\}"$' "$ROOT/test/integration.d/base-test.sh")"
 ISO=$iso detect_packages
 build_cidata
@@ -128,10 +128,22 @@ screen() { # file -> the text on the screen
   qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$1\",\"format\":\"png\"}}" 2>/dev/null || return 0
   tesseract "$1" - 2>/dev/null | grep -v '^\s*$' || true
 }
-# The disk's passphrase, typed as its owner would at the LUKS prompt. The
-# guest password is lowercase letters, each its own QEMU key code.
-type_passphrase() {
-  local key
+# Every boot of the installed system asks for the disk's passphrase. Types it
+# on the prompt's own words, or on the logo alone twice running (OCR reads it
+# as OMARCHS and the like), since the splash before the prompt drops keys: as
+# test/integration.d's answer_luks_prompt does. The guest password is
+# lowercase letters, each its own QEMU key code.
+logo_ticks=0
+unlock_disk() { # the text on the screen
+  local key words=${1//[^[:alpha:]]/}
+  if [[ ${words,,} =~ ^([a-z]{0,3}arch[a-z]{0,3})?$ ]]; then
+    (( ++logo_ticks >= 2 )) || return 0
+  elif ! grep -qiE 'password is required|enter passphrase' <<<"$1"; then
+    logo_ticks=0
+    return 0
+  fi
+  logo_ticks=0
+  echo "  unlocking the disk"
   for key in $(grep -o . <<<"$GUEST_PASSWORD") ret; do
     qmp "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"$key\"}]}}"
   done
@@ -143,7 +155,7 @@ guest() { # a command, run on the installed system as its user
 
 # --- install and first boot ------------------------------------------------
 # The live ISO runs sshd too, but only the installed system has this user.
-start=$(date +%s) timeout=${TIMEOUT:-1500} tick=0 greeter_ticks=0 installing=false logo_ticks=0
+start=$(date +%s) timeout=${TIMEOUT:-1500} tick=0 greeter_ticks=0 installing=false
 until guest true 2>/dev/null; do
   elapsed=$(( $(date +%s) - start ))
   if ! kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null; then
@@ -184,21 +196,7 @@ until guest true 2>/dev/null; do
     if grep -qiE 'Tip:|Installing|Start boot option|Reboot Now' <<<"$text"; then
       installing=true
     fi
-    # Every install is encrypted, so the installed system's first boot asks
-    # for the passphrase. As in test/integration.d's answer_luks_prompt: the
-    # prompt's own words, or the logo alone twice running (OCR reads it as
-    # OMARCHS and the like), since the splash before it drops keystrokes.
-    words=${text//[^[:alpha:]]/}
-    if [[ $installing == "true" ]] && grep -qiE 'password is required|enter passphrase' <<<"$text"; then
-      echo "  $elapsed s: unlocking the disk"
-      type_passphrase
-    elif [[ $installing == "true" && ${words,,} =~ ^([a-z]{0,3}arch[a-z]{0,3})?$ ]] && (( ++logo_ticks >= 2 )); then
-      echo "  $elapsed s: unlocking the disk"
-      type_passphrase
-      logo_ticks=0
-    elif [[ ! ${words,,} =~ ^([a-z]{0,3}arch[a-z]{0,3})?$ ]]; then
-      logo_ticks=0
-    fi
+    [[ $installing != true ]] || unlock_disk "$text"
   fi
   sleep 10
 done
@@ -276,7 +274,9 @@ booted=$(guest 'cat /proc/sys/kernel/random/boot_id')
 guest "echo $GUEST_PASSWORD | sudo -S -p '' systemctl reboot" >/dev/null 2>&1 || true
 for _ in $(seq 1 60); do
   sleep 5
+  kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null || break
   now=$(guest 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ $now != "$booted" ]] && break
+  unlock_disk "$(screen "$out/shots/everyday-boot.png")"
 done
 guest 'timeout 180 systemctl is-system-running --wait; systemd-analyze' 2>/dev/null |
   grep -a '^Startup finished' >"$out/runs/everyday-boot/systemd-analyze.txt" ||

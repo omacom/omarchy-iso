@@ -40,7 +40,9 @@ check "systemd reports the system running (got: ${state:-nothing})" test "$state
 check "no failed units" test ! -s "$RUN_DIR/failed-units.txt"
 # The installer encrypts in 4096-byte sectors, btrfs's own block size
 # (orchestrator/luks_calibration.py); a volume formatted with 512 keeps them.
-if [[ $ENCRYPT == true ]]; then
+# A released ISO may predate how this tree's installer formats LUKS, so its
+# install is not held to it.
+if [[ $RELEASE_ISO != true ]]; then
   ssh_sudo 'cryptsetup luksDump "$(blkid -t TYPE=crypto_LUKS -o device | head -n 1)"' \
     >"$RUN_DIR/luks-dump.txt" 2>/dev/null || true
   sector=$(awk '$1 == "sector:" { print $2; exit }' "$RUN_DIR/luks-dump.txt")

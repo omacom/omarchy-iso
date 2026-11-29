@@ -443,12 +443,11 @@ jobs:
           # The variant's own install folder, named the way base-test.sh
           # names it. A job running every scenario also leaves pxe-test.sh's
           # -bios one, which can sort first and holds no install numbers.
-          firmware=uefi kb=us encrypt=true uki=false disk_gb=40 cpu_flags=
+          firmware=uefi kb=us uki=false disk_gb=40 cpu_flags=
           for setting in $VARIANT_ENV; do
             case $setting in
               OMARCHY_INTEGRATION_FIRMWARE=*) firmware=${setting#*=} ;;
               OMARCHY_INTEGRATION_KB_LAYOUT=*) kb=${setting#*=} ;;
-              OMARCHY_INTEGRATION_ENCRYPT=*) encrypt=${setting#*=} ;;
               OMARCHY_INTEGRATION_UKI=*) uki=${setting#*=} ;;
               OMARCHY_INTEGRATION_DISK_GB=*) disk_gb=${setting#*=} ;;
               OMARCHY_INTEGRATION_CPU_FLAGS=*) cpu_flags=${setting#*=} ;;
@@ -459,7 +458,7 @@ jobs:
           [ "$firmware" != bios ] || suffix+=-bios
           [ "$VARIANT" = default ] || suffix+="-$VARIANT"
           [ "$kb" = us ] || suffix+="-kb$kb"
-          [ "$encrypt" != true ] || suffix+=-luks
+          suffix+=-luks
           [ "$uki" != true ] || suffix+=-uki
           [ "$disk_gb" = 40 ] || suffix+="-${disk_gb}g"
           [ -z "$cpu_flags" ] || suffix+="-cpu${cpu_flags//[^a-zA-Z0-9_-]/}"

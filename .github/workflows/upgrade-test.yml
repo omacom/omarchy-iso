@@ -106,9 +106,9 @@ jobs:
               chmod 0755 /usr/local/bin/omarchy-pkg-add
               mkdir -p upgrade-evidence
               status=0
-              # upgrade-test boots the install itself, with nobody there to
-              # unlock a disk, so this install is unencrypted.
-              OMARCHY_INTEGRATION_ENCRYPT=false ./test/integration release/*.iso boot --release-iso --no-preview --memory 8192 --timeout 1800 || status=$?
+              # The install is encrypted, as every one is: upgrade-test unlocks
+              # its first boot and turns on Passwordless Login for the rest.
+              ./test/integration release/*.iso boot --release-iso --no-preview --memory 8192 --timeout 1800 || status=$?
               if [ "$status" = 0 ]; then
                 VM_STATE_DIR=/w ./test/upgrade-test "$(ls -d test-runs/*-integration*)" "$TO" upgrade-evidence || status=$?
               else

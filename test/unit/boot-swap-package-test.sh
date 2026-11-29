@@ -103,8 +103,14 @@ echo "ok - a release rehearsal builds omarchy-boot-systemd with the omarchy it i
   "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1 || true
 [[ $(sed -n 's/^OMARCHY_ISO_BOOT_LOADER=//p' "$TEST_DOCKER_LOG") == "systemd-boot" ]] ||
   fail "omarchy-iso-make did not forward OMARCHY_ISO_BOOT_LOADER into the container"
-if (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=sd-boot \
-  "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1; then
+: >"$TEST_DOCKER_LOG"
+invalid_err=""
+if invalid_err=$(cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=sd-boot \
+  "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal 2>&1); then
   fail "omarchy-iso-make accepted an invalid OMARCHY_ISO_BOOT_LOADER value"
 fi
+[[ $invalid_err == *"OMARCHY_ISO_BOOT_LOADER must be 'limine' or 'systemd-boot' (got 'sd-boot')"* ]] ||
+  fail "omarchy-iso-make did not report invalid OMARCHY_ISO_BOOT_LOADER" "$invalid_err"
+[[ ! -s $TEST_DOCKER_LOG ]] ||
+  fail "omarchy-iso-make invoked docker despite invalid OMARCHY_ISO_BOOT_LOADER" "$(cat "$TEST_DOCKER_LOG")"
 echo "ok - omarchy-iso-make forwards OMARCHY_ISO_BOOT_LOADER and rejects invalid values"

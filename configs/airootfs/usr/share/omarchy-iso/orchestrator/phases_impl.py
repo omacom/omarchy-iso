@@ -3994,96 +3994,30 @@ def _prebuilt_module_lines(target: Path) -> set[str]:
     return {line for line in recorded.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
 
 
-_MODPROBE_RECORD_LINE = re.compile(r"^([0-9a-f]{64}|mask)  ((?:etc|usr/lib)/modprobe\.d/[^/]+\.conf)$")
-_PLAIN_OPTIONS_LINE = re.compile(rb"^[ \t\r]*(?:$|#|options[ \t])")
+_MODPROBE_BLOCK = re.compile(r"\s*(blacklist|install)\s")
 
 
-def _is_plain_options_conf(raw: bytes) -> bool:
-    """True when raw is printable ASCII with no backslashes and only blank,
-    comment, or options lines (matching build-root-image.sh's record_modprobe_blocks)."""
-    if b"\\" in raw or any(b not in (9, 10, 13) and not (32 <= b <= 126) for b in raw):
-        return False
-    return all(_PLAIN_OPTIONS_LINE.match(line) for line in raw.split(b"\n"))
+def _prebuilt_uki_missing_blacklists(target: Path, uki: Path) -> list[str]:
+    """Target modprobe.d blacklist/install lines absent from this UKI's record.
 
-
-def _prebuilt_uki_changed_modprobe(target: Path, uki: Path) -> list[str]:
-    """Return modprobe.d *.conf paths whose driver-loading rules differ from this
-    UKI's recorded manifest, or ["(unreadable)"] on corrupt/unreadable inputs.
-
-    Plain options-only files (such as fix-fkeys.sh's hid_apple/hid_asus drop-in)
-    are excluded unless they share a basename with a /usr/lib/modprobe.d file.
-    Every other .conf file (blacklists, install overrides, continuations, masks)
-    is compared by SHA-256 so order, whitespace, and syntax edge cases need no parser.
+    options lines are skipped because fix-fkeys.sh writes one on nearly every
+    install.
     """
-    recorded_path = uki.with_suffix(".modprobe")
-    recorded: dict[str, str] = {}
-    try:
-        st = os.stat(recorded_path)
-    except FileNotFoundError:
-        if recorded_path.is_symlink():
-            return ["(unreadable)"]
-    except OSError:
-        return ["(unreadable)"]
-    else:
-        if not stat.S_ISREG(st.st_mode):
-            return ["(unreadable)"]
-        try:
-            lines = recorded_path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            return ["(unreadable)"]
-        for line in lines:
-            if not line:
-                continue
-            m = _MODPROBE_RECORD_LINE.match(line)
-            if not m or m.group(2) in recorded:
-                return ["(unreadable)"]
-            recorded[m.group(2)] = m.group(1)
-
-    current: dict[str, str] = {}
+    record = uki.with_suffix(".modprobe")
+    recorded = (
+        {line for line in record.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
+        if record.is_file()
+        else set()
+    )
+    current = set()
     for directory in ("etc/modprobe.d", "usr/lib/modprobe.d"):
-        modprobe_dir = target / directory
-        try:
-            names = os.listdir(modprobe_dir)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return ["(unreadable)"]
-        for name in names:
-            if name.startswith(".") or not name.endswith(".conf"):
+        for conf in (target / directory).glob("*.conf"):
+            if conf.name.startswith(".") or not conf.is_file():
                 continue
-            rel = f"{directory}/{name}"
-            conf = modprobe_dir / name
-            try:
-                st = os.lstat(conf)
-                if stat.S_ISLNK(st.st_mode):
-                    if os.readlink(conf) == "/dev/null":
-                        current[rel] = "mask"
-                        continue
-                    return ["(unreadable)"]
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return ["(unreadable)"]
-            if stat.S_ISDIR(st.st_mode):
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                return ["(unreadable)"]
-            try:
-                raw = conf.read_bytes()
-            except OSError:
-                return ["(unreadable)"]
-            if _is_plain_options_conf(raw):
-                if directory != "etc/modprobe.d":
-                    continue
-                try:
-                    os.lstat(target / "usr/lib/modprobe.d" / name)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    return ["(unreadable)"]
-            current[rel] = hashlib.sha256(raw).hexdigest()
-
-    return sorted(k for k in set(current) | set(recorded) if current.get(k) != recorded.get(k))
+            for line in conf.read_text(encoding="utf-8", errors="backslashreplace").splitlines():
+                if _MODPROBE_BLOCK.match(line):
+                    current.add(" ".join(line.split()))
+    return sorted(current - recorded)
 
 
 _N1X_GENERATED_DROPINS = frozenset({
@@ -5280,7 +5214,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     keymap_fits = False
     splash_needs_rebuild = False
     provisioning_key = False
-    changed_modprobe: list[str] = []
+    missing_blacklists: list[str] = []
 
     if has_uefi and uki_enabled and not prebuilt_kernel_unreadable and not prebuilt_kernel_removed:
         # The pre-built UKI was made before any hardware script ran. nvidia.sh and
@@ -5380,23 +5314,20 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         if prebuilt_uki.is_file() and provisioning_key:
             info("› the first boot unlocks with the provisioning key; "
                  "building the UKI on this machine so its initramfs carries it")
-        if prebuilt_uki.is_file():
-            changed_modprobe = _prebuilt_uki_changed_modprobe(ctx.target, prebuilt_uki)
-            if changed_modprobe == ["(unreadable)"]:
-                info("› modprobe metadata is unreadable; building the UKI on this machine")
-            elif changed_modprobe:
-                info(f"› hardware setup changed modprobe rules ({', '.join(changed_modprobe)}); "
-                     "building the UKI on this machine instead of using the pre-built one")
+        missing_blacklists = _prebuilt_uki_missing_blacklists(ctx.target, prebuilt_uki) if prebuilt_uki.is_file() else []
+        if missing_blacklists:
+            info(f"› hardware setup added driver blacklists ({'; '.join(missing_blacklists)}); "
+                 "building the UKI on this machine instead of using the pre-built one")
 
     skip_prebuilt = (
         not uki_enabled
         or prebuilt_kernel_unreadable
         or prebuilt_kernel_removed
         or bool(added_modules)
+        or bool(missing_blacklists)
         or (bool(stale_keymap) and not keymap_fits)
         or splash_needs_rebuild
         or provisioning_key
-        or bool(changed_modprobe)
     )
 
     # A selected kernel other than the image's boots first, as in omarchy's own

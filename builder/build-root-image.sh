@@ -72,39 +72,13 @@ n1x_module_lines() {
   grep -hE '^\s*MODULES\s*\+?=' "$1" | sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u
 }
 
-# Hash every modprobe.d *.conf file that can affect driver loading (anything
-# other than a plain ASCII options-only regular file, plus /dev/null masks).
-# Plain options-only files are skipped so fix-fkeys.sh (options hid_apple/hid_asus)
-# keeps the pre-built UKI fast path on ordinary installs.
+# Driver-blocking modprobe.d lines carried by a pre-built UKI, normalized the
+# way the installer reads them (_prebuilt_uki_missing_blacklists). options lines
+# are skipped: fix-fkeys.sh writes one on nearly every install.
 record_modprobe_blocks() {
-  local src=$1 out=$2 dir f name rel hash rc
-  : >"$out" || return 1
-  for dir in etc/modprobe.d usr/lib/modprobe.d; do
-    for f in "$src/$dir"/*.conf; do
-      [[ -L $f || -e $f ]] || continue
-      name=${f##*/}
-      rel="$dir/$name"
-      if [[ -L $f ]]; then
-        if [[ $(readlink "$f") == /dev/null ]]; then
-          printf 'mask  %s\n' "$rel" >>"$out" || return 1
-        else
-          printf 'symlink  %s\n' "$rel" >>"$out" || return 1
-        fi
-        continue
-      fi
-      [[ -f $f ]] || continue
-      if [[ $dir != etc/modprobe.d || ( ! -e $src/usr/lib/modprobe.d/$name && ! -L $src/usr/lib/modprobe.d/$name ) ]]; then
-        rc=0; LC_ALL=C grep -aqE $'[\\]|[^\t\r -~]' "$f" || rc=$?
-        if (( rc == 1 )); then
-          rc=0; LC_ALL=C grep -aqvE $'^[ \t\r]*($|#|options[ \t])' "$f" || rc=$?
-          (( rc == 1 )) && continue
-        fi
-      fi
-      hash=$(sha256sum <"$f") || return 1
-      printf '%s  %s\n' "${hash%% *}" "$rel" >>"$out" || return 1
-    done
-  done
-  LC_ALL=C sort -o "$out" "$out"
+  local src=$1 out=$2
+  { grep -hE '^\s*(blacklist|install)\s' "$src"/etc/modprobe.d/*.conf "$src"/usr/lib/modprobe.d/*.conf 2>/dev/null || true; } |
+    sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$out"
 }
 
 install_uki_tmp_files() {
@@ -207,7 +181,6 @@ build_generic_uki_in() {
       echo "Pre-built UKI: $(du -h "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
       prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" || return 2
       cp -p "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" "$out_dir/prebuilt-uki.efi" || return 1
-      record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki.modprobe" || return 1
     else
       echo "WARNING: mkinitcpio ran but left no UKI; the installer will build one"
       return 3
@@ -1249,6 +1222,7 @@ else
   # or changes mkinitcpio configs (e.g. resume) builds its own UKI.
   { grep -hE '^\s*MODULES\s*\+?=' "$root"/etc/mkinitcpio.conf.d/*.conf 2>/dev/null || true; } |
     sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$root/var/lib/omarchy-iso/prebuilt-uki.modules"
+  record_modprobe_blocks "$root" "$root/var/lib/omarchy-iso/prebuilt-uki.modprobe"
   if ! (
     cd "$root/etc" 2>/dev/null || exit 1
     shopt -s nullglob
@@ -1469,7 +1443,7 @@ CONF
     cp -p "$root/etc/kernel/cmdline.prebuilt-uki" "$uki_tmp/cmdline.prebuilt-uki"
     rm -f "$root/etc/mkinitcpio-prebuilt-uki.conf" "$root/etc/kernel/cmdline.prebuilt-uki" \
       "$root/etc/vconsole.conf.prebuilt-uki" "$root/usr/lib/initcpio/install/omarchy-vconsole-room" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,modprobe} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
       "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
       "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
     if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
@@ -1497,7 +1471,7 @@ CONF
   fi
 
   if (( ! ${prebuilt_async:-0} && ! prebuilt_ukis )); then
-    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,modprobe} \
+    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
       "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
       "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
   fi
@@ -1509,7 +1483,7 @@ CONF
       # DeviceTreeAuto + HWIDs + shared Qualcomm early modules + Adreno microcode)
       # so standard Snapdragon installs copy it in place instead of spending ~7s
       # running mkinitcpio + ukify on the target.
-      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,modprobe} \
+      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
         "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
       if [[ $(uname -m) == aarch64 ]] && ! build_qualcomm_prebuilt_uki; then
         echo "WARNING: no Qualcomm pre-built UKI; Snapdragon installs will build their own"
@@ -1524,17 +1498,13 @@ CONF
         if [[ -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" ]]; then
           echo "Pre-built UKI: $(du -h "$root/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
           prebuilt_uki_size_ok "$root/var/lib/omarchy-iso/prebuilt-uki.efi" || exit 1
-          if ! record_modprobe_blocks "$root" "$root/var/lib/omarchy-iso/prebuilt-uki.modprobe"; then
-            echo "WARNING: could not record modprobe configs; skipping pre-built UKI"
-            rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,modprobe}
-          fi
         else
           echo "WARNING: mkinitcpio ran but left no UKI; the installer will build one"
         fi
       else
         echo "WARNING: mkinitcpio failed; the installer will build the UKI"
         # Clean up any partial output that would upset btrfs shrink downstream.
-        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,modprobe}
+        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi"
       fi
     fi
   fi
@@ -1647,7 +1617,7 @@ join_prebuilt_boot_images() {
     if (( generic_status == 2 )); then
       exit 1
     elif (( generic_status != 0 )); then
-      rm -f "$prebuilt_out/prebuilt-uki".{efi,modprobe}
+      rm -f "$prebuilt_out/prebuilt-uki.efi"
     fi
   fi
 

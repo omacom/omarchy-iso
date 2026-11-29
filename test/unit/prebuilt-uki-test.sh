@@ -77,8 +77,6 @@ eval "$(sed -n '/^_with_image_overlay() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^with_image_overlay() {$/,/^}$/p' "$builder")"
 declare -F derive_splash_uki_config >/dev/null || fail "the builder has no derive_splash_uki_config"
 declare -F run_generic_uki_mkinitcpio >/dev/null || fail "the builder has no run_generic_uki_mkinitcpio"
-eval "$(sed -n '/^record_modprobe_blocks() {$/,/^}$/p' "$builder")"
-declare -F record_modprobe_blocks >/dev/null || fail "the builder has no record_modprobe_blocks"
 
 splash_gate=$(awk '
   !in_block && /^  prebuilt_ukis=1$/ { in_block = 1 }
@@ -307,12 +305,13 @@ overlay_rc=0
 # Verify N1x and Qualcomm splash builds actually invoke mkinitcpio with
 # LOCALE=en_US.UTF-8, and verify Qualcomm quiet-efivars insertion with base
 # first, later, and absent.
+eval "$(sed -n '/^record_modprobe_blocks() {$/,/^}$/p' "$builder")"
 eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up N1x/ { if (/^# Set up N1x/) exit; print }' "$builder")"
 eval "$(awk '/^build_qualcomm_uki_in\(\) \{$/,/^build_qualcomm_prebuilt_uki\(\) \{$/ { if (/^build_qualcomm_prebuilt_uki/) exit; print }' "$builder")"
 n1x_merged="$work/n1x-merged"
 n1x_out="$work/n1x-out"
 mkdir -p "$n1x_merged/etc/modprobe.d" "$n1x_merged/usr/lib/modprobe.d" "$n1x_merged/var/lib/omarchy-iso" "$n1x_out"
-printf '  blacklist nouveau  \noptions nvidia_drm modeset=1\n' >"$n1x_merged/usr/lib/modprobe.d/nvidia-utils.conf"
+printf 'blacklist  nouveau\noptions nvidia_drm modeset=1\n' >"$n1x_merged/usr/lib/modprobe.d/nvidia-utils.conf"
 cat >"$n1x_merged/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
 MODULES=(thunderbolt)
 HOOKS=(base udev omarchy-splash encrypt)
@@ -339,9 +338,8 @@ grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/n1x-chroot.log" ||
   fail "build_n1x_uki_stage did not invoke mkinitcpio with LOCALE=en_US.UTF-8: $(cat "$work/n1x-chroot.log")"
 grep -Fq "MODULES+=(nvidia)" "$n1x_merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" ||
   fail "build_n1x_uki_stage did not append N1x modules"
-n1x_nv_hash=$(sha256sum <"$n1x_merged/usr/lib/modprobe.d/nvidia-utils.conf")
-[[ $(cat "$n1x_out/prebuilt-uki-n1x.modprobe") == "${n1x_nv_hash%% *}  usr/lib/modprobe.d/nvidia-utils.conf" ]] ||
-  fail "build_n1x_uki_stage did not record N1x modprobe hash: $(cat "$n1x_out/prebuilt-uki-n1x.modprobe")"
+[[ $(cat "$n1x_out/prebuilt-uki-n1x.modprobe") == "blacklist nouveau" ]] ||
+  fail "build_n1x_uki_stage did not record N1x modprobe blacklists"
 
 run_qcom_in_fixture() {
   local name=$1 hooks_line=$2
@@ -401,23 +399,6 @@ if run_qcom_in_fixture "base-absent" "HOOKS=(udev omarchy-splash encrypt)"; then
   fail "build_qualcomm_uki_in must fail closed when base hook is absent"
 fi
 grep -Fq 'prebuilt-uki.kver' "$builder" || fail "build-root-image.sh does not record prebuilt-uki.kver"
-grep -Fq 'record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki.modprobe" || return 1' "$builder" ||
-  fail "build_generic_uki_in does not record prebuilt-uki.modprobe"
-grep -Fq 'if ! record_modprobe_blocks "$root" "$root/var/lib/omarchy-iso/prebuilt-uki.modprobe"; then' "$builder" ||
-  fail "sync generic UKI path does not guard prebuilt-uki.modprobe recording"
-mp_root="$work/modprobe-root"
-mkdir -p "$mp_root/etc/modprobe.d" "$mp_root/usr/lib/modprobe.d"
-printf '\toptions\thid_apple fnmode=2\r\n# comment\n' >"$mp_root/etc/modprobe.d/omarchy-toprow.conf"
-printf 'options foo bar\x00\n' >"$mp_root/etc/modprobe.d/nul.conf"
-printf 'blacklist bcma\n' >"$mp_root/usr/lib/modprobe.d/wl.conf"
-ln -s /dev/null "$mp_root/etc/modprobe.d/vendor.conf"
-printf 'blacklist hidden_mod\n' >"$mp_root/etc/modprobe.d/.hidden.conf"
-record_modprobe_blocks "$mp_root" "$work/modprobe.out"
-wl_hash=$(sha256sum <"$mp_root/usr/lib/modprobe.d/wl.conf")
-nul_hash=$(sha256sum <"$mp_root/etc/modprobe.d/nul.conf")
-expected_mp=$(printf '%s\n' "mask  etc/modprobe.d/vendor.conf" "${wl_hash%% *}  usr/lib/modprobe.d/wl.conf" "${nul_hash%% *}  etc/modprobe.d/nul.conf" | LC_ALL=C sort | paste -sd '|')
-[[ $(paste -sd '|' "$work/modprobe.out") == "$expected_mp" ]] ||
-  fail "record_modprobe_blocks mismatch: $(cat "$work/modprobe.out")"
 echo "ok - an image with the boot splash derives MODULES/BINARIES/FILES/HOOKS, preserves fatal size exit 2, passes UTF-8 LOCALE, and records prebuilt-uki.splash"
 
 # The builder invokes mkinitcpio -c/-U directly and never through a preset.

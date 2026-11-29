@@ -858,14 +858,10 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.modules").write_text(
             "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nMODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
         )
-        nv_text = b"blacklist nouveau\n"
-        nv_hash = hashlib.sha256(nv_text).hexdigest()
-        (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text(
-            f"{nv_hash}  usr/lib/modprobe.d/nvidia-utils.conf\n"
-        )
+        (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text("blacklist nouveau\n")
         nv = t_n1x / "usr/lib/modprobe.d/nvidia-utils.conf"
         nv.parent.mkdir(parents=True, exist_ok=True)
-        nv.write_bytes(nv_text)
+        nv.write_text("blacklist nouveau\n")
         with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
             calls_n1x = self._run_finalize(t_n1x)
         self.assertTrue(any("--add-uki" in c for c in calls_n1x))

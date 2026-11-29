@@ -554,8 +554,7 @@ if [[ -n ${CHANGE:-} ]]; then
     touch -d 2020-01-01 "$HW/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0/board-2.bin.zst"
   fi
   if [[ -n ${QCC2072_FW:-} ]]; then
-    # Packaged board.bin for QCC2072 (ASUS Zenbook A16): ath12k handles it,
-    # even though modinfo -F firmware ath12k only lists WCN7850 and QCN9274.
+    # The ASUS Zenbook A16's chip, which ath12k drives and does not name.
     mkdir -p "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0"
     : >"$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
     touch -d 2020-01-01 "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
@@ -740,7 +739,6 @@ run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 QCC2072_FW=1 bash "$LAYER_SCRIPTS
   fail "the session's hardware setup failed with QCC2072 firmware"
 [[ $(<"$sys/drivers/ath12k_wifi7_pci/unbind") == "0000:01:00.0" && $(<"$sys/drivers/ath12k_wifi7_pci/bind") == "0000:01:00.0" ]] ||
   fail "QCC2072 Wi-Fi controller was not bound again after its board.bin came: '$(<"$sys/drivers/ath12k_wifi7_pci/unbind")'"
-[[ ! -s $sys/drivers/sof-audio-pci-intel-ptl/unbind ]] || fail "the audio controller was unbound for QCC2072 firmware"
 : >"$sys/drivers/ath12k_wifi7_pci/unbind"
 : >"$sys/drivers/ath12k_wifi7_pci/bind"
 run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 IPU=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||

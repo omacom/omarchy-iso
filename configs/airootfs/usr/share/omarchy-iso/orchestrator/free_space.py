@@ -416,7 +416,7 @@ def execute_free_space_plan(ctx) -> None:
                 pass
 
         _run_disk_cmd(
-            ["mount", "-o", "noatime,compress=zstd,subvol=@", root_mapper, str(ctx.target)],
+            ["mount", "-o", "noatime,compress=zstd:1,subvol=@", root_mapper, str(ctx.target)],
             f"mounting target root {ctx.target}",
         )
         esp_target = ctx.target / esp_mount.lstrip("/")
@@ -426,7 +426,7 @@ def execute_free_space_plan(ctx) -> None:
 
         for subvol, rel in (("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")):
             _run_disk_cmd(
-                ["mount", "-o", f"noatime,compress=zstd,subvol={subvol}", root_mapper, str(ctx.target / rel)],
+                ["mount", "-o", f"noatime,compress=zstd:1,subvol={subvol}", root_mapper, str(ctx.target / rel)],
                 f"mounting /{rel}",
             )
 

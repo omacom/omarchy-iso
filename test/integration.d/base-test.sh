@@ -898,7 +898,7 @@ EOF
                         "dev_path": null,
                         "flags": [],
                         "fs_type": "btrfs",
-                        "mount_options": [ "compress=zstd" ],
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
                         "mountpoint": null,
                         "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
                         "size": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $main_size },

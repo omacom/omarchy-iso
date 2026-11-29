@@ -515,6 +515,8 @@ class PhasesIntegrationTests(unittest.TestCase):
             self.assertEqual(ctx.omarchy_install["storage"]["root_mapper"], "/dev/mapper/omarchy_root")
             self.assertEqual(ctx.omarchy_install["storage"]["luks_uuid"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
             self.assertIn(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", "/dev/mapper/omarchy_root"], cmds)
+            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@", "/dev/mapper/omarchy_root", str(ctx.target)], cmds)
+            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@home", "/dev/mapper/omarchy_root", str(ctx.target / "home")], cmds)
             self.assertIn(["mount", "-t", "vfat", efi_dev, str(ctx.target / "boot")], cmds)
             self.assertIn(["wipefs", "-af", efi_dev], cmds)
             self.assertIn(["wipefs", "-af", root_dev], cmds)

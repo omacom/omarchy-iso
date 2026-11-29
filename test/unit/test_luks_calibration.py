@@ -590,7 +590,7 @@ class DeferredArgon2Keyslot(unittest.TestCase):
                 handler.is_unlocked = lambda: len(calls) >= 2
                 with tuning.defer_argon2_keyslot() as deferred:
                     wrapped(handler)
-                    stop.assert_called_once_with(wait=0)
+                    stop.assert_called_once_with()
                     self.assertEqual(len(deferred), 1)
                     vk = handler.omarchy_volume_key
                     self.assertTrue(handler.omarchy_keep_volume_key)
@@ -831,7 +831,7 @@ class UnifiedLuksFormatTest(unittest.TestCase):
     def test_full_disk_deferred_cached_and_uncached_keyring_policy(self):
         cmd = COMMAND[:-1] + [str(self.image)]
         handler, calls, deferred, stop, stop_keyring = self._run_full_disk(cmd, cached=True)
-        stop.assert_called_once_with(wait=0)
+        stop.assert_called_once_with()
         stop_keyring.assert_not_called()
         self.assertEqual(len(deferred), 1)
         self.assertEqual(calls[0][1], None)
@@ -843,7 +843,7 @@ class UnifiedLuksFormatTest(unittest.TestCase):
         self.assertEqual(self._leftover_keys(), [])
 
         handler, calls, deferred, stop, stop_keyring = self._run_full_disk(cmd, cached=False)
-        stop.assert_called_once_with(wait=0)
+        stop.assert_called_once_with()
         stop_keyring.assert_called_once_with()
         self.assertEqual(len(deferred), 1)
         self.assertIn("--iter-time", deferred[0].enroll_cmd)
@@ -873,7 +873,7 @@ class UnifiedLuksFormatTest(unittest.TestCase):
                         mock.patch.object(luks, "stop_early_keyring") as stop_keyring, \
                         mock.patch.object(luks.subprocess, "run", side_effect=fake_run):
                     entry = luks.format_and_open_luks(str(self.image), "omarchy_root", b"secret")
-                stop.assert_called_once_with(wait=0)
+                stop.assert_called_once_with()
                 self.assertIsNotNone(entry)
                 if cached:
                     stop_keyring.assert_not_called()
@@ -945,6 +945,33 @@ class UnifiedLuksFormatTest(unittest.TestCase):
                 self.assertEqual(self._leftover_keys(), [handler.omarchy_volume_key])
                 handler.omarchy_volume_key.unlink()
 
+    def test_custom_pbkdf_policies_cancel_calibration_and_bypass_deferral(self):
+        cases = [
+            ("iter_time_10000", ["--iter-time", "10000"], True),
+            ("pbkdf_memory_split", ["--pbkdf-memory", "524288"], False),
+            ("pbkdf_memory_eq", ["--pbkdf-memory=524288"], False),
+            ("pbkdf_parallel_split", ["--pbkdf-parallel", "2"], False),
+            ("pbkdf_parallel_eq", ["--pbkdf-parallel=2"], False),
+        ]
+        for label, extra, replace_iter in cases:
+            with self.subTest(case=label):
+                custom_cmd = COMMAND[:-1] + [str(self.image)]
+                idx = custom_cmd.index("--iter-time")
+                if replace_iter:
+                    custom_cmd = custom_cmd[:idx] + extra + custom_cmd[idx + 2:]
+                else:
+                    custom_cmd = custom_cmd[:idx] + extra + custom_cmd[idx:]
+                handler, calls, deferred, stop, _ = self._run_full_disk(
+                    custom_cmd, defer_ctx=True, can_defer=True, cached=True,
+                )
+                stop.assert_called_once_with(wait=0)
+                self.assertEqual(deferred, [])
+                self.assertNotIn("--key-slot", calls[0][0])
+                self.assertNotIn("--pbkdf-force-iterations", calls[0][0])
+                for tok in extra:
+                    self.assertIn(tok, calls[0][0])
+                handler.omarchy_volume_key.unlink()
+
     def test_full_disk_unlinks_all_keyfiles_on_runtime_error_and_keyboard_interrupt(self):
         cmd = COMMAND[:-1] + [str(self.image)]
         for exc_cls in (RuntimeError, KeyboardInterrupt):
@@ -1001,6 +1028,46 @@ class UnifiedLuksFormatTest(unittest.TestCase):
                         luks.format_and_open_luks(str(self.image), "omarchy_root", b"secret")
                 self.assertEqual(self._leftover_keys(), [])
 
+
+    def test_deferred_format_waits_for_in_flight_calibration(self):
+        # When verification finishes before an overlapping calibration, deferred
+        # format must wait (bounded) so slot 0 receives calibrated costs.
+        def finish_calibration():
+            self.state.write_text(json.dumps({
+                "schema": 1, "iter_time": 2000, "key_size": 512,
+                "iterations": 9, "memory": luks.MAX_MEMORY, "parallel": 4,
+                "cpus": os.cpu_count(),
+            }))
+
+        cmd = [
+            "cryptsetup", "--batch-mode",
+            "--type", "luks2", "--pbkdf", "argon2id",
+            "--iter-time", "2000", "--key-size", "512",
+            "luksFormat", str(self.image),
+        ]
+        vkey = self.directory / "vkey"
+        vkey.write_bytes(b"k" * 64)
+        with mock.patch.object(luks, "STATE", self.state), \
+             mock.patch.object(luks, "VOLUME_KEY_DIR", self.directory), \
+             mock.patch.object(luks, "memory_total", return_value=16 * 1024 * 1024), \
+             mock.patch.object(luks, "memory_available", return_value=12 * 1024 * 1024), \
+             mock.patch.object(luks.os, "fstat", side_effect=self._root_stat), \
+             mock.patch.object(luks, "can_defer_keyslot", return_value=True), \
+             mock.patch.object(luks, "stop_early_keyring") as stop_keyring, \
+             mock.patch.object(luks, "stop_calibration", side_effect=finish_calibration) as stop:
+            _, entry = luks.run_luks_format(
+                cmd,
+                volume_key=vkey,
+                passphrase=b"secret",
+                run_deferred=lambda c: c,
+                run_sync=lambda c: c,
+            )
+        stop.assert_called_once_with()
+        stop_keyring.assert_not_called()
+        self.assertIsNotNone(entry)
+        self.assertIn("--pbkdf-force-iterations", entry.enroll_cmd)
+        self.assertIn("9", entry.enroll_cmd)
+        entry._cleanup_files()
 
 class CancelCalibrationTest(unittest.TestCase):
     def test_cancel_calibration_stops_only_luks_calibrate_no_block(self):

@@ -99,9 +99,9 @@ def memory_free() -> int:
 def _pretouch_benchmark_memory(target_kib: int = PRETOUCH_MEMORY) -> None:
     """Reclaim clean page cache before cryptsetup starts its wall-clock timer.
 
-    The verify units fill RAM with clean page cache right before this service
-    runs, leaving MemFree around 200-300 MiB on an 8 GiB machine. Without free
-    pages ready, cryptsetup's first 1 GiB Argon2id trial pays 1-2 s of kswapd
+    Page cache (for example after verify or during an uncached format) can
+    leave MemFree around 200-300 MiB on an 8 GiB machine. Without free pages
+    ready, cryptsetup's first 1 GiB Argon2id trial pays 1-2 s of kswapd
     reclaim and THP compaction inside clock_gettime(), which can push a low
     iteration count into cryptsetup's [1900, 2200] ms acceptance window or end
     Phase 1 early at 4 iterations. Allocating and faulting ~1.1 GiB once
@@ -124,9 +124,13 @@ def _pretouch_benchmark_memory(target_kib: int = PRETOUCH_MEMORY) -> None:
         pass
 
 
+def _has_flag(command: list[str], *flags: str) -> bool:
+    prefixes = tuple(f"{flag}=" for flag in flags)
+    return any(arg in flags or arg.startswith(prefixes) for arg in command)
+
+
 def _has_fixed_iterations(command: list[str]) -> bool:
-    return any(arg == "--pbkdf-force-iterations" or arg.startswith("--pbkdf-force-iterations=")
-               for arg in command)
+    return _has_flag(command, "--pbkdf-force-iterations")
 
 
 def stop_early_keyring() -> None:
@@ -238,9 +242,9 @@ def stop_calibration(wait: float = 20) -> None:
     """Before the format: let a benchmark that is under way finish, then stop
     the unit, so the format's own PBKDF never allocates memory beside it.
 
-    The unit starts when the hashes of the medium end, which is also when an
-    install that was waiting for them begins: an unattended one, or a wizard
-    answered before the stick was read. Cancelling the benchmark there threw
+    When calibration overlaps medium verification or runs beside an
+    unattended install, the format can begin while the benchmark is still in
+    flight. Cancelling the benchmark there threw
     its work away and had the format run the same search from the start (a
     7.6 s format against 1.5 s with the costs known, where the benchmark
     itself takes 5 s). The wait is bounded: a benchmark that outlasts it is
@@ -391,6 +395,27 @@ def format_command(command: list[str], volume_key: Path | None = None) -> list[s
     return command
 
 
+def _can_use_cached_calibration(command: list[str]) -> bool:
+    """Whether `command` matches the standard LUKS2/Argon2id contract that can
+    consume this boot's cached calibration."""
+    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
+            or _has_flag(command, "--pbkdf-force-iterations", "--pbkdf-memory", "--pbkdf-parallel")):
+        return False
+
+    def value(flag: str) -> str | None:
+        if command.count(flag) != 1:
+            return None
+        idx = command.index(flag) + 1
+        return command[idx] if idx < len(command) else None
+
+    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
+        return False
+    try:
+        return int(value("--iter-time") or "") == ITER_TIME and int(value("--key-size") or "") == KEY_SIZE
+    except ValueError:
+        return False
+
+
 def calibrated_command(command: list[str]) -> list[str]:
     """Only the known LUKS2/Argon2id format contract may use this cache.
 
@@ -398,21 +423,9 @@ def calibrated_command(command: list[str]) -> list[str]:
     particular archinstall defaults to 10 s unless the config asks for 2 s.
     --iter-time and --pbkdf-force-iterations cannot be combined.
     """
-    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
-            or any(flag in command for flag in
-                   ("--pbkdf-force-iterations", "--pbkdf-memory", "--pbkdf-parallel"))):
+    if not _can_use_cached_calibration(command):
         return command
-    def value(flag):
-        if command.count(flag) != 1:
-            return None
-        index = command.index(flag) + 1
-        return command[index] if index < len(command) else None
-    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
-        return command
-    try:
-        options = cached_options(int(value("--iter-time")), int(value("--key-size")))
-    except (ValueError, TypeError):
-        return command
+    options = cached_options(ITER_TIME, KEY_SIZE)
     if not options:
         return command
     index = command.index("--iter-time")
@@ -462,37 +475,22 @@ def deferred_format_command(
     had not finished before format) and kills slot 1. Returns None when
     conditions are not met, leaving the caller on the synchronous path.
     """
-    if not can_defer_keyslot():
-        return None
-    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
-            or _has_fixed_iterations(command)
-            or any(flag in command for flag in (
-                "--pbkdf-memory", "--pbkdf-parallel",
-                "--key-slot", "--key-file", "-d"))):
+    if (not can_defer_keyslot()
+            or not _can_use_cached_calibration(command)
+            or _has_flag(command, "--key-slot", "--key-file")
+            or "-d" in command):
         return None
     luks_index = command.index("luksFormat")
     if luks_index + 2 != len(command):
         return None
     device = command[luks_index + 1]
+    hash_alg = None
+    if command.count("--hash") == 1:
+        hash_idx = command.index("--hash") + 1
+        if hash_idx < len(command):
+            hash_alg = command[hash_idx]
+    options = cached_options(ITER_TIME, KEY_SIZE) or ["--iter-time", str(ITER_TIME)]
 
-    def value(flag: str) -> str | None:
-        if command.count(flag) != 1:
-            return None
-        idx = command.index(flag) + 1
-        return command[idx] if idx < len(command) else None
-
-    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
-        return None
-    try:
-        iter_time = int(value("--iter-time"))
-        key_size = int(value("--key-size"))
-    except (ValueError, TypeError):
-        return None
-    if iter_time != ITER_TIME or key_size != KEY_SIZE:
-        return None
-    options = cached_options(iter_time, key_size) or ["--iter-time", str(iter_time)]
-
-    hash_alg = value("--hash")
     fast_cmd = with_cipher(with_sector_size(command))
     pbkdf_idx = fast_cmd.index("--pbkdf")
     fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
@@ -671,19 +669,27 @@ def run_luks_format(
     Shared by both full-disk (`luks_tuning._with_calibration`) and free-space
     (`format_and_open_luks`) installers.
 
-    When `allow_defer` is True, `passphrase` is non-empty bytes, and
-    `can_defer_keyslot()` holds, stops calibration without waiting and attempts
-    `deferred_format_command()`. On success, stops the early keyring when the
-    deferred enrollment will run an uncached benchmark, executes `fast_cmd` via
-    `run_deferred`, and returns `(result, DeferredKeyslot)`. If anything raises
-    (including `KeyboardInterrupt`) before `DeferredKeyslot` takes ownership,
-    the temporary slot-1 keyfile is unlinked before re-raising.
+    When `stop_calibration_first` is True, waits for any in-flight calibration
+    when `command` can consume the cached calibration, or stops it immediately
+    (`wait=0`) for custom policies that cannot.
 
-    Otherwise stops calibration (if not already stopped), formats via
-    `format_command()` + `pretouch_for_format()` using `run_sync`, and returns
-    `(result, None)`.
+    When `allow_defer` is True, `passphrase` is non-empty bytes, and
+    `can_defer_keyslot()` holds, attempts `deferred_format_command()`. On
+    success, stops the early keyring when the deferred enrollment will run an
+    uncached benchmark, executes `fast_cmd` via `run_deferred`, and returns
+    `(result, DeferredKeyslot)`. If anything raises (including
+    `KeyboardInterrupt`) before `DeferredKeyslot` takes ownership, the
+    temporary slot-1 keyfile is unlinked before re-raising.
+
+    Otherwise formats via `format_command()` + `pretouch_for_format()` using
+    `run_sync`, and returns `(result, None)`.
     """
-    calibration_stopped = False
+    if stop_calibration_first:
+        if _can_use_cached_calibration(command):
+            stop_calibration()
+        else:
+            stop_calibration(wait=0)
+
     can_try_defer = (
         allow_defer
         and isinstance(passphrase, (bytes, bytearray))
@@ -691,9 +697,6 @@ def run_luks_format(
         and can_defer_keyslot()
     )
     if can_try_defer:
-        if stop_calibration_first:
-            stop_calibration(wait=0)
-            calibration_stopped = True
         temp_keyfile = new_volume_key(256)
         try:
             split = deferred_format_command(command, volume_key, temp_keyfile)
@@ -717,8 +720,6 @@ def run_luks_format(
             raise
         temp_keyfile.unlink(missing_ok=True)
 
-    if stop_calibration_first and not calibration_stopped:
-        stop_calibration()
     argv = format_command(command if sync_command is None else sync_command, volume_key)
     pretouch_for_format(argv)
     return run_sync(argv), None

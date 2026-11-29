@@ -41,7 +41,7 @@ OVMF_VARS_TEMPLATE="$work/OVMF_VARS.template"
 RUN_DIR="$work"
 ISO="$work/omarchy.iso"
 BOOT_TIMEOUT=60
-FREE_SPACE=false PROVISION=false ENCRYPT=false NO_NETWORK=true
+FREE_SPACE=false PROVISION=false NO_NETWORK=true
 OEM=false
 touch "$SSH_KEY" "$OVMF_VARS_TEMPLATE"
 
@@ -49,6 +49,7 @@ log() { :; }
 qemu-img() { :; }
 start_vm() { :; }
 drive_configurator() { :; }
+unlock_luks() { :; }
 wait_for_install() { :; } # pressed Reboot Now and returned, as it does
 bootstrap_ssh() { fail "bootstrap_ssh needs a network"; }
 vm_running() { true; }

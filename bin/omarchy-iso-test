@@ -16,7 +16,6 @@
 #   --keyboard LABEL   English (US/UK), Japanese, Japanese (US keyboard), Korean,
 #                      or Chinese (Simplified, Pinyin), Taiwan (Zhuyin) or Hong Kong (Cangjie).
 #                      OMARCHY_PATH must be the source tree used to build the ISO.
-#   --encrypt          Drive the encrypted install flow (default: unencrypted)
 #   --provision              Drive the deferred-provisioning install flow: no user during install, the
 #                      first boot runs omarchy-provision-owner and creates it there
 #   --oem              Test an OEM ISO: it installs onto the VM's one disk with
@@ -50,7 +49,6 @@ SSH_PORT=2222
 MEMORY=8192
 INSTALL_TIMEOUT=2400
 BOOT_TIMEOUT=600
-ENCRYPT=false
 PROVISION=false
 OEM=false
 OEM_CONFIG=""
@@ -102,11 +100,12 @@ GUEST_HOSTNAME="omarchy-vm"
 while (($#)); do
   case "$1" in
     --keyboard) KEYBOARD_LABEL="$2"; shift ;;
-    --encrypt) ENCRYPT=true ;;
+    # Every install is encrypted now; the flag stays accepted for old callers.
+    --encrypt) ;;
     --provision) PROVISION=true ;;
     # An OEM install is a deferred-provisioning install nobody answers for:
     # always full-disk and encrypted (the configurator's --oem path).
-    --oem) OEM=true; PROVISION=true; ENCRYPT=true ;;
+    --oem) OEM=true; PROVISION=true ;;
     --oem-config) OEM_CONFIG="$2"; shift ;;
     --free-space) FREE_SPACE=true ;;
     --reuse-base) REUSE_BASE=true ;;
@@ -178,7 +177,6 @@ BASE_NAME="$(basename "$ISO" .iso)"
 if [[ $KEYBOARD_LABEL != "English (US)" ]]; then
   BASE_NAME+="-$(printf '%s' "$KEYBOARD_LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')"
 fi
-$ENCRYPT && BASE_NAME+="-encrypted"
 $PROVISION && BASE_NAME+="-provision"
 $FREE_SPACE && BASE_NAME+="-free-space"
 $NO_NETWORK && BASE_NAME+="-no-network"
@@ -916,16 +914,7 @@ drive_configurator() {
       press ret
     fi
     wait_for_screen "recovery possible" 60
-    capture_console "success-installer-04-prepare-disk-warning-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c
-      # The toggled confirm ("Yes, install without encryption") is a highlighted
-      # button OCR cannot read, so don't wait for it. A failed toggle still
-      # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-      # and SSH never comes up.
-      sleep 2
-      capture_console "success-installer-05-prepare-disk-warning-unencrypted"
-    fi
+    capture_console "success-installer-04-prepare-disk-warning"
     press ret
     sleep 2
     capture_console "success-installer-13-install-started"
@@ -990,13 +979,7 @@ drive_configurator() {
     press ret
     # BitLocker/ESP checks and the free-space analysis run, then the confirm.
     wait_for_screen "of free space" 120
-    capture_console "success-installer-12-free-space-confirm-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c # toggles the confirm to the unencrypted flow
-      # Same highlighted button OCR cannot read as the full-disk confirm below.
-      sleep 2
-      capture_console "success-installer-13-free-space-confirm-unencrypted"
-    fi
+    capture_console "success-installer-12-free-space-confirm"
     press ret
     sleep 2
     capture_console "success-installer-14-install-started"
@@ -1009,16 +992,7 @@ drive_configurator() {
   fi
 
   wait_for_screen "recovery possible" 60
-  capture_console "success-installer-12-disk-warning-encrypted"
-  if ! $ENCRYPT; then
-    press ctrl-c # toggles the confirm to the unencrypted flow
-    # The toggled confirm ("Yes, install without encryption") is a highlighted
-    # button OCR cannot read, so don't wait for it. A failed toggle still
-    # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-    # and SSH never comes up.
-    sleep 2
-    capture_console "success-installer-13-disk-warning-unencrypted"
-  fi
+  capture_console "success-installer-12-disk-warning"
   press ret
 
   sleep 2
@@ -1403,44 +1377,28 @@ EOF
 # Get a freshly booted system to a running Hyprland session, typing at the
 # LUKS prompt and/or login screen exactly like a user would.
 establish_session() {
-  if $ENCRYPT; then
-    local waited=0
-    sleep 10
-    capture_console "success-session-01-luks-prompt"
-    until ssh_guest true 2>/dev/null; do
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-luks-passphrase"
-      fi
-      press ret
-      sleep 15
-      ((waited += 16))
-
-      if ((waited >= BOOT_TIMEOUT)); then
-        capture_console "failure-session-luks-timeout"
-        echo "Timed out unlocking LUKS" >&2
-        return 1
-      fi
-    done
-    # Encrypted installs autologin once the disk is unlocked
-  else
-    wait_for_ssh "$BOOT_TIMEOUT" "failure-session-ssh-timeout"
-    sleep 5
-  fi
-
   local waited=0
-  until session_started; do
-    if ! $ENCRYPT; then
-      # The login screen is the install's user's, and asks for the password
-      if ((waited == 0)); then
-        capture_console "success-session-01-login"
-      fi
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-password"
-      fi
-      press ret
+  sleep 10
+  capture_console "success-session-01-luks-prompt"
+  until ssh_guest true 2>/dev/null; do
+    type_text "$GUEST_PASSWORD"
+    if ((waited == 0)); then
+      capture_console "success-session-02-luks-passphrase"
     fi
+    press ret
+    sleep 15
+    ((waited += 16))
+
+    if ((waited >= BOOT_TIMEOUT)); then
+      capture_console "failure-session-luks-timeout"
+      echo "Timed out unlocking LUKS" >&2
+      return 1
+    fi
+  done
+  # Installs autologin once the disk is unlocked
+
+  waited=0
+  until session_started; do
     sleep 10
     ((waited += 11))
 
@@ -1567,7 +1525,7 @@ install_phase() {
 
   if $PROVISION; then
     drive_provision_owner
-  elif $ENCRYPT; then
+  else
     unlock_luks
   fi
   if $NO_NETWORK; then
@@ -1582,7 +1540,7 @@ install_phase() {
   bootstrap_ssh
   $FREE_SPACE && verify_preserved_partitions
   $FREE_SPACE && verify_root_trimmed
-  $ENCRYPT && verify_luks_sector_size
+  verify_luks_sector_size
 
   # SSH can come up (console bootstrap logs in on a spare TTY) while
   # omarchy-provision-owner is still finalizing the user and re-keying LUKS. Saving

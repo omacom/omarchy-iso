@@ -50,7 +50,8 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
-ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-false}"
+# Every install is encrypted; false only reproduces an older, unencrypted one.
+ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-true}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase

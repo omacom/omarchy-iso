@@ -91,14 +91,10 @@ for arch in x86_64 aarch64; do
   done
   ((fetchers > 0)) || fail "no install job fetches the $arch ISO"
 done
-grep -Fq -- '"install-test-encrypted-$run_id-$a-x86_64"' "$ROOT/.github/workflows/install-test-comment.yml" \
-  || fail "the comment workflow no longer reads install-test-encrypted-<run>-<attempt>-x86_64"
 grep -Fq -- 'jobs.tsv' "$ROOT/.github/workflows/install-test-comment.yml" \
   || fail "the comment workflow no longer writes jobs.tsv for test/install-test-comment"
 grep -Eq '^ +- variant: default$' "$WORKFLOW" \
   || fail "x86_64 default variant missing (test/install-test-comment expects 'x86_64: default')"
-grep -Eq '^ +- variant: encrypted$' "$WORKFLOW" \
-  || fail "x86_64 encrypted variant missing (test/install-test-comment expects 'x86_64: encrypted')"
 grep -Eq '^ +name: "x86_64: \$\{\{ matrix\.variant \}\}"$' "$WORKFLOW" \
   || fail "x86_64 job name template changed"
 grep -Eq '^ +name: "aarch64: \$\{\{ matrix\.name \}\}"$' "$WORKFLOW" \

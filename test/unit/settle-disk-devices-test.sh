@@ -130,11 +130,11 @@ fn_def=$(awk '/^write_free_space_config\(\) \{/,/^disk_form\(\) \{/' "$configura
     kernel_choice=linux-cachyos disk=/dev/nvme0n1 needs_mklabel=false \
     EFI_START_B=216895881216 EFI_END_B=219043364864 \
     ROOT_START_B=219044413440 ROOT_END_B=1024208502784 \
-    encrypt_installation=true hostname=omarchy timezone=UTC keyboard=us \
+    hostname=omarchy timezone=UTC keyboard=us \
     archinstall_custom_servers='            {"url": "file:///var/cache/omarchy/mirror/os/$arch"}' \
     OMARCHY_SETTINGS_PACKAGE=omarchy-settings OMARCHY_RUNTIME_PACKAGE=omarchy-runtime
   dry_out=$(write_free_space_config dry)
-  grep -Fq '[dry] encrypted=true kernel=linux-cachyos' <<<"$dry_out" || exit 2
+  grep -Fq '[dry] kernel=linux-cachyos' <<<"$dry_out" || exit 2
 )
 check "write_free_space_config dry-run succeeded" "0" "$?"
 python3 - "$WORK/user_configuration.json" <<'EOF'

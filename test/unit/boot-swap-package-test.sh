@@ -21,8 +21,9 @@ choice=$(sed -n '/^boot_swap_package=""$/,/^fi$/p' "$builder")
 [[ -n $choice ]] || fail "the builder has no boot swap choice"
 choice=${choice//\/omarchy-source/$work/src}
 
-choose() { # resolvable: yes or no
-  local resolvable=$1
+choose() { # resolvable: yes or no [boot-loader] [local_packages...]
+  local resolvable=$1 OMARCHY_ISO_BOOT_LOADER=${2:-}
+  shift 2 || shift 1
   pacman() {
     case " $* " in
       *" -Sp "*) return 0 ;;
@@ -30,7 +31,8 @@ choose() { # resolvable: yes or no
       *" --print "*) [[ $resolvable == yes ]] && echo omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst ;;
     esac
   }
-  local_packages=(omarchy-settings omarchy)
+  local_packages=("${@:-omarchy-settings omarchy}")
+  if (( $# == 0 )); then local_packages=(omarchy-settings omarchy); else local_packages=("$@"); fi
   LOCAL_OMARCHY_BUILD=1 OMARCHY_ARCH=x86_64 online_pacman_conf=/dev/null offline_mirror_dir=$work/mirror
   required_package_files=(base-1-1-any.pkg.tar.zst)
   eval "$choice"
@@ -38,13 +40,23 @@ choose() { # resolvable: yes or no
 }
 
 mkdir -p "$work/src/bin"
-[[ $(choose yes 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+[[ $(choose yes systemd-boot 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
   fail "a runtime without omarchy-boot-switch gets the channel's omarchy-boot-systemd"
+[[ $(choose yes systemd-boot omarchy-settings omarchy omarchy-boot-systemd 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+  fail "a runtime without omarchy-boot-switch gets a local omarchy-boot-systemd"
 touch "$work/src/bin/omarchy-boot-switch"
-[[ $(choose yes) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst" ]] ||
-  fail "a runtime with omarchy-boot-switch does not get the channel's omarchy-boot-systemd: $(choose yes)"
-if (choose no) >/dev/null 2>&1; then fail "an omarchy-boot-systemd pacman can't resolve is shipped anyway"; fi
-echo "ok - the channel's omarchy-boot-systemd ships with a runtime that can finish the swap, resolved"
+[[ $(choose yes "" 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+  fail "the default build should keep Limine without shipping omarchy-boot-systemd"
+[[ $(choose yes "" omarchy-settings omarchy omarchy-boot-systemd 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+  fail "the default rehearsal build should keep Limine even when omarchy-boot-systemd was built locally"
+[[ $(choose yes limine 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+  fail "OMARCHY_ISO_BOOT_LOADER=limine should not ship omarchy-boot-systemd"
+[[ $(choose yes systemd-boot) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst" ]] ||
+  fail "OMARCHY_ISO_BOOT_LOADER=systemd-boot with omarchy-boot-switch does not get omarchy-boot-systemd: $(choose yes systemd-boot)"
+[[ $(choose no systemd-boot omarchy-settings omarchy omarchy-boot-systemd) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst" ]] ||
+  fail "OMARCHY_ISO_BOOT_LOADER=systemd-boot with a local omarchy-boot-systemd should not query pacman"
+if (choose no systemd-boot) >/dev/null 2>&1; then fail "an omarchy-boot-systemd pacman can't resolve is shipped anyway"; fi
+echo "ok - default builds keep Limine; OMARCHY_ISO_BOOT_LOADER=systemd-boot ships omarchy-boot-systemd resolved"
 
 # ----------------------------------------------- what a local build ships with
 shipping=$(sed -n '/^# The boot swap package is never in the image/,/^fi$/p' "$builder")
@@ -85,3 +97,14 @@ mkdir -p "$work/pkgs/pkgbuilds/omarchy-boot-systemd"
 [[ $(rehearsal_packages) == "omarchy-settings omarchy omarchy-boot-systemd" ]] ||
   fail "a rehearsal does not build omarchy-boot-systemd with omarchy: $(rehearsal_packages)"
 echo "ok - a release rehearsal builds omarchy-boot-systemd with the omarchy it is released with"
+
+: >"$TEST_DOCKER_LOG"
+(cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=systemd-boot \
+  "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1 || true
+[[ $(sed -n 's/^OMARCHY_ISO_BOOT_LOADER=//p' "$TEST_DOCKER_LOG") == "systemd-boot" ]] ||
+  fail "omarchy-iso-make did not forward OMARCHY_ISO_BOOT_LOADER into the container"
+if (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=sd-boot \
+  "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1; then
+  fail "omarchy-iso-make accepted an invalid OMARCHY_ISO_BOOT_LOADER value"
+fi
+echo "ok - omarchy-iso-make forwards OMARCHY_ISO_BOOT_LOADER and rejects invalid values"

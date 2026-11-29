@@ -134,94 +134,65 @@ fi
 
 # 6. set_now parses /proc/uptime centiseconds (incl. 08/09 and 99->00 rollover)
 #    and install_progress tracks sub-second ticks, post-UKI bands, and slow paths.
-progress_probe=$(
-  INSTALLER_I18N="$ROOT/configs/airootfs/usr/share/omarchy-iso/i18n.sh" \
-    OMARCHY_DASHBOARD_TTY=/dev/null \
-    OMARCHY_PATH="$BOX/omarchy" \
-    PROGRESS_ICON="$BOX/progress-icon.sh" \
-    OMARCHY_UPTIME_FILE="$BOX/uptime" \
-    bash -c '
-      source "$1" "$2" "$3" -- true
-      # Exercise set_now parser directly on 08, 09, 99 -> 100 rollover
-      printf "0.08 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; cs_08=$NOW_CS; s_08=$NOW
-      printf "0.09 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; cs_09=$NOW_CS
-      printf "99.99 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; cs_99=$NOW_CS
-      printf "100.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; cs_100=$NOW_CS; s_100=$NOW
+if ! INSTALLER_I18N="$ROOT/configs/airootfs/usr/share/omarchy-iso/i18n.sh" \
+  OMARCHY_DASHBOARD_TTY=/dev/null \
+  OMARCHY_PATH="$BOX/omarchy" \
+  PROGRESS_ICON="$BOX/progress-icon.sh" \
+  OMARCHY_UPTIME_FILE="$BOX/uptime" \
+  bash -euo pipefail -c '
+    source "$1" "$2" "$3" -- true
+    tick() { printf "%s 0.00\n" "$1" >"$OMARCHY_UPTIME_FILE"; set_now; }
+    set_phase() {
+      if [[ -n ${2:-} ]]; then
+        printf "{\"current_phase\":\"%s\",\"phase_progress\":%s,\"target\":\"%s/mnt\"}\n" "$1" "$2" "$BOX_DIR" >"$STATE_FILE"
+      else
+        printf "{\"current_phase\":\"%s\",\"target\":\"%s/mnt\"}\n" "$1" "$BOX_DIR" >"$STATE_FILE"
+      fi
+    }
+    assert() {
+      local desc=$1 expr=$2
+      if (( expr )); then echo "ok: $desc"; else echo "FAIL: $desc"; exit 1; fi
+    }
+    BOX_DIR=$4
 
-      # Before state.json exists: advances within 0.40 s using real set_now
-      rm -f "$STATE_FILE"
-      DASH_T0=$NOW PHASE_T0_CS=$NOW_CS
-      install_progress; p0=$PROGRESS_PM
-      printf "100.40 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now
-      install_progress; p1=$PROGRESS_PM
+    tick 0.08; assert "set_now 0.08 -> 0s/8cs" "NOW == 0 && NOW_CS == 8"
+    tick 0.09; assert "set_now 0.09 -> 9cs" "NOW_CS == 9"
+    tick 99.99; assert "set_now 99.99 -> 9999cs" "NOW_CS == 9999"
+    tick 100.00; assert "set_now 100.00 -> 100s/10000cs" "NOW == 100 && NOW_CS == 10000"
 
-      # Slow no-signal install (sync LUKS / dd fallback) still advances past 6 s
-      printf "{\"current_phase\":\"Installing Arch + Omarchy\",\"target\":\"%s/mnt\"}\n" "$4" >"$STATE_FILE"
-      printf "200.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress
-      printf "206.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_inst6=$PROGRESS_PM
-      printf "210.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_inst10=$PROGRESS_PM
+    rm -f "$STATE_FILE"; DASH_T0=$NOW PHASE_T0_CS=$NOW_CS
+    install_progress; p0=$PROGRESS_PM
+    tick 100.40; install_progress
+    assert "progress advances before state.json exists ($p0 -> $PROGRESS_PM)" "PROGRESS_PM > p0"
 
-      # Installing Arch + Omarchy with phase_progress=1.0 reaches >= 790
-      printf "{\"current_phase\":\"Installing Arch + Omarchy\",\"phase_progress\":1.0,\"target\":\"%s/mnt\"}\n" "$4" >"$STATE_FILE"
-      printf "211.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now
-      install_progress; p_img=$PROGRESS_PM
+    set_phase "Installing Arch + Omarchy"
+    tick 200.00; install_progress
+    tick 206.00; install_progress; p6=$PROGRESS_PM
+    tick 210.00; install_progress
+    assert "no-signal Installing advances past 6s ($p6 -> $PROGRESS_PM)" "PROGRESS_PM > p6"
 
-      # Configuring system advances on 0.50 s tick AND keeps moving for slow DKMS (6s -> 15s)
-      printf "{\"current_phase\":\"Configuring system\",\"target\":\"%s/mnt\"}\n" "$4" >"$STATE_FILE"
-      printf "300.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_cfg0=$PROGRESS_PM
-      printf "300.50 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_cfg1=$PROGRESS_PM
-      printf "306.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_cfg6=$PROGRESS_PM
-      printf "315.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_cfg15=$PROGRESS_PM
+    set_phase "Installing Arch + Omarchy" 1.0
+    tick 211.00; install_progress
+    assert "Installing reaches >= 790 on image completion ($PROGRESS_PM)" "PROGRESS_PM >= 790"
 
-      # Finalizing boot and user starts >= 920, advances across slow builds (2s -> 6s), caps <= 979
-      printf "{\"current_phase\":\"Finalizing boot and user\",\"target\":\"%s/mnt\"}\n" "$4" >"$STATE_FILE"
-      printf "400.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_fin0=$PROGRESS_PM
-      printf "402.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_fin2=$PROGRESS_PM
-      printf "406.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_fin6=$PROGRESS_PM
-      printf "1400.00 0.00\n" >"$OMARCHY_UPTIME_FILE"; set_now; install_progress; p_fin_cap=$PROGRESS_PM
+    set_phase "Configuring system"
+    tick 300.00; install_progress; c0=$PROGRESS_PM
+    tick 300.50; install_progress; c1=$PROGRESS_PM
+    tick 306.00; install_progress; c6=$PROGRESS_PM
+    tick 315.00; install_progress
+    assert "Configuring advances on 0.5s tick and slow DKMS ($c0->$c1, 6s..15s $c6->$PROGRESS_PM)" \
+      "c1 > c0 && PROGRESS_PM > c6 && PROGRESS_PM < 910"
 
-      printf "%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n" \
-        "$s_08" "$cs_08" "$cs_09" "$cs_99" "$s_100" "$cs_100" \
-        "$p0" "$p1" "$p_inst6" "$p_inst10" "$p_img" \
-        "$p_cfg0" "$p_cfg1" "$p_cfg6" "$p_cfg15" \
-        "$p_fin0" "$p_fin2" "$p_fin6" "$p_fin_cap"
-    ' _ "$BOX/defs.sh" "$BOX/install.log" "$BOX/missing-state.json" "$BOX"
-) || { echo "FAIL: progress_probe exited non-zero"; fails=1; progress_probe=""; }
-if [[ -n $progress_probe ]]; then
-  read -r s_08 cs_08 cs_09 cs_99 s_100 cs_100 p0 p1 p_inst6 p_inst10 p_img p_cfg0 p_cfg1 p_cfg6 p_cfg15 p_fin0 p_fin2 p_fin6 p_fin_cap <<<"$progress_probe"
-  check "set_now parses 0.08/0.09/99.99/100.00 without octal bugs" "0 8 9 9999 100 10000" "$s_08 $cs_08 $cs_09 $cs_99 $s_100 $cs_100"
-  if (( p1 > p0 )); then
-    echo "ok: progress advances before state.json exists ($p0 -> $p1 in 0.40s)"
-  else
-    echo "FAIL: progress stalled before state.json exists ($p0 -> $p1 in 0.40s)"
-    fails=1
-  fi
-  if (( p_inst10 > p_inst6 )); then
-    echo "ok: no-signal Installing advances past 6 s ($p_inst6 -> $p_inst10)"
-  else
-    echo "FAIL: no-signal Installing stalled before 10 s ($p_inst6 -> $p_inst10)"
-    fails=1
-  fi
-  if (( p_img >= 790 )); then
-    echo "ok: Installing Arch + Omarchy reaches >= 790 on image completion ($p_img)"
-  else
-    echo "FAIL: Installing Arch + Omarchy ceiling too low ($p_img < 790)"
-    fails=1
-  fi
-  if (( p_cfg1 > p_cfg0 && p_cfg15 > p_cfg6 && p_cfg15 < 910 )); then
-    echo "ok: Configuring system advances on 0.50s tick and slow DKMS ($p_cfg0 -> $p_cfg1, 6s..15s: $p_cfg6 -> $p_cfg15)"
-  else
-    echo "FAIL: Configuring system curve regressed ($p_cfg0 -> $p_cfg1, 6s..15s: $p_cfg6 -> $p_cfg15)"
-    fails=1
-  fi
-  if (( p_fin0 >= 920 && p_fin2 < 955 && p_fin6 > p_fin2 && p_fin_cap <= 979 )); then
-    echo "ok: Finalizing boot and user enters >= 920, stays smooth on slow builds, caps <= 979 ($p_fin0 -> $p_fin2 -> $p_fin6 -> $p_fin_cap)"
-  else
-    echo "FAIL: Finalizing boot and user curve misaligned ($p_fin0 -> $p_fin2 -> $p_fin6 -> $p_fin_cap)"
-    fails=1
-  fi
+    set_phase "Finalizing boot and user"
+    tick 400.00; install_progress; f0=$PROGRESS_PM
+    tick 402.00; install_progress; f2=$PROGRESS_PM
+    tick 406.00; install_progress; f6=$PROGRESS_PM
+    tick 1400.00; install_progress
+    assert "Finalizing enters >= 920, stays smooth, caps <= 979 ($f0->$f2->$f6->$PROGRESS_PM)" \
+      "f0 >= 920 && f2 < 955 && f6 > f2 && PROGRESS_PM <= 979"
+  ' _ "$BOX/defs.sh" "$BOX/install.log" "$BOX/missing-state.json" "$BOX"; then
+  fails=1
 fi
-
 if (( fails )); then
   echo "dashboard animation test: FAILED"
   exit 1

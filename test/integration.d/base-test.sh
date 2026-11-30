@@ -989,7 +989,9 @@ installed_system_started() {
   grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null && return 0
   # Fallback UEFI boots (such as full-nvram booting EFI/BOOT/BOOTX64.EFI) have
   # no named NVRAM entry; a second BdsDxe boot line marks the post-install reboot.
-  (( $(grep -ac 'BdsDxe: starting Boot' "$1" 2>/dev/null || echo 0) >= 2 ))
+  local count
+  count=$(grep -ac 'BdsDxe: starting Boot' "$1" 2>/dev/null) || true
+  (( ${count:-0} >= 2 ))
 }
 
 # Save the live ISO's installer log, state, kernel/journal logs, target disks,

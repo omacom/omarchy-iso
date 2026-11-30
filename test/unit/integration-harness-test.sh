@@ -332,6 +332,11 @@ serial_fallback="$work/serial-fallback.log"
 printf '%s\n'   'BdsDxe: starting Boot0002 "UEFI QEMU QEMU CD-ROM "'   'BdsDxe: starting Boot0001 "UEFI Misc Device"' >"$serial_fallback"
 installed_system_started "$serial_fallback" || fail "fallback UEFI reboot was not detected by installed_system_started"
 echo "ok - fallback UEFI reboot (full-nvram) is detected as installed system start"
+: >"$work/serial-empty.log"
+err=$(installed_system_started "$work/serial-empty.log" 2>&1) && fail "empty serial log matched installed_system_started"
+[[ -z $err ]] || fail "empty serial log printed error: $err"
+err=$(installed_system_started "$work/serial-missing.log" 2>&1) && fail "missing serial log matched installed_system_started"
+[[ -z $err ]] || fail "missing serial log printed error: $err" 
 
 unset -f collect_live_failure_artifacts installed_system_started ssh_live_root bootstrap_live_root_ssh
 unset RUN_DIR

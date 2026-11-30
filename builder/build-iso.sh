@@ -220,11 +220,10 @@ else
   chmod 0755 "$mkarchiso_command"
 fi
 
-# The root image writer (builder/omarchy-image-write.c): build-root-image.sh
-# packs the image with it below, and the live root ships it to write the image
-# at install time. The container's libzstd is the one the live root gets.
-# Built with Arch's own package flags (FORTIFY_SOURCE=3, stack clash
-# protection, CET, full RELRO), like every other binary in the live root.
+# The root image writer (builder/omarchy-image-write.c): the live root ships it
+# to write the image at install time. The container's libzstd is the one the
+# live root gets. Built with Arch's own package flags (FORTIFY_SOURCE=3, stack
+# clash protection, CET, full RELRO), like every other binary in the live root.
 # Speed flags would not matter: the time is in libzstd and libc, which pick
 # their code for the CPU at run time (-O2, Arch's flags and -O3 -march=native
 # -flto all measure 0.78 s on the root image).

@@ -176,7 +176,7 @@ eval "$(sed -n '/^hardware_layer_packages() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^build_hardware_layers() {$/,/^}$/p' "$builder")"
 declare -F build_hardware_layers >/dev/null || fail "the builder has no build_hardware_layers"
 # shellcheck disable=SC2034 # read by layer_path and build_hardware_layers
-output="$work/iso/omarchy-root.img.zst"
+output="$work/iso/omarchy-root.sfs"
 hardware_layers="$work/layers"
 mkdir -p "$work/iso" "$hardware_layers"
 arch=$(uname -m)

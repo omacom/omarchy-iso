@@ -17,7 +17,8 @@ class EarlyStartup(unittest.TestCase):
                  timeout='3', disabled=False, kernel_blacklist='',
                  firmware_names=('qcom/vendor/adsp.mbn', 'qcom/vendor/adsp_dtb.mbn'),
                  firmware_files=None, driver_loaded=False, medium=None, medium_sums=None,
-                 uuid='', modules='', pmic_glink=False, usb_interfaces=()):
+                 uuid='', modules='', pmic_glink=False, usb_interfaces=(),
+                 ventoy=False, rdinit=''):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def write(name, text):
@@ -78,8 +79,10 @@ class EarlyStartup(unittest.TestCase):
                     write(f'sys/bus/usb/devices/{intf}/authorized', f'{auth}\n')
             # Relocate all filesystem access in the production hook. There is
             # no production environment override for reading a different sysfs.
+            if ventoy:
+                (root/'ventoy').mkdir()
             paths = ('/proc/device-tree/', '/proc/sys/kernel/', '/usr/lib/firmware', '/sys/', '/dev/kmsg',
-                     '/dev/disk/', '/run/qcom-firmware-medium', '/run/omarchy-iso')
+                     '/dev/disk/', '/run/qcom-firmware-medium', '/run/omarchy-iso', '/ventoy')
             code = re.sub('|'.join(map(re.escape, paths)),
                           lambda m: str(root)+('/kmsg' if m[0]=='/dev/kmsg' else m[0]), HOOK.read_text())
             (root/'hook').write_text(code)
@@ -91,6 +94,7 @@ getarg() {
  modprobe.blacklist) printf '%s' "$BLACKLIST";;
  archisosearchuuid) printf '%s' "$UUID";;
  module_blacklist) printf '%s' "$KERNEL_BLACKLIST";;
+ rdinit) printf '%s' "$RDINIT";;
  *) printf '%s' "${2:-}";;
  esac
 }
@@ -167,7 +171,7 @@ run_hook || :
 '''
             harness += before_mount + '\n"$mount_handler" /sysroot\n'
             env = os.environ | {'ROOT': tmp, 'MODE': mode, 'ENABLED': enabled, 'PATH':str(root/'bin'),
-                                'BLACKLIST': blacklist, 'KERNEL_BLACKLIST': kernel_blacklist,
+                                'BLACKLIST': blacklist, 'KERNEL_BLACKLIST': kernel_blacklist, 'RDINIT': rdinit,
                                 'TIMEOUT': timeout, 'UUID': uuid, 'MODULES': modules}
             shell = os.environ.get('QCOM_TEST_SHELL', '/bin/sh')
             command = [shell]
@@ -460,6 +464,17 @@ run_hook || :
         result, events = self.run_case(usb_interfaces=(('7-1:1.0', '08', '1'),))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIsNone(self.expected_usb_storage)
+        self.assertTrue(events.endswith('mounted /sysroot\n'), events)
+
+
+    def test_ventoy_normal_mode_skips_medium_fetch_and_keeps_legacy_startup(self):
+        result, events = self.run_case(
+            firmware_files=(), medium=self.MEDIUM, uuid='u', ventoy=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn('udev trigger', events)
+        self.assertNotIn('module qcom_q6v5_pas', events)
+        self.assertIn('keeping legacy startup: missing', self.kmsg)
         self.assertTrue(events.endswith('mounted /sysroot\n'), events)
 
 

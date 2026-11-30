@@ -176,9 +176,10 @@ if [[ -n $REHEARSAL ]]; then
   OMARCHY_ISO_REF=rehearsal
   OMARCHY_MIRROR=edge
   # omarchy-boot-systemd is released in lockstep with them, where the pkgs
-  # checkout has it.
+  # checkout has it. It provides omarchy-boot, so a Limine ISO built with it
+  # would resolve it as omarchy's boot stack, and it conflicts with limine.
   rehearsal_packages="omarchy-settings omarchy"
-  [[ ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
+  [[ ${OMARCHY_ISO_BOOT_LOADER:-} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
   : "${OMARCHY_LOCAL_PACKAGES:=$rehearsal_packages}"
 fi
 

@@ -94,9 +94,11 @@ rehearsal_packages() {
 }
 [[ $(rehearsal_packages) == "omarchy-settings omarchy" ]] || fail "a rehearsal without omarchy-boot-systemd: $(rehearsal_packages)"
 mkdir -p "$work/pkgs/pkgbuilds/omarchy-boot-systemd"
-[[ $(rehearsal_packages) == "omarchy-settings omarchy omarchy-boot-systemd" ]] ||
-  fail "a rehearsal does not build omarchy-boot-systemd with omarchy: $(rehearsal_packages)"
-echo "ok - a release rehearsal builds omarchy-boot-systemd with the omarchy it is released with"
+[[ $(rehearsal_packages) == "omarchy-settings omarchy" ]] ||
+  fail "a Limine rehearsal builds omarchy-boot-systemd, which conflicts with limine: $(rehearsal_packages)"
+[[ $(OMARCHY_ISO_BOOT_LOADER=systemd-boot rehearsal_packages) == "omarchy-settings omarchy omarchy-boot-systemd" ]] ||
+  fail "a systemd-boot rehearsal does not build omarchy-boot-systemd with omarchy: $(OMARCHY_ISO_BOOT_LOADER=systemd-boot rehearsal_packages)"
+echo "ok - a systemd-boot rehearsal builds omarchy-boot-systemd with the omarchy it is released with"
 
 : >"$TEST_DOCKER_LOG"
 (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=systemd-boot \

@@ -86,13 +86,13 @@ if [[ $RELEASE_ISO != true ]]; then
   check "the open root mapping passes discards (dm-crypt allow_discards)" grep -q '^table .* allow_discards' "$RUN_DIR/trim.txt"
   check "the root advertises a discard granularity (got: ${granularity:-nothing})" test -n "$granularity" -a "$granularity" != 0B
   check "btrfs discards freed space on the root (discard=async)" grep -q '^options .*discard=async' "$RUN_DIR/trim.txt"
-
-  # Every command in test/required-commands.txt exists on the installed system.
-  required_commands="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/required-commands.txt"
-  missing=$(grep -v '^#\|^$' "$required_commands" | ssh_guest 'while read -r c; do command -v "$c" >/dev/null 2>&1 || echo "$c"; done' 2>/dev/null)
-  check "every command in test/required-commands.txt exists on the installed system${missing:+ (missing: ${missing//$'\n'/ })}" \
-    test -z "$missing"
 fi
+
+# Every command in test/required-commands.txt exists on the installed system.
+required_commands="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/required-commands.txt"
+missing=$(grep -v '^#\|^$' "$required_commands" | ssh_guest 'while read -r c; do command -v "$c" >/dev/null 2>&1 || echo "$c"; done' 2>/dev/null)
+check "every command in test/required-commands.txt exists on the installed system${missing:+ (missing: ${missing//$'\n'/ })}" \
+  test -z "$missing"
 
 # Verify the machine booted through the bootloader matching its firmware
 # (Limine BIOS/MBR under --bios; systemd-boot or Limine EFI under UEFI) in the

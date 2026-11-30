@@ -99,15 +99,18 @@ pass "probe settles udev first"
 new_sandbox
 attach_drive cidata
 write_required_pair
+# A drive made for an older ISO may still say whether to encrypt. Every
+# install is encrypted, so that file is left on the drive.
 echo "false" >"$sandbox/media/user_encrypt_installation.txt"
 echo 'ssh-ed25519 AAAA jeff@host' >"$sandbox/media/authorized_keys"
 echo 'tskey-auth-kFAKEKEY' >"$sandbox/media/tailscale_authkey"
 run_load || fail "full file set loads"
-for file in user_configuration.json user_credentials.json user_encrypt_installation.txt authorized_keys tailscale_authkey; do
+for file in user_configuration.json user_credentials.json authorized_keys tailscale_authkey; do
   [[ -f $sandbox/root/$file ]] || fail "full file set copies $file"
 done
+[[ ! -e $sandbox/root/user_encrypt_installation.txt ]] || fail "user_encrypt_installation.txt is copied, though every install is encrypted"
 grep -q '^umount ' "$TEST_LOG" || fail "full file set unmounts the drive"
-pass "full file set loads, copies everything, and unmounts"
+pass "full file set loads, copies everything it reads, and unmounts"
 
 # The uppercase label variant some tools produce works too.
 new_sandbox
@@ -132,7 +135,6 @@ write_required_pair
 echo 'ssh-ed25519 AAAA jeff@host' >"$sandbox/media/authorized_keys"
 run_load || fail "required pair plus authorized_keys loads"
 [[ -f $sandbox/root/authorized_keys ]] || fail "authorized_keys is copied when present"
-[[ ! -e $sandbox/root/user_encrypt_installation.txt ]] || fail "absent optional files are not copied"
 [[ ! -e $sandbox/root/tailscale_authkey ]] || fail "absent tailscale_authkey is not copied"
 pass "present optional files are copied, absent ones skipped"
 
@@ -421,3 +423,94 @@ printf '8:0\n' >"$sandbox/sys/bus/usb/devices/1-1:1.0/host0/target0:0:0/0:0:0:0/
 ! OMARCHY_CIDATA_WAIT_TIMEOUT=10 run_load || fail "udev-recorded non-cidata USB exits non-zero"
 ! grep -q '^sleep ' "$TEST_LOG" || fail "udev-recorded non-cidata USB does not sleep"
 pass "udev-recorded USB stick without cidata exits immediately without sleeping"
+
+# Snapdragon ADSP USB-C reset: wait across the dark gap until the missing USB
+# mass-storage device returns (counting distinct parent devices, not LUNs on
+# one parent) and produces CIDATA, consuming the one-shot marker on read.
+new_sandbox
+write_required_pair
+mkdir -p "$sandbox/run/udev/data" "$sandbox/run/omarchy-iso"
+for intf in 7-1:1.0 7-1:1.1; do
+  add_usb_interface "$intf" 08 usb-storage
+  mkdir -p "$sandbox/sys/bus/usb/devices/$intf/host0/target0:0:0/0:0:0:0/block/sda"
+  printf '0\n' >"$sandbox/sys/bus/usb/devices/$intf/host0/target0:0:0/0:0:0:0/type"
+  printf '8:0\n' >"$sandbox/sys/bus/usb/devices/$intf/host0/target0:0:0/0:0:0:0/block/sda/dev"
+done
+: >"$sandbox/run/udev/data/b8:0"
+printf '2\n' >"$sandbox/run/omarchy-iso/qcom-expected-usb-storage"
+(
+  wait_for_sleep_call
+  add_usb_interface 4-1.3:1.3 08 usb-storage
+  "$REAL_SLEEP" 0.05
+  mkdir -p "$sandbox/sys/bus/usb/devices/4-1.3:1.3/host1/target1:0:0/1:0:0:0/block/sdc"
+  printf '0\n' >"$sandbox/sys/bus/usb/devices/4-1.3:1.3/host1/target1:0:0/1:0:0:0/type"
+  printf '8:32\n' >"$sandbox/sys/bus/usb/devices/4-1.3:1.3/host1/target1:0:0/1:0:0:0/block/sdc/dev"
+  ln -s "$sandbox/media" "$sandbox/dev/disk/by-label/CIDATA"
+  : >"$sandbox/run/udev/data/b8:32"
+) &
+helper=$!
+OMARCHY_CIDATA_WAIT_TIMEOUT=3 OMARCHY_CIDATA_WAIT_POLL=0.05 \
+  run_load || { kill "$helper" 2>/dev/null || true; wait "$helper" 2>/dev/null || true; fail "expected USB storage count waits across ADSP reset dark gap and loads"; }
+wait "$helper"
+grep -q '^sleep ' "$TEST_LOG" || fail "expected USB storage count waited"
+[[ ! -e $sandbox/run/omarchy-iso/qcom-expected-usb-storage ]] || fail "expected USB storage marker is consumed"
+[[ -f $sandbox/root/user_configuration.json && -f $sandbox/root/user_credentials.json ]] || fail "expected USB storage count copied required pair"
+pass "expected USB storage count waits across ADSP reset dark gap and loads"
+
+# When the expected USB mass-storage device count is already satisfied without
+# CIDATA, exit immediately with zero sleeps and consume the marker.
+new_sandbox
+mkdir -p "$sandbox/run/udev/data" "$sandbox/run/omarchy-iso"
+add_usb_interface 3-1:1.0 08 usb-storage
+mkdir -p "$sandbox/sys/bus/usb/devices/3-1:1.0/host0/target0:0:0/0:0:0:0/block/sda"
+printf '0\n' >"$sandbox/sys/bus/usb/devices/3-1:1.0/host0/target0:0:0/0:0:0:0/type"
+printf '8:0\n' >"$sandbox/sys/bus/usb/devices/3-1:1.0/host0/target0:0:0/0:0:0:0/block/sda/dev"
+: >"$sandbox/run/udev/data/b8:0"
+printf '1\n' >"$sandbox/run/omarchy-iso/qcom-expected-usb-storage"
+! OMARCHY_CIDATA_WAIT_TIMEOUT=10 run_load || fail "satisfied expected USB storage without cidata exits non-zero"
+! grep -q '^sleep ' "$TEST_LOG" || fail "satisfied expected USB storage does not sleep"
+[[ ! -e $sandbox/run/omarchy-iso/qcom-expected-usb-storage ]] || fail "satisfied expected USB storage consumes marker"
+pass "satisfied expected USB storage count exits immediately without sleeping"
+
+# If the missing USB device never returns, time out once, consume the marker,
+# and do not sleep on a rerun from the shell.
+new_sandbox
+mkdir -p "$sandbox/run/omarchy-iso"
+printf '2\n' >"$sandbox/run/omarchy-iso/qcom-expected-usb-storage"
+! OMARCHY_CIDATA_WAIT_TIMEOUT=2 OMARCHY_CIDATA_WAIT_POLL=0.05 run_load || fail "unplugged expected USB storage times out cleanly"
+grep -q '^sleep ' "$TEST_LOG" || fail "unplugged expected USB storage waited until deadline"
+[[ ! -e $sandbox/run/omarchy-iso/qcom-expected-usb-storage ]] || fail "timed-out run consumes marker"
+: >"$TEST_LOG"
+! OMARCHY_CIDATA_WAIT_TIMEOUT=10 OMARCHY_CIDATA_WAIT_POLL=0.05 run_load || fail "rerun after consumed marker exits non-zero"
+! grep -q '^sleep ' "$TEST_LOG" || fail "rerun after consumed marker does not sleep"
+pass "unplugged expected USB storage times out once and rerun does not sleep"
+
+# Counting is per parent, readiness stays per interface (matching Comet KVM):
+# one settled interface satisfies expected=1, while a sibling interface still
+# scanning LUNs on the same parent still waits and loads CIDATA.
+new_sandbox
+write_required_pair
+mkdir -p "$sandbox/run/udev/data" "$sandbox/run/omarchy-iso"
+add_usb_interface 4-1.3:1.3 08 usb-storage
+mkdir -p "$sandbox/sys/bus/usb/devices/4-1.3:1.3/host0/target0:0:0/0:0:0:0/block/sda"
+printf '0\n' >"$sandbox/sys/bus/usb/devices/4-1.3:1.3/host0/target0:0:0/0:0:0:0/type"
+printf '8:0\n' >"$sandbox/sys/bus/usb/devices/4-1.3:1.3/host0/target0:0:0/0:0:0:0/block/sda/dev"
+: >"$sandbox/run/udev/data/b8:0"
+add_usb_interface 4-1.3:1.4 08 usb-storage
+mkdir -p "$sandbox/sys/bus/usb/devices/4-1.3:1.4/host1"
+printf '1\n' >"$sandbox/run/omarchy-iso/qcom-expected-usb-storage"
+(
+  wait_for_sleep_call
+  lun="$sandbox/sys/bus/usb/devices/4-1.3:1.4/host1/target1:0:0/1:0:0:0"
+  mkdir -p "$lun/block/sdb"
+  printf '0\n' >"$lun/type"
+  printf '8:16\n' >"$lun/block/sdb/dev"
+  ln -s "$sandbox/media" "$sandbox/dev/disk/by-label/CIDATA"
+  : >"$sandbox/run/udev/data/b8:16"
+) &
+helper=$!
+OMARCHY_CIDATA_WAIT_TIMEOUT=3 OMARCHY_CIDATA_WAIT_POLL=0.05 \
+  run_load || { kill "$helper" 2>/dev/null || true; wait "$helper" 2>/dev/null || true; fail "pending sibling interface on counted parent waits"; }
+wait "$helper"
+grep -q '^sleep ' "$TEST_LOG" || fail "pending sibling interface waited"
+pass "settled interface does not hide a pending sibling on the same parent"

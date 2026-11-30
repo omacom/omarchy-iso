@@ -163,7 +163,6 @@ def validate_free_space_plan(ctx) -> Path:
         raise RuntimeError(f"free_space_plan targets the boot medium disk: {resolved}")
 
     needs_mklabel = _require_strict_bool(plan, "needs_mklabel")
-    encrypt = _require_strict_bool(plan, "encrypt")
     efi_start = _require_strict_int(plan, "efi_start_b")
     efi_end = _require_strict_int(plan, "efi_end_b")
     root_start = _require_strict_int(plan, "root_start_b")
@@ -210,10 +209,10 @@ def validate_free_space_plan(ctx) -> Path:
                     f"but {len(existing)} partition(s) already exist"
                 )
 
-    if encrypt:
-        password = (getattr(ctx, "user_credentials", None) or {}).get("encryption_password") or ""
-        if not password:
-            raise RuntimeError("free_space_plan has encrypt=True but encryption_password is missing")
+    # Every install is encrypted, a free-space one too.
+    password = (getattr(ctx, "user_credentials", None) or {}).get("encryption_password") or ""
+    if not password:
+        raise RuntimeError("free-space install needs encryption_password in user_credentials.json")
 
     return resolved
 
@@ -330,7 +329,7 @@ def _run_disk_cmd(cmd: list[str], desc: str) -> None:
 
 def execute_free_space_plan(ctx) -> None:
     """Execute `omarchy_install.free_space_plan`: partition, settle, wipefs,
-    optional in-process deferred LUKS2, mkfs.btrfs -K + subvolumes + mounts,
+    in-process deferred LUKS2, mkfs.btrfs -K + subvolumes + mounts,
     mkfs.fat + typed mount -t vfat, populate storage intent, and verify."""
     from .phases_impl import (
         _boot_intent,
@@ -345,7 +344,6 @@ def execute_free_space_plan(ctx) -> None:
     assert plan is not None
 
     needs_mklabel = plan["needs_mklabel"]
-    encrypt = plan["encrypt"]
     efi_start = plan["efi_start_b"]
     efi_end = plan["efi_end_b"]
     root_start = plan["root_start_b"]
@@ -379,23 +377,19 @@ def execute_free_space_plan(ctx) -> None:
         _run_disk_cmd(["wipefs", "-af", efi_dev], f"clearing stale signatures on {efi_dev}")
         _run_disk_cmd(["wipefs", "-af", root_dev], f"clearing stale signatures on {root_dev}")
 
-    luks_uuid: str | None = None
-    if encrypt:
-        with _time_step("FS.free_space_luks"):
-            passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
-            deferred = format_and_open_luks(root_dev, "omarchy_root", passphrase)
-            if deferred is not None:
-                ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
-            root_mapper = "/dev/mapper/omarchy_root"
-            luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
-            if not luks_uuid:
-                raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
-    else:
-        root_mapper = root_dev
+    with _time_step("FS.free_space_luks"):
+        passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
+        deferred = format_and_open_luks(root_dev, "omarchy_root", passphrase)
+        if deferred is not None:
+            ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
+        root_mapper = "/dev/mapper/omarchy_root"
+        luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
+        if not luks_uuid:
+            raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
 
     with _time_step("FS.free_space_mkfs_and_mount"):
         # -K skips whole-device TRIM on this throwaway btrfs (the root image overwrites
-        # it moments later, and trim_target trims free space once the install timer stops).
+        # it moments later, and stage_first_boot_trim trims free space on first boot).
         _run_disk_cmd(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", root_mapper], f"creating Btrfs on {root_mapper}")
         wait_for_device(root_mapper)
 
@@ -416,7 +410,7 @@ def execute_free_space_plan(ctx) -> None:
                 pass
 
         _run_disk_cmd(
-            ["mount", "-o", "noatime,compress=zstd,subvol=@", root_mapper, str(ctx.target)],
+            ["mount", "-o", "noatime,compress=zstd:1,subvol=@", root_mapper, str(ctx.target)],
             f"mounting target root {ctx.target}",
         )
         esp_target = ctx.target / esp_mount.lstrip("/")
@@ -426,7 +420,7 @@ def execute_free_space_plan(ctx) -> None:
 
         for subvol, rel in (("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")):
             _run_disk_cmd(
-                ["mount", "-o", f"noatime,compress=zstd,subvol={subvol}", root_mapper, str(ctx.target / rel)],
+                ["mount", "-o", f"noatime,compress=zstd:1,subvol={subvol}", root_mapper, str(ctx.target / rel)],
                 f"mounting /{rel}",
             )
 

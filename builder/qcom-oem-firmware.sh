@@ -18,3 +18,16 @@ qcom_oem_firmware_packages() {
     }
   ' | sort -u
 }
+
+# Copy any qcom-firmware-extract/provided.d/*.list files shipped by the
+# resolved Snapdragon OEM firmware packages into the live ISO. Only packages
+# the install itself will bring are passed here, so provided.d cannot hide
+# firmware for a package the install omits and huge linux-firmware-* archives
+# are never scanned.
+stage_live_qcom_provided_lists() {
+  local target_airootfs=$1 here
+  shift
+  (( $# > 0 )) || return 0
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  python3 "$here/qualcomm/extract-firmware.py" provided-lists "$target_airootfs" "$@"
+}

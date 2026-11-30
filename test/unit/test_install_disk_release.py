@@ -9,6 +9,7 @@ has to stop before archinstall is ever loaded. These tests put stand-in
 cleanup scripts on PATH, so the real command capture runs.
 """
 
+import copy
 import os
 import sys
 import tempfile
@@ -29,7 +30,12 @@ sys.modules.setdefault(
 
 from orchestrator import phases_impl  # noqa: E402
 
-FULL_DISK = {"disk_config": {"device_modifications": [{"device": "/dev/vda", "wipe": True}]}}
+FULL_DISK = {
+    "disk_config": {
+        "device_modifications": [{"device": "/dev/vda", "wipe": True}],
+        "disk_encryption": {"encryption_type": "luks", "partitions": ["root"]},
+    },
+}
 
 
 class InstallDiskReleaseTest(unittest.TestCase):
@@ -61,7 +67,9 @@ class InstallDiskReleaseTest(unittest.TestCase):
     def ctx(self):
         return types.SimpleNamespace(
             is_protected=False,
-            user_configuration=FULL_DISK,
+            user_configuration=copy.deepcopy(FULL_DISK),
+            user_credentials={"encryption_password": "pw"},
+            omarchy_install={},
             arch_config_path=Path("/root/user_configuration.json"),
             creds_path=Path("/root/user_credentials.json"),
             state={},

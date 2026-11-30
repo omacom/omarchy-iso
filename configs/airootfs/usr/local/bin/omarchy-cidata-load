@@ -26,6 +26,17 @@ sys_usb=$root/sys/bus/usb/devices
 udev_data=$root/run/udev/data
 dest=$root/root
 mnt=$root/run/cidata
+# One-shot handoff from builder/qualcomm/early-startup when ADSP firmware was
+# fetched from the medium before Type-C init: pmic_glink resets USB-C after
+# ADSP starts, so wait until the pre-firmware USB mass-storage device count
+# returns. Consumed on read so a later shell rerun never waits.
+expected_usb_storage_file=$root/run/omarchy-iso/qcom-expected-usb-storage
+expected_usb_storage=0
+if [[ -r $expected_usb_storage_file ]]; then
+  read -r expected_usb_storage 2>/dev/null <"$expected_usb_storage_file" || true
+  rm -f "$expected_usb_storage_file" 2>/dev/null || true
+  [[ $expected_usb_storage =~ ^[0-9]+$ ]] && expected_usb_storage=$((10#$expected_usb_storage)) || expected_usb_storage=0
+fi
 
 device=""
 find_cidata() {
@@ -50,6 +61,7 @@ find_cidata() {
 has_pending_usb_storage() {
   local intf iclass authorized drv host sdev scsi_type blk part devnum
   local -a hosts luns blocks parts
+  local -A seen_usb_devs=()
 
   for intf in "$sys_usb"/*:*; do
     [[ -r $intf/bInterfaceClass ]] || continue
@@ -71,6 +83,8 @@ has_pending_usb_storage() {
       usb-storage|uas|ums-*) ;;
       *) continue ;;
     esac
+
+    seen_usb_devs[${intf%:*}]=1
 
     hosts=("$intf"/host*)
     (( ${#hosts[@]} == 0 )) && return 0
@@ -112,6 +126,8 @@ has_pending_usb_storage() {
     done
   done
 
+  (( expected_usb_storage > 0 && ${#seen_usb_devs[@]} < expected_usb_storage )) && return 0
+
   return 1
 }
 
@@ -149,7 +165,7 @@ mount -o ro "$device" "$mnt" || exit 1
 # otherwise force a fresh drive back into deferred provisioning or hand it an old
 # LUKS passphrase. The interactive wizard writes these same names, but a
 # cidata load always precedes it, so nothing of the user's is discarded here.
-optional_inputs=(user_credentials.json defer-provisioning user_encrypt_installation.txt authorized_keys tailscale_authkey)
+optional_inputs=(user_credentials.json defer-provisioning authorized_keys tailscale_authkey)
 for file in user_configuration.json "${optional_inputs[@]}"; do
   rm -f "$dest/$file"
 done

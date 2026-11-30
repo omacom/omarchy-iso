@@ -382,7 +382,8 @@ mkdir -p "$sys/bus/pci/devices/0000:00:02.0/driver" "$sys/bus/pci/devices/0000:0
   "$sys/bus/usb/devices/1-2:1.0/driver"
 : >"$sys/bus/pci/drivers_probe"
 : >"$sys/bus/usb/drivers_probe"
-OMARCHY_SYSFS=$sys bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed"
+mkdir -p "$work/reprobe-noop-bin" && printf '#!/bin/bash\nexit 0\n' >"$work/reprobe-noop-bin/modprobe" && chmod +x "$work/reprobe-noop-bin/modprobe"
+PATH="$work/reprobe-noop-bin:$PATH" OMARCHY_SYSFS=$sys bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed"
 [[ $(<"$sys/bus/pci/drivers_probe") == "0000:00:14.3" ]] || fail "the driverless PCI device was not probed: '$(<"$sys/bus/pci/drivers_probe")'"
 [[ ! -s $sys/bus/usb/drivers_probe ]] || fail "a USB interface with a driver was probed again"
 pass "the reprobe writes each driverless device, and only those, to its bus"
@@ -427,7 +428,7 @@ if [[ $1 == "list-units" ]]; then
   printf '%s\n' "pacman-init.service not-found failed failed pacman-init.service" \
     "omarchy-root-image-verify.service not-found failed failed omarchy-root-image-verify.service" \
     'systemd-fsck@dev-disk-by\x2dlabel-ARCH.service not-found failed failed systemd-fsck@dev-disk-by\x2dlabel-ARCH.service' \
-    "sddm.service loaded failed failed Simple Desktop Display Manager"
+    "greetd.service loaded failed failed Greeter daemon"
 else
   echo "systemctl $*" >>"$WORK/forget-calls"
 fi
@@ -534,6 +535,8 @@ echo "systemctl $*" >>"$HW/calls"
 if [[ " $* " == *" is-active -q graphical-session.target "* ]]; then
   echo >>"$HW/session-checks"
   (($(wc -l <"$HW/session-checks") > ${SESSION_AFTER:-0}))
+elif [[ " $* " == *" is-active -q wireplumber.service "* || " $* " == *" is-active -q pipewire.service "* ]]; then
+  [[ -n ${AUDIO_ACTIVE:-} ]]
 fi
 EOF
 chmod +x "$hw/omarchy/bin/systemctl"
@@ -551,9 +554,19 @@ if [[ -n ${CHANGE:-} ]]; then
     : >"$HW/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0/board-2.bin.zst"
     touch -d 2020-01-01 "$HW/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0/board-2.bin.zst"
   fi
+  if [[ -n ${QCC2072_FW:-} ]]; then
+    # The ASUS Zenbook A16's chip, which ath12k drives and does not name.
+    mkdir -p "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0"
+    : >"$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
+    touch -d 2020-01-01 "$HW/root/usr/lib/firmware/ath12k/QCC2072/hw1.0/board.bin.xz"
+  fi
   if [[ -n ${IPU:-} ]]; then
     mkdir -p "$HW/root/usr/lib/firmware/intel/ipu"
     : >"$HW/root/usr/lib/firmware/intel/ipu/ipu7ptl_fw.bin"
+  fi
+  if [[ -n ${UCM:-} ]]; then
+    mkdir -p "$HW/root/usr/share/alsa/ucm2/conf.d/x1e80100"
+    echo "SectionUseCase.HiFi {}" >"$HW/root/usr/share/alsa/ucm2/conf.d/x1e80100/board.conf"
   fi
   if [[ -n ${USERUNIT:-} ]]; then
     # A drop-in in a folder that was there before.
@@ -593,9 +606,9 @@ run_hardware() {
 }
 mkdir -p "$hw/root/etc/systemd/system/graphical.target.wants" "$hw/root/usr/lib/firmware/updates/ath12k/WCN7850/hw2.0" \
   "$hw/root/usr/lib/systemd/user/pipewire.service.d"
-ln -sfn /usr/lib/systemd/system/sddm.service "$hw/root/etc/systemd/system/graphical.target.wants/sddm.service"
+ln -sfn /usr/lib/systemd/system/greetd.service "$hw/root/etc/systemd/system/graphical.target.wants/greetd.service"
 run_hardware env CHANGE=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system || fail "the session's hardware setup failed"
-[[ $(<"$hw/calls") == "pacman -Sy --noconfirm
+[[ $(<"$hw/calls") == "pacman -Syy --noconfirm
 omarchy-apply-hardware --install-user $(id -un)
 systemctl daemon-reload
 udevadm control --reload
@@ -612,9 +625,86 @@ run_hardware env CHANGE=1 ANYDEVICE=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware"
   fail "the session's hardware setup failed with a rule for any device"
 grep -q 'udevadm trigger --action=add$' "$hw/calls" && fail "every device was triggered: $(cat "$hw/calls")"
 grep -q '98-any.rules names no device' "$hw/err" || fail "a rule that names no device was skipped without a word: $(cat "$hw/err")"
+# Backslash-continued rules, repeated subsystem matches, and USB vendor/product
+# rules (such as 90-asus-zenbook-a16-power.rules) are joined, deduplicated, and
+# scoped by idVendor/idProduct so unrelated USB devices like the boot stick are
+# not re-triggered.
+rm -f "$hw/root/etc/udev/rules.d/"*.rules
+: >"$hw/err"
+cat >"$hw/omarchy/bin/omarchy-apply-hardware-multi" <<'EOF'
+#!/bin/bash
+cat >"$HW/root/etc/udev/rules.d/90-multiline.rules" <<'RULES'
+ACTION=="add|bind|change", SUBSYSTEM=="platform", DRIVER=="dwc3-qcom", \
+  ATTR{power/control}="auto"
+ACTION=="add|bind|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", \
+  ATTR{power/control}="auto"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="0329", \
+  ATTR{power/control}="auto"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="04b4|05ac", ATTR{power/control}="auto"
+RULES
+EOF
+chmod +x "$hw/omarchy/bin/omarchy-apply-hardware-multi"
+mv "$hw/omarchy/bin/omarchy-apply-hardware" "$hw/omarchy/bin/omarchy-apply-hardware.orig"
+mv "$hw/omarchy/bin/omarchy-apply-hardware-multi" "$hw/omarchy/bin/omarchy-apply-hardware"
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed on multi-line USB/platform rules"
+mv "$hw/omarchy/bin/omarchy-apply-hardware.orig" "$hw/omarchy/bin/omarchy-apply-hardware"
+[[ ! -s $hw/err ]] || fail "multi-line udev rules printed unexpected warnings: $(cat "$hw/err")"
+[[ $(grep -c '^udevadm trigger --action=add --subsystem-match=platform$' "$hw/calls") == 1 ]] ||
+  fail "duplicate platform triggers were not deduplicated: $(cat "$hw/calls")"
+grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=0bda --attr-match=idProduct=0329' "$hw/calls" ||
+  fail "USB rule was not scoped by idVendor/idProduct: $(cat "$hw/calls")"
+grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=04b4 --attr-match=idVendor=05ac' "$hw/calls" ||
+  fail "pipe-separated idVendor values were not split: $(cat "$hw/calls")"
+rm -f "$hw/root/etc/udev/rules.d/90-multiline.rules"
+# Pure GOTO/LABEL flow-control guards (such as 90-asus-zenbook-14-ux3480qa-power.rules)
+# are skipped silently, while action-bearing rules without SUBSYSTEM/KERNEL still warn.
+: >"$hw/err"
+cat >"$hw/omarchy/bin/omarchy-apply-hardware-goto" <<'EOF'
+#!/bin/bash
+cat >"$HW/root/etc/udev/rules.d/90-goto.rules" <<'RULES'
+ATTR{[dmi/id]sys_vendor}=="ASUS*", ATTR{[dmi/id]board_name}=="UX3480QA*", GOTO="ux_start"
+GOTO = "ux_end", ENV{FOO}=="1"
+SUBSYSTEM=="pci", ENV{FOO}==i"bar", GOTO="ux_end"
+LABEL="ux_start"
+ACTION=="add|change", SUBSYSTEM=="pci", ATTR{power/control}="auto"
+LABEL="ux_end"
+RULES
+EOF
+chmod +x "$hw/omarchy/bin/omarchy-apply-hardware-goto"
+mv "$hw/omarchy/bin/omarchy-apply-hardware" "$hw/omarchy/bin/omarchy-apply-hardware.orig"
+mv "$hw/omarchy/bin/omarchy-apply-hardware-goto" "$hw/omarchy/bin/omarchy-apply-hardware"
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed on GOTO/LABEL rules"
+mv "$hw/omarchy/bin/omarchy-apply-hardware.orig" "$hw/omarchy/bin/omarchy-apply-hardware"
+[[ ! -s $hw/err ]] || fail "GOTO/LABEL flow-control lines printed unexpected warnings: $(cat "$hw/err")"
+grep -qx 'udevadm trigger --action=add --subsystem-match=pci' "$hw/calls" ||
+  fail "guarded PCI rule after LABEL was not replayed: $(cat "$hw/calls")"
+rm -f "$hw/root/etc/udev/rules.d/90-goto.rules"
+# Action-bearing rules combined with GOTO (without SUBSYSTEM/KERNEL) must still warn.
+: >"$hw/err"
+cat >"$hw/omarchy/bin/omarchy-apply-hardware-goto-act" <<'EOF'
+#!/bin/bash
+cat >"$HW/root/etc/udev/rules.d/90-goto-act.rules" <<'RULES'
+RUN{program}+="/usr/bin/true", GOTO="ux_end"
+SYSCTL{kernel/sysrq}="1", GOTO="ux_end"
+IMPORT{builtin}=="hwdb", GOTO="ux_end"
+PROGRAM!="/usr/bin/false", GOTO="ux_end"
+ENV{FOO} = "bar", GOTO="ux_end"
+RULES
+EOF
+chmod +x "$hw/omarchy/bin/omarchy-apply-hardware-goto-act"
+mv "$hw/omarchy/bin/omarchy-apply-hardware" "$hw/omarchy/bin/omarchy-apply-hardware.orig"
+mv "$hw/omarchy/bin/omarchy-apply-hardware-goto-act" "$hw/omarchy/bin/omarchy-apply-hardware"
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed on action+GOTO rules"
+mv "$hw/omarchy/bin/omarchy-apply-hardware.orig" "$hw/omarchy/bin/omarchy-apply-hardware"
+[[ $(grep -c '90-goto-act.rules names no device' "$hw/err") == 5 ]] ||
+  fail "action-bearing GOTO rules were silently skipped: $(cat "$hw/err")"
+rm -f "$hw/root/etc/udev/rules.d/90-goto-act.rules"
 rm -rf "$hw/root/etc/systemd/system/multi-user.target.wants" "$hw/root/etc/systemd/system/hibernate.target.wants"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system || fail "the session's hardware setup failed with nothing to do"
-[[ $(<"$hw/calls") == "pacman -Sy --noconfirm
+[[ $(<"$hw/calls") == "pacman -Syy --noconfirm
 omarchy-apply-hardware --install-user $(id -un)
 systemctl daemon-reload
 omarchy-try-reprobe" ]] || fail "a hardware setup that changed nothing still reloaded or started: $(cat "$hw/calls")"
@@ -646,6 +736,12 @@ run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 FIRMWARE=1 bash "$LAYER_SCRIPTS/o
 grep -qx 'udevadm settle --timeout=30' "$hw/calls" || fail "a controller was bound again before udev settled: $(cat "$hw/calls")"
 : >"$sys/drivers/ath12k_wifi7_pci/unbind"
 : >"$sys/drivers/ath12k_wifi7_pci/bind"
+run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 QCC2072_FW=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||
+  fail "the session's hardware setup failed with QCC2072 firmware"
+[[ $(<"$sys/drivers/ath12k_wifi7_pci/unbind") == "0000:01:00.0" && $(<"$sys/drivers/ath12k_wifi7_pci/bind") == "0000:01:00.0" ]] ||
+  fail "QCC2072 Wi-Fi controller was not bound again after its board.bin came: '$(<"$sys/drivers/ath12k_wifi7_pci/unbind")'"
+: >"$sys/drivers/ath12k_wifi7_pci/unbind"
+: >"$sys/drivers/ath12k_wifi7_pci/bind"
 run_hardware env OMARCHY_SYSFS="$sys" CHANGE=1 IPU=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||
   fail "the session's hardware setup failed with the camera's firmware"
 [[ ! -s $sys/drivers/ath12k_wifi7_pci/unbind && ! -s $sys/drivers/sof-audio-pci-intel-ptl/unbind ]] ||
@@ -660,8 +756,99 @@ run_hardware env CHANGE=1 USERUNIT=1 SESSION_AFTER=1 bash "$LAYER_SCRIPTS/omarch
 [[ $(grep -c "^systemctl --user -M $(id -un)@ " "$hw/calls") == 3 &&
   $(grep "^systemctl --user -M $(id -un)@ " "$hw/calls" | tail -1) == "systemctl --user -M $(id -un)@ daemon-reload" ]] ||
   fail "the user manager was not reloaded after the session came up: $(cat "$hw/calls")"
+# Board ALSA UCM2 / audio configs brought after WirePlumber starts trigger a
+# user audio restart once the session is up so real speakers replace Dummy Output.
+run_hardware env CHANGE=1 UCM=1 SESSION_AFTER=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||
+  fail "the session's hardware setup failed with an ALSA UCM2 profile"
+[[ $(grep "^systemctl --user -M $(id -un)@ " "$hw/calls" | tail -1) == "systemctl --user -M $(id -un)@ try-restart pipewire.service wireplumber.service" ]] ||
+  fail "pipewire/wireplumber were not restarted after ALSA UCM2 came: $(cat "$hw/calls")"
+rm -rf "$hw/root/usr/share/alsa/ucm2"
+# Even if graphical-session.target is inactive, active wireplumber/pipewire still gets restarted.
+run_hardware env CHANGE=1 UCM=1 SESSION_AFTER=999 AUDIO_ACTIVE=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system ||
+  fail "the session's hardware setup failed when audio was active without graphical-session.target"
+[[ $(grep "^systemctl --user -M $(id -un)@ " "$hw/calls" | tail -1) == "systemctl --user -M $(id -un)@ try-restart pipewire.service wireplumber.service" ]] ||
+  fail "pipewire/wireplumber were not restarted without graphical-session.target: $(cat "$hw/calls")"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --user || fail "the session's user hardware setup failed"
 [[ $(<"$hw/calls") == "runuser $hw/omarchy/install/user/hardware/asus/fix-mic.sh
 runuser $hw/omarchy/install/user/hardware/dell/xps13-text-scaling.sh" ]] ||
   fail "the session's user hardware setup ran: $(cat "$hw/calls")"
 pass "the session runs the install's hardware setup and its user steps, and applies what they changed"
+
+# omarchy-try-reprobe also probes unbound platform audio devices (Snapdragon
+# ASoC sound cards whose topology firmware was trimmed in the live installer)
+# without touching unrelated unbound platform devices.
+reprobe_sys="$work/reprobe-sys"
+mkdir -p "$reprobe_sys/bus/pci/devices/0000:00:1f.3"          "$reprobe_sys/bus/usb/devices/1-1"          "$reprobe_sys/bus/platform/devices/sound"          "$reprobe_sys/bus/platform/devices/6800000.remoteproc"          "$reprobe_sys/bus/platform/devices/bound-sound/driver"
+printf 'of:NsoundT(null)Cqcom,x1e80100-sndcard\n' >"$reprobe_sys/bus/platform/devices/sound/modalias"
+printf 'of:NremoteprocT(null)Cqcom,x1e80100-adsp-pas\n' >"$reprobe_sys/bus/platform/devices/6800000.remoteproc/modalias"
+: >"$reprobe_sys/bus/pci/drivers_probe"
+: >"$reprobe_sys/bus/usb/drivers_probe"
+: >"$reprobe_sys/bus/platform/drivers_probe"
+PATH="$work/reprobe-noop-bin:$PATH" OMARCHY_SYSFS="$reprobe_sys" bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed"
+[[ $(<"$reprobe_sys/bus/platform/drivers_probe") == "sound" ]] || fail "platform sound device was not reprobed: $(cat "$reprobe_sys/bus/platform/drivers_probe")"
+rm -rf "$reprobe_sys/bus/platform/devices/sound"
+: >"$reprobe_sys/bus/platform/drivers_probe"
+PATH="$work/reprobe-noop-bin:$PATH" OMARCHY_SYSFS="$reprobe_sys" bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed without sound device"
+[[ ! -s "$reprobe_sys/bus/platform/drivers_probe" ]] || fail "reprobe must not probe bound or non-audio platform devices: $(cat "$reprobe_sys/bus/platform/drivers_probe")"
+echo "ok - omarchy-try-reprobe probes unbound Snapdragon platform sound devices only"
+
+# Unbound PCI, USB, and platform audio/video devices whose drivers were
+# blacklisted only in the live installer (e.g. Intel SOF audio, USB Bluetooth,
+# qcom_iris) are loaded via `modprobe -qb` before falling back to drivers_probe.
+reprobe_mod="$work/sys-modprobe"
+mkdir -p \
+  "$reprobe_mod/bus/pci/devices/0000:00:1f.3" \
+  "$reprobe_mod/bus/pci/devices/0000:00:14.3" \
+  "$reprobe_mod/bus/pci/devices/0000:00:02.0/driver" \
+  "$reprobe_mod/bus/usb/devices/1-2:1.0" \
+  "$reprobe_mod/bus/platform/devices/sound" \
+  "$reprobe_mod/bus/platform/devices/aa00000.video-codec" \
+  "$reprobe_mod/bus/platform/devices/30000000.remoteproc" \
+  "$work/reprobe-mod-bin"
+echo "pci:v00008086d0000E428sv00001028sd00000DBAbc04sc03i80" >"$reprobe_mod/bus/pci/devices/0000:00:1f.3/modalias"
+echo "pci:v00008086d00002725sv00008086sd00000024bc02sc80i00" >"$reprobe_mod/bus/pci/devices/0000:00:14.3/modalias"
+echo "pci:v00008086d0000E400sv00001028sd00000DBAbc03sc00i00" >"$reprobe_mod/bus/pci/devices/0000:00:02.0/modalias"
+echo "usb:v8087p0033d0000dcE0dsc01dp01icE0isc01ip01in00" >"$reprobe_mod/bus/usb/devices/1-2:1.0/modalias"
+echo "of:NsoundT(null)Cqcom,x1e80100-sndcard" >"$reprobe_mod/bus/platform/devices/sound/modalias"
+echo "of:Nvideo-codecT(null)Cqcom,x1e80100-irisCqcom,sm8550-iris" >"$reprobe_mod/bus/platform/devices/aa00000.video-codec/modalias"
+echo "of:NremoteprocT(null)Cqcom,x1e80100-pas" >"$reprobe_mod/bus/platform/devices/30000000.remoteproc/modalias"
+: >"$reprobe_mod/bus/pci/drivers_probe"
+: >"$reprobe_mod/bus/usb/drivers_probe"
+: >"$reprobe_mod/bus/platform/drivers_probe"
+: >"$work/reprobe-mod-calls"
+cat >"$work/reprobe-mod-bin/modprobe" <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$*" >>"$REPROBE_MOD_LOG"
+# Simulate snd_sof_pci_intel_ptl binding 0000:00:1f.3 on load; 0000:00:14.3 stays
+# unbound so drivers_probe must still run for it.
+if [[ $* == *v00008086d0000E428* ]]; then
+  mkdir -p "$OMARCHY_SYSFS/bus/pci/devices/0000:00:1f.3/driver"
+fi
+MOCK
+chmod +x "$work/reprobe-mod-bin/modprobe"
+REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMARCHY_SYSFS=$reprobe_mod \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe with modprobe failed"
+grep -Fxq -- "-qb pci:v00008086d0000E428sv00001028sd00000DBAbc04sc03i80" "$work/reprobe-mod-calls" ||
+  fail "SOF PCI audio modalias not loaded: $(cat "$work/reprobe-mod-calls")"
+grep -Fxq -- "-qb usb:v8087p0033d0000dcE0dsc01dp01icE0isc01ip01in00" "$work/reprobe-mod-calls" ||
+  fail "USB Bluetooth modalias not loaded: $(cat "$work/reprobe-mod-calls")"
+grep -Fxq -- "-qb of:NsoundT(null)Cqcom,x1e80100-sndcard" "$work/reprobe-mod-calls" ||
+  fail "platform sound modalias not loaded: $(cat "$work/reprobe-mod-calls")"
+grep -Fxq -- "-qb of:Nvideo-codecT(null)Cqcom,x1e80100-irisCqcom,sm8550-iris" "$work/reprobe-mod-calls" ||
+  fail "platform video-codec modalias not loaded: $(cat "$work/reprobe-mod-calls")"
+grep -Fq "0000E400" "$work/reprobe-mod-calls" && fail "already-bound PCI device was modprobed"
+grep -Fq "remoteproc" "$work/reprobe-mod-calls" && fail "unrelated remoteproc platform device was modprobed"
+[[ $(<"$reprobe_mod/bus/pci/drivers_probe") == "0000:00:14.3" ]] ||
+  fail "drivers_probe should receive only the still-unbound PCI device: '$(<"$reprobe_mod/bus/pci/drivers_probe")'"
+[[ $(<"$reprobe_mod/bus/usb/drivers_probe") == "1-2:1.0" ]] ||
+  fail "drivers_probe should receive the still-unbound USB device: '$(<"$reprobe_mod/bus/usb/drivers_probe")'"
+# Test remoteproc in isolation so earlier writes cannot mask a spurious probe.
+rm -rf "$reprobe_mod/bus/platform/devices/sound" "$reprobe_mod/bus/platform/devices/aa00000.video-codec"
+: >"$reprobe_mod/bus/platform/drivers_probe"
+: >"$work/reprobe-mod-calls"
+REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMARCHY_SYSFS=$reprobe_mod \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe remoteproc isolation check failed"
+[[ ! -s "$reprobe_mod/bus/platform/drivers_probe" ]] ||
+  fail "unrelated remoteproc platform device was probed: $(cat "$reprobe_mod/bus/platform/drivers_probe")"
+grep -Fq "remoteproc" "$work/reprobe-mod-calls" && fail "unrelated remoteproc platform device was modprobed"
+pass "omarchy-try-reprobe loads live-blacklisted PCI, USB, and platform audio/video drivers via modprobe -qb"

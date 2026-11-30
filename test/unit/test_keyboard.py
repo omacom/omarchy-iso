@@ -101,6 +101,27 @@ class FallbackXkbSettingsTest(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
+    def test_configure_keyboard_tolerates_non_utf8_existing_vconsole(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            (target / "etc").mkdir()
+            vconsole = target / "etc/vconsole.conf"
+            vconsole.write_bytes(b"KEYMAP=us # caf\xe9\n")
+
+            def fake_capture(cmd):
+                if cmd[0] == "localectl":
+                    return types.SimpleNamespace(returncode=0, stdout="us\n", stderr="")
+                if cmd[0] == "systemd-firstboot":
+                    vconsole.write_text("KEYMAP=us\nXKBLAYOUT=us\n")
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with mock.patch.object(KEYBOARD, "capture", side_effect=fake_capture):
+                self.assertTrue(KEYBOARD.configure_keyboard(target, "us"))
+            self.assertEqual(vconsole.read_text(), "KEYMAP=us\nXKBLAYOUT=us\n")
+
 
 @unittest.skipUnless(LOCALECTL_AVAILABLE, "localectl cannot list keymaps on this host")
 class KeyboardConfigurationTest(unittest.TestCase):

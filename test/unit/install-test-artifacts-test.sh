@@ -6,8 +6,8 @@
 # ISO an earlier attempt uploaded (download-artifact reads the run's earlier
 # attempts too). So the ISO's name must not carry the attempt, and a build
 # that does run again replaces its ISO, since a name is unique in a run.
-# The test results stay per attempt: the comment workflow reads
-# install-test-<run>-<attempt>*.
+# The test results stay per attempt: the comment workflow reads the three
+# exact per-attempt result artifacts (x86_64 default, x86_64 encrypted, aarch64).
 
 set -euo pipefail
 
@@ -65,8 +65,10 @@ results=$(sed -nE 's/^ *name: (install-test-.*)$/\1/p' "$WORKFLOW")
 while read -r name; do
   [[ $name == *'${{ github.run_id }}-${{ github.run_attempt }}-'* ]] || fail "result artifact $name does not carry its run and attempt"
 done <<<"$results"
-grep -Fq -- '-p "install-test-$RUN_ID-$ATTEMPT*"' "$ROOT/.github/workflows/install-test-comment.yml" \
-  || fail "the comment workflow no longer reads install-test-<run>-<attempt>*"
+grep -Fq -- '"install-test-$run_id-$a-x86_64"' "$ROOT/.github/workflows/install-test-comment.yml" \
+  || fail "the comment workflow no longer reads install-test-<run>-<attempt>-x86_64"
+grep -Fq -- '"install-test-$run_id-$a-aarch64"' "$ROOT/.github/workflows/install-test-comment.yml" \
+  || fail "the comment workflow no longer reads install-test-<run>-<attempt>-aarch64"
 
 # Each install job waits for its own architecture's build and no other. A
 # job that needs a matrix job waits for all of its legs and is skipped when
@@ -76,7 +78,8 @@ job_of() {
   awk -v job="$1" '/^  [A-Za-z0-9_-]+:/ { keep = ($0 == "  " job ":") } keep' "$WORKFLOW"
 }
 for arch in x86_64 aarch64; do
-  job_of "build-$arch" | grep -Eq "^      ARCH: $arch\$" || fail "no build-$arch job builds the $arch ISO"
+  build_block=$(job_of "build-$arch")
+  grep -Eq "^      ARCH: $arch\$" <<<"$build_block" || fail "no build-$arch job builds the $arch ISO"
   fetchers=0
   for job in $(sed -nE 's/^  ([A-Za-z0-9_-]+):$/\1/p' "$WORKFLOW"); do
     block=$(job_of "$job")
@@ -88,4 +91,15 @@ for arch in x86_64 aarch64; do
   done
   ((fetchers > 0)) || fail "no install job fetches the $arch ISO"
 done
+grep -Fq -- 'jobs.tsv' "$ROOT/.github/workflows/install-test-comment.yml" \
+  || fail "the comment workflow no longer writes jobs.tsv for test/install-test-comment"
+grep -Eq '^ +- variant: default$' "$WORKFLOW" \
+  || fail "x86_64 default variant missing (test/install-test-comment expects 'x86_64: default')"
+grep -Eq '^ +name: "x86_64: \$\{\{ matrix\.variant \}\}"$' "$WORKFLOW" \
+  || fail "x86_64 job name template changed"
+grep -Eq '^ +name: "aarch64: \$\{\{ matrix\.name \}\}"$' "$WORKFLOW" \
+  || fail "aarch64 job name template changed"
+grep -Eq '^ +- name: install it unattended, boot the result$' "$WORKFLOW" \
+  || fail "aarch64 default job name changed (test/install-test-comment expects it)"
+
 echo "install test artifact names passed"

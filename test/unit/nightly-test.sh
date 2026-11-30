@@ -295,6 +295,22 @@ for v in 4.6.0--rc1 4.6.0-rc 4.6.0rc 4.6.0-beta1 ../4.6.0; do
   [[ ! $v =~ $upgrade_re ]] || fail "upgrade-test: version regex accepted $v"
 done
 
+# ------------------------------------------------------------- release-kernel
+# upgrade-test.yml installs a release with the kernel it shipped.
+kernel="$ROOT/test/vm-image/release-kernel"
+bash -n "$kernel"
+equal "kernel: a release before 4.0.4 installed linux" "$("$kernel" 4.0.3)" "linux"
+equal "kernel: 4.0.4 moved to linux-omarchy" "$("$kernel" 4.0.4)" "linux-omarchy"
+equal "kernel: a later release" "$("$kernel" 4.5.0)" "linux-omarchy"
+equal "kernel: a hyphenated RC counts as its release" "$("$kernel" 4.5.0-rc2)" "linux-omarchy"
+equal "kernel: an unhyphenated RC counts as its release" "$("$kernel" 4.6.0rc1)" "linux-omarchy"
+equal "kernel: an RC of a release before 4.0.4" "$("$kernel" 4.0.3rc1)" "linux"
+"$kernel" 4.0.3 >/dev/null || fail "kernel: a release before 4.0.4 is not answered successfully"
+refused "kernel: something other than a version" "$kernel" ../4.0.4
+refused "kernel: a suffix other than an RC" "$kernel" 4.0.4-beta1
+grep -qE '^ +kernel=\$\(\./test/vm-image/release-kernel "\$version"\)$' "$ROOT/.github/workflows/upgrade-test.yml" ||
+  fail "upgrade-test: the install no longer takes its kernel from release-kernel"
+
 # -------------------------------------------------------------- nightly-rclone
 wrapped="$ROOT/test/vm-image/nightly-rclone"
 bash -n "$wrapped"
@@ -401,5 +417,55 @@ if installed_system_started "$tmp/serial"; then fail "loading Limine counts as h
 printf '%s\r\n' 'BdsDxe: starting Boot0005 "Limine" from HD(1,GPT,774175D2,0x800,0x400000)/\EFI\limine\limine_x64.efi' >>"$tmp/serial"
 installed_system_started "$tmp/serial" || fail "the installed system's Limine starting is not noticed"
 if installed_system_started "$tmp/no-such-log"; then fail "a missing serial log counts as a started system"; fi
+
+
+# ------------------------------------------------------------ vm-seal autologin
+# vm-seal seals both edge (omarchy-system-login / greetd) and older stable
+# releases (4.5.0, SDDM without omarchy-system-login).
+seal_autologin=$(awk '
+  /^  if command -v omarchy-system-login / { in_block = 1 }
+  in_block { print; if (/^  fi$/) exit }
+' "$ROOT/test/vm-image/vm-seal")
+[[ $seal_autologin == *omarchy-system-login* && $seal_autologin == *autologin.conf* ]] ||
+  fail "could not extract vm-seal autologin block"
+
+run_seal_autologin() {
+  local mode=$1 dir="$tmp/seal-$1" body
+  mkdir -p "$dir/bin"
+  ln -sf "$(command -v install)" "$dir/bin/install"
+  case $mode in
+    greetd)
+      cat >"$dir/bin/omarchy-system-login" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >"$SEAL_LOG"
+STUB
+      chmod +x "$dir/bin/omarchy-system-login"
+      ;;
+    sddm)
+      printf '#!/bin/bash\nexit 0\n' >"$dir/bin/sddm"
+      chmod +x "$dir/bin/sddm"
+      ;;
+    none) ;;
+  esac
+  # Quote the rewritten path via SEAL_ROOT so TMPDIR values with spaces work,
+  # and keep PATH strictly to $dir/bin so real host binaries never leak in.
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${seal_autologin//\/etc\/sddm.conf.d\/autologin.conf/'"$SEAL_ROOT/etc/sddm.conf.d/autologin.conf"'}
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${body//install -d \/etc\/sddm.conf.d/'install -d "$SEAL_ROOT/etc/sddm.conf.d"'}
+  env -i PATH="$dir/bin" SEAL_ROOT="$dir" SEAL_LOG="$dir/calls" "$BASH" -ec "$body"
+}
+
+run_seal_autologin greetd || fail "vm-seal autologin failed with omarchy-system-login"
+equal "vm-seal uses omarchy-system-login when present" "$(cat "$tmp/seal-greetd/calls")" "omarchy --autologin"
+
+run_seal_autologin sddm || fail "vm-seal autologin failed on SDDM release without omarchy-system-login"
+equal "vm-seal writes SDDM autologin.conf when omarchy-system-login is absent" \
+  "$(tr '\n' '|' <"$tmp/seal-sddm/etc/sddm.conf.d/autologin.conf")" \
+  "[Autologin]|User=omarchy|Session=omarchy.desktop|"
+
+refused "vm-seal fails when neither omarchy-system-login nor sddm exists" run_seal_autologin none
+grep -Fxq "vm-seal: neither omarchy-system-login nor sddm found" "$tmp/refused.err" ||
+  fail "vm-seal missing-login diagnostic mismatch: $(cat "$tmp/refused.err")"
 
 echo "nightly tests passed"

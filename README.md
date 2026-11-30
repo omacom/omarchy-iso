@@ -41,7 +41,7 @@ The output must say `Good signature from "Omarchy <pkgs@omarchy.org>"` and show 
 
 ### More in the manual
 
-- [Getting started](https://omarchy.org/manual/getting-started/): the install step by step, installing for another owner, and installing without encryption.
+- [Getting started](https://omarchy.org/manual/getting-started/): the install step by step, and installing for another owner.
 - [Dual-boot install](https://omarchy.org/manual/dual-boot-install/): install Omarchy in the free space of a drive, beside Windows or another OS.
 - [Unattended installs](https://omarchy.org/manual/unattended-installs/): let the ISO install itself from a configuration on a second drive, with no keyboard and no wizard.
 
@@ -93,7 +93,7 @@ Both images default to the stable channel (`--rc` or `--edge` selects another vi
 
 ### Acceptance testing
 
-`./bin/omarchy-iso-test [release/omarchy.iso]` drives the real interactive install in a headless VM (QMP screendumps + OCR + virtual keystrokes), boots the installed system, and runs `test/acceptance` synced from `$OMARCHY_PATH`. Visual checkpoints (`success-<step>.png` / `failure-<step>.png`) and logs land in `test-runs/<iso>/runs/<timestamp>/` and open in `imv` (skip with `--no-preview`; add `--encrypt` for the encrypted flow).
+`./bin/omarchy-iso-test [release/omarchy.iso]` drives the real interactive install in a headless VM (QMP screendumps + OCR + virtual keystrokes), boots the installed system, and runs `test/acceptance` synced from `$OMARCHY_PATH`. Visual checkpoints (`success-<step>.png` / `failure-<step>.png`) and logs land in `test-runs/<iso>/runs/<timestamp>/` and open in `imv` (skip with `--no-preview`).
 
 ```bash
 ./bin/omarchy-iso-test release/omarchy.iso --install-only                              # build reusable base
@@ -105,7 +105,7 @@ With `--oem`, the harness waits for the unattended factory install to reboot, dr
 
 ### Integration testing
 
-Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) into a reusable base image and boot throwaway overlays with isolated firmware NVRAM (shared harness in `test/integration.d/base-test.sh`; artifacts in `test-runs/<iso>-integration/runs/<timestamp>-<scenario>/`; supports `--no-preview`).
+Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) into a reusable base image and boot throwaway overlays with isolated firmware NVRAM (shared harness in `test/integration.d/base-test.sh`; artifacts in `test-runs/<iso>-integration-luks/runs/<timestamp>-<scenario>/`; every install is LUKS-encrypted and the harness types the passphrase at each boot; supports `--no-preview`).
 
 ```bash
 ./test/integration release/omarchy.iso                   # install once, run all scenarios
@@ -118,11 +118,11 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 
 ### Upgrade testing
 
-`test/upgrade-test` switches an installed system to another channel via `omarchy-channel-set`, reboots, and checks exit status, skipped migrations, channel and Omarchy package updates, booted kernel, failed units, desktop/shell theme, wallpaper, and `systemd-boot` or Limine boot config, writing `report.md` and before/after screenshots to the evidence folder.
+`test/upgrade-test` types the disk passphrase at the installed system's first boot, turns on Passwordless Login (before the update, or after it when only the target channel has it), switches the system to another channel via `omarchy-channel-set`, reboots, and checks exit status, skipped migrations, channel and Omarchy package updates, booted kernel, failed units, desktop/shell theme, wallpaper, and `systemd-boot` or Limine boot config, writing `report.md` and before/after screenshots to the evidence folder.
 
 ```bash
 ./test/integration release/omarchy.iso boot                                # pass --release-iso for shipped ISOs
-./test/upgrade-test test-runs/omarchy-integration edge upgrade-evidence    # edge or rc
+./test/upgrade-test test-runs/omarchy-integration-luks edge upgrade-evidence    # edge or rc
 gh workflow run upgrade-test.yml -f to=edge                                # add -f from=<version> for older releases
 ```
 
@@ -146,7 +146,7 @@ gh workflow run upgrade-test.yml -R omacom/omarchy-iso --ref quattro -f to=rc -f
 gh workflow run upgrade-test.yml -R omacom/omarchy-iso --ref quattro -f to=rc -f from=4.0.6 # 4. older supported series & prior RC
 ```
 
-Finish the fresh `rc` install and upgrade runs before publishing the next candidate to `rc`. Always pass `from`, and run one upgrade workflow at a time (a new run on the same branch cancels the one in progress). `upgrade-test.yml` tests unencrypted x86_64 only — verify an aarch64 upgrade and an encrypted upgrade manually in a VM.
+Finish the fresh `rc` install and upgrade runs before publishing the next candidate to `rc`. Always pass `from`, and run one upgrade workflow at a time (a new run on the same branch cancels the one in progress). `upgrade-test.yml` tests x86_64 only, with Passwordless Login on so the reboot unlocks by itself — verify an aarch64 upgrade, and an upgrade that unlocks at the passphrase prompt, manually in a VM.
 
 ## Releasing and publishing
 
@@ -170,7 +170,7 @@ Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.
 
 `.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus N1x install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
 
-Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
+Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. The image's disk is encrypted like any install, and `vm-seal` turns on Passwordless Login so it boots without a prompt; its passphrase and key are public, so that encryption protects nothing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
 
 | Field | What it is |
 | --- | --- |
@@ -184,11 +184,12 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 
 - **Live boot & Just try:** Interactive media boot into the Omarchy Configurator inside `kmscon`. On x86_64 consumer ISOs, the welcome screen also offers **Just try**, which soft-reboots (`systemctl soft-reboot`) into a live Omarchy desktop over a tmpfs + `omarchy-root.sfs` + `omarchy-try.sfs` overlay without touching any disk.
 - **Background prep units:** Once the greeter draws its logo (`omarchy-greeter-ready.service`, released immediately on unattended and OEM paths), background units verify the medium's SHA-256 checksums (`omarchy-mirror-verify.service`, `omarchy-root-image-verify.service`), calibrate LUKS Argon2id (`omarchy-luks-calibrate.service`), pre-build a per-machine pacman keyring, and warm the page cache.
-- **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and optionally encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
+- **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
 - **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS and Intel T2 Macs) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, and target unmount/close so the stick can be removed before rebooting.
 
 ## Guides
 
+- [USB boot](docs/usb-boot.md) — the ISO's partition layout, which firmware offers a fixed-disk stick, and what to do when a stick doesn't boot.
 - [VM images](docs/vm-images.md) — booting nightly and release `.qcow2` images with QEMU, `vm-boot`, or libvirt, and injecting SSH keys via SMBIOS credentials.
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
 - [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.

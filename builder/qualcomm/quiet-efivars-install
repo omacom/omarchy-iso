@@ -2,10 +2,10 @@
 
 # A Snapdragon laptop's EFI variables are reached through the QSEECOM driver,
 # which loads from the real root, so the initramfs's efivarfs mount fails and
-# prints "fsopen() failed: Operation not supported" on every live boot. The
-# live root mounts efivarfs again once the driver is there. Quiet that one
-# mount in the image's copy of init_functions, as an installed Omarchy does
-# with its own omarchy-quiet-efivars hook.
+# prints "fsopen() failed: Operation not supported" on every boot. The real
+# root mounts efivarfs again once the driver is there. Quiet that one mount in
+# the image's copy of init_functions (used by both the live UKI and installed
+# splash UKIs, matching omarchy-quiet-efivars).
 
 build() {
     # shellcheck disable=SC2154 # mkinitcpio sets it for every install hook
@@ -18,6 +18,6 @@ build() {
 help() {
     cat <<HELP
 Quiets the initramfs efivarfs mount, which fails on Snapdragon laptops until
-their EFI variable driver loads from the live root.
+their EFI variable driver loads from the real root.
 HELP
 }

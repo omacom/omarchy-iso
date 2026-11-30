@@ -2,7 +2,7 @@
 
 Its first boot unlocks the disk with a key in the initramfs: the provisioning
 staging adds it with FILES+= and cryptkey= (the busybox encrypt hook's). The
-pre-built UKI was built with FILES=() and an sd-encrypt initramfs, so it would
+pre-built UKI was built without the per-machine provisioning key, so it would
 ask for a generated passphrase the owner may never have been shown.
 """
 

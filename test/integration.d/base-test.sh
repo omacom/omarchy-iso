@@ -22,6 +22,10 @@ NO_PREVIEW="${OMARCHY_INTEGRATION_NO_PREVIEW:-false}"
 # true when the ISO is a shipped release rather than a build of this tree:
 # what only this tree's installer does is then noted instead of checked.
 RELEASE_ISO="${OMARCHY_INTEGRATION_RELEASE_ISO:-false}"
+# The kernel the install asks for: releases before 4.0.4 installed linux, and
+# their offline mirror has no linux-omarchy.
+INSTALL_KERNEL="${OMARCHY_INTEGRATION_KERNEL:-linux-omarchy}"
+[[ $INSTALL_KERNEL =~ ^[a-z0-9-]+$ ]] || { echo "OMARCHY_INTEGRATION_KERNEL is not a package name: $INSTALL_KERNEL" >&2; exit 2; }
 # shellcheck disable=SC2034 # read by the scenarios that source this file
 BOOT_TIMEOUT=600
 
@@ -46,13 +50,15 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
-ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-false}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase
 # prompt runs from (upstream omarchy#8196); it needs a non-us value here to
 # assert anything.
 KB_LAYOUT="${OMARCHY_INTEGRATION_KB_LAYOUT:-us}"
+# Extra QEMU -cpu flags appended to `-cpu host` (e.g. `-aes` to test LUKS
+# Adiantum on a CPU without AES-NI).
+CPU_FLAGS="${OMARCHY_INTEGRATION_CPU_FLAGS:-}"
 
 # type_text sends key positions over QMP and the guest reads them through its
 # own keymap: KB_LAYOUT at the installed system's console, LUKS prompt and
@@ -79,12 +85,18 @@ kb_layout_typeable "$KB_LAYOUT" || exit 1
 TYPE_LAYOUT=$KB_LAYOUT
 
 # Every setting that changes what is installed names the base folder, so
-# --reuse-base never boots an install made another way; with the defaults
-# it is the plain name, which the nightly and upgrade workflows look for.
-# install-test.yml's "Report times" step names it the same way.
+# --reuse-base never boots an install made another way. Every install is
+# encrypted, and the folder ends in -luks as encrypted ones always did, so a
+# saved unencrypted base from before is never reused as one. With the
+# defaults it is <iso>-integration-luks, which the nightly and upgrade
+# workflows look for. install-test.yml's "Report times" step names it the
+# same way.
 BASE_DIR="$ROOT/test-runs/$(basename "$ISO" .iso)-integration"
 if [[ $FIRMWARE == bios ]]; then
   BASE_DIR+="-bios"
+fi
+if [[ $INSTALL_KERNEL != linux-omarchy ]]; then
+  BASE_DIR+="-kernel-$INSTALL_KERNEL"
 fi
 if [[ $VARIANT != default ]]; then
   BASE_DIR="$BASE_DIR-$VARIANT"
@@ -92,14 +104,15 @@ fi
 if [[ $KB_LAYOUT != us ]]; then
   BASE_DIR="$BASE_DIR-kb$KB_LAYOUT"
 fi
-if [[ $ENCRYPT == true ]]; then
-  BASE_DIR+="-luks"
-fi
+BASE_DIR+="-luks"
 if [[ $UKI == true ]]; then
   BASE_DIR+="-uki"
 fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
+fi
+if [[ -n $CPU_FLAGS ]]; then
+  BASE_DIR+="-cpu${CPU_FLAGS//[^a-zA-Z0-9_-]/}"
 fi
 RUN_DIR="$BASE_DIR/runs/$(date +%Y%m%d-%H%M%S)-$SCENARIO"
 BASE_DISK="$BASE_DIR/base.qcow2"
@@ -297,7 +310,7 @@ start_vm() {
   fi
 
   qemu-system-x86_64 \
-    -cpu host -enable-kvm -machine q35,accel=kvm \
+    -cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine q35,accel=kvm \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
@@ -339,9 +352,9 @@ start_vm_from_base() {
 # of it, it changes nothing.
 #
 # A console login did this before. The setup ends by starting the display
-# manager, which takes the screen, and on an unencrypted install it did so
-# between the login prompt and the username in every run: the username went
-# to the desktop and the harness read the desktop for 60 s.
+# manager, which takes the screen, and on an install without autologin it
+# did so between the login prompt and the username in every run: the
+# username went to the desktop and the harness read the desktop for 60 s.
 ssh_authorize_smbios() {
   local key script unit dropin
   key=$(<"$SSH_KEY.pub")
@@ -493,15 +506,17 @@ type_text() {
 
 # --------------------------------------------------------------------- guest
 
+GUEST_SSH_OPTS=(
+  -o BatchMode=yes
+  -o IdentitiesOnly=yes
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o ConnectTimeout=5
+  -o LogLevel=ERROR
+)
+
 ssh_guest() {
-  ssh -i "$SSH_KEY" -p "$SSH_PORT" \
-    -o BatchMode=yes \
-    -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -o ConnectTimeout=5 \
-    -o LogLevel=ERROR \
-    "$GUEST_USER@127.0.0.1" "$@"
+  ssh -i "$SSH_KEY" -p "$SSH_PORT" "${GUEST_SSH_OPTS[@]}" "$GUEST_USER@127.0.0.1" "$@"
 }
 
 ssh_sudo() {
@@ -517,12 +532,13 @@ installed_boot_loader() {
 
 # Answer an encrypted boot's LUKS prompt, given what OCR read off the screen.
 # The busybox encrypt hook asks "A password is required to access the root
-# volume"; systemd-cryptsetup (the pre-built UKI's initramfs) asks "Please
-# enter passphrase for disk root". An initramfs mkinitcpio builds on the
-# machine (on BIOS, or for a layout the pre-built UKI lacks) asks with
-# Plymouth's lock field under the logo: OCR reads the logo ("OMARCHY",
-# "OMARCHS" at this size, "0MMARCHY" with tesseract 5.5) and nothing else:
-# one short word around "arch". Once an encrypted run has
+# volume"; systemd-cryptsetup (a legacy Plymouth pre-built UKI's initramfs)
+# asks "Please enter passphrase for disk root". A busybox initramfs (every
+# systemd-boot install, every omarchy-splash Limine install, and legacy BIOS
+# or rebuilt Limine installs) asks with the splash's field, or Plymouth's
+# lock field, under the
+# logo: OCR reads the logo ("OMARCHY", "OMARCHS" at this size, "0MMARCHY"
+# with tesseract 5.5) and nothing else: one short word around "arch". Once an encrypted run has
 # shown nothing but the logo for two samples in a row, nothing but that
 # prompt is listening to the keyboard, so type the passphrase blind. The
 # installer's dashboard always carries more text ("Installing Omarchy",
@@ -562,9 +578,9 @@ wait_for_ssh() {
       return 1
     fi
 
-    # Every boot of an encrypted install stops in the initramfs asking for the
+    # Every boot of an install stops in the initramfs asking for the
     # passphrase, scenario overlays included.
-    if [[ ${ENCRYPT:-false} == true ]] && ((SECONDS - started >= next_unlock)); then
+    if ((SECONDS - started >= next_unlock)); then
       ((next_unlock += 15))
       answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt || true
     fi
@@ -785,7 +801,7 @@ cidata_cloud_init() {
 }
 
 build_cidata() {
-  local dir="$BASE_DIR/cidata" hash encryption_config="" credentials_encryption=""
+  local dir="$BASE_DIR/cidata" hash encryption_config credentials_encryption
   local disk_bytes=$((DISK_GB * 1024 * 1024 * 1024))
   local mib=$((1024 * 1024)) gib=$((1024 * 1024 * 1024))
   local boot_start=$mib boot_size=$((2 * gib))
@@ -801,11 +817,10 @@ build_cidata() {
   # partitions by identity, not by path. The passphrase also has to be in the
   # credentials, exactly where the configurator puts it: archinstall reads the
   # encryption password from there, and a disk_encryption block without one
-  # installs unencrypted while the orchestrator still believes it is encrypted.
-  if [[ $ENCRYPT == true ]]; then
-    credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
-    encryption_config=$(
-      cat <<EOF
+  # would format no LUKS at all, so the installer refuses it.
+  credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
+  encryption_config=$(
+    cat <<EOF
 ,
         "disk_encryption": {
             "encryption_type": "luks",
@@ -815,8 +830,7 @@ build_cidata() {
             "encryption_password": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v')
         }
 EOF
-    )
-  fi
+  )
 
   cat >"$dir/user_credentials.json" <<EOF
 {
@@ -851,7 +865,7 @@ EOF
             "efi_binary": "limine_x64.efi",
             "enable_fallback": true
         },
-        "storage": { "kernel": "linux-omarchy" }
+        "storage": { "kernel": "$INSTALL_KERNEL" }
     },
     "disk_config": {
         "config_type": "default_layout",
@@ -882,7 +896,7 @@ EOF
                         "dev_path": null,
                         "flags": [],
                         "fs_type": "btrfs",
-                        "mount_options": [ "compress=zstd" ],
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
                         "mountpoint": null,
                         "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
                         "size": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $main_size },
@@ -896,7 +910,7 @@ EOF
         ]$encryption_config
     },
     "hostname": "$GUEST_HOSTNAME",
-    "kernels": [ "linux-omarchy" ],
+    "kernels": [ "$INSTALL_KERNEL" ],
     "network_config": { "type": "iso" },
     "ntp": true,
     "parallel_downloads": 8,
@@ -927,7 +941,9 @@ EOF
 }
 EOF
 
-  echo "$ENCRYPT" >"$dir/user_encrypt_installation.txt"
+  # This tree's installer ignores it. A released ISO (--release-iso) reads it
+  # to know the install is encrypted, for its autologin and boot checks.
+  echo true >"$dir/user_encrypt_installation.txt"
   cp "$SSH_KEY.pub" "$dir/authorized_keys"
 
   cidata_cloud_init "$dir"
@@ -1066,9 +1082,9 @@ wait_for_unattended_install() {
     else
       greeter_screens=0
 
-      # An encrypted install reboots into a passphrase prompt, which nothing
-      # else in an unattended run is there to answer.
-      if [[ $ENCRYPT == true ]] && answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+      # The install reboots into a passphrase prompt, which nothing else in
+      # an unattended run is there to answer.
+      if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
         sleep 10
         continue
       fi

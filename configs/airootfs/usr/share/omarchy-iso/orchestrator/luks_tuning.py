@@ -257,12 +257,11 @@ def with_cmdline_options(cmdline: str) -> str:
     (rd.luks.name= / rd.luks.options=), leaving anything else untouched.
 
     Limine boots the pre-built UKI with this cmdline (limine-entry-tool
-    writes it into the entry, overriding the UKI's embedded one). That
-    initramfs has the systemd hooks, which ignore cryptdevice= and would wait
-    on root=/dev/mapper/root forever; the rd.luks.* parameters make it
-    unlock the same partition under the same mapper name. A later
-    limine-mkinitcpio rebuild from the busybox drop-ins reads cryptdevice=
-    and ignores rd.luks.*, so one cmdline serves both initramfs flavours."""
+    writes it into the entry, overriding the UKI's embedded one). Legacy
+    Plymouth pre-built UKIs use systemd hooks, which ignore cryptdevice= and
+    need rd.luks.* to unlock the partition, whereas busybox omarchy-splash
+    UKIs and later limine-mkinitcpio rebuilds read cryptdevice= and ignore
+    rd.luks.*, so one cmdline serves both initramfs flavours."""
     out = []
     extra = []
     tokens = cmdline.split()

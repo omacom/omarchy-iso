@@ -18,7 +18,7 @@ The canonical call sequence (mirrored from archinstall.scripts.guided.py) is:
         if disk_config.config_type != DiskLayoutType.Pre_mount:
             inst.mount_ordered_layout()
         sanity_check(inst)
-        inst.generate_key_files()                     # encrypted only
+        inst.generate_key_files()
         inst.set_mirrors(handler, mirror_config, on_target=False)
         inst.minimal_installation(...)                # base + linux pacstrap
                                                       # (we unpack the root image
@@ -60,7 +60,7 @@ from archinstall.lib.hardware import SysInfo
 from archinstall.lib.installer import Installer
 from archinstall.lib.mirror.mirror_handler import MirrorListHandler
 from archinstall.lib.models import Bootloader
-from archinstall.lib.models.device import DiskLayoutType, EncryptionType
+from archinstall.lib.models.device import DiskLayoutType
 from archinstall.lib.pacman.config import PacmanConfig
 from archinstall.lib.models.users import User
 
@@ -211,8 +211,9 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     dm-crypt it takes seconds, and much longer on a DRAM-less drive. When a
     root image is about to be written over that filesystem the TRIM only
     delays the install: the image lands two seconds later, and the
-    orchestrator trims the filesystem's free space once the install timer has
-    stopped (phases_impl.trim_target). Nothing else about the step changes.
+    orchestrator stages a one-time first-boot trim for the filesystem's free
+    space (phases_impl.stage_first_boot_trim). Nothing else about the step
+    changes.
 
     archinstall's partition() runs wipefs on each new partition the moment
     parted's commit returns. parted closing the disk after writing the table
@@ -655,13 +656,6 @@ def setup_zram_swap(installer: Installer) -> None:
         installer.pacman.strap("zram-generator")
     installer.enable_service("systemd-zram-setup@zram0.service")
     installer._zram_enabled = True
-
-
-def is_encrypted(arch_config: ArchConfig) -> bool:
-    disk = arch_config.disk_config
-    if not disk or not disk.disk_encryption:
-        return False
-    return disk.disk_encryption.encryption_type != EncryptionType.NO_ENCRYPTION
 
 
 def is_pre_mount(arch_config: ArchConfig) -> bool:

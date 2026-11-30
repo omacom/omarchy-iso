@@ -164,11 +164,6 @@ class ContextDeferProvisioningTest(unittest.TestCase):
             self.assertNotIn(key, arch_config)
         self.assertEqual(arch_config["auth_config"], {})
 
-    def test_deferred_provisioning_unencrypted_touches_nothing(self):
-        self.write_config(self.base_config(defer_provisioning=True))
-        ctx = self.from_env()
-        self.assertNotIn("encryption_password", ctx.user_credentials)
-
     def test_persistent_device_alias_is_canonicalized_only_for_archinstall(self):
         target = self.dir / "vda"
         target.touch()
@@ -221,15 +216,19 @@ def make_ctx(target, **overrides):
     defaults = dict(
         target=target,
         defer_provisioning=True,
-        encrypt=False,
         username="",
         omarchy_install={"mode": "full_disk", "defer_provisioning": True, "storage": {}},
-        user_configuration={"disk_config": {}},
+        user_configuration={"disk_config": {"disk_encryption": {
+            "encryption_type": "luks",
+            "encryption_password": "throwaway-secret",
+        }}},
         user_credentials={"users": []},
         state_dir=target / "state",
         authorized_keys_path=None,
+        tailscale_authkey_path=None,
         oem_dir=None,
-        state={},
+        is_protected=False,
+        state={"boot_loader": "limine"},
     )
     defaults.update(overrides)
     return types.SimpleNamespace(**defaults)
@@ -311,8 +310,6 @@ class StageProvisioningStateTest(unittest.TestCase):
         self.assertEqual(
             os.readlink(link), "/etc/systemd/system/omarchy-provision-owner.service"
         )
-        # Unencrypted: no LUKS staging.
-        self.assertFalse((self.provisioning_dir() / "luks-key").exists())
 
     def test_deferred_provisioning_encrypted_stages_luks_auto_unlock(self):
         self.install_runtime_provisioning_support()
@@ -341,6 +338,7 @@ class StageProvisioningStateTest(unittest.TestCase):
         ctx = make_ctx(
             self.target,
             omarchy_install={"mode": "protected", "defer_provisioning": True, "storage": {"luks_uuid": "abc"}},
+            user_configuration={"disk_config": {}},
         )
         with self.assertRaisesRegex(RuntimeError, "passphrase"):
             phases_impl.stage_provisioning_state(ctx)
@@ -362,6 +360,9 @@ class StageProvisioningStateTest(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in laid_down.iterdir()), ["eula.txt", "logo.txt", "oem.json"])
         # Read by setup before the owner exists, and by the owner afterwards.
         self.assertEqual({path.stat().st_mode & 0o777 for path in laid_down.iterdir()}, {0o644})
+        # The boot entry the final Limine build writes, unlocking with the staged key.
+        (self.target / "boot").mkdir(exist_ok=True)
+        (self.target / "boot/limine.conf").write_text("cmdline: cryptkey=rootfs:/etc/omarchy/provisioning.key\n")
         phases_impl._validate_provisioning_state(make_ctx(self.target, oem_dir=oem))
 
         # Nor may an OEM script that rewrote it ship terms the build never checked.
@@ -471,23 +472,22 @@ class ConfigureLoginDeferProvisioningTest(unittest.TestCase):
         run_patch.start()
         self.addCleanup(run_patch.stop)
 
+    def login(self, *args):
+        """The target's omarchy-system-login, run on the target's tree."""
+        return [str(self.target / "usr/bin/omarchy-system-login"), "--root", str(self.target), *args]
+
     def test_deferred_provisioning_login_leaves_user_state_to_first_boot(self):
-        ctx = make_ctx(self.target, encrypt=True)
+        ctx = make_ctx(self.target)
         phases_impl.configure_login(ctx)
 
-        self.assertTrue((self.target / "etc/sddm.conf.d/99-omarchy-login.conf").exists())
-        self.assertFalse((self.target / "etc/sddm.conf.d/autologin.conf").exists())
-        self.assertFalse((self.target / "var/lib/sddm/state.conf").exists())
-        self.assertTrue(any("sddm.service" in cmd for cmd in self.calls))
+        self.assertNotIn(self.login()[0], [cmd[0] for cmd in self.calls])
 
-    def test_normal_encrypted_login_still_autologs_in(self):
-        ctx = make_ctx(self.target, defer_provisioning=False, encrypt=True, username="jeff")
+    def test_normal_login_autologs_in(self):
+        ctx = make_ctx(self.target, defer_provisioning=False, username="jeff")
         phases_impl.configure_login(ctx)
 
-        autologin = (self.target / "etc/sddm.conf.d/autologin.conf").read_text()
-        self.assertIn("User=jeff", autologin)
-        state = (self.target / "var/lib/sddm/state.conf").read_text()
-        self.assertIn("User=jeff", state)
+        self.assertIn(self.login("jeff", "--autologin"), self.calls)
+        self.assertNotIn("arch-chroot", [cmd[0] for cmd in self.calls])
 
 
 class ConfigureSshAccessDeferProvisioningTest(unittest.TestCase):

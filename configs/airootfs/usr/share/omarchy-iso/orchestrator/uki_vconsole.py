@@ -1,4 +1,8 @@
-"""Write this install's keyboard layout into the pre-built UKI.
+"""Write this install's keyboard layout into a legacy Plymouth pre-built UKI.
+
+omarchy-splash images rebuild the UKI on the target when the keyboard layout
+differs; legacy Plymouth (systemd + sd-vconsole) images patch vconsole.conf in
+place using the room reserved at image build time.
 
 The UKI is built with the image, so its initramfs knows no layout: the
 console and the disk password prompt come up in us. An install that picked
@@ -47,8 +51,8 @@ def vconsole_is_nonlatin(vconsole: Path) -> bool:
     (Serbian Latin, sr-latin).
     """
     try:
-        lines = vconsole.read_text().splitlines()
-    except OSError:
+        lines = vconsole.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
         return False
     layout = ""
     variant = ""
@@ -78,8 +82,8 @@ def _settings(vconsole: Path) -> bytes | None:
     if vconsole_is_nonlatin(vconsole):
         return None
     try:
-        lines = [line.strip() for line in vconsole.read_text().splitlines()]
-    except OSError:
+        lines = [line.strip() for line in vconsole.read_text(encoding="utf-8").splitlines()]
+    except (OSError, UnicodeDecodeError):
         return None
     wanted = "".join(f"{line}\n" for line in lines if line.startswith(SETTINGS)).encode()
     padding = ROOM - len(wanted) - 1

@@ -73,6 +73,80 @@ rm -r "$work/sys/bus/acpi/devices/OVTI08F4:00"
 matches && fail "it matched without the OV08F4 camera"
 echo "ok - it does not match where any of its scripts would install nothing"
 
+# Ordering: the narrower Panther Lake + IPU7 layer must sort before the broader
+# Intel SOF laptop layer so machines with the OV08F4 camera still get IPU7.
+mapfile -t sorted_layers < <(printf '%s\n' "$layers"/*.layer | LC_ALL=C sort)
+ptl_idx=-1
+sof_idx=-1
+for i in "${!sorted_layers[@]}"; do
+  case "${sorted_layers[$i]##*/}" in
+    intel-ptl-ipu7.layer) ptl_idx=$i ;;
+    intel-sof-laptop.layer) sof_idx=$i ;;
+  esac
+done
+((ptl_idx >= 0 && sof_idx >= 0 && ptl_idx < sof_idx)) ||
+  fail "intel-ptl-ipu7.layer ($ptl_idx) must sort before intel-sof-laptop.layer ($sof_idx)"
+echo "ok - intel-ptl-ipu7.layer sorts before intel-sof-laptop.layer"
+
+# The broader Intel SOF laptop layer matches hybrid Intel laptops without the
+# OV08F4 camera (e.g. Panther Lake without IPU7, Lunar Lake, Meteor Lake, etc.).
+sof_matches() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  OMARCHY_PROC_ROOT="$work/proc" OMARCHY_SYS_ROOT="$work/sys" bash -c '
+    omarchy-hw-pci() { [[ $# == 3 && $1 == --class && $2 == 03 && $3 == "8086:*" && ${NO_INTEL_GPU:-} != 1 ]]; }
+    omarchy-hw-intel() { [[ ${NO_INTEL:-} != 1 ]]; }
+    omarchy-battery-present() { [[ ${NO_BATTERY:-} != 1 ]]; }
+    omarchy-hw-intel-sof() { [[ ${NO_SOF:-} != 1 ]]; }
+    source "$1"
+    layer_matches' _ "$layers/intel-sof-laptop.layer"
+}
+
+fixture
+rm -r "$work/sys/bus/acpi/devices/OVTI08F4:00"
+sof_matches || fail "intel-sof-laptop did not match a Panther Lake laptop without OV08F4"
+for model in 151 154 170 172 181 183 186 189 191 204 213; do
+  printf 'processor\t: 0\ncpu family\t: 6\nmodel\t\t: %s\n' "$model" >"$work/proc/cpuinfo"
+  sof_matches || fail "intel-sof-laptop did not match supported hybrid Intel model $model"
+done
+echo "ok - intel-sof-laptop matches supported hybrid Intel laptops without OV08F4"
+
+fixture
+NO_INTEL_GPU=1 sof_matches && fail "intel-sof-laptop matched without an Intel GPU"
+NO_INTEL=1 sof_matches && fail "intel-sof-laptop matched without an Intel CPU"
+NO_BATTERY=1 sof_matches && fail "intel-sof-laptop matched without a battery"
+NO_SOF=1 sof_matches && fail "intel-sof-laptop matched without SOF audio"
+printf 'processor\t: 0\ncpu family\t: 6\nmodel\t\t: 142\n' >"$work/proc/cpuinfo"
+sof_matches && fail "intel-sof-laptop matched an unsupported older CPU model (142)"
+fixture
+mkdir -p "$work/sys/devices/platform/thinkpad_acpi"
+touch "$work/sys/devices/platform/thinkpad_acpi/dytc_lapmode"
+sof_matches && fail "intel-sof-laptop matched a ThinkPad with DYTC lapmode"
+echo "ok - intel-sof-laptop does not match where any of its scripts would install nothing"
+
+# The ASUS Zenbook A16 (UX3607OA) Snapdragon layer matches only when every
+# script whose packages it carries would install them.
+a16_matches() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  OMARCHY_INSTALL_KERNELS=${KERNELS-linux-omarchy} bash -c '
+    omarchy-hw-aarch64-qualcomm() { [[ ${NO_QCOM:-} != 1 ]]; }
+    omarchy-hw-match() { [[ $# == 1 && $1 == "UX3607OA" && ${NO_MODEL:-} != 1 ]]; }
+    omarchy-hw-pci() { [[ $# == 1 && $1 == "17cb:1112" && ${NO_WIFI:-} != 1 ]]; }
+    omarchy-audio-tuning() { [[ $1 == match && -n ${OMARCHY_PATH:-} && -n ${HOME:-} && ${NO_TUNING:-} != 1 ]]; }
+    source "$1"
+    layer_matches' _ "$layers/asus-zenbook-a16.layer"
+}
+
+a16_matches || fail "asus-zenbook-a16 did not match an ASUS Zenbook A16 UX3607OA"
+echo "ok - asus-zenbook-a16 matches an ASUS Zenbook A16 UX3607OA"
+
+NO_QCOM=1 a16_matches && fail "asus-zenbook-a16 matched without Qualcomm hardware"
+NO_MODEL=1 a16_matches && fail "asus-zenbook-a16 matched a different model"
+NO_WIFI=1 a16_matches && fail "asus-zenbook-a16 matched without the QCC2072 Wi-Fi card"
+NO_TUNING=1 a16_matches && fail "asus-zenbook-a16 matched without a speaker tuning"
+KERNELS="linux-omarchy linux-lts" a16_matches && fail "asus-zenbook-a16 matched with a second kernel"
+KERNELS="" a16_matches && fail "asus-zenbook-a16 matched without being told the kernels"
+echo "ok - asus-zenbook-a16 does not match where any of its scripts would install nothing"
+
 # A hardware layer is installed with --noscriptlet, and the packages that
 # carry a scriptlet are listed in pacman's order for the installer to run once
 # the user exists. Only what pacman installed after the given log line counts.
@@ -110,17 +184,22 @@ other=aarch64
 [[ $arch == aarch64 ]] && other=x86_64
 printf 'layer_arch=%s\nlayer_packages=(one two)\nlayer_matches() { :; }\n' "$arch" >"$hardware_layers/native.layer"
 printf 'layer_arch=%s\nlayer_packages=(three)\nlayer_matches() { :; }\n' "$other" >"$hardware_layers/foreign.layer"
+printf 'layer_arch=%s\nlayer_snapdragon=1\nlayer_packages=(qcom)\nlayer_matches() { :; }\n' "$arch" >"$hardware_layers/snapdragon.layer"
 printf 'layer_arch=%s\nlayer_packages=(four)\nlayer_matches() { :; }\n' "$arch" >"$hardware_layers/broken.layer"
 touch "$(layer_path broken)"
 with_image_overlay() {
   echo "$*" >>"$work/calls"
   [[ $2 != broken ]]
 }
-build_hardware_layers >/dev/null
+OMARCHY_SNAPDRAGON="" build_hardware_layers >/dev/null
 grep -qxF "build_hardware_layer_in native one two" "$work/calls" || fail "the native layer was not built: $(cat "$work/calls")"
 if grep -q foreign "$work/calls"; then fail "a layer for another architecture was built"; fi
+if grep -q snapdragon "$work/calls"; then fail "a snapdragon layer was built without OMARCHY_SNAPDRAGON"; fi
 [[ ! -e $(layer_path broken) ]] || fail "a layer that failed to build was left to ship"
-echo "ok - each layer is built for its own architecture, and one that fails is not shipped"
+: >"$work/calls"
+OMARCHY_SNAPDRAGON=1 build_hardware_layers >/dev/null
+grep -qxF "build_hardware_layer_in snapdragon qcom" "$work/calls" || fail "the snapdragon layer was not built with OMARCHY_SNAPDRAGON=1: $(cat "$work/calls")"
+echo "ok - each layer is built for its own architecture and variant, and one that fails is not shipped"
 
 # build-iso.sh hands the directory over, and the layers are packed once the
 # image's tree is final, after its build-only files are gone.

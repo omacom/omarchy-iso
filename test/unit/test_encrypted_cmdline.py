@@ -1,7 +1,7 @@
 """Every encrypted cmdline reaches Limine with rd.luks.name=.
 
-The pre-built UKI unlocks the root with the systemd hooks, which read
-rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
+A legacy Plymouth pre-built UKI unlocks the root with the systemd hooks,
+which read rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
 only, they would leave an encrypted install into free space (the pre-mounted
 path) with a Limine entry that can never unlock: no cryptsetup job, no
 passphrase prompt, "A start job is running for /dev/mapper/omarchy_root"

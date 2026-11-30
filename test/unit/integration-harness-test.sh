@@ -144,11 +144,9 @@ echo "ok - the guest's script waits for the owner, installs the key once and ope
 
 # --------------------------------------- the install wait keeps to its budget
 #
-# An encrypted BIOS install whose Plymouth prompt is typed into blind, sample
-# after sample, still times out after INSTALL_TIMEOUT, not later.
+# A BIOS install whose unlock prompt is typed into blind, sample after sample, still times out after INSTALL_TIMEOUT, not later.
 
 take wait_for_unattended_install answer_luks_prompt
-ENCRYPT=true
 INSTALL_TIMEOUT=600
 ssh_guest() { false; }
 ocr_screen() { echo "OMARCHY"; } # the logo and nothing else, for ever
@@ -586,14 +584,15 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 
 # ------------------------------------------- the boot wait unlocks the disk
 #
-# Every boot of an encrypted install stops at the LUKS prompt, scenario
-# overlays included. An initramfs built on the machine (BIOS, or a layout
-# the pre-built UKI lacks) asks with Plymouth's lock field, which OCR reads
-# as the logo and nothing else; wait_for_ssh types into it as the install
-# wait does, and not into a booted console.
+# Every boot of an install stops at the LUKS prompt, scenario
+# overlays included. A busybox initramfs (systemd-boot's, omarchy-splash
+# Limine installs, and legacy BIOS or rebuilt Limine installs) asks
+# with the splash's field or Plymouth's lock field, which OCR reads as the logo
+# and nothing else; wait_for_ssh types into it as the install wait does, and
+# not into a booted console.
 
 take wait_for_ssh answer_luks_prompt type_text
-ENCRYPT=true KB_LAYOUT=uk TYPE_LAYOUT=uk
+KB_LAYOUT=uk TYPE_LAYOUT=uk
 ssh_guest() { [[ $(paste -sd' ' "$work/pressed") == *"o m a r c h y ret"* ]]; }
 for screen in "OMARCHY" "A password is required to access the root volume:"; do
   ocr_screen() { echo "$screen"; }
@@ -614,25 +613,26 @@ echo "ok - wait_for_ssh types nothing into a booted console"
 #
 # --reuse-base boots the base image a saved install left in BASE_DIR, so
 # every setting that changes what was installed must give it its own folder:
-# the firmware, the variant, the keyboard, encryption, the UKI and the disk
-# size. The default settings keep the folder they always had, so the bases
-# already saved are still found.
+# the firmware, the variant, the keyboard, the UKI, the disk size and the
+# kernel. The default settings keep the folder encrypted installs always had,
+# so the bases already saved are still found, and an unencrypted one from
+# before is not.
 
 # The naming is the top-level block from BASE_DIR= to RUN_DIR=.
 naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    ENCRYPT=false UKI=false DISK_GB=40 SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
 }
 
-[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration ]] ||
+[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk ENCRYPT=true UKI=true DISK_GB=24; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting

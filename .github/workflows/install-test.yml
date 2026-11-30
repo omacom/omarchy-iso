@@ -2,7 +2,7 @@ name: Install test
 
 # Builds the ISO a pull request produces once per architecture, then tests it
 # in KVM guests, in parallel jobs that each fetch that ISO. On x86_64, the
-# default install and the encrypted one run the scenarios in
+# default install (encrypted, as every install is) runs the scenarios in
 # test/integration.d/ that boot the installed system; the scenarios that
 # reinstall, and the ones that only boot the live ISO, run in jobs of their
 # own; the other variants install a machine the default does not cover
@@ -183,6 +183,14 @@ jobs:
             NO_BOOT_OFFER=1 ./bin/omarchy-iso-make "${flag[@]}"
           fi
           mkdir -p test-runs && echo $(( $(date +%s) - start )) >test-runs/build-seconds
+          shopt -s nullglob
+          isos=(release/*.iso)
+          shopt -u nullglob
+          if [ "${#isos[@]}" -eq 1 ] && [ -f "${isos[0]}" ]; then
+            stat -c%s "${isos[0]}" >test-runs/iso-bytes
+          else
+            echo "::warning::expected one ISO in release/ for iso-bytes, found ${#isos[@]}"
+          fi
 
       # Already compressed, and only the jobs below read it. Named without
       # the attempt: "Re-run failed jobs" does not run a passed build again,
@@ -200,6 +208,7 @@ jobs:
           path: |
             release/*.iso
             test-runs/build-seconds
+            test-runs/iso-bytes
           compression-level: 0
           # A week lets "Re-run failed jobs" find the ISO a successful build
           # left.
@@ -214,6 +223,7 @@ jobs:
           path: |
             release/*.iso
             test-runs/build-seconds
+            test-runs/iso-bytes
           compression-level: 0
           retention-days: 7
 
@@ -243,56 +253,51 @@ jobs:
         # ISO themselves. options go to test/integration, env to the harness
         # (OMARCHY_INTEGRATION_*, base-test.sh).
         #
-        # default and encrypted run every scenario no other job runs, so a
+        # default runs every scenario no other job runs, so a
         # new scenario runs there until it is given a job; except lists the
         # ones that have one. A scenario that boots only the live ISO runs
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: &elsewhere used-disk full-nvram live-lowmem pxe slow-medium corrupt-image luks-calibration live-fontconfig
-          - variant: encrypted
-            except: *elsewhere
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
+            except: used-disk full-nvram live-lowmem pxe slow-medium corrupt-image luks-calibration live-fontconfig
           # Reinstalls over a disk the base install has used, and over
           # firmware with a full NVRAM. live-lowmem boots the live ISO with
           # the UEFI variables the shared install leaves, so it runs after
-          # one. used-disk and full-nvram also install with LUKS, as the
-          # encrypted job did.
+          # one.
           - variant: default-reinstall
             scenarios: used-disk full-nvram live-lowmem
-          - variant: encrypted-reinstall
-            scenarios: used-disk full-nvram
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
           # The live ISO, without the shared install: pxe installs over the
           # network itself, the others stop before any disk is formatted.
-          # pxe runs encrypted only: the plain install's path is a subset of
-          # it, and the default job covers that path on local media.
-          - variant: live-pxe-encrypted
+          - variant: live-pxe
             scenarios: pxe
             live: true
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
           - variant: live-media
             scenarios: slow-medium corrupt-image
             live: true
           - variant: live-misc
             scenarios: luks-calibration live-fontconfig
             live: true
-          # One keyboard variant, the harder case: encrypted, and de, not uk:
+          # One keyboard variant, the harder case: de, not uk:
           # its y and z are swapped, so the passphrase omarchy only unlocks at
           # boot if the LUKS prompt has the install's layout. keymap-locale
           # checks the desktop's layout in the same install.
-          - variant: encrypted-kb-de
+          - variant: kb-de
             scenarios: boot keymap-locale
-            env: OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_INTEGRATION_KB_LAYOUT=de
+            env: OMARCHY_INTEGRATION_KB_LAYOUT=de
+          # A CPU without AES-NI: the installer must format LUKS with Adiantum
+          # (256-bit key) instead of software AES-XTS, and the installed system
+          # must unlock and boot from it.
+          - variant: no-aes
+            scenarios: boot
+            env: OMARCHY_INTEGRATION_CPU_FLAGS=-aes
           - variant: small-disk
             scenarios: boot
             env: OMARCHY_INTEGRATION_DISK_GB=24
-          # One low-memory variant, the harder case: 2 GiB, with LUKS, whose
-          # key derivation needs memory of its own. usb2-4g installs in 4 GiB.
-          - variant: low-memory-encrypted
+          # One low-memory variant: 2 GiB, where LUKS's key derivation needs
+          # memory of its own. usb2-4g installs in 4 GiB.
+          - variant: low-memory
             scenarios: boot
             memory: 2048
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
           - variant: bios
             scenarios: boot firmware-boot
             options: --bios
@@ -304,7 +309,7 @@ jobs:
           - variant: usb2-4g
             scenarios: noop
             memory: 4096
-            env: OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_ISO_THROTTLE_BPS=31457280
+            env: OMARCHY_ISO_THROTTLE_BPS=31457280
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -438,14 +443,14 @@ jobs:
           # The variant's own install folder, named the way base-test.sh
           # names it. A job running every scenario also leaves pxe-test.sh's
           # -bios one, which can sort first and holds no install numbers.
-          firmware=uefi kb=us encrypt=false uki=false disk_gb=40
+          firmware=uefi kb=us uki=false disk_gb=40 cpu_flags=
           for setting in $VARIANT_ENV; do
             case $setting in
               OMARCHY_INTEGRATION_FIRMWARE=*) firmware=${setting#*=} ;;
               OMARCHY_INTEGRATION_KB_LAYOUT=*) kb=${setting#*=} ;;
-              OMARCHY_INTEGRATION_ENCRYPT=*) encrypt=${setting#*=} ;;
               OMARCHY_INTEGRATION_UKI=*) uki=${setting#*=} ;;
               OMARCHY_INTEGRATION_DISK_GB=*) disk_gb=${setting#*=} ;;
+              OMARCHY_INTEGRATION_CPU_FLAGS=*) cpu_flags=${setting#*=} ;;
             esac
           done
           for option in $OPTIONS; do [ "$option" != --bios ] || firmware=bios; done
@@ -453,9 +458,10 @@ jobs:
           [ "$firmware" != bios ] || suffix+=-bios
           [ "$VARIANT" = default ] || suffix+="-$VARIANT"
           [ "$kb" = us ] || suffix+="-kb$kb"
-          [ "$encrypt" != true ] || suffix+=-luks
+          suffix+=-luks
           [ "$uki" != true ] || suffix+=-uki
           [ "$disk_gb" = 40 ] || suffix+="-${disk_gb}g"
+          [ -z "$cpu_flags" ] || suffix+="-cpu${cpu_flags//[^a-zA-Z0-9_-]/}"
           base=$(ls -d test-runs/*-integration"$suffix" 2>/dev/null | head -1)
           boot() { head -1 "$1" | sed -E 's/in [^+]*\(firmware\) \+ /in /; s/ *=.*//'; }
           [ -n "$base" ] || { echo "No test run to report" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
@@ -464,27 +470,38 @@ jobs:
             echo
             echo "Channel: \`${{ env.CHANNEL }}\`"
             echo
+            if [ -f test-runs/iso-bytes ]; then
+              awk '{printf "**ISO size:** %.2f GiB\n\n", $1 / 1073741824}' test-runs/iso-bytes
+            fi
+            if [ -f "$base/medium-read-bytes.txt" ]; then
+              awk '$1 > 0 {printf "**Medium read:** %.2f GiB\n\n", $1 / 1073741824}' "$base/medium-read-bytes.txt"
+            fi
             if [ -f "$base/omarchy-install-timing.json" ]; then
-              jq -r '"**Install:** \((.finished_at - .started_at) * 10 | round / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
+              jq -r '"**Install:** \(((.duration // (.finished_at - .started_at)) * 10 | round) / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
               echo
               echo "| Phase | Seconds |"
               echo "| --- | ---: |"
-              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |"' "$base/omarchy-install-timing.json"
+              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |", ((.steps // [])[] | "| ↳ \(.name)\(if .parallel then " (parallel)" else "" end) | \(.elapsed * 10 | round / 10) |")' "$base/omarchy-install-timing.json"
               echo
             fi
             if [ -f "$base/first-boot-systemd-analyze.txt" ]; then
               echo "**First boot:** $(boot "$base/first-boot-systemd-analyze.txt")"
               echo
             fi
-            boot_dir=$(ls -d "$base"/runs/*-boot 2>/dev/null | tail -1 || true)
+            boot_dir=$(ls -d "$base"/runs/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-boot 2>/dev/null | tail -1 || true)
             if [ -n "$boot_dir" ] && [ -f "$boot_dir/systemd-analyze.txt" ]; then
               echo "**Everyday boot:** $(boot "$boot_dir/systemd-analyze.txt")"
               echo
               echo "System state: $(jq -r .system_state "$boot_dir/boot-timing.json" 2>/dev/null)"
+              echo
+            fi
+            desk_dir=$(ls -d "$base"/runs/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-desktop 2>/dev/null | tail -1 || true)
+            if [ -n "$desk_dir" ] && [ -f "$desk_dir/desktop-timing.json" ]; then
+              jq -r 'def fmt: if . == null then "–" else "\(.) s" end; "**Desktop startup:** hyprland=\(.login_to_hyprland_s | fmt), desktop=\(.login_to_desktop_s | fmt), settled=\(.login_to_settled_s | fmt)"' "$desk_dir/desktop-timing.json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The comment workflow runs from quattro and reads only this artifact;
+      # The comment workflow runs from quattro and reads these result artifacts;
       # it needs the PR number, which a workflow_run event omits for forks.
       - name: Record the pull request
         if: always() && github.event_name == 'pull_request' && matrix.variant == 'default'
@@ -494,13 +511,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # The comment workflow reads install-test-<run>-<attempt>*: the default
-          # variant's and the aarch64 job's artifacts.
+          # The comment workflow reads the x86_64 and aarch64 default
+          # artifacts.
           name: install-test-${{ matrix.variant != 'default' && format('{0}-', matrix.variant) || '' }}${{ github.run_id }}-${{ github.run_attempt }}-x86_64
           path: |
             test-runs/pr-number
             test-runs/status
             test-runs/build-seconds
+            test-runs/iso-bytes
+            test-runs/*/medium-read-bytes.txt
             test-runs/*/checks
             test-runs/*/*.png
             test-runs/*/serial.log
@@ -572,7 +591,7 @@ jobs:
               printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
               chmod 0755 /usr/local/bin/omarchy-pkg-add
               qemu-system-x86_64 --version | head -1
-              ./bin/omarchy-iso-test release/*.iso --free-space --encrypt --install-only \
+              ./bin/omarchy-iso-test release/*.iso --free-space --install-only \
                 --no-preview --memory 8192 --timeout 1800
             '
 
@@ -589,7 +608,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Not install-test-*: that prefix is the comment workflow's two
+          # Not install-test-*: that prefix is the comment workflow's
           # per-architecture result artifacts, and install-test-artifacts-test.sh
           # holds that contract.
           name: free-space-test-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
@@ -671,27 +690,28 @@ jobs:
             echo
             echo "Channel: \`${{ env.CHANNEL }}\`"
             echo
+            if [ -f test-runs/iso-bytes ]; then
+              awk '{printf "**ISO size:** %.2f GiB\n\n", $1 / 1073741824}' test-runs/iso-bytes
+            fi
             if [ -f "$base/omarchy-install-timing.json" ]; then
-              jq -r '"**Install:** \((.finished_at - .started_at) * 10 | round / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
+              jq -r '"**Install:** \(((.duration // (.finished_at - .started_at)) * 10 | round) / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
               echo
               echo "| Phase | Seconds |"
               echo "| --- | ---: |"
-              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |"' "$base/omarchy-install-timing.json"
+              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |", ((.steps // [])[] | "| ↳ \(.name)\(if .parallel then " (parallel)" else "" end) | \(.elapsed * 10 | round / 10) |")' "$base/omarchy-install-timing.json"
               echo
             fi
             if [ -f "$base/first-boot-systemd-analyze.txt" ]; then
               echo "**First boot:** $(boot "$base/first-boot-systemd-analyze.txt")"
               echo
             fi
-            boot_dir=$(ls -d "$base"/runs/*-boot 2>/dev/null | tail -1 || true)
-            if [ -n "$boot_dir" ] && [ -f "$boot_dir/systemd-analyze.txt" ]; then
+            boot_dir="$base/runs/everyday-boot"
+            if [ -f "$boot_dir/systemd-analyze.txt" ]; then
               echo "**Everyday boot:** $(boot "$boot_dir/systemd-analyze.txt")"
-              echo
-              echo "System state: $(jq -r .system_state "$boot_dir/boot-timing.json" 2>/dev/null)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The comment workflow runs from quattro and reads only this artifact;
+      # The comment workflow runs from quattro and reads these result artifacts;
       # it needs the PR number, which a workflow_run event omits for forks.
       - name: Record the pull request
         if: always() && github.event_name == 'pull_request' && !matrix.artifact
@@ -706,6 +726,8 @@ jobs:
             test-runs/pr-number
             test-runs/status
             test-runs/build-seconds
+            test-runs/iso-bytes
+            # test/arm64-install does not collect medium-read-bytes.txt (x86_64 only).
             test-runs/*/checks
             test-runs/*/*.png
             test-runs/*/serial.log

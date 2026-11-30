@@ -919,13 +919,15 @@ mount_root_btrfs() {
 # directory in $work rather than mutating /etc/pacman.d/hooks globally, so
 # concurrent pacstrap runs (like mkarchiso) are unaffected and a crash leaves
 # no stale masks behind. Keep in step with DEFERRED_BOOT_HOOKS in
-# configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py.
+# configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py; the last
+# one is the image's alone, which is where omarchy-settings is installed.
 deferred_boot_hooks=(
   60-mkinitcpio-remove.hook
   60-limine-mkinitcpio-remove-pre.hook
   80-limine-efi-deploy.hook
   90-limine-mkinitcpio-remove-post.hook
   90-mkinitcpio-install.hook
+  91-omarchy-initcpio-rebuild.hook
 )
 
 work=$(mktemp -d /tmp/omarchy-root-image.XXXXXX)

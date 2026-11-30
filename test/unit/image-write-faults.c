@@ -7,7 +7,11 @@
  *   FAULT="pwrite 0 zero"          the first pwrite returns 0
  *   FAULT="pthread_create 1 EAGAIN" every thread after the first fails to start
  *   FAULT="fsync 0 EIO"
- *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite" and "fsync" as they happen
+ *   FAULT="fstat 0 grow"           the first fstat says the file is 1 MiB longer
+ *   FAULT="mincore 0 ENOMEM"
+ *   FAULT="alloc 3"                the fourth malloc, calloc, realloc or posix_memalign fails
+ *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite", "fsync" and "drop OFFSET SIZE"
+ *                                  (POSIX_FADV_DONTNEED on the image) as they happen
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -19,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -66,6 +72,8 @@ static int error(const char *kind)
 		return ENOSPC;
 	if (!strcmp(kind, "EAGAIN"))
 		return EAGAIN;
+	if (!strcmp(kind, "ENOMEM"))
+		return ENOMEM;
 	abort();
 }
 
@@ -133,4 +141,72 @@ int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *)
 	const char *kind = fault("pthread_create", &count);
 
 	return kind ? error(kind) : REAL(pthread_create)(t, attr, fn, arg);
+}
+
+int fstat(int fd, struct stat *st)
+{
+	static atomic_int count;
+	const char *kind = fault("fstat", &count);
+	int r = REAL(fstat)(fd, st);
+
+	if (!r && kind && !strcmp(kind, "grow"))
+		st->st_size += 1 << 20;
+	return r;
+}
+
+int mincore(void *addr, size_t n, unsigned char *vec)
+{
+	static atomic_int count;
+	const char *kind = fault("mincore", &count);
+
+	if (!kind)
+		return REAL(mincore)(addr, n, vec);
+	errno = error(kind);
+	return -1;
+}
+
+int posix_fadvise(int fd, off_t off, off_t n, int advice)
+{
+	if (advice == POSIX_FADV_DONTNEED && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
+		record("drop %lld %lld\n", (long long)off, (long long)n);
+	return REAL(posix_fadvise)(fd, off, n, advice);
+}
+
+/* dlsym and thread-local variables allocate, so this uses neither. */
+void *__libc_malloc(size_t n);
+void *__libc_calloc(size_t k, size_t n);
+void *__libc_realloc(void *p, size_t n);
+void *__libc_memalign(size_t align, size_t n);
+
+static int no_memory(void)
+{
+	static atomic_int count;
+	const char *spec = getenv("FAULT");
+
+	if (!spec || strncmp(spec, "alloc ", 6) || atomic_fetch_add(&count, 1) != atoi(spec + 6))
+		return 0;
+	errno = ENOMEM;
+	return 1;
+}
+
+void *malloc(size_t n)
+{
+	return no_memory() ? NULL : __libc_malloc(n);
+}
+
+void *calloc(size_t k, size_t n)
+{
+	return no_memory() ? NULL : __libc_calloc(k, n);
+}
+
+void *realloc(void *p, size_t n)
+{
+	return no_memory() ? NULL : __libc_realloc(p, n);
+}
+
+int posix_memalign(void **p, size_t align, size_t n)
+{
+	if (no_memory() || !(*p = __libc_memalign(align, n)))
+		return ENOMEM;
+	return 0;
 }

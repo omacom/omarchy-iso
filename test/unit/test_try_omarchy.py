@@ -312,6 +312,11 @@ class BuildTryLayerTest(unittest.TestCase):
             self.assertFalse((bgs / "custom.webp").is_symlink())
             self.assertEqual((bgs / "custom.webp").read_bytes(), b"custom-only")
 
+        # Both builder containers install diffutils so cmp is available during the build.
+        build_iso = BUILD_ISO.read_text()
+        self.assertRegex(build_iso, r"pacman --noconfirm -Su --needed[^\n]*\\\n[^\n]*\\\n[^\n]*\bdiffutils\b")
+        self.assertRegex(build_iso, r"pacman --noconfirm -Syu[^\n]*\bdiffutils\b")
+
 
 class LiveSystemLeavesTheMachineTest(unittest.TestCase):
     # Every boot runs the live installer first, Just try included.

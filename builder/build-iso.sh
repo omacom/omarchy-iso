@@ -191,7 +191,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # avoids reinstalling already-current packages like e2fsprogs.
   pacman --noconfirm -Su --needed \
     arch-install-scripts dosfstools e2fsprogs libarchive libisoburn \
-    mtools squashfs-tools gcc xxhash patch jq grub btrfs-progs python \
+    mtools squashfs-tools gcc xxhash diffutils patch jq grub btrfs-progs python \
     "${local_build_packages[@]}"
   mkarchiso_command=/tmp/mkarchiso-aarch64
   cp /archiso/archiso/mkarchiso "$mkarchiso_command"
@@ -211,7 +211,7 @@ else
   # Full upgrade, not just -Sy: the pinned container can fall behind the mirror
   # it installs from. A plain -Sy install is then a partial upgrade — new packages
   # can link against a glibc the container doesn't have yet.
-  pacman --noconfirm -Syu archiso gcc xxhash jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
+  pacman --noconfirm -Syu archiso gcc xxhash diffutils jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
   # The x86_64 ISO gets a valid GPT, as the aarch64 one has
   # (builder/archiso-valid-gpt.patch says why).
   mkarchiso_command=/tmp/mkarchiso-x86_64

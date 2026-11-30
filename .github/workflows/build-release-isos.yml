@@ -92,7 +92,7 @@ jobs:
           isos=(release/*.iso)
           shopt -u nullglob
           [ "${#isos[@]}" -eq 1 ] || { echo "::error::expected one ISO in release/, found ${#isos[@]}"; exit 1; }
-          sha256sum "${isos[0]}" | tee "${isos[0]}.sha256"
+          (cd release && sha256sum "${isos[0]##*/}") | tee "${isos[0]}.sha256"
 
       - name: Upload ISO to private Namespace storage
         uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3

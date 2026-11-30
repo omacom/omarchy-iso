@@ -592,6 +592,7 @@ rm -rf "$merged/home/$TRY_USER"/.local/share/nvim/lazy/*/.git
 # without duplicating ~16 MiB of media inside omarchy-try.sfs.
 try_theme_bgs="$merged/home/$TRY_USER/.local/state/omarchy/current/theme/backgrounds"
 if [[ -d $try_theme_bgs && -d $merged/usr/share/omarchy/themes ]]; then
+  command -v cmp >/dev/null || { echo "build-try-layer.sh: cmp is required to deduplicate theme backgrounds" >&2; exit 1; }
   while IFS= read -r -d '' bg; do
     rel=${bg#"$try_theme_bgs/"}
     for src in "$merged"/usr/share/omarchy/themes/*/backgrounds/"$rel"; do

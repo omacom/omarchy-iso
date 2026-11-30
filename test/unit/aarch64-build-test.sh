@@ -518,6 +518,10 @@ for module in gcc-x1e80100 pinctrl-x1e80100 qnoc-x1e80100 gcc-glymur tcsrcc-glym
   [[ " $live_modules " == *" $module? "* ]] || fail "the live initramfs lacks the Snapdragon platform driver $module"
 done
 [[ " $live_modules " != *" qcom_q6v5_pas"* ]] || fail "the live initramfs loads the DSP driver"
+# A Raspberry Pi 5 reaches its USB ports only through the RP1.
+for module in rp1_pci clk-rp1 pinctrl-rp1 sdhci-brcmstb; do
+  [[ " $live_modules " == *" $module? "* ]] || fail "the live initramfs lacks the Raspberry Pi 5 driver $module"
+done
 # The efivarfs mount fails on Snapdragon until the live root loads the EFI
 # variable driver; the hook that quiets it must run after base adds
 # init_functions, and must match the line mkinitcpio actually writes.

@@ -159,7 +159,7 @@ guest() { # a command, run on the installed system as its user
 # --- install and first boot ------------------------------------------------
 # The live ISO runs sshd too, but only the installed system has this user.
 start=$(date +%s) timeout=${TIMEOUT:-1500} boot_timeout=${BOOT_TIMEOUT:-300}
-tick=0 greeter_ticks=0 unlock_attempts=0 next_unlock=0 installing=false first_boot_at=""
+tick=0 greeter_ticks=0 unlock_attempts=0 next_unlock=0 first_boot_at=""
 until guest true 2>/dev/null; do
   elapsed=$(( $(date +%s) - start ))
   if ! kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null; then
@@ -167,7 +167,6 @@ until guest true 2>/dev/null; do
   fi
   if [[ -z $first_boot_at ]] && grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$out/serial.log" 2>/dev/null; then
     first_boot_at=$elapsed
-    installing=true
     echo "  $elapsed s: installed system started; waiting for first boot"
   fi
   if [[ -n $first_boot_at ]] && (( elapsed - first_boot_at > boot_timeout )); then
@@ -205,11 +204,7 @@ until guest true 2>/dev/null; do
       echo "  $elapsed s: the installer is done; rebooting"
       qmp '{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}'
     fi
-    # The unattended install shows its progress, then reboots by itself.
-    if grep -qiE 'Tip:|Installing|Start boot option|Reboot Now' <<<"$text"; then
-      installing=true
-    fi
-    if [[ $installing == true ]] && (( elapsed >= next_unlock )); then
+    if [[ -n $first_boot_at ]] && (( elapsed >= next_unlock )); then
       if (( unlock_attempts >= 5 )); then
         cp "$shot" "$out/shots/luks-stuck.png"
         echo "arm64-install: LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2; exit 1

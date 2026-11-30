@@ -1108,22 +1108,28 @@ wait_for_unattended_install() {
       greeter_screens=0
 
       # The install reboots into a passphrase prompt, which nothing else in
-      # an unattended run is there to answer. Cool down 15 s after typing and
-      # fail fast if repeated unlocks never leave the prompt.
-      if ((elapsed >= next_unlock)); then
-        if ((unlock_attempts >= 5)); then
-          capture_console "failure-$prefix-luks-stuck"
-          if declare -F capture_vm_state >/dev/null; then
-            capture_vm_state "failure-$prefix-luks-stuck" || true
+      # an unattended run is there to answer. On UEFI with a serial log, wait
+      # until the installed boot loader has started (first_boot_at) so slow
+      # live-ISO boots (e.g. USB2) never burn unlock attempts before reboot.
+      # Cool down 15 s after typing and fail fast if repeated unlocks stick.
+      if [[ -n $first_boot_at || -z $serial_log || ${FIRMWARE:-uefi} == bios ]]; then
+        if ((elapsed >= next_unlock)); then
+          if ((unlock_attempts >= 5)); then
+            capture_console "failure-$prefix-luks-stuck"
+            if declare -F capture_vm_state >/dev/null; then
+              capture_vm_state "failure-$prefix-luks-stuck" || true
+            fi
+            echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+            return 1
           fi
-          echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
-          return 1
-        fi
-        if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
-          ((++unlock_attempts))
-          next_unlock=$((SECONDS - started + 15))
-          sleep 2
-          continue
+          if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+            ((++unlock_attempts))
+            next_unlock=$((SECONDS - started + 15))
+            sleep 2
+            continue
+          elif ((blank_screens == 0)); then
+            unlock_attempts=0
+          fi
         fi
       fi
     fi

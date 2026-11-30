@@ -326,6 +326,13 @@ run wait_for_unattended_install install "$serial_rebooted"
   fail "post-reboot timeout tried to collect from the live ISO: $(cat "$bootstrap_log" "$ssh_live_cmds")"
 echo "ok - post-reboot timeout skips live failure artifact collection"
 
+# 5) Fallback UEFI reboot (full-nvram, no named Limine/Omarchy Boot entry) still
+# sets first_boot_at via the second BdsDxe boot line and unlocks the disk.
+serial_fallback="$work/serial-fallback.log"
+printf '%s\n'   'BdsDxe: starting Boot0002 "UEFI QEMU QEMU CD-ROM "'   'BdsDxe: starting Boot0001 "UEFI Misc Device"' >"$serial_fallback"
+installed_system_started "$serial_fallback" || fail "fallback UEFI reboot was not detected by installed_system_started"
+echo "ok - fallback UEFI reboot (full-nvram) is detected as installed system start"
+
 unset -f collect_live_failure_artifacts installed_system_started ssh_live_root bootstrap_live_root_ssh
 unset RUN_DIR
 

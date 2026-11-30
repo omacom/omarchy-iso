@@ -986,7 +986,10 @@ detect_packages() {
 # The firmware names what it starts on the serial port: the ISO's medium while
 # the installer runs, the installed disk's boot loader once the install is over.
 installed_system_started() {
-  grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null
+  grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null && return 0
+  # Fallback UEFI boots (such as full-nvram booting EFI/BOOT/BOOTX64.EFI) have
+  # no named NVRAM entry; a second BdsDxe boot line marks the post-install reboot.
+  (( $(grep -ac 'BdsDxe: starting Boot' "$1" 2>/dev/null || echo 0) >= 2 ))
 }
 
 # Save the live ISO's installer log, state, kernel/journal logs, target disks,
@@ -1042,7 +1045,7 @@ wait_for_unattended_install() {
   local started=$SECONDS elapsed=0 next_shot=0 next_note=0 next_unlock=0
   local post_reboot_timeout="${BOOT_TIMEOUT:-300}"
   # shellcheck disable=SC2034 # answer_luks_prompt counts in blank_screens
-  local text progress_name blank_screens=0 greeter_screens=0 unlock_attempts=0 first_boot_at=""
+  local text progress_name blank_screens=0 greeter_screens=0 unlock_attempts=0 saw_installer=0 first_boot_at=""
 
   log "Waiting for the unattended install to finish (timeout ${INSTALL_TIMEOUT}s)"
   while true; do
@@ -1112,7 +1115,10 @@ wait_for_unattended_install() {
       # until the installed boot loader has started (first_boot_at) so slow
       # live-ISO boots (e.g. USB2) never burn unlock attempts before reboot.
       # Cool down 15 s after typing and fail fast if repeated unlocks stick.
-      if [[ -n $first_boot_at || -z $serial_log || ${FIRMWARE:-uefi} == bios ]]; then
+      if grep -qiE "Tip:|Installing|Reboot Now" <<<"$text"; then
+        saw_installer=1
+      fi
+      if [[ -n $first_boot_at || $saw_installer == 1 || -z $serial_log || ${FIRMWARE:-uefi} == bios ]]; then
         if ((elapsed >= next_unlock)); then
           if ((unlock_attempts >= 5)); then
             capture_console "failure-$prefix-luks-stuck"

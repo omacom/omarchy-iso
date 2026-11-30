@@ -60,13 +60,9 @@ else
   exit 1
 fi
 
-if [[ $arch == x86_64 ]]; then
-  image=docker.io/archlinux/archlinux:latest
-else
-  # One place names the image: the build.
-  image=$(sed -n 's/^ *CONTAINER_IMAGE=\(ghcr\.io\/menci\/archlinuxarm@sha256:[0-9a-f]*\)$/\1/p' "$here/bin/omarchy-iso-make")
-  : "${image:?bin/omarchy-iso-make names no Arch Linux ARM image}"
-fi
+source "$here/builder/images.env"
+image=$ARCH_IMAGE
+[[ $arch == x86_64 ]] || image=$ARCH_ARM_IMAGE
 
 docker=(docker)
 docker version >/dev/null 2>&1 || docker=(sudo docker)

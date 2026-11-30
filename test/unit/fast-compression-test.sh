@@ -5,8 +5,9 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home" "$work/src" "$work/pkgs"
+mkdir -p "$work/repo/bin" "$work/repo/builder" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home" "$work/src" "$work/pkgs"
 cp "$ROOT/bin/omarchy-iso-make" "$ROOT/bin/omarchy-iso-release" "$work/repo/bin/"
+cp "$ROOT/builder/images.env" "$work/repo/builder/"
 cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
 
 cat >"$work/stubs/git" <<'STUB'

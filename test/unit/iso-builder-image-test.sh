@@ -5,8 +5,9 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home"
+mkdir -p "$work/repo/bin" "$work/repo/builder" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home"
 cp "$ROOT/bin/omarchy-iso-make" "$work/repo/bin/"
+cp "$ROOT/builder/images.env" "$work/repo/builder/"
 cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
 
 cat >"$work/stubs/git" <<'STUB'
@@ -41,7 +42,8 @@ STUB
 chmod +x "$work/stubs"/*
 export TEST_DOCKER_LOG="$work/docker.log" TEST_SUDO_LOG="$work/sudo.log"
 export TEST_GIT_LOG="$work/git.log" TEST_RELEASE="$work/repo/release"
-image="docker.io/archlinux/archlinux@sha256:a1cd6a460b8c8d2c9e9482d7853b7acab4888f448a7914fdc676ce037ff0a5dc"
+source "$ROOT/builder/images.env"
+image=$ARCH_IMAGE
 
 fail() {
   printf 'not ok - %s\n' "$1" >&2
@@ -65,6 +67,16 @@ assert_pinned_run() {
   grep -qxF -- '--privileged' "$TEST_DOCKER_LOG" || fail "privileged build flag changed"
   [[ $(cat "$TEST_GIT_LOG") == "submodule update --init --recursive --jobs=8" ]] || fail "submodule setup changed"
 }
+
+for name in ARCH_IMAGE ARCH_ARM_IMAGE; do
+  [[ ${!name} =~ ^[a-z./-]+@sha256:[0-9a-f]{64}$ ]] || fail "$name is not pinned by digest: ${!name}"
+done
+# The unit tests are the exception: they run on GitHub's machines.
+if named=$(grep -rnE 'archlinux/archlinux|menci/archlinuxarm' --exclude-dir=unit --exclude=images.env --exclude=unit-test.yml \
+  "$ROOT/bin" "$ROOT/builder" "$ROOT/test" "$ROOT/.github"); then
+  fail "an image is named outside builder/images.env: $named"
+fi
+printf 'ok - builder/images.env names every image, by digest\n'
 
 run_builder || fail "warm builder launch failed"
 assert_pinned_run

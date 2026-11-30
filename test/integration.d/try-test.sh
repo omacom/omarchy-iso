@@ -9,15 +9,9 @@
 # installer by itself, whose welcome takes Space for Just try and Return for
 # Start Install. Space is pressed there and the desktop waited for. A terminal there fetches a
 # bootstrap that authorizes the harness's key and starts sshd, and the rest
-# is checked over SSH. Runs on the default variant only: Try boots the ISO,
-# which no install variant changes.
+# is checked over SSH. Boots the ISO alone, which no install variant changes.
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
-
-if [[ ${VARIANT:-default} != default ]]; then
-  log "Try Omarchy runs on the default variant only; skipping for ${VARIANT:-default}"
-  exit 0
-fi
 
 # The installer's welcome, reached with no key pressed since the VM started.
 # GRUB draws a menu it shows on the serial console too, under a "GNU GRUB"

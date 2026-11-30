@@ -220,11 +220,10 @@ else
   chmod 0755 "$mkarchiso_command"
 fi
 
-# The root image writer (builder/omarchy-image-write.c): build-root-image.sh
-# packs the image with it below, and the live root ships it to write the image
-# at install time. The container's libzstd is the one the live root gets.
-# Built with Arch's own package flags (FORTIFY_SOURCE=3, stack clash
-# protection, CET, full RELRO), like every other binary in the live root.
+# The root image writer (builder/omarchy-image-write.c): the live root ships it
+# to write the image at install time. The container's libzstd is the one the
+# live root gets. Built with Arch's own package flags (FORTIFY_SOURCE=3, stack
+# clash protection, CET, full RELRO), like every other binary in the live root.
 # Speed flags would not matter: the time is in libzstd and libc, which pick
 # their code for the CPU at run time (-O2, Arch's flags and -O3 -march=native
 # -flto all measure 0.78 s on the root image).
@@ -339,9 +338,9 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   kernel_options="console=tty0 acpi=nospcr initramfs_async=0"
   if [[ -n $OMARCHY_SNAPDRAGON ]]; then
     # Snapdragon firmware hands the kernel no device tree. Once the live kernel
-    # and initramfs exist, wrap them in a UKI that carries the device trees the
-    # kernel package ships; GRUB chainloads it where there is one
-    # (configs/grub/grub.cfg).
+    # and initramfs exist, build omarchy-live.efi (systemd-stub, kernel, .hwids
+    # and DTBs) alongside a separate Qualcomm initramfs; GRUB boots them with
+    # linux + initrd so Ventoy can hook the initramfs (configs/grub/grub.cfg).
     install -Dm0644 /builder/qualcomm/live-uki.sh "$build_cache_dir/airootfs/root/qualcomm-live-uki.sh"
     # Into the live root's customize_airootfs.sh, ahead of its pruning of the
     # mirror, which can end the script early.
@@ -1426,9 +1425,9 @@ write_root_image_sha256() {
 
 stage_snapdragon_firmware() {
   # Snapdragon: each laptop's ADSP firmware, as plain files next to the
-  # root image with a SHA256SUMS list. The live UKI holds only linux-firmware's;
-  # the OEM packages' ADSP files are over 300 MiB, and GRUB has to place the
-  # whole UKI in memory (omarchy-iso#128). Without its ADSP a laptop never
+  # root image with a SHA256SUMS list. The Qualcomm live initramfs holds only
+  # linux-firmware's; the OEM packages' ADSP files are over 300 MiB, over the
+  # 128 MiB live initramfs gate (omarchy-iso#128). Without its ADSP a laptop never
   # reports its USB-C plug orientation, so a stick plugged in one way round runs
   # at USB 2. The live initramfs (qualcomm/early-startup) copies the files its
   # board names from here, checked against SHA256SUMS, before it starts the ADSP.

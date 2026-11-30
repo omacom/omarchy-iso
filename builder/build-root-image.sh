@@ -7,9 +7,8 @@
 # firmware, Tailscale and the T2 kernel vary per machine. So pacstrap the
 # invariant set once here, at build time, into a btrfs filesystem compressed at
 # a high zstd level (see IMAGE_COMPRESS below), shrink it, and pack the
-# filesystem image as independent 256 KiB zstd frames with a seek table
-# (omarchy-image-write pack). At install time omarchy-image-write decodes the
-# frames on every core and writes them straight onto the target partition;
+# filesystem image into a squashfs. At install time omarchy-image-write decodes
+# its blocks on every core and writes them straight onto the target partition;
 # the installer then gives the filesystem a fresh fsid and grows it to fill
 # the partition. The per-machine delta is a small pacstrap after.
 #
@@ -19,8 +18,7 @@
 #                   CacheDir must hold the package files so nothing is copied.
 #   output          Where to write the image: omarchy-root.sfs, a squashfs
 #                   holding the raw image as omarchy-root.img, which the
-#                   installer writes and Try Omarchy boots; or an .img.zst,
-#                   packed as zstd frames (omarchy-image-write pack).
+#                   installer writes and Try Omarchy boots.
 #   package...      Packages to pacstrap into the image.
 #
 # Environment:
@@ -864,7 +862,7 @@ shift 2 || true
 packages=("$@")
 
 if [[ -z $pacman_conf || -z $output || ${#packages[@]} -eq 0 ]]; then
-  echo "Usage: build-root-image.sh <pacman.conf> <output.sfs|output.img.zst> <package>..." >&2
+  echo "Usage: build-root-image.sh <pacman.conf> <output.sfs> <package>..." >&2
   exit 1
 fi
 if [[ ! -r $pacman_conf ]]; then
@@ -1685,9 +1683,7 @@ if ! btrfs filesystem resize "${shrink_mb}M" "$mnt"; then
 fi
 # Free space inside the image still holds what the build and the shrink's
 # relocations left there. Discard it: the loop device punches holes in the
-# backing file, holes read back as zeros, and pack compresses them to nothing
-# (or skips a whole zero frame). Measured: 2 GiB trimmed, 83.6 MB (2.0%) off
-# the packed image, 63 more zero frames.
+# backing file, holes read back as zeros, and mksquashfs does not store them.
 fstrim -v "$mnt" || echo "WARNING: fstrim failed; free space ships as whatever it holds"
 btrfs filesystem sync "$mnt"
 umount "$mnt"
@@ -1696,44 +1692,34 @@ loop=""
 truncate -s "${shrink_mb}M" "$backing"
 
 # Compress the image for the ISO. zstd collapses the unused space; the data
-# is already compressed inside btrfs and shrinks little. Measured: 6.3 GB
-# becomes 3.8 GB at zstd -3.
+# is already compressed inside btrfs and shrinks little.
 #
-# As independent 256 KiB frames (level 3, a checksum each), which is what lets
-# omarchy-image-write decode and write it on every core at install time:
-# 0.9 s instead of 2.5 s through zstdcat | dd on a 990 PRO. Framing costs
-# 1.3% (55 MB). It is still one valid .zst; zstd -d reads it unchanged.
-if [[ $output == *.sfs ]]; then
-  # A squashfs holding the raw image, so the kernel can mount it: Try Omarchy
-  # boots it from the medium, read as it is used. The installer does not
-  # mount it: omarchy-image-write write-squashfs reads its blocks straight
-  # from the file and decodes them with libzstd, 1.06-1.14 s for the
-  # 2026-10-25 image on an i5-12600K with it cached, against 0.98 s for the
-  # zstd frames below and 1.72-1.79 s read through a threads=multi mount.
-  # 3,944,173,568 bytes, 20 MB under the frames, in 2 s; 128 KiB random reads
-  # 1.1 ms p50 mounted (EROFS zstd: 1.6 ms, and 2.4 s for the full read
-  # file-backed; EROFS LZ4HC: 29 s). zstd at level 19: the files inside are
-  # btrfs-compressed already, so 19 saves only 20 MB over 3, but costs
-  # nothing where it counts (the write took 1.00 s against 1.08 s; 50 s more
-  # to build). No fragments, so the image's tail is a block write-squashfs
-  # can place; no xattrs: the file inside has none.
-  #
-  # 256 KiB blocks, because Try reads the image as btrfs asks for it, about
-  # 66 KB at a time, and squashfs decompresses a whole block for each read.
-  # To reach Try's desktop in QEMU, 1 MiB blocks read 723 MB off the medium
-  # for 388 MB that btrfs wanted (1.86x); 256 KiB blocks read 576 MB (1.42x),
-  # three runs each. That costs 17 MB of squashfs and 0.33 s more decoding
-  # for the install on 4 CPUs (3.30 s against 2.97 s, the same image
-  # written); 128 KiB saves only 12 MB more of the read.
-  echo "Packing the root image into a squashfs"
-  sfs_zstd_level=19
-  [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && sfs_zstd_level=1
-  mkdir -p "$work/sfs"
-  ln "$backing" "$work/sfs/omarchy-root.img"
-  mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b 256K -no-fragments -noappend -no-xattrs -quiet
-  rm -f "$work/sfs/omarchy-root.img"
-else
-  echo "Packing the root image as 256 KiB zstd frames"
-  omarchy-image-write pack "$backing" "$output"
-fi
+# A squashfs holding the raw image, so the kernel can mount it: Try Omarchy
+# boots it from the medium, read as it is used. The installer does not
+# mount it: omarchy-image-write write-squashfs reads its blocks straight
+# from the file and decodes them with libzstd, 1.06-1.14 s for the
+# 2026-10-25 image on an i5-12600K with it cached, against 0.98 s for a .zst of
+# independent frames and 1.72-1.79 s read through a threads=multi mount.
+# 3,944,173,568 bytes, 20 MB under those frames, in 2 s; 128 KiB random reads
+# 1.1 ms p50 mounted (EROFS zstd: 1.6 ms, and 2.4 s for the full read
+# file-backed; EROFS LZ4HC: 29 s). zstd at level 19: the files inside are
+# btrfs-compressed already, so 19 saves only 20 MB over 3, but costs
+# nothing where it counts (the write took 1.00 s against 1.08 s; 50 s more
+# to build). No fragments, so the image's tail is a block write-squashfs
+# can place; no xattrs: the file inside has none.
+#
+# 256 KiB blocks, because Try reads the image as btrfs asks for it, about
+# 66 KB at a time, and squashfs decompresses a whole block for each read.
+# To reach Try's desktop in QEMU, 1 MiB blocks read 723 MB off the medium
+# for 388 MB that btrfs wanted (1.86x); 256 KiB blocks read 576 MB (1.42x),
+# three runs each. That costs 17 MB of squashfs and 0.33 s more decoding
+# for the install on 4 CPUs (3.30 s against 2.97 s, the same image
+# written); 128 KiB saves only 12 MB more of the read.
+echo "Packing the root image into a squashfs"
+sfs_zstd_level=19
+[[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && sfs_zstd_level=1
+mkdir -p "$work/sfs"
+ln "$backing" "$work/sfs/omarchy-root.img"
+mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b 256K -no-fragments -noappend -no-xattrs -quiet
+rm -f "$work/sfs/omarchy-root.img"
 echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${shrink_mb}M apparent input)"

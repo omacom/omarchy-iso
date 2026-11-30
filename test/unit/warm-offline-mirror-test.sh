@@ -112,7 +112,7 @@ cat >"$fixture/bin/du" <<'EODU'
 while [[ ${1:-} == -* ]]; do shift; done
 for path in "$@"; do
   case "$path" in
-    *omarchy-root.sfs|*omarchy-root.img.zst) printf '3962000\t%s\n' "$path" ;;
+    *omarchy-root.sfs) printf '3962000\t%s\n' "$path" ;;
     *) printf '64\t%s\n' "$path" ;;
   esac
 done
@@ -129,13 +129,12 @@ reads=$(warm_reads finished)
 [[ $reads == "finished sample.py" ]] \
   || fail "4 GiB machine warmed an image larger than its budget: $(paste -sd, <<<"$reads")"
 
-# Prefer omarchy-root.img.zst when present alongside hardware layers.
+# Hardware layers come right after the root image.
 echo "MemAvailable:    8388608 kB" >"$fixture/meminfo"
-head -c 65536 /dev/zero >"$fixture/medium/arch/$(uname -m)/omarchy-root.img.zst"
 head -c 65536 /dev/zero >"$fixture/medium/arch/$(uname -m)/omarchy-layer.intel-ptl-ipu7.tar.zst"
 reads=$(warm_reads finished)
-[[ $reads == $'finished omarchy-root.img.zst\nfinished omarchy-layer.intel-ptl-ipu7.tar.zst\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
-  || fail "zstd root image and hardware layer were not warmed in order: $(paste -sd, <<<"$reads")"
+[[ $reads == $'finished omarchy-root.sfs\nfinished omarchy-layer.intel-ptl-ipu7.tar.zst\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+  || fail "the root image and hardware layer were not warmed in order: $(paste -sd, <<<"$reads")"
 
 # OMARCHY_NO_PREFETCH=1 skips everything.
 reads=$(OMARCHY_NO_PREFETCH=1 warm_reads finished)

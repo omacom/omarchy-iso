@@ -312,8 +312,7 @@ pathlib.Path(args[args.index('-g')+1]).write_bytes(b'Qualcomm initramfs')
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['TEST_ROOT']); args=sys.argv[1:]
 if args[0]=='build':
- initrd=next(x.split('=',1)[1] for x in args if x.startswith('--initrd='))
- assert pathlib.Path(initrd).read_bytes()==b'Qualcomm initramfs'
+ assert not any(x.startswith('--initrd=') for x in args), f'unexpected --initrd in {args}'
  (root/'ukify-call.json').write_text(json.dumps(args))
  output=pathlib.Path(next(x.split('=',1)[1] for x in args if x.startswith('--output=')))
  output.write_bytes(b'UKI')
@@ -321,6 +320,7 @@ if args[0]=='build':
   with open(output,'r+b') as f: f.truncate(int(os.environ['UKI_BYTES']))
 else:
  args=json.loads((root/'ukify-call.json').read_text()); print('.hwids:')
+ if os.environ.get('FAKE_INITRD_SECTION'): print('.initrd:')
  for arg in args:
   if arg.startswith('--devicetree-auto='): print('.dtbauto:')
 ''')
@@ -332,6 +332,8 @@ else:
             (dtb_root/name).write_bytes(b'dtb')
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.initrd.read_bytes(),b'original initramfs')
+        self.assertEqual((self.root/'boot/initramfs-test-qcom.img').read_bytes(),b'Qualcomm initramfs')
+        self.assertEqual((self.root/'boot/omarchy-live.efi').read_bytes(),b'UKI')
         call=json.loads((self.root/'mkinitcpio-call.json').read_text())
         self.assertIn('qcom_early_startup',call['args'])
         self.assertNotEqual(call['args'][call['args'].index('-c')+1],str(self.config))
@@ -368,15 +370,25 @@ else:
         self.env['FAIL_MKINITCPIO']='1'
         result=self.builder(); self.assertNotEqual(result.returncode,0)
         self.assertFalse((self.root/'ukify-call.json').exists())
+        self.assertFalse((self.root/'boot/omarchy-live.efi').exists())
+        self.assertFalse((self.root/'boot/initramfs-test-qcom.img').exists())
         self.assertEqual(self.initrd.read_bytes(),b'original initramfs')
+
+    def test_embedded_initrd_section_fails_the_build(self):
+        (self.root/'boot/dtbs/test/qcom/x1-test.dtb').write_bytes(b'dtb')
+        self.env['FAKE_INITRD_SECTION']='1'
+        result=self.builder(); self.assertNotEqual(result.returncode,0)
+        self.assertIn('must not embed .initrd',result.stderr)
+        self.assertFalse((self.root/'boot/omarchy-live.efi').exists())
+        self.assertFalse((self.root/'boot/initramfs-test-qcom.img').exists())
 
     def test_oversized_uki_fails_the_build(self):
         (self.root/'boot/dtbs/test/qcom/x1-test.dtb').write_bytes(b'dtb')
-        self.env['UKI_BYTES']=str(256*1024*1024)
+        self.env['UKI_BYTES']=str(128*1024*1024)
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
-        self.env['UKI_BYTES']=str(256*1024*1024+1)
+        self.env['UKI_BYTES']=str(128*1024*1024+1)
         result=self.builder(); self.assertNotEqual(result.returncode,0)
-        self.assertIn('over the 268435456 limit',result.stderr)
+        self.assertIn('over the 134217728 limit',result.stderr)
 
     def test_no_qualcomm_trees_does_not_rebuild_anything(self):
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)

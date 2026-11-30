@@ -3,21 +3,29 @@
 Everything here goes only into the Snapdragon image (`omarchy-iso-make
 --snapdragon`). The plain aarch64 image carries none of it.
 
-The live UKI uses its own initramfs, built by `live-uki.sh`. The direct-boot
-kernel/initramfs pair is unchanged. Only the Qualcomm GRUB entry enables the
-`qcom_early_startup` hook with `omarchy.qcom_early=1`.
+`live-uki.sh` builds both `omarchy-live.efi` (systemd-stub, kernel, `.hwids`
+and `.dtbauto` device trees — with no embedded `.initrd` section) and a
+separate Qualcomm initramfs (`initramfs-<kernel>-qcom.img`). GRUB boots them
+with `linux` + a literal `initrd` line so Ventoy can append its boot hook and
+systemd-stub picks up the combined initramfs over `EFI_LOAD_FILE2_PROTOCOL`.
+The direct-boot kernel/initramfs pair is unchanged. Only the Qualcomm GRUB
+entry enables the `qcom_early_startup` hook with `omarchy.qcom_early=1`.
 
 Before loading drivers, the hook checks every ADSP firmware name in the running
 device tree. It accepts the normal firmware search directories and compressed
-files. The initramfs carries only linux-firmware's blobs: the OEM packages'
-ADSP files are over 300 MiB, too big for a UKI that GRUB must place in memory.
+files. The Qualcomm initramfs carries only linux-firmware's blobs: the OEM packages'
+ADSP files are over 300 MiB, over the 128 MiB live initramfs limit.
 `build-iso.sh` puts them on the medium under `arch/<arch>/qcom-firmware` with a
 `SHA256SUMS` list. `stage-medium-firmware.sh` picks them from the device trees
 the UKI embeds: each ADSP owner's required names, whatever they are called.
 A required file shipped as a symlink fails the build. A file missing from the initramfs is copied from there: the
 hook triggers coldplug (the firmware driver stays blacklisted), mounts the
 medium read-only, copies and checks only the names its device tree requests,
-and unmounts before any driver loads. Without its ADSP a laptop reports no
+and unmounts before any driver loads. Under Ventoy normal mode (`/ventoy`
+present without `rdinit=/vtoy/vtoy`), Ventoy maps `/dev/mapper/ventoy` only
+after all initcpio hooks finish, so medium fetching is skipped immediately and
+boards whose ADSP firmware lives only on the medium keep the legacy path (ADSP
+stays off for that live session). Without its ADSP a laptop reports no
 USB-C plug orientation, so a stick plugged in one way round runs at USB 2.
 If a required file is still missing, or the firmware owner is unknown, it leaves
 the original mount handler and automatic-load blacklist in place. The existing
@@ -48,8 +56,8 @@ USB-readiness contract.
 USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go is the exception: its USB-C ports belong to its embedded controller.) The hook decides whether they reach the live system:
 
 - **Glymur:** the hook attaches to the SOCCP that UEFI already runs, without firmware files, so every Glymur board gets notifications.
-- **Early start:** an X1/SC8280XP board gets them when every file its ADSP node names in `firmware-name` is in the live UKI's initramfs; the hook then starts the ADSP before the disk search. That initramfs carries linux-firmware's ADSP images (the live root itself drops its qcom firmware) but none of the per-laptop firmware packages, so today that is the ThinkPad X13s and T14s Gen 6, the XPS 13 9345, the Yoga Slim 7x (X1E), and Qualcomm's X1 CRDs, X1E QCP and Hamoa IoT EVK. The build log names each missing file as `Qualcomm device-tree firmware unavailable`.
-- **Legacy path:** every other X1/SC8280XP board leaves the DSP driver blacklisted, so no notification comes for the whole live session.
+- **Early start:** an X1/SC8280XP board gets them when every file its ADSP node names in `firmware-name` is in the Qualcomm live initramfs; the hook then starts the ADSP before the disk search. That initramfs carries linux-firmware's ADSP images (the live root itself drops its qcom firmware) but none of the per-laptop firmware packages, so today that is the ThinkPad X13s and T14s Gen 6, the XPS 13 9345, the Yoga Slim 7x (X1E), and Qualcomm's X1 CRDs, X1E QCP and Hamoa IoT EVK. The build log names each missing file as `Qualcomm device-tree firmware unavailable`.
+- **Legacy path:** every other X1/SC8280XP board (and any medium-only firmware board booted in Ventoy normal mode) leaves the DSP driver blacklisted, so no notification comes for the whole live session.
 
 On the legacy path, what a USB-C device gets follows from the board's tree:
 

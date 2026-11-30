@@ -76,6 +76,23 @@ Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `
 
 Despite the folder name, the first argument is the Omarchy runtime checkout (commands, configs, themes, shell, migrations); the installer itself lives in this repository.
 
+### Downloading packages through a local cache
+
+`--pacman-proxy <url>` (or `OMARCHY_PACMAN_PROXY=<url>`) makes every package download of the build, the build container's own tools included, try a local [pacoloco](https://github.com/anatol/pacoloco)-style cache first, for example `--pacman-proxy http://127.0.0.1:9129/repo`. The upstream servers stay behind it, so a proxy that is down or does not carry a repository (HTTP 404) only costs the fallback. The ISO is the same as one built without it: only the build's pacman configuration changes. The container then runs on the host's network, to reach a proxy on `127.0.0.1`.
+
+The proxy's repositories are named as in this `pacoloco.yaml`; define the ones for the channels and architectures you build:
+
+```yaml
+repos:
+  archlinux:             { url: https://mirror.omarchy.org }            # edge, x86_64
+  archlinux-rc:          { url: https://rc-mirror.omarchy.org }
+  archlinux-stable:      { url: https://stable-mirror.omarchy.org }
+  archlinuxarm:          { url: https://arm-mirror.omarchy.org }        # edge, aarch64
+  archlinuxarm-rc:       { url: https://arm-rc-mirror.omarchy.org }
+  archlinuxarm-stable:   { url: https://arm-stable-mirror.omarchy.org }
+  omarchy-edge-x86_64:   { url: https://pkgs.omarchy.org/edge/x86_64 }  # and omarchy-<channel>-<arch> for the others
+```
+
 ### Preset ISOs
 
 `--preset <code>` builds `omarchy-<code>-*.iso` from `presets/<code>.json` (ISO 3166-1 alpha-2 code) to pre-answer installer questions. Each key is optional:

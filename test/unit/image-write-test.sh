@@ -36,7 +36,7 @@ trap 'rm -rf "$work"' EXIT
 source="$ROOT/builder/omarchy-image-write.c"
 compile() {
   gcc -std=gnu11 -Wall -Wextra -Werror -pthread "$@" -lzstd ||
-    fail "compiles" "needs gcc and the libzstd headers (Arch: zstd, Debian: libzstd-dev)"
+    fail "compiles" "needs gcc and the headers of libzstd (zstd, libzstd-dev) and xxhash (xxhash, libxxhash-dev)"
 }
 
 sanitize=${IMAGE_WRITE_SANITIZE:-address,undefined}
@@ -84,8 +84,14 @@ squashfs() { # output, mksquashfs options
   cp "$raw" "$dir/omarchy-root.img"
   mksquashfs "$dir" "$out" -noappend -no-xattrs -quiet -no-progress "$@" >/dev/null
 }
+# As the ISO build does, where the tool writes such a squashfs.
+seal() {
+  "$tool" seal "$1" 2>"$work/stderr" || fail "seals $1" "$(cat "$work/stderr")"
+}
 image="$work/image.sfs"
 squashfs "$image" -comp zstd -b 256K -no-fragments
+cp "$image" "$work/unsealed.sfs"
+seal "$image"
 
 # The first compressed block (frame 6, the text). Data blocks start right after
 # the 96-byte superblock; frames 0-3 are stored, 256 KiB each, and 4-5 take no
@@ -278,6 +284,7 @@ pass "leaves the zero blocks unwritten"
 # mksquashfs -no-sparse stores the zeros as compressed blocks. They decode to
 # zeros, and are skipped all the same.
 squashfs "$work/no-sparse.sfs" -comp zstd -b 256K -no-fragments -no-sparse
+seal "$work/no-sparse.sfs"
 target "$work/target" 170
 run write-squashfs "$work/no-sparse.sfs" "$work/target"
 [[ $status == 0 ]] || fail "writes a squashfs that stores its zeros" "$(cat "$work/stderr")"
@@ -333,7 +340,7 @@ target "$work/target" 170
 run write-squashfs "$raw" "$work/target"
 untouched 2 "write-squashfs refuses a file that is not a squashfs" "$work/target"
 
-head -c $(( $(stat -c %s "$image") - 4096 )) "$image" >"$work/truncated.sfs"
+head -c $(( $(stat -c %s "$work/unsealed.sfs") - 4096 )) "$image" >"$work/truncated.sfs"
 target "$work/target" 170
 run write-squashfs "$work/truncated.sfs" "$work/target"
 untouched 2 "write-squashfs refuses a truncated squashfs" "$work/target"
@@ -366,6 +373,7 @@ holes=$(mktemp -d -p "$work")
 cp --reflink=never --sparse=always "$raw" "$holes/omarchy-root.img"
 mksquashfs "$holes" "$work/plain-inodes.sfs" -noappend -no-xattrs -quiet -no-progress \
   -comp zstd -b 256K -no-fragments -noI >/dev/null
+seal "$work/plain-inodes.sfs"
 lying_inode() { # output, field offset in the inode, little-endian u64 value
   python3 - "$work/plain-inodes.sfs" "$@" <<'PY'
 import struct, sys
@@ -416,22 +424,68 @@ run write-squashfs "$image" "$work/missing-target"
 [[ $status == 1 && ! -e $work/missing-target ]] || fail "fails on a missing target without creating it" "status $status"
 pass "fails on a missing target without creating it"
 
-for args in "" "write-squashfs" "write-squashfs $image" "write-squashfs $image $work/target 0" "write-squashfs $image $work/target 65" "write-squashfs $image $work/target 4x" "write-squashfs $image $work/target 4294967297" "unpack $image $work/target"; do
+for args in "" "write-squashfs" "write-squashfs $image" "write-squashfs $image $work/target 0" "write-squashfs $image $work/target 65" "write-squashfs $image $work/target 4x" "write-squashfs $image $work/target 4294967297" "unpack $image $work/target" "seal" "seal $image $image"; do
   # shellcheck disable=SC2086
   run $args
   [[ $status == 2 ]] || fail "refuses bad arguments: '$args'" "status $status"
 done
 pass "refuses bad arguments"
 
-# The first compressed block with its zstd magic broken fails the write with
-# status 1 and names the frame.
-cp "$image" "$work/corrupt.sfs"
-printf '\xff' | dd of="$work/corrupt.sfs" bs=1 seek="$text" conv=notrunc status=none
+# One bit of a block's data flipped, as a stick that reads it wrong the second
+# time would: the write fails with status 1 and names the block. Nothing else
+# would notice in a stored block, or in most of a compressed one.
+flipped() { # output, offset
+  python3 - "$image" "$1" "$2" <<'PY'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[int(sys.argv[3])] ^= 1
+open(sys.argv[2], "wb").write(data)
+PY
+}
+for block in "0 stored 5096" "6 compressed $((text + 20))"; do
+  read -r number kind offset <<<"$block"
+  flipped "$disk/flipped.sfs" "$offset"
+  for state in none all; do
+    cache "$state" "$disk/flipped.sfs"
+    target "$work/target" 0
+    run write-squashfs "$disk/flipped.sfs" "$work/target" 3
+    [[ $status == 1 ]] || fail "a flipped bit in a $kind block fails the write, $state cached" "status $status: $(cat "$work/stderr")"
+    grep -q "frame $number: the install medium returned bad data" "$work/stderr" ||
+      fail "names the $kind block" "$(cat "$work/stderr")"
+  done
+  pass "a flipped bit in a $kind block fails the write and names the block"
+done
+
+# --- seal --------------------------------------------------------------------
+# The checksums go after the squashfs, which still reads as one, and each is
+# what an independent XXH64 says of its block.
+
+target "$work/target" 170
+run write-squashfs "$work/unsealed.sfs" "$work/target"
+untouched 2 "write-squashfs refuses a squashfs without block checksums" "$work/target"
+
+(( $(stat -c %s "$image") % 4096 == 0 )) || fail "a sealed image is whole 4096-byte sectors"
+cmp -s -n "$(stat -c %s "$work/unsealed.sfs")" "$image" "$work/unsealed.sfs" || fail "sealing changes nothing but the end"
+unsquashfs -quiet -no-progress -dest "$work/unsquashed" "$image" >/dev/null && cmp -s "$work/unsquashed/omarchy-root.img" "$raw" ||
+  fail "a sealed image is still a squashfs"
+first=$(dd if="$image" bs=1 skip=96 count="$frame" status=none | xxhsum -H64 | cut -d' ' -f1)
+[[ $(tail -c $((8 + 11 * 8)) "$image" | head -c 8 | od -An -tx8 --endian=little | tr -d ' ') == "$first" ]] ||
+  fail "a block's checksum is its XXH64" "$first"
+pass "sealing appends the blocks' XXH64 to a squashfs that still reads as one"
+
+before=$(sha256sum <"$image")
+run seal "$image"
+[[ $status == 2 && $(sha256sum <"$image") == "$before" ]] || fail "refuses to seal an image twice" "status $status"
+run seal "$raw"
+[[ $status == 2 ]] || fail "refuses to seal what is not a squashfs" "status $status"
+pass "refuses to seal an image twice, or one it would not write"
+
+cp "$image" "$work/bad-sum.sfs"
+printf '\xff\xff' | dd of="$work/bad-sum.sfs" bs=1 seek=$(( $(stat -c %s "$image") - 8 - 11 * 8 )) conv=notrunc status=none
 target "$work/target" 0
-run write-squashfs "$work/corrupt.sfs" "$work/target" 1
-[[ $status == 1 ]] || fail "a corrupt block fails the write with status 1" "status $status: $(cat "$work/stderr")"
-grep -q "frame 6:" "$work/stderr" || fail "names the corrupt block" "$(cat "$work/stderr")"
-pass "a corrupt block fails the write with status 1 and names the frame"
+run write-squashfs "$work/bad-sum.sfs" "$work/target" 1
+[[ $status == 1 ]] || fail "a damaged checksum fails the write" "status $status: $(cat "$work/stderr")"
+pass "a damaged checksum fails the write"
 
 # --- faults ------------------------------------------------------------------
 # What a bad drive or stick does to the tool, injected by a preloaded library
@@ -515,6 +569,8 @@ fuzz_image() { # output, mksquashfs options; no times or owners, so every run mu
 }
 fuzz_image "$work/fuzz-a.sfs"
 fuzz_image "$work/fuzz-b.sfs" -noI -no-sparse
+seal "$work/fuzz-a.sfs"
+seal "$work/fuzz-b.sfs"
 fuzzed=$(timeout 120 "$work/fuzz" 100000 "$work/fuzz-a.sfs" "$work/fuzz-b.sfs" 2>&1) ||
   fail "the parser refuses or places every mutated squashfs" "$fuzzed"
 pass "the parser refuses or places 100,000 mutated squashfs images ($fuzzed)"

@@ -1,0 +1,136 @@
+/*
+ * Preloaded into omarchy-image-write by image-write-test.sh, to make a system
+ * call fail the way a bad drive or stick does.
+ *
+ *   FAULT="pwrite 2 EIO"           the third pwrite fails
+ *   FAULT="pread 0 short"          the first pread returns part of what it was asked for
+ *   FAULT="pwrite 0 zero"          the first pwrite returns 0
+ *   FAULT="pthread_create 1 EAGAIN" every thread after the first fails to start
+ *   FAULT="fsync 0 EIO"
+ *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite" and "fsync" as they happen
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define REAL(name) ((__typeof__(&name))dlsym(RTLD_NEXT, #name))
+
+static void record(const char *fmt, ...)
+{
+	const char *path = getenv("FAULT_LOG");
+	char line[64];
+	va_list ap;
+	int fd, n;
+
+	if (!path)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	fd = REAL(open)(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+	if (fd < 0 || write(fd, line, n) != n)
+		abort();
+	close(fd);
+}
+
+/* The fault for this call of `call`, NULL for none. */
+static const char *fault(const char *call, atomic_int *count)
+{
+	static _Thread_local char name[32], kind[32];
+	const char *spec = getenv("FAULT");
+	int at, n = atomic_fetch_add(count, 1);
+
+	if (!spec || sscanf(spec, "%31s %d %31s", name, &at, kind) != 3 || strcmp(name, call))
+		return NULL;
+	if (!strcmp(call, "pthread_create") ? n < at : n != at)
+		return NULL;
+	return kind;
+}
+
+static int error(const char *kind)
+{
+	if (!strcmp(kind, "EIO"))
+		return EIO;
+	if (!strcmp(kind, "EINTR"))
+		return EINTR;
+	if (!strcmp(kind, "ENOSPC"))
+		return ENOSPC;
+	if (!strcmp(kind, "EAGAIN"))
+		return EAGAIN;
+	abort();
+}
+
+int open(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	va_list ap;
+
+	if (flags & O_CREAT) {
+		va_start(ap, flags);
+		mode = va_arg(ap, mode_t);
+		va_end(ap);
+	}
+	if ((flags & O_ACCMODE) == O_WRONLY && !(flags & O_CREAT))
+		record("open%s%s\n", flags & O_DIRECT ? " O_DIRECT" : "", flags & O_EXCL ? " O_EXCL" : "");
+	return REAL(open)(path, flags, mode);
+}
+
+ssize_t pread(int fd, void *buf, size_t n, off_t off)
+{
+	static atomic_int count;
+	const char *kind = fault("pread", &count);
+
+	if (!kind)
+		return REAL(pread)(fd, buf, n, off);
+	if (!strcmp(kind, "zero"))
+		return 0;
+	if (!strcmp(kind, "short"))
+		return REAL(pread)(fd, buf, n / 2, off);
+	errno = error(kind);
+	return -1;
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t n, off_t off)
+{
+	static atomic_int count;
+	const char *kind = fault("pwrite", &count);
+
+	record("pwrite\n");
+	if (!kind)
+		return REAL(pwrite)(fd, buf, n, off);
+	if (!strcmp(kind, "zero"))
+		return 0;
+	if (!strcmp(kind, "short"))	/* a whole sector, as O_DIRECT would */
+		return REAL(pwrite)(fd, buf, 4096, off);
+	errno = error(kind);
+	return -1;
+}
+
+int fsync(int fd)
+{
+	static atomic_int count;
+	const char *kind = fault("fsync", &count);
+
+	record("fsync\n");
+	if (!kind)
+		return REAL(fsync)(fd);
+	errno = error(kind);
+	return -1;
+}
+
+int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
+{
+	static atomic_int count;
+	const char *kind = fault("pthread_create", &count);
+
+	return kind ? error(kind) : REAL(pthread_create)(t, attr, fn, arg);
+}

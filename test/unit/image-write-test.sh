@@ -414,3 +414,67 @@ run write-squashfs "$work/corrupt.sfs" "$work/target" 1
 [[ $status == 1 ]] || fail "a corrupt block fails the write with status 1" "status $status: $(cat "$work/stderr")"
 grep -q "frame 6:" "$work/stderr" || fail "names the corrupt block" "$(cat "$work/stderr")"
 pass "a corrupt block fails the write with status 1 and names the frame"
+
+# --- faults ------------------------------------------------------------------
+# What a bad drive or stick does to the tool, injected by a preloaded library
+# (image-write-faults.c). Built without the sanitizers, whose own preload does
+# not stack with it, so the race test has nothing to add here.
+
+[[ $sanitize == address,undefined ]] || exit 0
+
+plain="$work/omarchy-image-write-plain"
+compile -O1 -g -o "$plain" "$source"
+compile -O1 -shared -fPIC -o "$work/faults.so" "$ROOT/test/unit/image-write-faults.c"
+
+# $1: the fault. Runs on a cold image when $2 is "none", so the serialized
+# reads take it, and on a cached one when it is "all".
+faulted() {
+  cache "$2" "$disk/image.sfs"
+  target "$work/target" 0
+  status=0
+  FAULT="$1" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/image.sfs" "$work/target" 3 \
+    2>"$work/stderr" || status=$?
+}
+
+for state in none all; do
+  for fault in "pread 1 EINTR" "pread 1 short" "pwrite 1 EINTR" "pwrite 1 short"; do
+    faulted "$fault" "$state"
+    [[ $status == 0 ]] && cmp -s "$work/target" "$raw" ||
+      fail "'$fault' with $state cached is retried" "status $status: $(cat "$work/stderr")"
+  done
+  pass "interrupted and short reads and writes are retried, with $state of the image cached"
+
+  while IFS='|' read -r fault message; do
+    faulted "$fault" "$state"
+    [[ $status == 1 ]] && grep -q "$message" "$work/stderr" && [[ $(wc -l <"$work/stderr") == 1 ]] ||
+      fail "'$fault' with $state cached fails with one message: $message" "status $status: $(cat "$work/stderr")"
+  done <<'FAULTS'
+pread 1 EIO|frame [0-9]*: read at byte [0-9]*: Input/output error
+pread 1 zero|frame [0-9]*: read at byte [0-9]*: Input/output error
+pwrite 1 EIO|write at byte [0-9]*: Input/output error
+pwrite 1 ENOSPC|write at byte [0-9]*: No space left on device
+pwrite 1 zero|write at byte [0-9]*: Input/output error
+fsync 0 EIO|Input/output error
+pthread_create 0 EAGAIN|cannot start a thread
+FAULTS
+  pass "a failed read, write, sync or thread fails the write and says which, with $state of the image cached"
+done
+
+# With the progress reporter running, which ends when every worker that started
+# is done.
+OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-threads" faulted "pthread_create 1 EAGAIN" all
+[[ $status == 0 ]] && grep -q "1 threads)" "$work/stderr" && cmp -s "$work/target" "$raw" &&
+  [[ $(cat "$work/progress-threads") == "11 11" ]] ||
+  fail "writes with the threads that start" "status $status: $(cat "$work/stderr")"
+pass "writes with the threads that start"
+
+# The drive has the data before the tool says so: the target is opened past the
+# page cache and for this tool alone, and synced once every write is done.
+faulted_log="$work/calls"
+FAULT_LOG="$faulted_log" faulted "" all
+[[ $status == 0 ]] || fail "writes with the calls recorded" "$(cat "$work/stderr")"
+[[ $(head -n 1 "$faulted_log") == "open O_DIRECT O_EXCL" ]] ||
+  fail "opens the target O_DIRECT and O_EXCL" "$(cat "$faulted_log")"
+[[ $(grep -c '^fsync$' "$faulted_log") == 1 && $(tail -n 1 "$faulted_log") == fsync ]] ||
+  fail "syncs the target after the last write" "$(cat "$faulted_log")"
+pass "opens the target O_DIRECT and O_EXCL, and syncs it after the last write"

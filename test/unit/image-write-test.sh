@@ -381,14 +381,32 @@ PY
 target "$work/target" 0
 run write-squashfs "$work/plain-inodes.sfs" "$work/target"
 [[ $status == 0 ]] && cmp -s "$work/target" "$raw" || fail "write-squashfs writes a squashfs with stored inodes" "$(cat "$work/stderr")"
-lying_inode "$work/wrapped-start.sfs" 16 0xfffffffffffff000
+while IFS='|' read -r description offset value message; do
+  lying_inode "$work/lying.sfs" "$offset" "$value"
+  target "$work/target" 170
+  run write-squashfs "$work/lying.sfs" "$work/target"
+  untouched 2 "write-squashfs refuses $description" "$work/target"
+  grep -qF "$message" "$work/stderr" || fail "says why it refuses $description" "$(cat "$work/stderr")"
+done <<LIES
+blocks that start outside the data|16|0xfffffffffffff000|outside the data
+a file size beyond off_t|24|0xfffffffffffff000|not a multiple of 4096
+a file size O_DIRECT cannot write|24|$((raw_size + 1))|not a multiple of 4096
+a block list longer than the inode table|24|0x40000000|block list runs past the inode table
+LIES
+
+# The inode table cut short: the file's inode does not fit in it.
+python3 - "$work/plain-inodes.sfs" "$work/short-inode.sfs" <<'PY'
+import struct, sys
+data = bytearray(open(sys.argv[1], "rb").read())
+table = struct.unpack_from("<Q", data, 64)[0]
+struct.pack_into("<H", data, table, 0x8000 | 40)
+struct.pack_into("<Q", data, 72, table + 42)
+open(sys.argv[2], "wb").write(data)
+PY
 target "$work/target" 170
-run write-squashfs "$work/wrapped-start.sfs" "$work/target"
-untouched 2 "write-squashfs refuses blocks that start outside the data" "$work/target"
-lying_inode "$work/wrapped-size.sfs" 24 0xfffffffffffff000
-target "$work/target" 170
-run write-squashfs "$work/wrapped-size.sfs" "$work/target"
-untouched 2 "write-squashfs refuses a file size beyond off_t" "$work/target"
+run write-squashfs "$work/short-inode.sfs" "$work/target"
+untouched 2 "write-squashfs refuses an inode cut short" "$work/target"
+grep -qF "short inode" "$work/stderr" || fail "says the inode is cut short" "$(cat "$work/stderr")"
 
 target "$work/small" 170 $((raw_size - 4096))
 run write-squashfs "$image" "$work/small"
@@ -478,3 +496,25 @@ FAULT_LOG="$faulted_log" faulted "" all
 [[ $(grep -c '^fsync$' "$faulted_log") == 1 && $(tail -n 1 "$faulted_log") == fsync ]] ||
   fail "syncs the target after the last write" "$(cat "$faulted_log")"
 pass "opens the target O_DIRECT and O_EXCL, and syncs it after the last write"
+
+# --- fuzz ----------------------------------------------------------------------
+# The parser on mutated images (image-write-fuzz.c): small ones, with 4 KiB
+# blocks, so that a run takes microseconds.
+
+compile -O1 -g -fsanitize="$sanitize" -fno-sanitize-recover=all -o "$work/fuzz" "$ROOT/test/unit/image-write-fuzz.c"
+small="$work/small-image"
+mkdir -p "$small"
+python3 - "$small/omarchy-root.img" <<'PY'
+import random, sys
+rng = random.Random(1)
+open(sys.argv[1], "wb").write(rng.randbytes(16384) + bytes(8192) + b"omarchy " * 2048 + rng.randbytes(4096))
+PY
+fuzz_image() { # output, mksquashfs options; no times or owners, so every run mutates the same bytes
+  mksquashfs "$small" "$@" -noappend -no-xattrs -quiet -no-progress -comp zstd -b 4K -no-fragments \
+    -all-root -mkfs-time 0 -all-time 0 >/dev/null
+}
+fuzz_image "$work/fuzz-a.sfs"
+fuzz_image "$work/fuzz-b.sfs" -noI -no-sparse
+fuzzed=$(timeout 120 "$work/fuzz" 100000 "$work/fuzz-a.sfs" "$work/fuzz-b.sfs" 2>&1) ||
+  fail "the parser refuses or places every mutated squashfs" "$fuzzed"
+pass "the parser refuses or places 100,000 mutated squashfs images ($fuzzed)"

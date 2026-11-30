@@ -618,26 +618,6 @@ done
 exec /usr/bin/udiskie "${args[@]}"
 EOF
 
-# The way to the installer: restart from the stick, whose installer asks first
-# whether to install or try.
-install -Dm755 /dev/stdin "$merged/usr/local/bin/omarchy-try-install" <<'EOF'
-#!/bin/bash
-# Try Omarchy runs from the stick, and so does the installer: offer the
-# restart that gets there.
-if gum confirm "Restart into the Omarchy installer?"; then
-  systemctl reboot
-fi
-EOF
-install -Dm644 /dev/stdin "$merged/usr/local/share/applications/omarchy-try-install.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Install Omarchy
-Comment=Restart into the installer
-Exec=xdg-terminal-exec omarchy-try-install
-Icon=system-software-install
-Terminal=false
-EOF
-
 # The audio firmware an install adds only where the sound hardware needs it
 # (per_machine_packages in build-iso.sh), so the image leaves it out. A Try
 # session runs on whatever machine boots it: without SOF's firmware an Intel

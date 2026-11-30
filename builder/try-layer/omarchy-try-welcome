@@ -14,6 +14,10 @@
 export PATH="$PATH:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin"
 mark=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/try-welcomed
 
+# The desktop is up, so the next login screen or login starts as usual instead
+# of keeping the console's picture (omarchy-try's flag for the starting screen).
+sudo -n rm -f "${OMARCHY_TRY_ADOPT:-/run/omarchy-splash-hold/adopt}" 2>/dev/null
+
 [[ -e $mark ]] && exit 0
 # The shell comes up well after the session starts on a slow machine.
 omarchy-notification-wait 120 || exit 0

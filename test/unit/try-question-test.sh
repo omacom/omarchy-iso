@@ -393,19 +393,24 @@ pass "a signal while the soft reboot is requested leaves its root in place"
 # the session root is mounted, so a refused soft reboot leaves the installer's
 # own reboot nothing to draw.
 setup_try
-mkdir -p "$work/t/run" "$work/t/sys/class/graphics/fb0"
+mkdir -p "$work/t/run"
 printf 'SCREEN' >"$work/t/run/console"
-echo simpledrmdrmfb >"$work/t/sys/class/graphics/fb0/name"
 printf '#!/bin/bash\nprintf "%%s\\n" "$@" >"$WORK/t/systemd-run-args"\necho systemd-run >>"$WORK/t/calls"\n' >"$work/t/bin/systemd-run"
 chmod +x "$work/t/bin/systemd-run"
-run_try OMARCHY_TRY_TTY1="$work/t/tty1"
+run_try OMARCHY_TRY_TTY1="$work/t/tty1" OMARCHY_TRY_ADOPT="$work/t/splash/adopt"
 status=$?
 ((status == 0)) || fail "omarchy-try failed with a starting screen kept: $(cat "$work/t/err")"
 [[ $(tail -2 "$work/t/calls" | paste -sd'|') == "systemd-run|systemctl --no-wall soft-reboot" ]] ||
   fail "the screen's unit was not registered right before the soft reboot: $(cat "$work/t/calls")"
 grep -qx -- "--unit=omarchy-try-screen.service" "$work/t/systemd-run-args" || fail "the screen's unit has another name: $(cat "$work/t/systemd-run-args")"
 grep -qx "Before=getty@tty1.service" "$work/t/systemd-run-args" || fail "the screen's unit does not stop after getty@tty1"
-[[ $(<"$work/t/run/console-fb") == simpledrmdrmfb ]] || fail "the framebuffer the screen goes on was not kept for the session"
+grep -qx "Before=user.slice" "$work/t/systemd-run-args" || fail "the screen's unit does not stop after the installer's session, kmscon in it"
+# Default dependencies order it after basic.target, which comes after
+# user.slice: a cycle once shutdown.target stops them all, which systemd breaks
+# by dropping one of their stops.
+for property in DefaultDependencies=no Conflicts=shutdown.target Before=shutdown.target After=systemd-journald.service; do
+  grep -qx "$property" "$work/t/systemd-run-args" || fail "the screen's unit lacks $property"
+done
 # A refused soft reboot leaves the unit to stop with nothing to draw: it must
 # go all the same, or a Try picked again could not make it anew.
 grep -qx "CollectMode=inactive-or-failed" "$work/t/systemd-run-args" || fail "a failed screen unit would stay loaded"
@@ -420,10 +425,11 @@ chmod +x "$work/t/nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode"
 (export WORK=$work PATH="$work/t/bin:$PATH"; eval "$stop") || fail "the screen's unit failed to draw: $stop"
 [[ $(<"$work/t/tty1") == "SCREEN" ]] || fail "the screen's unit did not draw the starting screen on tty1"
 [[ $(<"$work/t/kdmode") == "kdmode $work/t/tty1 graphics" ]] || fail "the screen's unit did not keep tty1 in graphics mode: $(cat "$work/t/kdmode")"
-rm "$work/t/tty1" "$work/t/kdmode"
+[[ -e $work/t/splash/adopt ]] || fail "the screen's unit did not offer the kept screen for adoption"
+rm -r "$work/t/tty1" "$work/t/kdmode" "$work/t/splash"
 printf '#!/bin/bash\nexit 1\n' >"$work/t/bin/mountpoint"
 (export WORK=$work PATH="$work/t/bin:$PATH"; eval "$stop")
-[[ ! -e $work/t/tty1 && ! -e $work/t/kdmode ]] || fail "the screen's unit drew with no session root mounted"
+[[ ! -e $work/t/tty1 && ! -e $work/t/kdmode && ! -e $work/t/splash/adopt ]] || fail "the screen's unit drew with no session root mounted"
 pass "the starting screen goes on tty1 in graphics mode once getty lets go of it, only for a soft reboot under way, and with no wall message"
 
 # A Try picked again after a refused soft reboot makes the unit anew: the old
@@ -465,112 +471,6 @@ PATH="$work/handover-bin:$PATH" OMARCHY_SYSFS=$sys bash "$LAYER_SCRIPTS/omarchy-
 [[ $(<"$work/handover-modprobe") == "modprobe -r nouveau after bind=0" ]] || fail "nouveau was unloaded before the console let go: $(<"$work/handover-modprobe")"
 pass "the NVIDIA handover unbinds the framebuffer console, then unloads nouveau"
 
-# The Try system draws the installer's starting screen again on the console
-# shown: the soft reboot ends on tty1, with tty7 freed (systemd's reduce_vt()).
-sys="$work/sys3"
-mkdir -p "$sys/class/tty/tty0" "$work/run3" "$work/dev3"
-printf 'SCREEN' >"$work/run3/console"
-: >"$work/dev3/tty1"
-echo tty1 >"$sys/class/tty/tty0/active"
-said=$(OMARCHY_SYSFS=$sys OMARCHY_TRY_SCREENS="$work/run3" OMARCHY_DEV="$work/dev3" bash "$LAYER_SCRIPTS/omarchy-try-console") ||
-  fail "omarchy-try-console failed"
-[[ $(<"$work/dev3/tty1") == "SCREEN" ]] || fail "the starting screen was not drawn again on tty1, where the soft reboot ends"
-[[ $said == "Drew the starting screen on tty1" ]] || fail "omarchy-try-console did not say where it drew: $said"
-rm "$work/run3/console"
-: >"$work/dev3/tty1"
-said=$(OMARCHY_SYSFS=$sys OMARCHY_TRY_SCREENS="$work/run3" OMARCHY_DEV="$work/dev3" bash "$LAYER_SCRIPTS/omarchy-try-console") ||
-  fail "omarchy-try-console failed with no screen kept"
-[[ ! -s $work/dev3/tty1 && -z $said ]] || fail "omarchy-try-console drew with no screen kept"
-pass "the Try system draws the starting screen again on the console shown, and only one the installer kept"
-
-# The starting screen is handed to the desktop: tty1 goes to graphics mode
-# once the GPU's driver is in, and the adopt flag Omarchy's session reads
-# stays until logind holds a card for a session. A framebuffer that replaced
-# the one drawn on gets the screen again first.
-hd="$work/hold"
-setup_hold() {
-  rm -rf "$hd"
-  mkdir -p "$hd/bin" "$hd/run" "$hd/dev" "$hd/dri" "$hd/proc/77/fd" "$hd/sys/class/graphics/fb0" "$hd/splash"
-  printf 'SCREEN' >"$hd/run/console"
-  echo "${1:-virtio_gpudrmfb}" >"$hd/run/console-fb"
-  echo virtio_gpudrmfb >"$hd/sys/class/graphics/fb0/name"
-  : >"$hd/dri/card0"
-  : >"$hd/dev/tty1"
-  printf '#!/bin/bash\necho 77\n' >"$hd/bin/pidof"
-  printf '#!/bin/bash\necho ready >>"$HD/calls"\n' >"$hd/bin/systemd-notify"
-  printf '#!/bin/bash\necho wait-drm >>"$HD/calls"\ncommand sleep "${WAIT_DRM:-0}"\n' >"$hd/bin/wait-drm"
-  # Each mode switch, with what the console holds at that moment.
-  printf '#!/bin/bash\necho "kdmode ${1##*/} $2 [$(cat "$1")]" >>"$HD/calls"\n[[ $2 == "${KDMODE_FAILS:-none}" ]] && exit 1\nexit 0\n' >"$hd/bin/kdmode"
-  chmod +x "$hd/bin/"*
-  : >"$hd/calls"
-}
-run_hold() {
-  env HD="$hd" PATH="$hd/bin:$PATH" OMARCHY_TRY_HOLD_CAP="${CAP:-10}" OMARCHY_TRY_ADOPT="$hd/splash/adopt" \
-    OMARCHY_TRY_SCREENS="$hd/run" OMARCHY_TRY_TTY1="$hd/dev/tty1" OMARCHY_SYSFS="$hd/sys" OMARCHY_PROC="$hd/proc" \
-    OMARCHY_DRI="$hd/dri" OMARCHY_TRY_WAIT_DRM="$hd/bin/wait-drm" OMARCHY_TRY_KDMODE="$hd/bin/kdmode" \
-    "$@" bash "$LAYER_SCRIPTS/omarchy-try-hold"
-}
-
-setup_hold
-run_hold >"$hd/out" &
-pid=$!
-for _ in $(seq 50); do [[ -e $hd/splash/adopt ]] && break; command sleep 0.1; done
-[[ -e $hd/splash/adopt ]] || fail "the hold set no adopt flag: $(cat "$hd/calls")"
-[[ $(paste -sd'|' "$hd/calls") == "wait-drm|kdmode tty1 graphics []|ready" ]] ||
-  fail "the hold did not wait for the GPU's driver, keep tty1 in graphics mode and say it was ready: $(paste -sd'|' "$hd/calls")"
-ln -s "$hd/dri/card0" "$hd/proc/77/fd/12"
-for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; command sleep 0.1; done
-kill -0 "$pid" 2>/dev/null && { kill "$pid"; fail "the hold did not end once logind held the card"; }
-wait "$pid" || fail "the hold failed once a session took the display"
-[[ ! -e $hd/splash/adopt ]] || fail "the adopt flag outlived the session taking the display"
-grep -q "text" "$hd/calls" && fail "the console went back to text mode under the session"
-grep -qx "A session took the display" "$hd/out" || fail "the hold did not say a session took the display: $(cat "$hd/out")"
-pass "the starting screen is kept in graphics mode and offered for adoption until a session takes the display"
-
-# The GPU's driver replaced the framebuffer the screen was drawn on: the
-# screen goes into the console first, so text mode shows it as it draws.
-setup_hold simpledrmdrmfb
-CAP=0 run_hold >"$hd/out"
-[[ $(sed -n 2,3p "$hd/calls" | paste -sd'|') == "kdmode tty1 text [SCREEN]|kdmode tty1 graphics [SCREEN]" ]] ||
-  fail "the screen was not shown on the new framebuffer before going back to graphics: $(paste -sd'|' "$hd/calls")"
-grep -q "replaced simpledrmdrmfb" "$hd/out" || fail "the hold did not say why it drew again: $(cat "$hd/out")"
-pass "a framebuffer that replaced the one drawn on is shown the starting screen before graphics mode"
-
-# A driver's framebuffer registers after its card, which is all greetd's wait
-# waits for: an absent one is waited for, not taken for a replacement.
-setup_hold nouveaudrmfb
-rm "$hd/sys/class/graphics/fb0/name"
-(command sleep 0.6; echo nvidia-drmdrmfb >"$hd/sys/class/graphics/fb0/name") &
-CAP=0 run_hold >"$hd/out"
-wait
-grep -q "Drew the starting screen again on nvidia-drmdrmfb, which replaced nouveaudrmfb" "$hd/out" ||
-  fail "a framebuffer that registered late was not waited for: $(cat "$hd/out")"
-pass "a framebuffer that registers after its card is waited for"
-
-setup_hold
-CAP=0 run_hold >"$hd/out"
-[[ $(tail -1 "$hd/calls") == "kdmode tty1 text []" ]] || fail "with no session in time, the console stayed in graphics mode: $(cat "$hd/calls")"
-[[ ! -e $hd/splash/adopt ]] || fail "with no session in time, the adopt flag stayed"
-pass "with no session in time, the console goes back to text mode and nothing is offered for adoption"
-
-setup_hold
-run_hold KDMODE_FAILS=graphics >"$hd/out"
-[[ ! -e $hd/splash/adopt ]] || fail "a console that left graphics mode was offered for adoption"
-[[ $(paste -sd'|' "$hd/calls") == "wait-drm|kdmode tty1 graphics []|kdmode tty1 text []|ready" ]] ||
-  fail "a console that could not stay in graphics mode was not given back: $(paste -sd'|' "$hd/calls")"
-pass "a console that cannot stay in graphics mode is given back, and not offered for adoption"
-
-# Stopped while it waits for the GPU's driver, the console is given back:
-# omarchy-try left it in graphics mode, and nothing else would undo that.
-setup_hold
-run_hold WAIT_DRM=2 >"$hd/out" &
-# Its trap is set before it waits for the driver.
-for _ in $(seq 50); do grep -q wait-drm "$hd/calls" && break; command sleep 0.1; done
-kill -TERM "$(pgrep -nf "bash $LAYER_SCRIPTS/omarchy-try-hold")"
-wait
-[[ $(tail -1 "$hd/calls") == "kdmode tty1 text []" ]] || fail "a hold stopped while it waited left the console in graphics mode: $(cat "$hd/calls")"
-pass "a hold stopped before a session gives the console back"
-
 # Only the installer's units, which this system does not have, are forgotten.
 mkdir -p "$work/forget-bin"
 cat >"$work/forget-bin/systemctl" <<'EOF'
@@ -596,8 +496,6 @@ pass "the installer's failed units are forgotten, and this system's are kept"
 layer="$ROOT/builder/build-try-layer.sh"
 grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-reprobe' "$layer" || fail "the reprobe unit does not run its script"
 grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-nvidia-handover' "$layer" || fail "the handover unit does not run its script"
-grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-console' "$layer" || fail "the console unit does not run its script"
-grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-hold' "$layer" || fail "the hold unit does not run its script"
 grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-forget-installer' "$layer" || fail "the forget unit does not run its script"
 grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-hardware --system' "$layer" || fail "the hardware unit does not run its script"
 grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-hardware --user' "$layer" || fail "the user hardware unit does not run its script"
@@ -605,20 +503,33 @@ grep -qx 'ExecStart=/usr/local/lib/omarchy-try/omarchy-try-welcome' "$layer" || 
 grep -E '^ExecStart=.*\$' "$layer" | grep -v '\$\$' && fail "a unit in the Try layer has a \$ systemd would expand"
 pass "the layer's units run their scripts, with nothing for systemd to expand"
 
+# The live system's omarchy-try runs the session's omarchy-try-kdmode, which
+# the layer must put where omarchy-try looks.
+grep -q '\$nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode' "$TRY" || fail "omarchy-try does not run the session's omarchy-try-kdmode"
+grep -q '"$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"' "$layer" || fail "the layer does not install omarchy-try-kdmode where omarchy-try runs it"
+pass "the layer carries the helper omarchy-try runs"
+
 # The welcome goes on top: after Omarchy's first-run has marked itself done
 # and its prompts that wait for the network have gone, and never later than
 # its wait.
 wl="$work/welcome"
 mkdir -p "$wl/bin" "$wl/home/.local/state/omarchy/done" "$wl/install/user/first-run"
 printf '#!/bin/bash\nexit 0\n' >"$wl/bin/omarchy-notification-wait"
+# The session's sudo needs no password; here it runs the command as is.
+printf '#!/bin/bash\n[[ $1 == -n ]] && shift\nexec "$@"\n' >"$wl/bin/sudo"
 printf '#!/bin/bash\necho "send $*" >>"$WL/calls"\n' >"$wl/bin/omarchy-notification-send"
 chmod +x "$wl/bin/"*
 printf 'sleep 3\n' >"$wl/install/user/first-run/wifi.sh"
 run_welcome() {
   rm -f "$wl/home/.local/state/omarchy/try-welcomed"
   : >"$wl/calls"
+  local status
+  : >"$wl/adopt"
   env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" OMARCHY_TRY_WELCOME_WAIT="${1:-10}" \
-    bash "$LAYER_SCRIPTS/omarchy-try-welcome"
+    OMARCHY_TRY_ADOPT="$wl/adopt" bash "$LAYER_SCRIPTS/omarchy-try-welcome"
+  status=$?
+  [[ ! -e $wl/adopt ]] || fail "the session left the starting screen's adopt flag for a later compositor"
+  return "$status"
 }
 : >"$wl/home/.local/state/omarchy/done/first-run-user"
 bash "$wl/install/user/first-run/wifi.sh" &

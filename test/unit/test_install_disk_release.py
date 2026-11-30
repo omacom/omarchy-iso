@@ -4,9 +4,10 @@
 
 omarchy-iso-cleanup-disk refuses when something still holds the disk, and its
 last line says what. The installer has to put that line on the failure screen
-rather than the "returned non-zero exit status 1" a bare check=True gives, and
-has to stop before archinstall is ever loaded. These tests put stand-in
-cleanup scripts on PATH, so the real command capture runs.
+rather than the "returned non-zero exit status 1" a bare check=True gives.
+Nothing may wipe the disk before the last check that can refuse the install.
+These tests put stand-in cleanup scripts on PATH, so the real command capture
+runs.
 """
 
 import copy
@@ -87,7 +88,24 @@ class InstallDiskReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "corrupt"):
             self.prepare()
         self.assertFalse(marker.exists())
-        self.arch.load_arch_config.assert_not_called()
+
+    def test_an_unencrypted_install_stops_before_wiping_existing_signatures(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'touch "{marker}"')
+        ctx = self.ctx()
+        del ctx.user_configuration["disk_config"]["disk_encryption"]
+        with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+            phases_impl.prepare_live(ctx)
+            phases_impl.prepare_install_target(ctx)
+        self.assertFalse(marker.exists())
+
+    def test_a_config_archinstall_refuses_stops_before_wiping_existing_signatures(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'touch "{marker}"')
+        self.arch.load_arch_config.side_effect = SystemExit(1)
+        with self.assertRaises(SystemExit):
+            self.prepare()
+        self.assertFalse(marker.exists())
 
     def test_a_held_disk_stops_with_what_holds_it(self):
         self.cleanup_script(
@@ -103,7 +121,6 @@ class InstallDiskReleaseTest(unittest.TestCase):
             str(raised.exception),
             "/dev/vda is still in use and cannot be partitioned (vda2 is held by md127).",
         )
-        self.arch.load_arch_config.assert_not_called()
 
     def test_a_silent_failure_still_names_the_disk(self):
         self.cleanup_script("exit 1")
@@ -113,12 +130,13 @@ class InstallDiskReleaseTest(unittest.TestCase):
 
         self.assertEqual(str(raised.exception), "Could not release /dev/vda")
 
-    def test_a_released_disk_goes_on_to_archinstall(self):
-        self.cleanup_script('[ "$1" = /dev/vda ] || exit 1\necho "Released $1"')
+    def test_a_released_disk_goes_on(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'echo "$1" >>"{marker}"')
 
         self.prepare()
 
-        self.arch.load_arch_config.assert_called_once()
+        self.assertEqual(marker.read_text(), "/dev/vda\n")
 
 
 if __name__ == "__main__":

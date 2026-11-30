@@ -189,6 +189,14 @@ if [[ -n $LOCAL_OMARCHY_PATH ]]; then
   LOCAL_PKGS_PATH=$(realpath "$LOCAL_PKGS_PATH")
 fi
 
+case ${OMARCHY_ISO_BOOT_LOADER:-} in
+  ""|limine|systemd-boot) ;;
+  *)
+    echo "Error: OMARCHY_ISO_BOOT_LOADER must be 'limine' or 'systemd-boot' (got '${OMARCHY_ISO_BOOT_LOADER}')" >&2
+    exit 1
+    ;;
+esac
+
 # A preset answers what the installer would ask: language, keyboard (a label
 # of the setup form's list) and timezone, plus region (an Omarchy region
 # profile, written to the target's /etc/omarchy/region). Each is optional.
@@ -329,6 +337,9 @@ DOCKER_ARGS=(
   -e "OMARCHY_SETTINGS_PACKAGE=${OMARCHY_SETTINGS_PACKAGE:-}"
   # Which of them --local-source builds; all of them unless this names fewer.
   -e "OMARCHY_LOCAL_PACKAGES=${OMARCHY_LOCAL_PACKAGES:-}"
+  # Fresh-install boot loader for UEFI builds (limine by default for 4.6;
+  # systemd-boot opts the ISO mirror into omarchy-boot-systemd).
+  -e "OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-}"
   -e "HOST_UID=$(id -u)"
   -e "HOST_GID=$(id -g)"
   -v "$BUILD_RELEASE_PATH/:/out/"

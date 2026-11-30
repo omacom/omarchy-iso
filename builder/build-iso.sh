@@ -1016,17 +1016,22 @@ if ! resolved_package_files="$(
 fi
 mapfile -t required_package_files <<< "$resolved_package_files"
 
-# UEFI installs swap the image's Limine stack for omarchy-boot-systemd, which
-# conflicts with it, so it is resolved in a transaction of its own and kept in
-# the mirror next to it. Built locally, it is kept with the other local builds
-# below and its dependencies came in with theirs. The installer finishes the
-# swap with the runtime's omarchy-boot-switch, so a runtime built from an
-# Omarchy checkout without it keeps Limine whatever the channel offers.
+# Fresh UEFI installs keep Limine by default in 4.6 (users can switch via
+# omarchy-boot-switch); set OMARCHY_ISO_BOOT_LOADER=systemd-boot to ship
+# omarchy-boot-systemd in the offline mirror so UEFI installs swap Limine's
+# stack for it. Because omarchy-boot-systemd conflicts with omarchy-boot, it is
+# resolved in a transaction of its own and kept in the mirror next to it. Built
+# locally, it is kept with the other local builds below and its dependencies
+# came in with theirs. The installer finishes the swap with the runtime's
+# omarchy-boot-switch, so a runtime built from an Omarchy checkout without it
+# keeps Limine whatever the channel offers.
 boot_swap_package=""
-if [[ " ${local_packages[*]} " == *" omarchy-boot-systemd "* && -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
-  boot_swap_package=omarchy-boot-systemd
+if [[ ${OMARCHY_ISO_BOOT_LOADER:-limine} != "systemd-boot" ]]; then
+  echo "$OMARCHY_ARCH: OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-limine}; UEFI installs will boot Limine" >&2
 elif [[ -d /omarchy-source && ! -f /omarchy-source/bin/omarchy-boot-switch ]]; then
   echo "$OMARCHY_ARCH: the Omarchy checkout has no omarchy-boot-switch; UEFI installs will boot Limine" >&2
+elif [[ " ${local_packages[*]} " == *" omarchy-boot-systemd "* && -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
+  boot_swap_package=omarchy-boot-systemd
 elif pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Sp omarchy-boot-systemd >/dev/null 2>&1; then
   boot_swap_package=omarchy-boot-systemd
   pacman --config "$online_pacman_conf" --noconfirm -Sw omarchy-boot-systemd \
@@ -1066,19 +1071,6 @@ if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
     fi
     required_package_files+=("$local_package_file")
     local_package_files+=("$local_package_file")
-  done
-fi
-
-# Omarchy's boot splash is untested with systemd-boot: an image with it doesn't
-# ship omarchy-boot-systemd, whose UEFI installs would boot the two together.
-# Integrating them is its own work.
-if [[ -n $boot_swap_package ]]; then
-  for settings_file in "${required_package_files[@]}"; do
-    [[ $settings_file == "$OMARCHY_SETTINGS_PACKAGE"-[0-9]* ]] || continue
-    if bsdtar -tf "$offline_mirror_dir/$settings_file" etc/initcpio/install/omarchy-splash >/dev/null 2>&1; then
-      echo "ERROR: $OMARCHY_SETTINGS_PACKAGE has Omarchy's boot splash, which does not support $boot_swap_package yet" >&2
-      exit 1
-    fi
   done
 fi
 

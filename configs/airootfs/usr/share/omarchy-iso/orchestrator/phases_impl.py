@@ -716,7 +716,8 @@ def arch_install_system(ctx: InstallContext) -> None:
         with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             # The btrfs archinstall makes here is overwritten by the root
             # image a moment later, so it need not TRIM the device first.
-            with arch.defer_argon2_keyslot(staged_keyslot=ctx.defer_provisioning) as deferred_keyslots:
+            staged_root_only = ctx.defer_provisioning and _single_root_encrypted_partition(ctx, config)
+            with arch.defer_argon2_keyslot(staged_keyslot=staged_root_only) as deferred_keyslots:
                 arch.perform_filesystem_operations(
                     config,
                     throwaway_root_fs=True,
@@ -3913,6 +3914,39 @@ def _stage_node_tarball(provisioning_dir) -> None:
         shutil.copy2(tarballs[0], target_tarball)
 
 
+def _partition_mounts_root(part) -> bool:
+    if isinstance(part, dict):
+        if str(part.get("mountpoint") or "") == "/":
+            return True
+        return any(str((sv or {}).get("mountpoint") or "") == "/" for sv in (part.get("btrfs") or ()))
+    if str(getattr(part, "mountpoint", "") or "") == "/":
+        return True
+    return any(str(getattr(sv, "mountpoint", "") or "") == "/" for sv in (getattr(part, "btrfs", None) or ()))
+
+
+def _single_root_encrypted_partition(ctx: InstallContext, config) -> bool:
+    """True only when disk_encryption encrypts a single partition mounting '/'.
+
+    Owner first-boot setup only re-keys the root LUKS volume; restricting the
+    fast PBKDF2 staged keyslot to single-root encrypted layouts ensures any
+    additional encrypted partition keeps full Argon2id.
+    """
+    disk_enc = getattr(getattr(config, "disk_config", None), "disk_encryption", None)
+    parts = getattr(disk_enc, "partitions", None)
+    if parts is not None:
+        return len(parts) == 1 and _partition_mounts_root(parts[0])
+    disk_cfg = ctx.user_configuration.get("disk_config") or {}
+    enc_ids = (disk_cfg.get("disk_encryption") or {}).get("partitions") or []
+    if len(enc_ids) != 1:
+        return False
+    target_id = enc_ids[0]
+    for mod in disk_cfg.get("device_modifications") or ():
+        for part in (mod or {}).get("partitions") or ():
+            if (part or {}).get("obj_id") == target_id:
+                return _partition_mounts_root(part)
+    return False
+
+
 def _provision_encryption_password(ctx: InstallContext) -> str | None:
     disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
     return disk_encryption.get("encryption_password") or ctx.user_credentials.get("encryption_password")
@@ -3962,9 +3996,9 @@ def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> No
 def _stage_provisioning_luks_calibration(provisioning_dir: Path) -> None:
     """Persist this boot's validated Argon2id calibration for first-boot LUKS
     re-keying so omarchy-provision-owner avoids a ~7 s live PBKDF benchmark."""
-    from .luks_calibration import wait_for_calibration
+    from .luks_calibration import ITER_TIME, KEY_SIZE, cached_calibration
 
-    data = wait_for_calibration(wait=5.0)
+    data = cached_calibration(ITER_TIME, KEY_SIZE)
     if data is None:
         return
     cal_file = provisioning_dir / "luks-calibration.json"

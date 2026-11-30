@@ -1308,7 +1308,7 @@ class StagedKeyslotTest(unittest.TestCase):
         custom = [a if a != "2000" else "5000" for a in COMMAND[:-1]] + [str(self.image)]
         self.assertIsNone(luks.fast_staged_format_command(custom))
 
-    def test_format_and_open_luks_staged_skips_deferred_argon2_and_keeps_calibration_running(self):
+    def test_format_and_open_luks_staged_skips_deferred_argon2_and_stops_calibration(self):
         ran = []
 
         def fake_run(cmd, **kwargs):
@@ -1323,7 +1323,7 @@ class StagedKeyslotTest(unittest.TestCase):
                 str(self.image), "omarchy_root", b"throwaway", staged_keyslot=True,
             )
         self.assertIsNone(entry)
-        stop.assert_not_called()
+        stop.assert_called_once_with()
         fmt_cmd, fmt_kwargs = ran[0]
         self.assertEqual(fmt_cmd[fmt_cmd.index("--pbkdf") + 1], "pbkdf2")
         self.assertEqual(fmt_cmd[fmt_cmd.index("--pbkdf-force-iterations") + 1], "1000")

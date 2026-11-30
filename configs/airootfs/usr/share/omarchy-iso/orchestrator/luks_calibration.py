@@ -459,6 +459,16 @@ def can_overlap_image_write(image_bytes: int) -> bool:
         return False
 
 
+def _fast_pbkdf2_command(command: list[str]) -> list[str]:
+    """Rewrite a standard Argon2id luksFormat command to minimal PBKDF2 (~20 ms)
+    while preserving 4096-byte sectors and Adiantum on CPUs without AES."""
+    fast_cmd = with_cipher(with_sector_size(command))
+    pbkdf_idx = fast_cmd.index("--pbkdf")
+    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
+    iter_idx = fast_cmd.index("--iter-time")
+    return fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+
+
 def fast_staged_format_command(
     command: list[str],
     volume_key: Path | None = None,
@@ -467,38 +477,17 @@ def fast_staged_format_command(
     cost (~20 ms).
 
     The staged key is a high-entropy random keyfile stored in the initramfs and
-    retired on first boot once the owner sets their password. Running 2 s
-    Argon2id on it adds no security while slowing first-boot unlock and every
-    re-key operation. Preserves 4096-byte sectors and Adiantum on CPUs without
-    AES instructions. Returns None for non-standard LUKS policies so custom
-    configurations stay untouched.
+    retired on first boot once the owner sets their password. Preserves
+    4096-byte sectors and Adiantum on CPUs without AES instructions, and
+    returns None for non-standard LUKS policies so custom configs stay untouched.
     """
     if not _can_use_cached_calibration(command):
         return None
-    fast_cmd = with_cipher(with_sector_size(command))
-    pbkdf_idx = fast_cmd.index("--pbkdf")
-    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
-    iter_idx = fast_cmd.index("--iter-time")
-    fast_cmd = fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+    fast_cmd = _fast_pbkdf2_command(command)
     if volume_key is not None:
         fast_cmd = fast_cmd[:1] + ["--volume-key-file", str(volume_key)] + fast_cmd[1:]
     print("Formatting staged LUKS keyslot with fast PBKDF2", file=sys.stderr)
     return fast_cmd
-
-
-def wait_for_calibration(wait: float = 5.0) -> dict | None:
-    """Return this boot's validated Argon2id calibration, waiting briefly if the
-    background calibration service is still finishing."""
-    data = cached_calibration(ITER_TIME, KEY_SIZE)
-    if data is not None:
-        return data
-    try:
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _calibration_pending():
-            time.sleep(0.2)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return cached_calibration(ITER_TIME, KEY_SIZE)
 
 
 def deferred_format_command(
@@ -533,11 +522,7 @@ def deferred_format_command(
             hash_alg = command[hash_idx]
     options = cached_options(ITER_TIME, KEY_SIZE) or ["--iter-time", str(ITER_TIME)]
 
-    fast_cmd = with_cipher(with_sector_size(command))
-    pbkdf_idx = fast_cmd.index("--pbkdf")
-    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
-    iter_idx = fast_cmd.index("--iter-time")
-    fast_cmd = fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+    fast_cmd = _fast_pbkdf2_command(command)
     fast_cmd = (
         fast_cmd[:1]
         + ["--volume-key-file", str(volume_key), "--key-slot", "1"]
@@ -714,9 +699,10 @@ def run_luks_format(
     (`format_and_open_luks`) installers.
 
     When `staged_keyslot` is True (deferred provisioning), the slot holds a
-    throwaway random keyfile retired on first boot; format synchronously with
-    minimal PBKDF2 (~20 ms) and leave boot calibration running so its result
-    can be persisted for first-boot Argon2id re-keying.
+    throwaway random keyfile retired on first boot; once calibration and
+    cache warm-up are stopped, format synchronously with minimal PBKDF2
+    (~20 ms) so the uncontended calibration result can be persisted for
+    first-boot Argon2id re-keying.
 
     When `stop_calibration_first` is True, waits for any in-flight calibration
     when `command` can consume the cached calibration, or stops it immediately
@@ -733,16 +719,16 @@ def run_luks_format(
     Otherwise formats via `format_command()` + `pretouch_for_format()` using
     `run_sync`, and returns `(result, None)`.
     """
-    if staged_keyslot:
-        fast_argv = fast_staged_format_command(command if sync_command is None else sync_command, volume_key)
-        if fast_argv is not None:
-            return run_sync(fast_argv), None
-
     if stop_calibration_first:
         if _can_use_cached_calibration(command):
             stop_calibration()
         else:
             stop_calibration(wait=0)
+
+    if staged_keyslot:
+        fast_argv = fast_staged_format_command(command if sync_command is None else sync_command, volume_key)
+        if fast_argv is not None:
+            return run_sync(fast_argv), None
 
     can_try_defer = (
         allow_defer

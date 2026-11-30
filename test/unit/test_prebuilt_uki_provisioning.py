@@ -55,7 +55,7 @@ class PrebuiltUkiProvisioningTest(unittest.TestCase):
         }
         with mock.patch.object(phases_impl, "_provision_encryption_password", return_value="secret"), \
                 mock.patch.object(phases_impl, "info", lambda _message: None), \
-                mock.patch.object(luks_calibration, "wait_for_calibration", return_value=cal):
+                mock.patch.object(luks_calibration, "cached_calibration", return_value=cal):
             phases_impl._stage_provisioning_luks_unlock(ctx, provisioning)
         cal_file = provisioning / "luks-calibration.json"
         self.assertTrue(cal_file.is_file())
@@ -63,6 +63,25 @@ class PrebuiltUkiProvisioningTest(unittest.TestCase):
         self.assertEqual(json.loads(cal_file.read_text()), cal)
         phases_impl._scrub_factory_snapshot(self.root)
         self.assertFalse(cal_file.exists())
+
+    def test_single_root_encrypted_partition_gates_fast_staged_format(self):
+        root_btrfs = types.SimpleNamespace(mountpoint=None, btrfs=[types.SimpleNamespace(mountpoint="/")])
+        srv_part = types.SimpleNamespace(mountpoint="/srv", btrfs=[])
+        ctx = types.SimpleNamespace(user_configuration={})
+
+        cfg_root_only = types.SimpleNamespace(
+            disk_config=types.SimpleNamespace(disk_encryption=types.SimpleNamespace(partitions=[root_btrfs])),
+        )
+        cfg_multi = types.SimpleNamespace(
+            disk_config=types.SimpleNamespace(disk_encryption=types.SimpleNamespace(partitions=[root_btrfs, srv_part])),
+        )
+        cfg_srv_only = types.SimpleNamespace(
+            disk_config=types.SimpleNamespace(disk_encryption=types.SimpleNamespace(partitions=[srv_part])),
+        )
+
+        self.assertTrue(phases_impl._single_root_encrypted_partition(ctx, cfg_root_only))
+        self.assertFalse(phases_impl._single_root_encrypted_partition(ctx, cfg_multi))
+        self.assertFalse(phases_impl._single_root_encrypted_partition(ctx, cfg_srv_only))
 
 
 if __name__ == "__main__":

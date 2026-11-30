@@ -66,7 +66,7 @@ class FormatCoverage(unittest.TestCase):
                                                 volume_key_size=lambda: 512)
         self.report = {'runs': []}
         self.calls = []
-        self.iterations, self.unlock = {}, {}
+        self.iterations, self.unlock, self.memory = {}, {}, {}
         calls, state = self.calls, self.state
         class Luks2:
             def __init__(self, image): self.image = image
@@ -85,7 +85,8 @@ class FormatCoverage(unittest.TestCase):
         if argv[1] == 'luksDump':
             # In the skipped case each normal format may choose a different
             # memory cap. There is no cached policy to compare it against.
-            memory = 1048576 if self.has_cache else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
+            memory = (self.memory.get(mode, 1048576) if self.has_cache
+                      else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode])
             kdf = dict(type='argon2id', time=self.iterations.get(mode, 13), memory=memory, cpus=4, salt=mode)
             return types.SimpleNamespace(stdout=json.dumps({'keyslots': {'0': {'key_size': 64, 'kdf': kdf}}})), 0
         self.assertEqual(argv[1], 'open')
@@ -126,7 +127,7 @@ class FormatCoverage(unittest.TestCase):
         # ordinary format while the host's speed moved between unlocks.
         self.format_with_cache(dict(cached=10, absent=13, malformed=10, archinstall=10),
                                dict(cached=1.54, absent=2.61, malformed=2.04, archinstall=1.54))
-        self.assertAlmostEqual(self.report['cached_to_ordinary_iterations_ratio'], 10 / 13)
+        self.assertAlmostEqual(self.report['cached_to_ordinary_cost_ratio'], 10 / 13)
         self.assertLess(self.report['cached_to_ordinary_unlock_ratio'], 0.70)
 
     def test_a_single_noisy_ordinary_benchmark_does_not_fail_a_quiet_cache(self):
@@ -134,13 +135,50 @@ class FormatCoverage(unittest.TestCase):
         # while a 14 s host CPU steal burst slowed malformed to 5 iters (1.78 s).
         self.format_with_cache(dict(cached=14, absent=14, malformed=5, archinstall=14),
                                dict(cached=1.92, absent=2.06, malformed=1.78, archinstall=1.95))
-        self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], 1.0)
+        self.assertEqual(self.report['cached_to_ordinary_cost_ratio'], 1.0)
 
     def test_a_materially_weaker_or_stronger_cache_fails(self):
         for cached in (8, 19):
-            with self.subTest(cached=cached), self.assertRaisesRegex(AssertionError, 'iterations_ratio'):
+            with self.subTest(cached=cached), self.assertRaisesRegex(AssertionError, 'cost_ratio'):
                 self.report = {'runs': []}
                 self.format_with_cache(dict(cached=cached, absent=13, malformed=13, archinstall=cached))
+
+    def slow_cpu(self, memory):
+        # 4 iterations everywhere; the cache and archinstall reuse the cached
+        # memory, the ordinary formats search their own.
+        self.cost.update(iterations=4, memory=memory['cached'])
+        self.memory = {**memory, 'archinstall': memory['cached']}
+        self.format_with_cache(dict(cached=4, absent=4, malformed=4, archinstall=4))
+
+    def test_a_slow_cpu_cache_compares_memory_at_four_iterations(self):
+        # The ThinkPad X200 (Core 2 Duo P8400) settled at 178572 KiB.
+        self.slow_cpu(dict(cached=178572, absent=170000, malformed=150000))
+        self.assertAlmostEqual(self.report['cached_to_ordinary_cost_ratio'], 178572 / 170000)
+        self.assertEqual(self.report['format_saved_seconds'], 6)
+
+    def test_slow_cpu_expectation_needs_a_reduced_cache_at_four_iterations(self):
+        self.has_cache = True
+        for cost in (None, dict(iterations=13, memory=1048576, parallel=4),
+                     dict(iterations=5, memory=178572, parallel=4)):
+            with self.subTest(cost=cost):
+                self.state.unlink(missing_ok=True)
+                if cost is not None:
+                    self.state.write_text(json.dumps(cost))
+                with self.assertRaises(AssertionError):
+                    guest.exercise_formats(self.calibration, self.Luks2, {'runs': []}, expect_slow_cpu=True)
+        self.assertEqual(self.calls, [])
+
+    def test_a_materially_weaker_slow_cpu_cache_fails(self):
+        for cached in (100000, 260000):
+            with self.subTest(cached=cached), self.assertRaisesRegex(AssertionError, 'cost_ratio'):
+                self.report = {'runs': []}
+                self.slow_cpu(dict(cached=cached, absent=178572, malformed=170000))
+
+    def test_an_ordinary_format_off_four_iterations_fails_a_slow_cpu_cache(self):
+        self.cost.update(iterations=4, memory=178572)
+        self.memory = dict(cached=178572, absent=178572, malformed=178572, archinstall=178572)
+        with self.assertRaises(AssertionError):
+            self.format_with_cache(dict(cached=4, absent=5, malformed=4, archinstall=4))
 
     def test_small_memory_expectation_still_rejects_an_unexpected_cache(self):
         self.has_cache = True

@@ -41,7 +41,12 @@ def wait_for_calibration(unit, timeout=120):
         time.sleep(1)
 
 
-def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
+def kdf_cost(kdf):
+    """Argon2id's cost to a guesser: passes times memory."""
+    return kdf['time'] * kdf['memory']
+
+
+def exercise_formats(calibration, Luks2, report, expect_no_cache=False, expect_slow_cpu=False):
     state = calibration.STATE
     saved = state.read_bytes() if state.exists() else None
     cache = json.loads(saved) if saved is not None else None
@@ -49,6 +54,15 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
     report['cache_status'] = 'ready' if cache is not None else 'skipped'
     if expect_no_cache:
         assert saved is None, 'small-memory guest unexpectedly cached calibration'
+    if expect_slow_cpu:
+        # A CPU that cannot run 4 passes over 1 GiB in 2 s keeps cryptsetup's
+        # floor of 4 iterations at less memory, and that cost is cached too.
+        assert cache is not None, 'slow-CPU guest left no calibration'
+        assert cache['iterations'] == 4 and cache['memory'] < calibration.MAX_MEMORY, cache
+    # A full-memory cache fixes the memory, so an ordinary format searches
+    # the iterations; a slow CPU's cache fixes 4 iterations, and an ordinary
+    # format searches the memory.
+    slow_cache = cache is not None and cache['memory'] < calibration.MAX_MEMORY
     if saved is not None:
         assert calibration.cached_options(2000, 512), 'boot service produced unusable calibration'
     else:
@@ -95,6 +109,8 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
                     if mode in ('cached', 'archinstall'):
                         assert (kdf['time'], kdf['memory'], kdf['cpus']) == (
                             cache['iterations'], cache['memory'], cache['parallel'])
+                    elif slow_cache:
+                        assert kdf['time'] == 4 and kdf['cpus'] == cache['parallel'], kdf
                     else:
                         assert kdf['memory'] == cache['memory'] and kdf['cpus'] == cache['parallel']
                 unlock = []
@@ -109,17 +125,17 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
                 report['cached_to_ordinary_unlock_ratio'] = (statistics.median(runs['cached']['unlock_seconds'])
                                                              / statistics.median(runs['absent']['unlock_seconds']))
                 report['format_saved_seconds'] = runs['absent']['format_seconds'] - runs['cached']['format_seconds']
-                # The cost of a guess is the KDF's: memory and parallelism are
-                # the cache's in every mode (above), so compare iterations, not
-                # unlock seconds, which move with the CI host's speed between
-                # two unlocks. Host CPU steal can only push an Argon2id count
-                # down, never up, so compare against the quieter of the two
-                # ordinary benchmarks (max): stricter against a weakened cache,
-                # and immune to a single noisy-neighbor steal burst dragging a
-                # two-sample mean below a quiet cache.
-                ordinary = max(runs['absent']['kdf']['time'], runs['malformed']['kdf']['time'])
-                report['cached_to_ordinary_iterations_ratio'] = runs['cached']['kdf']['time'] / ordinary
-                assert 0.70 <= report['cached_to_ordinary_iterations_ratio'] <= 1.40, report
+                # The cost of a guess is the KDF's: passes times memory, with
+                # parallelism the cache's in every mode (above). Compare that,
+                # not unlock seconds, which move with the CI host's speed
+                # between two unlocks. Host CPU steal can only push an
+                # Argon2id cost down, never up, so compare against the quieter
+                # of the two ordinary benchmarks (max): stricter against a
+                # weakened cache, and immune to a single noisy-neighbor steal
+                # burst dragging a two-sample mean below a quiet cache.
+                ordinary = max(kdf_cost(runs['absent']['kdf']), kdf_cost(runs['malformed']['kdf']))
+                report['cached_to_ordinary_cost_ratio'] = kdf_cost(runs['cached']['kdf']) / ordinary
+                assert 0.70 <= report['cached_to_ordinary_cost_ratio'] <= 1.40, report
                 assert report['format_saved_seconds'] > 1, report
             assert len({row['kdf']['salt'] for row in report['runs']}) == len(modes)
     finally:
@@ -189,6 +205,7 @@ def exercise_volume_key(calibration, Luks2, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--expect-no-cache', action='store_true')
+    parser.add_argument('--expect-slow-cpu', action='store_true')
     args = parser.parse_args()
     sys.path.insert(0, '/usr/share/omarchy-iso')
     from orchestrator import luks_calibration as calibration
@@ -200,7 +217,7 @@ def main():
         from archinstall.lib.disk.luks import Luks2
         from orchestrator import luks_tuning
         luks_tuning.apply()
-        exercise_formats(calibration, Luks2, report, args.expect_no_cache)
+        exercise_formats(calibration, Luks2, report, args.expect_no_cache, args.expect_slow_cpu)
         exercise_volume_key(calibration, Luks2, report)
     finally:
         print(json.dumps(report, indent=2))

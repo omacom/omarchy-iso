@@ -162,11 +162,40 @@ class Calibration(unittest.TestCase):
             luks.calibrate()
             run.assert_not_called()
         self.assertFalse(self.path.exists())
+        # Memory below the ceiling with iterations above cryptsetup's floor
+        # of 4 is not what a slow CPU leaves: no reuse.
         self.write({**self.data, 'memory': 96082})
         self.assertEqual(luks.cached_options(2000,512), [])
         with mock.patch.object(luks.subprocess, 'run', return_value=types.SimpleNamespace(stdout=LINE.replace('1048576 memory','96082 memory'))):
             luks.calibrate()
         self.assertFalse(self.path.exists())
+
+    def test_slow_cpu_cost_at_four_iterations_is_reused(self):
+        # A Core 2 Duo P8400 (2 CPUs, 6 GiB, no AES): cryptsetup keeps 4
+        # iterations and lowers the memory until they take 2 s.
+        slow = 'argon2id      4 iterations, 178572 memory, 2 parallel threads (CPUs) for 512-bit key (requested 2000 ms time)'
+        with mock.patch.object(luks.os, 'cpu_count', return_value=2), \
+                mock.patch.object(luks, 'has_aes_acceleration', return_value=False), \
+                mock.patch.object(luks, '_pretouch_benchmark_memory'), \
+                mock.patch.object(luks.subprocess, 'run', return_value=types.SimpleNamespace(stdout=slow)):
+            luks.calibrate()
+        self.assertEqual(json.loads(self.path.read_text()),
+                         dict(schema=1, iter_time=2000, key_size=512, cpus=2,
+                              iterations=4, memory=178572, parallel=2))
+        with mock.patch.object(luks.os, 'cpu_count', return_value=2), \
+                mock.patch.object(luks, 'has_aes_acceleration', return_value=False), \
+                mock.patch('sys.stderr'):
+            self.assertEqual(luks.cached_options(2000, 512),
+                             ['--pbkdf-force-iterations', '4', '--pbkdf-memory', '178572', '--pbkdf-parallel', '2'])
+            changed = luks.format_command(COMMAND)
+        self.assertNotIn('--iter-time', changed)
+        self.assertEqual(changed[:5], ['cryptsetup', '--cipher', luks.ADIANTUM_CIPHER, '--key-size', '256'])
+        self.assertIn('178572', changed)
+        # The same cost on a machine below 4 GiB stays uncached: there
+        # cryptsetup's ceiling follows free RAM, not only the CPU.
+        with mock.patch.object(luks.os, 'cpu_count', return_value=2), \
+                mock.patch.object(luks, 'memory_total', return_value=4*1024*1024-65536):
+            self.assertEqual(luks.cached_options(2000, 512), [])
 
     def test_stop_failure_does_not_block_normal_format(self):
         for failure in (OSError(), subprocess.TimeoutExpired('systemctl',10)):

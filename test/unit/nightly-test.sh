@@ -30,11 +30,13 @@ refused() { # description, command...: it has to fail and say why
 planned() { "$plan" "$@" 2>/dev/null; }
 
 first=$(planned 2026.10.09 431 1 schedule v4.0.4 "")
-equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,stable"
+equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,stable"
 lane() { jq -r --arg c "$1" ".[] | select(.channel == \$c) | $2" <<<"$3"; }
-equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,x86_64"
+equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64"
 equal "the aarch64 lane has the edge version" "$(lane edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the aarch64 path" "$(lane edge-aarch64 .release "$first")" "edge-aarch64/2026.10.09.431"
+equal "the Snapdragon lane has the edge version" "$(lane edge-snapdragon .version "$first")" "2026.10.09.431"
+equal "the Snapdragon path" "$(lane edge-snapdragon .release "$first")" "edge-snapdragon/2026.10.09.431"
 equal "the edge version" "$(jq -r '.[0].version' <<<"$first")" "2026.10.09.431"
 equal "the edge path" "$(jq -r '.[0].release' <<<"$first")" "edge/2026.10.09.431"
 equal "the stable version is the release's" "$(lane stable .version "$first")" "4.0.4"
@@ -47,11 +49,11 @@ equal "a run started again has its own stable path" "$(lane stable .release "$ag
   fail "two attempts of one run share a path"
 
 equal "a published release is left out of a scheduled run" \
-  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64"
+  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon"
 equal "a new release is made on the next scheduled run" \
   "$(lane stable .version "$(planned 2026.10.09 432 1 schedule v4.0.5 4.0.4)")" "4.0.5"
 equal "a manual run makes a published release again" \
-  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,stable"
+  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,stable"
 
 refused "a release tag that is not a version" "$plan" 2026.10.09 431 1 schedule nightly ""
 refused "an empty release tag" "$plan" 2026.10.09 431 1 schedule "" ""
@@ -87,6 +89,7 @@ equal "edge: files published" "$(cd "$tmp/out" && find . -type f | sort | paste 
 equal "edge: the ISO and the image each have a checksum file" "$(cd "$dir" && ls ./*.sha256 | wc -l)" "2"
 equal "edge: the image is the sealed disk" "$(cat "$dir/omarchy-edge-2026.10.09.431.qcow2")" "base.qcow2 of sealed-edge"
 (cd "$dir/unpacked" && sha256sum -c --quiet SHA256SUMS) || fail "edge: SHA256SUMS does not match the unpacked files"
+# shellcheck disable=SC2010 # names nightly-layout wrote
 equal "edge: SHA256SUMS covers every file beside it" \
   "$(awk '{ print $2 }' "$dir/unpacked/SHA256SUMS" | sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | grep -v SHA256SUMS | sort | paste -sd' ')"
 cmp -s "$dir/unpacked/vm-boot" "$ROOT/test/vm-image/vm-boot" || fail "edge: the published vm-boot is not the repository's"
@@ -166,6 +169,26 @@ echo "another aarch64 iso" >"$tmp/release/omarchy-2026.10.09-aarch64-edge.iso"
 refused "an aarch64 lane given a sealed image" "$layout" edge-aarch64 2026.10.09.432 edge-aarch64/2026.10.09.432 \
   "$tmp/release/omarchy-2026.10.09-aarch64-edge.iso" "$tmp/sealed-edge" "$tmp/arm-packages" "$tmp/out6"
 
+# edge-snapdragon: the Snapdragon ISO the same way, under its own name.
+rm -rf "$tmp/out"
+echo "a snapdragon iso" >"$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso"
+"$layout" edge-snapdragon 2026.10.09.431 edge-snapdragon/2026.10.09.431 "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" \
+  - "$tmp/arm-packages" "$tmp/out" >/dev/null
+json=$tmp/out/edge-snapdragon/latest.json
+dir=$tmp/out/edge-snapdragon/2026.10.09.431
+equal "edge-snapdragon: files published" "$(cd "$tmp/out" && find . -type f | sort | paste -sd' ')" \
+  "./edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso ./edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso.sha256 ./edge-snapdragon/latest.json"
+(cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "edge-snapdragon: the checksum file does not match the ISO"
+equal "edge-snapdragon: url" "$(field .url)" "https://nightly.example/edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso"
+equal "edge-snapdragon: channel" "$(field .channel)" "edge-snapdragon"
+equal "edge-snapdragon: arch" "$(field .arch)" "aarch64"
+equal "edge-snapdragon: no image is described" "$(field 'has("vm")')" "false"
+echo "another snapdragon iso" >"$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso"
+refused "a Snapdragon lane given a sealed image" "$layout" edge-snapdragon 2026.10.09.432 edge-snapdragon/2026.10.09.432 \
+  "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" "$tmp/sealed-edge" "$tmp/arm-packages" "$tmp/out8"
+refused "a channel nobody plans" "$layout" edge-riscv 2026.10.09.432 edge-riscv/2026.10.09.432 \
+  "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" - "$tmp/arm-packages" "$tmp/out9"
+
 # Nothing half-made is described.
 sealed "$tmp/sealed-short"; rm "$tmp/sealed-short/initrd"
 refused "a sealed image without its initrd" "$layout" stable 4.0.4 stable/4.0.4/9 "$tmp/release/omarchy-4.0.4.iso" "$tmp/sealed-short" "$tmp/stable-packages" "$tmp/out2"
@@ -213,6 +236,7 @@ STUB
   fetched "$fetch" omacom/omarchy-iso 7 nightly-edge-7 "$tmp/fetched" >/dev/null
   equal "fetch: the files of the artifact" "$(cd "$tmp/fetched" && find . -type f | sort | paste -sd' ')" "./edge/1/omarchy-edge-1.qcow2 ./edge/latest.json"
   grep -q "/artifacts/12/zip" "$tmp/fetch.log" || fail "fetch: of two artifacts with one name, the newer was not the one fetched"
+  # shellcheck disable=SC2010 # names mktemp made
   equal "fetch: nothing left behind" "$(ls "$tmp" | grep -c 'nightly-fetch\.')" "0"
 
   : >"$tmp/fetch.log"; rm -f "$tmp/failed"
@@ -236,21 +260,56 @@ bash -n "$named"
 mkdir -p "$tmp/iso-curl"
 cat >"$tmp/iso-curl/curl" <<'STUB'
 #!/bin/bash
-echo "${@: -1}" >>"$ISO_LOG"
+url=${@: -1}
+echo "$url" >>"$ISO_LOG"
 [[ $ISO_STATUS == down ]] && { printf 000; echo "curl: (6) Could not resolve host" >&2; exit 6; }
-printf '%s' "$ISO_STATUS"
+if [[ -n ${ISO_FOUND:-} ]]; then
+  [[ ${url##*/} == "$ISO_FOUND" ]] && printf 200 || printf 404
+else
+  printf '%s' "$ISO_STATUS"
+fi
 STUB
 chmod +x "$tmp/iso-curl/curl"
-iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" "$named" "$2"; }
+iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" ISO_FOUND="${3:-}" "$named" "$2"; }
 
 : >"$tmp/iso.log"
 equal "iso name: a release published with its architecture" "$(iso_name 200 4.5.0)" "omarchy-4.5.0-x86.iso"
 equal "iso name: the -x86 name is the one asked for" "$(cat "$tmp/iso.log")" "https://iso.example/omarchy-4.5.0-x86.iso"
 equal "iso name: a release from before 4.5.0" "$(iso_name 404 4.0.6)" "omarchy-4.0.6.iso"
+equal "iso name: a hyphenated RC published with -x86" "$(iso_name "" 4.6.0-rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: an unhyphenated RC input finds the hyphenated -x86 ISO" "$(iso_name "" 4.6.0rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: a hyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0-rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
+equal "iso name: an unhyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
 refused "iso name: another answer than 200 or 404" iso_name 503 4.5.0
 grep -q 'answered 503' "$tmp/refused.err" || fail "iso name: the answer was not named"
 refused "iso name: a network error" iso_name down 4.5.0
 grep -q 'could not reach' "$tmp/refused.err" || fail "iso name: a network error was not reported as one"
+
+# upgrade-test.yml's version regex accepts stable releases and both RC spellings.
+upgrade_re=$(sed -nE 's/.*\[\[ \$version =~ ([^ ]+) \]\].*/\1/p' "$ROOT/.github/workflows/upgrade-test.yml")
+[[ -n $upgrade_re ]] || fail "upgrade-test: version regex not found"
+for v in 4.5.0 4.0.6 4.6.0-rc1 4.5.0rc1; do
+  [[ $v =~ $upgrade_re ]] || fail "upgrade-test: version regex rejected $v"
+done
+for v in 4.6.0--rc1 4.6.0-rc 4.6.0rc 4.6.0-beta1 ../4.6.0; do
+  [[ ! $v =~ $upgrade_re ]] || fail "upgrade-test: version regex accepted $v"
+done
+
+# ------------------------------------------------------------- release-kernel
+# upgrade-test.yml installs a release with the kernel it shipped.
+kernel="$ROOT/test/vm-image/release-kernel"
+bash -n "$kernel"
+equal "kernel: a release before 4.0.4 installed linux" "$("$kernel" 4.0.3)" "linux"
+equal "kernel: 4.0.4 moved to linux-omarchy" "$("$kernel" 4.0.4)" "linux-omarchy"
+equal "kernel: a later release" "$("$kernel" 4.5.0)" "linux-omarchy"
+equal "kernel: a hyphenated RC counts as its release" "$("$kernel" 4.5.0-rc2)" "linux-omarchy"
+equal "kernel: an unhyphenated RC counts as its release" "$("$kernel" 4.6.0rc1)" "linux-omarchy"
+equal "kernel: an RC of a release before 4.0.4" "$("$kernel" 4.0.3rc1)" "linux"
+"$kernel" 4.0.3 >/dev/null || fail "kernel: a release before 4.0.4 is not answered successfully"
+refused "kernel: something other than a version" "$kernel" ../4.0.4
+refused "kernel: a suffix other than an RC" "$kernel" 4.0.4-beta1
+grep -qE '^ +kernel=\$\(\./test/vm-image/release-kernel "\$version"\)$' "$ROOT/.github/workflows/upgrade-test.yml" ||
+  fail "upgrade-test: the install no longer takes its kernel from release-kernel"
 
 # -------------------------------------------------------------- nightly-rclone
 wrapped="$ROOT/test/vm-image/nightly-rclone"
@@ -340,6 +399,7 @@ refused "cdn: nothing to check" env PATH="$cdn/bin:$PATH" CDN="$cdn" "$checker" 
 eval "$(sed -n '/^detect_packages() {$/,/^}$/p; /^installed_system_started() {$/,/^}$/p' "$harness")"
 declare -F detect_packages installed_system_started >/dev/null || fail "the harness no longer has detect_packages and installed_system_started"
 
+# shellcheck disable=SC2034,SC2154 # detect_packages reads ISO and sets the package names
 packages_of() { ISO=$1; detect_packages; echo "$RUNTIME_PACKAGE $SETTINGS_PACKAGE"; }
 equal "an edge ISO installs the -dev packages" "$(packages_of release/omarchy-2026.10.09-x86_64-edge.iso)" "omarchy-dev omarchy-settings-dev"
 equal "a dev ISO installs the -dev packages" "$(packages_of release/omarchy-2026.10.09-x86_64-dev.iso)" "omarchy-dev omarchy-settings-dev"
@@ -357,5 +417,55 @@ if installed_system_started "$tmp/serial"; then fail "loading Limine counts as h
 printf '%s\r\n' 'BdsDxe: starting Boot0005 "Limine" from HD(1,GPT,774175D2,0x800,0x400000)/\EFI\limine\limine_x64.efi' >>"$tmp/serial"
 installed_system_started "$tmp/serial" || fail "the installed system's Limine starting is not noticed"
 if installed_system_started "$tmp/no-such-log"; then fail "a missing serial log counts as a started system"; fi
+
+
+# ------------------------------------------------------------ vm-seal autologin
+# vm-seal seals both edge (omarchy-system-login / greetd) and older stable
+# releases (4.5.0, SDDM without omarchy-system-login).
+seal_autologin=$(awk '
+  /^  if command -v omarchy-system-login / { in_block = 1 }
+  in_block { print; if (/^  fi$/) exit }
+' "$ROOT/test/vm-image/vm-seal")
+[[ $seal_autologin == *omarchy-system-login* && $seal_autologin == *autologin.conf* ]] ||
+  fail "could not extract vm-seal autologin block"
+
+run_seal_autologin() {
+  local mode=$1 dir="$tmp/seal-$1" body
+  mkdir -p "$dir/bin"
+  ln -sf "$(command -v install)" "$dir/bin/install"
+  case $mode in
+    greetd)
+      cat >"$dir/bin/omarchy-system-login" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >"$SEAL_LOG"
+STUB
+      chmod +x "$dir/bin/omarchy-system-login"
+      ;;
+    sddm)
+      printf '#!/bin/bash\nexit 0\n' >"$dir/bin/sddm"
+      chmod +x "$dir/bin/sddm"
+      ;;
+    none) ;;
+  esac
+  # Quote the rewritten path via SEAL_ROOT so TMPDIR values with spaces work,
+  # and keep PATH strictly to $dir/bin so real host binaries never leak in.
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${seal_autologin//\/etc\/sddm.conf.d\/autologin.conf/'"$SEAL_ROOT/etc/sddm.conf.d/autologin.conf"'}
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${body//install -d \/etc\/sddm.conf.d/'install -d "$SEAL_ROOT/etc/sddm.conf.d"'}
+  env -i PATH="$dir/bin" SEAL_ROOT="$dir" SEAL_LOG="$dir/calls" "$BASH" -ec "$body"
+}
+
+run_seal_autologin greetd || fail "vm-seal autologin failed with omarchy-system-login"
+equal "vm-seal uses omarchy-system-login when present" "$(cat "$tmp/seal-greetd/calls")" "omarchy --autologin"
+
+run_seal_autologin sddm || fail "vm-seal autologin failed on SDDM release without omarchy-system-login"
+equal "vm-seal writes SDDM autologin.conf when omarchy-system-login is absent" \
+  "$(tr '\n' '|' <"$tmp/seal-sddm/etc/sddm.conf.d/autologin.conf")" \
+  "[Autologin]|User=omarchy|Session=omarchy.desktop|"
+
+refused "vm-seal fails when neither omarchy-system-login nor sddm exists" run_seal_autologin none
+grep -Fxq "vm-seal: neither omarchy-system-login nor sddm found" "$tmp/refused.err" ||
+  fail "vm-seal missing-login diagnostic mismatch: $(cat "$tmp/refused.err")"
 
 echo "nightly tests passed"

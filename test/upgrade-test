@@ -6,11 +6,16 @@
 #   test/upgrade-test <installed_dir> <channel> <evidence_dir>
 #
 # installed_dir is what test/integration leaves once its install has passed,
-# test-runs/<iso>-integration: base.qcow2, OVMF_VARS.4m.fd and id_ed25519. It is
-# not written to; the machine runs on an overlay. channel is edge or rc.
+# test-runs/<iso>-integration-luks: base.qcow2, OVMF_VARS.4m.fd and
+# id_ed25519. It is not written to; the machine runs on an overlay. channel is
+# edge or rc.
 #
 # The machine boots through the firmware and the boot loader, so the reboot
-# after the update starts whatever kernel the update installed. Commands run
+# after the update starts whatever kernel the update installed. Its disk is
+# encrypted, as every install is, with GUEST_PASSWORD as the passphrase: the
+# first boot has it typed, as its owner would, and then Passwordless Login is
+# turned on (before the update, or after it where only the update brings it),
+# so the reboot after the update has to come back by itself. Commands run
 # in a login shell, as a user's terminal does: Omarchy's commands need its
 # environment.
 #
@@ -24,7 +29,7 @@
 #      UPDATE_TIMEOUT (seconds, 1800), EXTRA_MIGRATIONS (migration files to put
 #      in place before the update, to try a fix that is not released yet).
 set -uo pipefail
-[[ $# -eq 3 ]] || { sed -n '3,24p' "$0" >&2; exit 2; }
+[[ $# -eq 3 ]] || { sed -n '3,30p' "$0" >&2; exit 2; }
 in=$(realpath "$1") channel=$2 out=$(realpath -m "$3")
 pw=${GUEST_PASSWORD:-omarchy} port=${SSH_PORT:-2422}
 [[ $channel == edge || $channel == rc ]] || { echo "upgrade-test: channel is edge or rc" >&2; exit 2; }
@@ -57,11 +62,18 @@ install -m600 "$in/id_ed25519" "$state/key"
 ssh_opts=(-i "$state/key" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=3)
 guest() { ssh "${ssh_opts[@]}" omarchy@127.0.0.1 "bash -lc $(printf %q "$1")" </dev/null; }
-wait_ssh() { # seconds
-  local start=$SECONDS
+# With unlock, types the passphrase every 15 s while it waits: the splash
+# before the LUKS prompt drops what it is sent, and a boot past the prompt
+# takes it as the password at a locked session, or as keys nobody reads.
+wait_ssh() { # seconds [unlock]
+  local start=$SECONDS next_unlock=15
   until ssh "${ssh_opts[@]}" omarchy@127.0.0.1 true </dev/null 2>/dev/null; do
     kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null || { echo "upgrade-test: qemu exited" >&2; return 1; }
     (( SECONDS - start < $1 )) || return 1
+    if [[ ${2:-} == unlock ]] && (( SECONDS - start >= next_unlock )); then
+      type_password || true
+      (( next_unlock += 15 ))
+    fi
     sleep 1
   done
 }
@@ -81,12 +93,16 @@ else:
         run({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": key}]}})
 PY
 }
-# The session starts locked. Type the password, as its owner would, and wait
-# for the desktop to draw.
-desktop_shot() { # file
+# The password and Enter, typed as its owner would.
+type_password() {
   local key keys=()
   for (( key = 0; key < ${#pw}; key++ )); do keys+=("${pw:key:1}"); done
-  qmp key "${keys[@]}" ret || true
+  qmp key "${keys[@]}" ret
+}
+# A session that starts locked waits for the password. Type it, and wait for
+# the desktop to draw.
+desktop_shot() { # file
+  type_password || true
   sleep 8
   qmp shot "$1" || echo "upgrade-test: no screenshot" >&2
 }
@@ -111,7 +127,12 @@ facts() { # file
     echo "migrations_skipped=$(find ~/.local/state/omarchy/migrations/skipped -name "*.sh" 2>/dev/null | wc -l)"
     echo "wallpaper=${target##*/}"
     echo "wallpaper_exists=$([[ -n $target && -e $target ]] && echo yes || echo no)"
+    # An Omarchy without omarchy-boot-backend can only be on Limine.
+    echo "boot_loader=$(omarchy-boot-backend 2>/dev/null || echo limine)"
     echo "boot_entry_groups=$(sudo grep -c "^/+" /boot/limine.conf 2>/dev/null)"
+    default=$(sudo sed -n "s/^default //p" /boot/loader/loader.conf 2>/dev/null | tail -1)
+    echo "boot_default=$default"
+    echo "boot_default_on_esp=$([[ -n $default ]] && sudo test -s "/boot/EFI/Linux/$default" && echo yes || echo no)"
     echo "boot_id=$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
   ' 2>/dev/null | grep -E '^[a-z_]+=' >"$1"
 }
@@ -156,7 +177,7 @@ qemu-system-x86_64 -cpu host -enable-kvm -machine q35,accel=kvm -smp "${SMP:-4}"
   -qmp "unix:$state/qmp.sock,server,nowait" -pidfile "$state/qemu.pid" -daemonize
 
 log "Booting the installed system"
-wait_ssh 300 || { echo "upgrade-test: the installed system did not come up" >&2; exit 1; }
+wait_ssh 300 unlock || { echo "upgrade-test: the installed system did not come up" >&2; exit 1; }
 # The overlay is thrown away: let sudo through without asking, so a long
 # update does not stop at a password prompt nobody is there to answer.
 # sudo takes the last rule that matches, and reads this folder in name order:
@@ -166,6 +187,21 @@ ssh "${ssh_opts[@]}" omarchy@127.0.0.1 "echo $(printf %q "$pw") | sudo -S -p '' 
 # through, which is why the rule alone is not enough.
 ssh "${ssh_opts[@]}" omarchy@127.0.0.1 'sudo -k; sudo -n true && sudo -n -v' </dev/null ||
   { echo "upgrade-test: sudo still asks for a password in the guest" >&2; exit 1; }
+# Passwordless Login, as Setup > Security turns it on, with the passphrase on
+# stdin. A release from before it has no such command: then the update to a
+# channel that has it gets another try, just before the reboot.
+passwordless=no
+enable_passwordless() {
+  [[ $passwordless == no ]] || return 0
+  guest 'command -v omarchy-setup-security-passwordless-login' >/dev/null 2>&1 || return 0
+  if printf '%s' "$pw" | ssh "${ssh_opts[@]}" omarchy@127.0.0.1 \
+    'sudo omarchy-setup-security-passwordless-login __enable always' >>"$out/passwordless.log" 2>&1; then
+    passwordless=yes
+  else
+    passwordless="failed (see passwordless.log)"
+  fi
+}
+enable_passwordless
 guest 'timeout 180 systemctl is-system-running --wait >/dev/null 2>&1 || true'
 facts "$out/before.txt"
 desktop_shot "$out/before.png"
@@ -222,6 +258,9 @@ sed -i 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r/\n/g' "$out/update.log"
 migrations_in_update=$(grep -c '^Running migration' "$out/update.log" || true)
 log "The update exited $update_status after $update_seconds s, $migrations_in_update migrations"
 
+enable_passwordless
+log "Passwordless Login: $passwordless"
+
 log "Rebooting"
 guest 'sudo systemctl reboot' >/dev/null 2>&1 || true
 # Wait for the old boot to go away first: its sshd answers for a moment yet.
@@ -230,7 +269,11 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 rebooted=no
-if wait_ssh 150; then
+if [[ $passwordless != yes ]]; then
+  # Without a key in the initramfs the boot asks for the passphrase: type it
+  # to have a system to collect from, though it did not come back by itself.
+  if wait_ssh 300 unlock; then rebooted="only after its passphrase was typed"; fi
+elif wait_ssh 150; then
   rebooted=yes
 else
   # A boot that sits there until a key is pressed is a failure, and a known
@@ -259,6 +302,7 @@ check() { # description, command...
 }
 b() { fact "$out/before.txt" "$1"; }
 a() { fact "$out/after.txt" "$1"; }
+check "Passwordless Login was turned on, so the disk can unlock by itself (got: $passwordless)" test "$passwordless" = yes
 check "The update finished without an error (exit $update_status)" test "$update_status" = 0
 check "No migration was skipped ($(a migrations_skipped) skipped)" test "$(a migrations_skipped)" = 0
 check "The system came back from the reboot by itself (came back: $rebooted)" test "$rebooted" = yes
@@ -282,7 +326,11 @@ picture() { local name=${1%.*}; [[ $name =~ ^[0-9]+-(.+)$ ]] && name=${BASH_REMA
 before_wallpaper=$(b wallpaper) after_wallpaper=$(a wallpaper)
 check "The wallpaper is the one the user had, and exists ($before_wallpaper → $after_wallpaper)" \
   test "$(a wallpaper_exists)" = yes -a -n "$after_wallpaper" -a "$(picture "$after_wallpaper")" = "$(picture "$before_wallpaper")"
-check "The boot menu has one Omarchy group ($(a boot_entry_groups))" test "$(a boot_entry_groups)" = 1
+if [[ $(a boot_loader) == systemd-boot ]]; then
+  check "systemd-boot's default boot image is on the ESP ($(a boot_default))" test "$(a boot_default_on_esp)" = yes
+else
+  check "The boot menu has one Omarchy group ($(a boot_entry_groups))" test "$(a boot_entry_groups)" = 1
+fi
 
 row() { printf '| %s | %s | %s |\n' "$1" "$(b "$2")" "$(a "$2")"; }
 {

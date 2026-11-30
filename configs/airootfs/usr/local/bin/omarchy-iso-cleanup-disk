@@ -2,7 +2,7 @@
 #
 # Release the install disk before archinstall wipes it, and refuse to go on
 # while anything still holds it. Idempotent — called once per install attempt
-# from the orchestrator's prepare_live phase.
+# from the orchestrator's prepare_install_target phase, after its checks.
 #
 # A disk that has had a life before Omarchy arrives with that life switched on:
 # the live ISO's udev assembles an old RAID member and activates an old LVM
@@ -32,6 +32,16 @@ disk="${1:-}"
 [[ -n $disk && -b $disk ]] || { echo "Need a block device argument; got '$disk'" >&2; exit 1; }
 disk=$(realpath "$disk")
 disk_name=$(basename "$disk")
+
+DISK_PARTITIONING="${DISK_PARTITIONING:-/usr/share/omarchy-iso/disk-partitioning.sh}"
+[[ -r $DISK_PARTITIONING ]] ||
+  DISK_PARTITIONING="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../share/omarchy-iso/disk-partitioning.sh"
+if [[ ! -r $DISK_PARTITIONING ]]; then
+  echo "ERROR: disk partitioning helpers not found at $DISK_PARTITIONING" >&2
+  exit 1
+fi
+# shellcheck source=SCRIPTDIR/../../share/omarchy-iso/disk-partitioning.sh
+source "$DISK_PARTITIONING"
 
 echo "Cleaning up existing holders on install disk: $disk"
 findmnt -R /mnt >/dev/null && umount -R /mnt || true
@@ -87,6 +97,27 @@ release_holders() {
   done
 }
 
+has_signatures() {
+  [[ -n $(wipefs --no-act "$@" 2>/dev/null) ]]
+}
+
+# True when the disk holds anything to tear down or wipe. Skipping flock -x and
+# wipefs --all (which opens O_RDWR and triggers udev IN_CLOSE_WRITE while the
+# lock is held) avoids a ~1s udev lock-contention retry on clean disks.
+disk_has_state() {
+  local part holder
+  for part in $(partitions); do
+    return 0
+  done
+  for holder in /sys/class/block/"$disk_name"/holders/*; do
+    [[ -e $holder ]] && return 0
+  done
+  findmnt -rn -S "$disk" >/dev/null 2>&1 && return 0
+  grep -qs "^${disk}[[:space:]]" /proc/swaps && return 0
+  has_signatures --types nogpt,PMBR,dos "$disk" && return 0
+  return 1
+}
+
 release_and_wipe() {
   local part
   unuse "$disk"
@@ -96,27 +127,63 @@ release_and_wipe() {
   # back when the table is re-read. The disk's own signatures go too (an md 0.90
   # member keeps its superblock near the end), all but the partition table.
   for part in $(partitions); do
-    wipefs --all --force "/dev/$part" >/dev/null || true
+    if has_signatures "/dev/$part"; then
+      wipefs --all --force "/dev/$part" >/dev/null || true
+    fi
   done
-  wipefs --all --force --types nogpt,PMBR,dos "$disk" >/dev/null || true
-  blockdev --flushbufs "$disk" 2>/dev/null || true
-  blockdev --rereadpt "$disk" 2>/dev/null
+  if has_signatures --types nogpt,PMBR,dos "$disk"; then
+    wipefs --all --force --types nogpt,PMBR,dos "$disk" >/dev/null || true
+  fi
 }
 
-# Each attempt first waits out any activation udev already began, then holds
-# the disk's lock, which udevd honours by leaving the disk alone: nothing can
-# be assembled from a signature between reading the stack and wiping it.
-released=false
-for attempt in 1 2 3 4 5; do
-  udevadm settle 2>/dev/null || true
-  exec {lock}<"$disk"
-  flock -x "$lock"
-  release_and_wipe && released=true
-  exec {lock}<&-
-  $released && break
-  sleep 1
-done
-udevadm settle 2>/dev/null || true
+# Wait for udevd to drain its queue after dropping our lock, delegating to the
+# shared EVENT_LOCKED settle watchdog in disk-partitioning.sh.
+settle_disk() {
+  settle_disk_devices "$disk"
+}
+
+# Each attempt first waits out any activation udev already began. On a used
+# disk, hold the exclusive lock across teardown, wiping, and re-reading so
+# udevd neither reassembles anything mid-wipe nor opens a partition with blkid
+# before --rereadpt runs. On a clean disk, skip the lock so udevd does not hit
+# EAGAIN and stall udevadm settle.
+release_disk() {
+  local lock
+  released=false
+  for _ in $(seq 1 20); do
+    settle_disk
+    if disk_has_state; then
+      # Verify the disk exists and is writable before any teardown, then hold
+      # flock -x on a read-only descriptor. Closing an O_RDWR descriptor on a
+      # whole disk fires udevd's IN_CLOSE_WRITE watch, which forks (udev-synth)
+      # taking flock(LOCK_EX) and collides with (udev-worker) retrying events
+      # postponed while our lock was held, stranding them on the 200 ms + 1 s
+      # retry timer. Closing O_RDONLY drops the lock without forking
+      # (udev-synth), and triggering a change uevent wakes postponed events
+      # immediately.
+      if ! [[ -e $disk && -w $disk ]] \
+        || [[ $(blockdev --getro "$disk" 2>/dev/null || true) == 1 ]] \
+        || ! { exec {lock}<"$disk"; } 2>/dev/null \
+        || ! flock -x "$lock"; then
+        echo "$disk cannot be opened for writing and locked. Reboot the installer and try again."
+        exit 1
+      fi
+      release_and_wipe
+      blockdev --flushbufs "$disk" 2>/dev/null || true
+      blockdev --rereadpt "$disk" 2>/dev/null && released=true
+      exec {lock}<&-
+      udevadm trigger --action=change "$disk" 2>/dev/null || true
+    else
+      blockdev --flushbufs "$disk" 2>/dev/null || true
+      blockdev --rereadpt "$disk" 2>/dev/null && released=true
+    fi
+    $released && break
+    sleep 0.2
+  done
+  settle_disk
+}
+
+release_disk
 
 if ! $released; then
   lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS "$disk" || true

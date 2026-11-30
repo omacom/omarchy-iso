@@ -2,8 +2,8 @@
 #
 # Suspend-to-disk and resume on the installed system. `systemctl hibernate`
 # makes the guest kernel write its memory image into the swapfile (on the
-# encrypted btrfs for the encrypted variant) and power the machine off
-# through ACPI S4; the next boot has to unlock the root, find the image
+# encrypted btrfs) and power the machine off through ACPI S4; the next boot
+# has to unlock the root, find the image
 # through the resume offset and restore it. The proof of a real resume is a
 # marker in tmpfs: it cannot survive anything but a restored memory image.
 #

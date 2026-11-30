@@ -34,14 +34,19 @@ grep -Eq '^ *CONTAINER_IMAGE=ghcr\.io/menci/archlinuxarm@sha256:[0-9a-f]{64}$' "
 grep -Eq 'requires? (--package-dir DIR|the package bundle)' "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
   && fail "an aarch64 build still requires a package bundle, though edge publishes linux-omarchy"
 grep -Fq 'ships no $required' "$ROOT/builder/build-iso.sh" || fail "a runtime without the platform support is not refused"
-for required in bin/omarchy-hw-platform install/hardware/qualcomm/dtb-uki.sh install/omarchy-aarch64-qualcomm.packages \
-  install/omarchy-aarch64-n1x.packages install/omarchy-aarch64-gb10.packages; do
-  sed -n '/^  for required in /,/; do$/p' "$ROOT/builder/build-iso.sh" | grep -Fq -- "$required" \
-    || fail "a runtime without $required is not refused"
+required_lines=$(sed -n '/^  required_platform_files=(/,/^  for required in /p' "$ROOT/builder/build-iso.sh")
+for required in bin/omarchy-hw-platform install/omarchy-aarch64-n1x.packages install/omarchy-aarch64-gb10.packages; do
+  grep -Fq -- "$required" <<<"${required_lines%%if *}" || fail "a runtime without $required is not refused"
+done
+# The Snapdragon setup is required only of the runtime a Snapdragon image installs.
+for required in install/hardware/qualcomm/dtb-uki.sh install/omarchy-aarch64-qualcomm.packages; do
+  grep -Fq -- "$required" <<<"${required_lines%%if *}" && fail "the plain aarch64 image requires the Snapdragon setup $required"
+  grep -Fq -- "$required" <<<"$required_lines" || fail "a Snapdragon image takes a runtime without $required"
 done
 grep -Fq 'sha256sum --check --strict --quiet SHA256SUMS' "$ROOT/bin/omarchy-iso-make" || fail "bundle checksums are not verified on the host"
 grep -Fq -- '-v "$PACKAGE_DIR:/packages:ro"' "$ROOT/bin/omarchy-iso-make" || fail "bundle is not mounted read-only at /packages"
-grep -Fq 'OMARCHY_ARCH == x86_64 && -d /var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" || fail "host pacman cache would leak into aarch64 builds"
+grep -Fq '/var/cache/pacman/pkg:/var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" && fail "host pacman cache would leak into builds"
+grep -Fq 'builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}' "$ROOT/bin/omarchy-iso-make" || fail "builder package cache is not isolated by channel and arch"
 grep -Fq 'aarch64 builds use the stable, rc or edge channel' "$ROOT/builder/build-iso.sh" || fail "an aarch64 build accepts a channel it has no config for"
 grep -Fq 'OMARCHY_KERNEL=linux-omarchy' "$ROOT/bin/omarchy-iso-make" || fail "an aarch64 image does not boot linux-omarchy"
 grep -Fq -- '--kernel' "$ROOT/bin/omarchy-iso-make" && fail "an aarch64 build still offers a choice of kernel"
@@ -89,6 +94,7 @@ for platform in x86_64 aarch64; do
   (build_cache_dir="$fixture/gate-$platform" iso_subdir=arch/$platform OMARCHY_ARCH=$platform; eval "$initramfs_gate") >/dev/null 2>&1 \
     || fail "the live initramfs size gate does not find the $platform initramfs"
   truncate -s 129M "$live_img"
+  # shellcheck disable=SC2034 # read by the gate run through eval
   (build_cache_dir="$fixture/gate-$platform" iso_subdir=arch/$platform OMARCHY_ARCH=$platform; eval "$initramfs_gate") >/dev/null 2>&1 \
     && fail "a 129 MiB $platform live initramfs passes the 128 MiB gate"
 done
@@ -106,8 +112,18 @@ for cfg in grub.cfg loopback.cfg; do
   for platform in x86_64 aarch64; do
     cp "$src" "$fixture/$platform-$cfg"
     configure_grub_platform "$fixture/$platform-$cfg" "$platform"
-    sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet splash |g' -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
+    # A placeholder nothing fills reaches the kernel's command line as
+    # literal text. mkarchiso fills %INSTALL_DIR%, %ARCH% and %ARCHISO_UUID%;
+    # build-iso.sh's sed fills the rest.
+    for placeholder in $(grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" | sort -u); do
+      case $placeholder in %INSTALL_DIR% | %ARCH% | %ARCHISO_UUID%) continue ;; esac
+      grep -Fq -- "-e \"s|$placeholder|" "$ROOT/builder/build-iso.sh" ||
+        fail "$cfg ($platform) has $placeholder, which build-iso.sh does not fill"
+    done
+    sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
+      -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
       -e 's|%INSTALL_DIR%|arch|g' -e "s|%ARCH%|$platform|g" -e 's|%ARCHISO_UUID%|x|g' "$fixture/$platform-$cfg"
+    grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
     if command -v grub-script-check >/dev/null; then
       grub-script-check "$fixture/$platform-$cfg" || fail "$cfg ($platform) is not valid GRUB script"
     fi
@@ -118,10 +134,16 @@ for cfg in grub.cfg loopback.cfg; do
       # the ISO and drops to a shell.
       grep -Eq 'live_kernel|linux-t2|sys_vendor' "$fixture/$platform-$cfg" && fail "the aarch64 $cfg still chooses a Mac kernel"
       grep -Eq '^\s*initrd\s' "$fixture/$platform-$cfg" || fail "the aarch64 $cfg loads no initramfs"
-      grep -E '^\s*initrd\s' "$fixture/$platform-$cfg" | grep -Fv 'initrd /arch/boot/aarch64/initramfs-linux-omarchy.img' \
+      grep -E '^\s*initrd\s' "$fixture/$platform-$cfg" | grep -Ev '^\s*initrd /arch/boot/aarch64/initramfs-linux-omarchy(-qcom)?\.img$' \
         && fail "an aarch64 $cfg entry loads an initramfs Ventoy can't find by name"
+      if [[ $cfg == grub.cfg ]]; then
+        grep -Fq 'initrd /arch/boot/aarch64/initramfs-linux-omarchy-qcom.img' "$fixture/$platform-$cfg" \
+          || fail "the aarch64 $cfg Snapdragon entry does not load its literal Qualcomm initramfs for Ventoy"
+      fi
     else
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" && fail "recovery entry leaked into the $platform $cfg"
+      grep -Fq 'omarchy-live.efi' "$fixture/$platform-$cfg" && fail "Snapdragon entry leaked into the $platform $cfg"
+      grep -Fq 'initramfs-linux-omarchy-qcom.img' "$fixture/$platform-$cfg" && fail "Qualcomm initramfs leaked into the $platform $cfg"
       grep -Fq "if [ \"\${sys_vendor}\" == 'Apple Inc.' ]; then" "$fixture/$platform-$cfg" || fail "the x86_64 $cfg no longer boots linux-t2 on a Mac"
       # Ventoy skips an initrd path with a variable in it, as on aarch64.
       grep -E '^\s*initrd\s' "$fixture/$platform-$cfg" | grep -F '$' && fail "an x86_64 $cfg entry loads an initramfs Ventoy can't find by name"
@@ -138,9 +160,12 @@ for cfg in grub.cfg loopback.cfg; do
         [[ $chosen == "/arch/boot/x86_64/initramfs-$kernel.img" ]] || fail "the x86_64 $cfg loads '$chosen' for $kernel"
       done
     fi
-    grep -Eq '^%(N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
+    grep -Eq '^%(AARCH64|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
+    # Every platform boots its default at once: the installer asks whether to
+    # install or try Omarchy, where Linux drives the keyboard.
     grep -Fqx 'timeout_style=hidden' "$fixture/$platform-$cfg" || fail "$cfg ($platform) shows the boot menu"
     grep -Fqx 'timeout=0' "$fixture/$platform-$cfg" || fail "$cfg ($platform) waits at the boot menu"
+    grep -Fq 'omarchy.try' "$fixture/$platform-$cfg" && fail "$cfg ($platform) still has a Try Omarchy entry"
   done
 done
 
@@ -160,11 +185,15 @@ grep -Fq 'smbios --type 4 --get-string 7 --set cpu_maker' "$grub" || fail "GRUB 
 
 # --- manifest filter -----------------------------------------------------------
 source "$ROOT/builder/aarch64-package-filter.sh"
-result=$(filter_aarch64_packages linux-omarchy linux linux-headers linux-omarchy linux-omarchy-headers amd-ucode broadcom-wl-dkms tzupdate lib32-nvidia-utils dell-xps13-sidecar-amps linux-firmware-cirrus-dx13260 apple-bcm-firmware-fetcher facetimehd-dkms facetimehd-firmware-fetcher superwhisper-bin mise-bin nvim vi obs-studio yay-debug hyprland omarchy-dev 2>/dev/null | tr '\n' ' ')
+result=$(filter_aarch64_packages linux-omarchy linux linux-headers linux-omarchy linux-omarchy-headers amd-ucode broadcom-wl-dkms linux-omarchy-openrazer openrazer-driver tzupdate lib32-nvidia-utils dell-xps13-sidecar-amps linux-firmware-cirrus-dx13260 apple-bcm-firmware-fetcher facetimehd-dkms facetimehd-firmware-fetcher superwhisper-bin mise-bin nvim vi obs-studio yay-debug hyprland omarchy-dev 2>/dev/null | tr '\n' ' ')
 [[ $result == "linux-omarchy linux-omarchy-headers linux-omarchy linux-omarchy-headers tzupdate superwhisper-bin mise-bin neovim ex-vi-compat hyprland omarchy-dev " ]] || fail "manifest filter produced: $result"
 # The N1x list names linux-omarchy, and keeps the name.
 result=$(filter_aarch64_packages linux-omarchy linux-omarchy linux-omarchy-headers 2>/dev/null | paste -sd' ')
 [[ $result == "linux-omarchy linux-omarchy-headers" ]] || fail "linux-omarchy lost its name on its own image: $result"
+# The Dell XPS 16's N1x haptic touchpad installs it (omacom/omarchy#20108);
+# it is an any-architecture package, so the mirror must carry it.
+result=$(filter_aarch64_packages linux-omarchy dell-xps-touchpad-haptics 2>/dev/null)
+[[ $result == dell-xps-touchpad-haptics ]] || fail "the N1x haptic touchpad package is dropped from aarch64: '$result'"
 
 grep -Fq -- '-e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"' "$ROOT/bin/omarchy-iso-make" \
   || fail "the Omarchy package pair cannot be overridden for a --local-source build"
@@ -205,8 +234,8 @@ lookup=$(sed -n '/^if ! installable_files="\$($/,/^fi$/p' "$ROOT/builder/build-i
 [[ -n $lookup ]] || fail "the builder no longer looks up what an install can ask for"
 lookup=${lookup//\/tmp\/offlinedb/$fixture/offlinedb}
 lookup=${lookup//\/configs\//$ROOT/configs/}
+# shellcheck disable=SC2034,SC2154 # the lookup run through eval reads these and sets installable_files
 installable=$(
-  OMARCHY_ARCH=aarch64 OMARCHY_MIRROR=edge
   online_pacman_conf=$ROOT/configs/pacman-online-aarch64-edge.conf
   target_packages=(bundle-only alarm-only)
   eval "$lookup" 2>/dev/null
@@ -221,7 +250,7 @@ installable=$(
 # written, so a damaged signature has to fail that check, not the finished
 # install. The builder's own list, over a shipped mirror whose keyring
 # signature is then damaged.
-sums_block=$(sed -n '/^mirror_files() {/,/sha256sum) >"\$mirror_sums"$/p' "$ROOT/builder/build-iso.sh")
+sums_block=$(sed -n '/^mirror_files() {$/,/^}$/p; /^write_mirror_checksums() {$/,/^}$/p' "$ROOT/builder/build-iso.sh")
 [[ -n $sums_block ]] || fail "the builder no longer checksums the shipped mirror"
 shipped_mirror=$fixture/shipped-mirror
 mkdir -p "$shipped_mirror" "$fixture/sums-cache/airootfs/usr/share/omarchy-iso"
@@ -231,9 +260,11 @@ for file in archlinuxarm-keyring-20240419-1-any.pkg.tar.xz{,.sig} linux-firmware
 done
 printf '%s\n' archlinuxarm-keyring-20240419-1-any.pkg.tar.xz linux-firmware-1-1-any.pkg.tar.zst \
   omarchy-local-1-1-any.pkg.tar.zst >"$fixture/shipped.list"
+# shellcheck disable=SC2034 # read by the block run through eval
 (
   offline_mirror_dir=$shipped_mirror shipped_list=$fixture/shipped.list build_cache_dir=$fixture/sums-cache
   eval "$sums_block"
+  write_mirror_checksums "$shipped_mirror" >/dev/null
 ) || fail "the builder's mirror checksum list did not run"
 shipped_sums=$fixture/sums-cache/airootfs/usr/share/omarchy-iso/offline-mirror.sha256
 (cd "$shipped_mirror" && sha256sum --check --strict --quiet "$shipped_sums") \
@@ -269,15 +300,29 @@ make_refuses 'only valid with --arch aarch64' --package-dir /tmp
 make_refuses 'Unknown option: --platform' --arch aarch64 --platform n1x --edge
 
 # The live UKI that carries the Snapdragon laptops' device trees, since their
-# firmware provides none. Every image tries to build one from its own kernel.
+# firmware provides none. Only the Snapdragon image builds one, and only it
+# carries their firmware and its tools.
 uki="$ROOT/builder/qualcomm/live-uki.sh"
 bash -n "$uki"
-grep -Fq 'parted systemd-ukify systemd-stub-omarchy linux-firmware-qcom qcom-firmware-extract python ' "$ROOT/builder/build-iso.sh" \
-  || fail "the live image lacks ukify or the Snapdragon firmware tools"
+grep -Fq '    arch_packages+=(systemd-ukify systemd-stub-omarchy linux-firmware-qcom qcom-firmware-extract)' "$ROOT/builder/build-iso.sh" \
+  || fail "the Snapdragon live image lacks ukify or the Snapdragon firmware tools"
+grep -E '^  arch_packages=\("\$OMARCHY_KERNEL" archlinuxarm-keyring ' "$ROOT/builder/build-iso.sh" | grep -Eq 'qcom|ukify|systemd-stub' \
+  && fail "the plain aarch64 live image carries the Snapdragon firmware or tools"
+# Each Snapdragon block, from its if to the fi at the same indentation.
+snapdragon_blocks=$(awk '
+  !indent && /^ *if \[\[ -n \$OMARCHY_SNAPDRAGON \]\]; then$/ { match($0, /^ */); indent = RLENGTH + 1 }
+  indent { print; if ($0 ~ "^ {" indent - 1 "}fi$") indent = 0 }
+' "$ROOT/builder/build-iso.sh")
+for gated in 'live-uki.sh "$build_cache_dir' 'early-startup "$build_cache_dir' 'omarchy-live-dsp "$build_cache_dir' \
+  'source /builder/qcom-oem-firmware.sh' 'bash /builder/qualcomm/stage-medium-firmware.sh'; do
+  (( $(grep -Fc -- "$gated" <<<"$snapdragon_blocks") > 0 )) || fail "$gated is not limited to the Snapdragon image"
+  (( $(grep -Fc -- "$gated" "$ROOT/builder/build-iso.sh") == $(grep -Fc -- "$gated" <<<"$snapdragon_blocks") )) \
+    || fail "$gated also runs outside the Snapdragon image"
+done
 # The UKI is built in the image's customize step, once pacstrap has made the
 # kernel and initramfs it wraps: the builder's own lines, run against the live
 # root's customize_airootfs.sh.
-insert_uki=$(sed -n '/^  customize="\$build_cache_dir\/airootfs\/root\/customize_airootfs.sh"$/,/ "\$customize"$/p' "$ROOT/builder/build-iso.sh")
+insert_uki=$(sed -n '/^    customize="\$build_cache_dir\/airootfs\/root\/customize_airootfs.sh"$/,/ "\$customize"$/p' "$ROOT/builder/build-iso.sh")
 [[ $(wc -l <<<"$insert_uki") == 3 ]] || fail "the builder no longer adds the live UKI step to customize_airootfs.sh: $insert_uki"
 mkdir -p "$fixture/cache/airootfs/root"
 live_customize="$fixture/cache/airootfs/root/customize_airootfs.sh"
@@ -296,6 +341,7 @@ first_exit=$(grep -nE '^[^#]*\bexit\b' "$live_customize" | head -1 | cut -d: -f1
 diff <(sed '/live UKI\.$/d; /qualcomm-live-uki\.sh/d' "$live_customize" | cat -s) <(cat -s "$ROOT/configs/airootfs/root/customize_airootfs.sh") >/dev/null \
   || fail "adding the live UKI step changed the rest of customize_airootfs.sh"
 printf '#!/bin/bash\necho no strict mode\n' >"$live_customize"
+# shellcheck disable=SC2034 # read by the step run through eval
 (build_cache_dir="$fixture/cache" OMARCHY_KERNEL=linux-omarchy; eval "$insert_uki") 2>/dev/null \
   && fail "the live UKI step was added to a customize_airootfs.sh without set -euo pipefail"
 grep -Fq -- '--devicetree-auto=$dtb' "$uki" || fail "the live UKI carries no device trees"
@@ -305,11 +351,13 @@ if [[ ! -d /boot/dtbs/linux-omarchy/qcom ]]; then
   out=$(bash "$uki" linux-omarchy) || fail "a kernel without Snapdragon device trees stops the build"
   grep -Fq 'ships no Windows-on-ARM device trees' <<<"$out" || fail "a missing live UKI is not explained: $out"
 fi
-grep -Fq "chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi" "$ROOT/configs/grub/grub.cfg" || fail "GRUB does not chainload the live UKI"
-grep -F 'chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'omarchy.qcom_early=1' || fail "the live UKI does not enable early Qualcomm startup"
-grep -F 'chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'modprobe.blacklist=qcom_q6v5_pas' || fail "the live UKI must protect the legacy path from automatic DSP startup"
-grep -F 'omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq ' iommu.passthrough=0 ' || fail "the live UKI entry leaves device memory access untranslated"
-grep -F 'chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq '%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS%' || fail "the live UKI entry does not pin the panel console"
+grep -Fq 'chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" && fail "GRUB still chainloads omarchy-live.efi instead of linux + initrd (breaks Ventoy)"
+grep -Fq "linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi" "$ROOT/configs/grub/grub.cfg" || fail "GRUB grub.cfg does not boot omarchy-live.efi with linux"
+grep -Fq "initrd /%INSTALL_DIR%/boot/%ARCH%/initramfs-%KERNEL%-qcom.img" "$ROOT/configs/grub/grub.cfg" || fail "GRUB grub.cfg does not load the Qualcomm initramfs separately"
+grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'omarchy.qcom_early=1' || fail "the live UKI does not enable early Qualcomm startup"
+grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'modprobe.blacklist=qcom_q6v5_pas' || fail "the live UKI must protect the legacy path from automatic DSP startup"
+grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq ' iommu.passthrough=0 ' || fail "the live UKI entry leaves device memory access untranslated"
+grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq '%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS%' || fail "the live UKI entry does not pin the panel console"
 grep -Fqx 'dtb_dir=/boot/dtbs/$1/qcom' "$uki" || fail "the live UKI does not take the device trees the kernel keeps under its own name"
 # mkarchiso copies the UKI onto the ISO only with this patch, applied after the GRUB one.
 if have_archiso; then
@@ -390,9 +438,10 @@ printf '%s\n' '# x86_64 only' gliff superwhisper-bin >"$fixture/lists/omarchy-x8
 printf '%s\n' '# n1x' linux-omarchy rtkit >"$fixture/lists/omarchy-aarch64-n1x.packages"
 printf '%s\n' '# qualcomm' vulkan-freedreno >"$fixture/lists/omarchy-aarch64-qualcomm.packages"
 printf '%s\n' '# apple' asahi-audio >"$fixture/lists/omarchy-aarch64-apple.packages"
+# shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists
 composed=$(
   base_pkg_lists=("$fixture/lists/omarchy-base.packages")
-  OMARCHY_ARCH=aarch64
+  OMARCHY_ARCH=aarch64 OMARCHY_SNAPDRAGON=1
   eval "$(sed -n '/^# aarch64 takes the runtime/,/^fi$/p' "$ROOT/builder/build-iso.sh")" 2>/dev/null
   cat "${base_pkg_lists[0]}"
   echo "--"
@@ -406,6 +455,19 @@ composed=$(
 )
 [[ $composed == $'base-one\nbase-two\nzram-generator\nrtkit\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nlinux-omarchy\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nvulkan-freedreno\n--\nomarchy-base.aarch64-n1x.packages\nomarchy-base.aarch64-qualcomm.packages\n--\nomarchy-aarch64-n1x.packages\nomarchy-aarch64-qualcomm.packages' ]] \
   || fail "aarch64 does not get the base list plus its architecture's additions, and one set per platform apart from Apple Silicon: $composed"
+# The plain aarch64 image installs no Snapdragon laptop, so it carries no
+# Qualcomm set and none of the firmware that set pulls into the mirror.
+composed=$(
+  base_pkg_lists=("$fixture/lists/omarchy-base.packages")
+  OMARCHY_ARCH=aarch64
+  eval "$(sed -n '/^# aarch64 takes the runtime/,/^fi$/p' "$ROOT/builder/build-iso.sh")" 2>/dev/null
+  ls "$platform_base_dir"
+  echo "--"
+  printf '%s\n' "${platform_lists[@]##*/}"
+)
+[[ $composed == $'omarchy-base.aarch64-n1x.packages\n--\nomarchy-aarch64-n1x.packages' ]] \
+  || fail "the plain aarch64 image carries the Snapdragon set: $composed"
+# shellcheck disable=SC2034 # read by the builder lines run through eval
 composed=$(
   rm "$fixture/lists"/omarchy-aarch64*.packages "$fixture/lists/omarchy-x86_64-only.packages"
   base_pkg_lists=("$fixture/lists/omarchy-base.packages")
@@ -416,6 +478,30 @@ composed=$(
 )
 [[ $composed == $'base-one\ngliff\nsuperwhisper-bin\nbase-two' ]] \
   || fail "a runtime without the platform lists keeps its base list: $composed"
+
+# aarch64-only optional hardware packages (install/omarchy-other-aarch64.packages)
+# join the offline mirror on aarch64 builds and stay out of x86_64 builds.
+grep -Fq 'omarchy-other-aarch64.packages' "$ROOT/builder/build-iso.sh" \
+  || fail "build-iso.sh does not extract omarchy-other-aarch64.packages"
+printf '%s\n' '# aarch64 optional' anduril-bluechip-support >"$fixture/lists/omarchy-other-aarch64.packages"
+# shellcheck disable=SC2034 # read by the builder lines run through eval
+other_aarch64=$(
+  base_pkg_lists=("$fixture/lists/omarchy-base.packages" "$fixture/lists/omarchy-other.packages")
+  OMARCHY_ARCH=aarch64
+  eval "$(sed -n '/^# aarch64 takes the runtime/,/^fi$/p' "$ROOT/builder/build-iso.sh")" 2>/dev/null
+  printf '%s\n' "${base_pkg_lists[@]##*/}"
+)
+[[ $other_aarch64 == $'omarchy-aarch64-base.packages\nomarchy-other.packages\nomarchy-other-aarch64.packages' ]] \
+  || fail "aarch64 does not include omarchy-other-aarch64.packages: $other_aarch64"
+# shellcheck disable=SC2034 # read by the builder lines run through eval
+other_x86=$(
+  base_pkg_lists=("$fixture/lists/omarchy-base.packages" "$fixture/lists/omarchy-other.packages")
+  OMARCHY_ARCH=x86_64
+  eval "$(sed -n '/^# aarch64 takes the runtime/,/^fi$/p' "$ROOT/builder/build-iso.sh")" 2>/dev/null
+  printf '%s\n' "${base_pkg_lists[@]##*/}"
+)
+[[ $other_x86 == $'omarchy-base.packages\nomarchy-other.packages' ]] \
+  || fail "x86_64 should not include omarchy-other-aarch64.packages: $other_x86"
 
 # --- live initramfs overlay -------------------------------------------------
 source "$ROOT/builder/archiso-aarch64-mkinitcpio.sh"

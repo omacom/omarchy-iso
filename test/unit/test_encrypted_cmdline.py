@@ -1,7 +1,7 @@
 """Every encrypted cmdline reaches Limine with rd.luks.name=.
 
-The pre-built UKI unlocks the root with the systemd hooks, which read
-rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
+A legacy Plymouth pre-built UKI unlocks the root with the systemd hooks,
+which read rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
 only, they would leave an encrypted install into free space (the pre-mounted
 path) with a Limine entry that can never unlock: no cryptsetup job, no
 passphrase prompt, "A start job is running for /dev/mapper/omarchy_root"
@@ -56,6 +56,14 @@ class EncryptedCmdlineTest(unittest.TestCase):
         once = self.luks_tuning.with_cmdline_options(ENCRYPTED)
         self.assertEqual(self.luks_tuning.with_cmdline_options(once), once)
 
+    def test_idempotent_call_does_not_reinvoke_blkid(self):
+        partuuid_cmdline = "cryptdevice=PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:root root=/dev/mapper/root rw"
+        with mock.patch.object(self.luks_tuning, "_luks_uuid_of", return_value=UUID) as lookup:
+            once = self.luks_tuning.with_cmdline_options(partuuid_cmdline)
+            twice = self.luks_tuning.with_cmdline_options(once)
+        self.assertEqual(twice, once)
+        lookup.assert_called_once_with("PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
     def test_an_unencrypted_cmdline_is_left_alone(self):
         plain = "root=UUID=abc rw quiet"
         self.assertEqual(self.luks_tuning.with_cmdline_options(plain), plain)
@@ -81,6 +89,23 @@ class EncryptedCmdlineTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as refused:
                 self.write_defaults(ENCRYPTED)
         self.assertIn("no rd.luks.name=", str(refused.exception))
+
+    def test_console_no_ansi_query_not_duplicated_when_dropin_sets_it(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (tmp / "default.conf").write_text('ESP_PATH="/boot"\nKERNEL_CMDLINE[default]+="@@CMDLINE@@"\n')
+        (tmp / "limine.conf").write_text("timeout: 3\n")
+        target = tmp / "target"
+        dropin = target / "etc" / "limine-entry-tool.d" / "omarchy-defaults.conf"
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text(f'KERNEL_CMDLINE[default]+=" {phases_impl.CONSOLE_NO_ANSI_QUERY}"\n')
+        ctx = types.SimpleNamespace(target=target)
+        firmware = types.SimpleNamespace(has_uefi=lambda: True)
+        with mock.patch.object(phases_impl, "_limine_template", lambda _ctx, name: tmp / name), \
+             mock.patch.object(phases_impl, "arch", firmware), \
+             mock.patch.object(phases_impl, "info", lambda *_: None):
+            phases_impl._write_limine_defaults(ctx, ENCRYPTED, esp_mount="/boot")
+        self.assertNotIn(phases_impl.CONSOLE_NO_ANSI_QUERY, (target / "etc" / "default" / "limine").read_text())
+        self.assertIn(phases_impl.CONSOLE_NO_ANSI_QUERY, (target / "etc" / "kernel" / "cmdline").read_text())
 
 
 if __name__ == "__main__":

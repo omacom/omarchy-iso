@@ -10,6 +10,7 @@ set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 
+# shellcheck disable=SC2154 # set by test/integration or the install-test workflow, which run the scenarios
 ISO="$OMARCHY_INTEGRATION_ISO"
 SSH_PORT="${OMARCHY_INTEGRATION_SSH_PORT:-2322}"
 MEMORY="${OMARCHY_INTEGRATION_MEMORY:-8192}"
@@ -21,6 +22,11 @@ NO_PREVIEW="${OMARCHY_INTEGRATION_NO_PREVIEW:-false}"
 # true when the ISO is a shipped release rather than a build of this tree:
 # what only this tree's installer does is then noted instead of checked.
 RELEASE_ISO="${OMARCHY_INTEGRATION_RELEASE_ISO:-false}"
+# The kernel the install asks for: releases before 4.0.4 installed linux, and
+# their offline mirror has no linux-omarchy.
+INSTALL_KERNEL="${OMARCHY_INTEGRATION_KERNEL:-linux-omarchy}"
+[[ $INSTALL_KERNEL =~ ^[a-z0-9-]+$ ]] || { echo "OMARCHY_INTEGRATION_KERNEL is not a package name: $INSTALL_KERNEL" >&2; exit 2; }
+# shellcheck disable=SC2034 # read by the scenarios that source this file
 BOOT_TIMEOUT=600
 
 GUEST_USER="omarchy"
@@ -44,13 +50,15 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
-ENCRYPT="${OMARCHY_INTEGRATION_ENCRYPT:-false}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase
 # prompt runs from (upstream omarchy#8196); it needs a non-us value here to
 # assert anything.
 KB_LAYOUT="${OMARCHY_INTEGRATION_KB_LAYOUT:-us}"
+# Extra QEMU -cpu flags appended to `-cpu host` (e.g. `-aes` to test LUKS
+# Adiantum on a CPU without AES-NI).
+CPU_FLAGS="${OMARCHY_INTEGRATION_CPU_FLAGS:-}"
 
 # type_text sends key positions over QMP and the guest reads them through its
 # own keymap: KB_LAYOUT at the installed system's console, LUKS prompt and
@@ -77,12 +85,18 @@ kb_layout_typeable "$KB_LAYOUT" || exit 1
 TYPE_LAYOUT=$KB_LAYOUT
 
 # Every setting that changes what is installed names the base folder, so
-# --reuse-base never boots an install made another way; with the defaults
-# it is the plain name, which the nightly and upgrade workflows look for.
-# install-test.yml's "Report times" step names it the same way.
+# --reuse-base never boots an install made another way. Every install is
+# encrypted, and the folder ends in -luks as encrypted ones always did, so a
+# saved unencrypted base from before is never reused as one. With the
+# defaults it is <iso>-integration-luks, which the nightly and upgrade
+# workflows look for. install-test.yml's "Report times" step names it the
+# same way.
 BASE_DIR="$ROOT/test-runs/$(basename "$ISO" .iso)-integration"
 if [[ $FIRMWARE == bios ]]; then
   BASE_DIR+="-bios"
+fi
+if [[ $INSTALL_KERNEL != linux-omarchy ]]; then
+  BASE_DIR+="-kernel-$INSTALL_KERNEL"
 fi
 if [[ $VARIANT != default ]]; then
   BASE_DIR="$BASE_DIR-$VARIANT"
@@ -90,14 +104,15 @@ fi
 if [[ $KB_LAYOUT != us ]]; then
   BASE_DIR="$BASE_DIR-kb$KB_LAYOUT"
 fi
-if [[ $ENCRYPT == true ]]; then
-  BASE_DIR+="-luks"
-fi
+BASE_DIR+="-luks"
 if [[ $UKI == true ]]; then
   BASE_DIR+="-uki"
 fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
+fi
+if [[ -n $CPU_FLAGS ]]; then
+  BASE_DIR+="-cpu${CPU_FLAGS//[^a-zA-Z0-9_-]/}"
 fi
 RUN_DIR="$BASE_DIR/runs/$(date +%Y%m%d-%H%M%S)-$SCENARIO"
 BASE_DISK="$BASE_DIR/base.qcow2"
@@ -282,19 +297,20 @@ trap cleanup EXIT
 start_vm() {
   local disk="$1" serial="$2"
   shift 2
+  SERIAL_LOG="$serial"
 
   # UEFI needs the OVMF firmware pair; BIOS boots QEMU's built-in SeaBIOS with
   # no pflash at all.
   local firmware_args=()
   if [[ $FIRMWARE == uefi ]]; then
     firmware_args=(
-      -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE"
-      -drive if=pflash,format=raw,file="$ACTIVE_OVMF"
+      -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+      -drive "if=pflash,format=raw,file=$ACTIVE_OVMF"
     )
   fi
 
   qemu-system-x86_64 \
-    -cpu host -enable-kvm -machine q35,accel=kvm \
+    -cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine q35,accel=kvm \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
@@ -336,9 +352,9 @@ start_vm_from_base() {
 # of it, it changes nothing.
 #
 # A console login did this before. The setup ends by starting the display
-# manager, which takes the screen, and on an unencrypted install it did so
-# between the login prompt and the username in every run: the username went
-# to the desktop and the harness read the desktop for 60 s.
+# manager, which takes the screen, and on an install without autologin it
+# did so between the login prompt and the username in every run: the
+# username went to the desktop and the harness read the desktop for 60 s.
 ssh_authorize_smbios() {
   local key script unit dropin
   key=$(<"$SSH_KEY.pub")
@@ -417,7 +433,7 @@ ocr_screen_once() {
 }
 
 wait_for_screen() {
-  local text="$1" timeout="$2" waited=0 slug
+  local text="$1" timeout="$2" started=$SECONDS slug
 
   until ocr_screen | grep -qi "$text"; do
     if ! vm_running; then
@@ -425,7 +441,7 @@ wait_for_screen() {
       return 1
     fi
 
-    if ((waited >= timeout)); then
+    if ((SECONDS - started >= timeout)); then
       slug=${text,,}
       slug=${slug// /-}
       slug=${slug//[^a-z0-9-]/}
@@ -434,8 +450,7 @@ wait_for_screen() {
       return 1
     fi
 
-    sleep 3
-    ((waited += 3))
+    sleep 2
   done
 
   sleep 1
@@ -490,44 +505,59 @@ type_text() {
 
 # --------------------------------------------------------------------- guest
 
+GUEST_SSH_OPTS=(
+  -o BatchMode=yes
+  -o IdentitiesOnly=yes
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o ConnectTimeout=5
+  -o LogLevel=ERROR
+)
+
 ssh_guest() {
-  ssh -i "$SSH_KEY" -p "$SSH_PORT" \
-    -o BatchMode=yes \
-    -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -o ConnectTimeout=5 \
-    -o LogLevel=ERROR \
-    "$GUEST_USER@127.0.0.1" "$@"
+  ssh -i "$SSH_KEY" -p "$SSH_PORT" "${GUEST_SSH_OPTS[@]}" "$GUEST_USER@127.0.0.1" "$@"
 }
 
 ssh_sudo() {
   ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash -c $(printf %q "$1")"
 }
 
+# The boot loader the installed system runs. An Omarchy that predates
+# omarchy-boot-backend (an ISO built from packages without the systemd-boot
+# stack, as CI's edge builds are until it is published) can only be on Limine.
+installed_boot_loader() {
+  ssh_guest "if command -v omarchy-boot-backend >/dev/null; then omarchy-boot-backend; else echo limine; fi" | tr -d '\r\n'
+}
+
 # Answer an encrypted boot's LUKS prompt, given what OCR read off the screen.
 # The busybox encrypt hook asks "A password is required to access the root
-# volume"; systemd-cryptsetup (the pre-built UKI's initramfs) asks "Please
-# enter passphrase for disk root". An initramfs mkinitcpio builds on the
-# machine (on BIOS, or for a layout the pre-built UKI lacks) asks with
-# Plymouth's lock field under the logo: OCR reads the logo ("OMARCHY",
-# "OMARCHS" at this size, "0MMARCHY" with tesseract 5.5) and nothing else:
-# one short word around "arch". Once an encrypted run has
-# shown nothing but the logo for two samples in a row, nothing but that
-# prompt is listening to the keyboard, so type the passphrase blind. The
-# installer's dashboard always carries more text ("Installing Omarchy",
-# the tip line), and so does a booted system; the splash between the reboot
-# and the prompt discards keystrokes. Takes the screen's text, the name of
-# the caller's count of logo-only samples and a name for the screenshot,
-# and succeeds when it typed the passphrase.
+# volume"; systemd-cryptsetup (a legacy Plymouth pre-built UKI's initramfs)
+# asks "Please enter passphrase for disk root". A busybox initramfs (every
+# systemd-boot install, every omarchy-splash Limine install, and legacy BIOS
+# or rebuilt Limine installs) asks with the splash's field, or Plymouth's
+# lock field, under the
+# logo: OCR reads the bitmap logo (which can garble with shading/themes into
+# "OMARCHY", "OMARCHS", "0MMARCHY", "nmaeryy", "nmAgray", or blank, optionally
+# with a 2-letter layout badge like "DE") and no real UI text. Once an encrypted
+# run has shown a logo-only screen for two samples in a row, nothing but that
+# prompt is listening to the keyboard, so type the passphrase blind. Reject
+# real console/UI words so login prompts, "Reboot Now", boot menus, installer
+# screens, and errors never receive blind keystrokes. Takes the screen's text,
+# the name of the caller's count of logo-only samples and a name for the
+# screenshot, and succeeds when it typed the passphrase.
 answer_luks_prompt() {
   local text="$1" shot="$3" screen_words=${1//[^[:alpha:]]/}
   local -n logo_samples="$2"
 
   if grep -qiE "password is required|enter passphrase|unlocking" <<<"$text"; then
     capture_console "success-$shot"
-  elif [[ ${screen_words,,} =~ ^([a-z]{0,3}arch[a-z]{0,3})?$ ]]; then
-    ((++logo_samples >= 2)) || return 1
+  elif (( ${#screen_words} <= 10 )) && ! grep -qiE "login|reboot|install|error|panic|shell|grub|limine|boot|root|archiso" <<<"$text"; then
+    # Require 4 samples for a completely blank screen so early UEFI black frames
+    # never trigger a premature unlock cooldown before the splash appears;
+    # a rendered logo word unlocks on the 2nd sample (~2 s).
+    local needed=2
+    [[ -n $screen_words ]] || needed=4
+    ((++logo_samples >= needed)) || return 1
     capture_console "success-$shot-blind"
     logo_samples=0
   else
@@ -544,7 +574,7 @@ answer_luks_prompt() {
 wait_for_ssh() {
   local timeout="$1" failure_name="${2:-failure-ssh-timeout}"
   # shellcheck disable=SC2034 # answer_luks_prompt counts in logo_screens
-  local started=$SECONDS next_note=30 next_unlock=0 logo_screens=0 progress_name
+  local started=$SECONDS next_note=30 next_unlock=0 logo_screens=0 unlock_attempts=0 progress_name
 
   while ! ssh_guest true 2>/dev/null; do
     if ! vm_running; then
@@ -552,11 +582,21 @@ wait_for_ssh() {
       return 1
     fi
 
-    # Every boot of an encrypted install stops in the initramfs asking for the
-    # passphrase, scenario overlays included.
-    if [[ ${ENCRYPT:-false} == true ]] && ((SECONDS - started >= next_unlock)); then
-      ((next_unlock += 15))
-      answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt || true
+    # Every boot of an install stops in the initramfs asking for the
+    # passphrase, scenario overlays included. Poll at the loop cadence so boot
+    # timing does not absorb 15-30 s of harness sleep, cool down for 15 s after
+    # typing so LUKS has time to unlock, and fail fast if it never unlocks.
+    if ((SECONDS - started >= next_unlock)); then
+      if ((unlock_attempts >= 5)); then
+        capture_console "$failure_name"
+        capture_vm_state "$failure_name"
+        echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+        return 1
+      fi
+      if answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt; then
+        ((++unlock_attempts))
+        next_unlock=$((SECONDS - started + 15))
+      fi
     fi
 
     if ((SECONDS - started >= timeout)); then
@@ -598,6 +638,7 @@ ssh_live_root() {
 # finds no datasource and leaves cloud-init off for the boot; the DMI serial
 # ds=nocloud tells it NoCloud is there, and NoCloud then finds the drive.
 # Nothing in the ISO or the install reads the serial.
+# shellcheck disable=SC2034 # read by the scenarios that source this file
 LIVE_CIDATA_SMBIOS=(-smbios "type=1,serial=ds=nocloud")
 wait_for_live_root_ssh() {
   local timeout="$1" started=$SECONDS
@@ -615,6 +656,21 @@ wait_for_live_root_ssh() {
     sleep 1
   done
   capture_console "success-live-root-ssh"
+}
+
+# How many menus GRUB has drawn on the VM start_vm last booted, while it is
+# still at one: it draws them on the serial console as well, each under a
+# "GNU GRUB" header, and says "Booting `<entry>'" when its countdown boots
+# one (a key that boots one leaves no such line). 0 once it has said so, and
+# for a hidden menu, which draws nothing there.
+grub_menus_waiting() {
+  local markers=""
+  [[ -n ${SERIAL_LOG:-} && -f $SERIAL_LOG ]] && markers=$(grep -aoE 'GNU GRUB|Booting `' "$SERIAL_LOG")
+  if [[ ${markers##*$'\n'} == "GNU GRUB" ]]; then
+    grep -c "GNU GRUB" <<<"$markers"
+  else
+    echo 0
+  fi
 }
 
 bootstrap_live_root_ssh() {
@@ -650,18 +706,41 @@ EOF
   # on screen before the command is typed, the VT is selected again right
   # before each line, and an attempt that still loses its console moves to a
   # fresh getty (tty3, tty4, tty5).
-  local attempt vt waited deadline up=false
-  for attempt in 1 2 3; do
+  local attempt vt waited deadline seen menus answered=0 up=false
+  local login_timeout=${LIVE_CONSOLE_TIMEOUT:-300}
+  local max_attempts=${LIVE_SSH_ATTEMPTS:-3}
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
     vt=$((attempt + 2))
     waited=0
     while true; do
+      if ! vm_running; then
+        kill "$HTTP_PID" 2>/dev/null || true
+        HTTP_PID=""
+        echo "VM exited while waiting for a live console login prompt" >&2
+        return 1
+      fi
       press "ctrl-alt-f$vt"
       sleep 4
-      ocr_screen | grep -qi "login:" && break
+      seen=$(ocr_screen)
+      grep -qi "login:" <<<"$seen" && break
+      # On x86_64 GRUB shows its menu for 3 s and stops counting at the first
+      # key, which the press above can be: boot the entry it highlights,
+      # Install, as the timeout would have. OCR is no signal for that menu (it
+      # has read the header as "GHU GRUE"); the serial console is, where GRUB
+      # draws it too: one Return for each menu drawn there, since the boot
+      # that follows leaves no line to say the menu is gone. A menu that
+      # draws on the screen alone is left to OCR.
+      menus=$(grub_menus_waiting)
+      if ((menus > answered)) || grep -q "GNU GRUB" <<<"$seen"; then
+        press ret
+        answered=$menus
+      fi
       ((waited += 8))
 
-      if ((waited >= 300)); then
+      if ((waited >= login_timeout)); then
         capture_console "failure-live-console-timeout"
+        kill "$HTTP_PID" 2>/dev/null || true
+        HTTP_PID=""
         echo "Timed out waiting for a live console login prompt" >&2
         return 1
       fi
@@ -689,6 +768,8 @@ EOF
     deadline=$((SECONDS + 60))
     until ssh_live_root true 2>/dev/null && up=true; do
       if ! vm_running; then
+        kill "$HTTP_PID" 2>/dev/null || true
+        HTTP_PID=""
         echo "VM exited while waiting for live root SSH" >&2
         return 1
       fi
@@ -700,7 +781,9 @@ EOF
     log "Root SSH did not come up after the console login on tty$vt (attempt $attempt); retrying on the next VT"
   done
   if [[ $up != true ]]; then
-    echo "Live root SSH bootstrap failed after 3 console logins" >&2
+    kill "$HTTP_PID" 2>/dev/null || true
+    HTTP_PID=""
+    echo "Live root SSH bootstrap failed after $max_attempts console login(s)" >&2
     return 1
   fi
   capture_console "success-live-root-ssh"
@@ -732,7 +815,7 @@ cidata_cloud_init() {
 }
 
 build_cidata() {
-  local dir="$BASE_DIR/cidata" hash encryption_config="" credentials_encryption=""
+  local dir="$BASE_DIR/cidata" hash encryption_config credentials_encryption
   local disk_bytes=$((DISK_GB * 1024 * 1024 * 1024))
   local mib=$((1024 * 1024)) gib=$((1024 * 1024 * 1024))
   local boot_start=$mib boot_size=$((2 * gib))
@@ -748,11 +831,10 @@ build_cidata() {
   # partitions by identity, not by path. The passphrase also has to be in the
   # credentials, exactly where the configurator puts it: archinstall reads the
   # encryption password from there, and a disk_encryption block without one
-  # installs unencrypted while the orchestrator still believes it is encrypted.
-  if [[ $ENCRYPT == true ]]; then
-    credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
-    encryption_config=$(
-      cat <<EOF
+  # would format no LUKS at all, so the installer refuses it.
+  credentials_encryption="    \"encryption_password\": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v'),"
+  encryption_config=$(
+    cat <<EOF
 ,
         "disk_encryption": {
             "encryption_type": "luks",
@@ -762,8 +844,7 @@ build_cidata() {
             "encryption_password": $(jq -Rn --arg v "$GUEST_PASSWORD" '$v')
         }
 EOF
-    )
-  fi
+  )
 
   cat >"$dir/user_credentials.json" <<EOF
 {
@@ -798,7 +879,7 @@ EOF
             "efi_binary": "limine_x64.efi",
             "enable_fallback": true
         },
-        "storage": { "kernel": "linux-omarchy" }
+        "storage": { "kernel": "$INSTALL_KERNEL" }
     },
     "disk_config": {
         "config_type": "default_layout",
@@ -829,7 +910,7 @@ EOF
                         "dev_path": null,
                         "flags": [],
                         "fs_type": "btrfs",
-                        "mount_options": [ "compress=zstd" ],
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
                         "mountpoint": null,
                         "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
                         "size": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $main_size },
@@ -843,7 +924,7 @@ EOF
         ]$encryption_config
     },
     "hostname": "$GUEST_HOSTNAME",
-    "kernels": [ "linux-omarchy" ],
+    "kernels": [ "$INSTALL_KERNEL" ],
     "network_config": { "type": "iso" },
     "ntp": true,
     "parallel_downloads": 8,
@@ -874,7 +955,9 @@ EOF
 }
 EOF
 
-  echo "$ENCRYPT" >"$dir/user_encrypt_installation.txt"
+  # This tree's installer ignores it. A released ISO (--release-iso) reads it
+  # to know the install is encrypted, for its autologin and boot checks.
+  echo true >"$dir/user_encrypt_installation.txt"
   cp "$SSH_KEY.pub" "$dir/authorized_keys"
 
   cidata_cloud_init "$dir"
@@ -901,9 +984,53 @@ detect_packages() {
 }
 
 # The firmware names what it starts on the serial port: the ISO's medium while
-# the installer runs, the installed disk's Limine once the install is over.
+# the installer runs, the installed disk's boot loader once the install is over.
 installed_system_started() {
-  grep -aq 'starting Boot.*"Limine"' "$1" 2>/dev/null
+  grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null && return 0
+  # Fallback UEFI boots (such as full-nvram booting EFI/BOOT/BOOTX64.EFI) have
+  # no named NVRAM entry; a second BdsDxe boot line marks the post-install reboot.
+  local count
+  count=$(grep -ac 'BdsDxe: starting Boot' "$1" 2>/dev/null) || true
+  (( ${count:-0} >= 2 ))
+}
+
+# Save the live ISO's installer log, state, kernel/journal logs, target disks,
+# and USB/cidata visibility best-effort after an unattended install stops,
+# drops to the greeter, or times out before the installed system boots.
+# Pass "bounded" when the guest may not be at a live console (e.g. a timeout
+# on BIOS/PXE or a hung firmware/kernel) so console login caps quickly instead
+# of waiting 300 s.
+collect_live_failure_artifacts() {
+  local mode="${1:-}"
+  [[ -n ${RUN_DIR:-} ]] || return 0
+  declare -F ssh_live_root >/dev/null || return 0
+  if declare -F vm_running >/dev/null && ! vm_running 2>/dev/null; then
+    return 0
+  fi
+
+  # The unattended path does not authorize root SSH on the live ISO, so
+  # without this the log copies below come back empty.
+  if ! ssh_live_root true 2>/dev/null; then
+    if declare -F bootstrap_live_root_ssh >/dev/null; then
+      if [[ $mode == bounded ]]; then
+        LIVE_CONSOLE_TIMEOUT=24 LIVE_SSH_ATTEMPTS=1 bootstrap_live_root_ssh 2>/dev/null || true
+      else
+        bootstrap_live_root_ssh 2>/dev/null || true
+      fi
+    fi
+    ssh_live_root true 2>/dev/null || return 0
+  fi
+
+  ssh_live_root "cat /var/log/omarchy-install.log" >"$RUN_DIR/omarchy-install.log" 2>/dev/null || true
+  ssh_live_root "cat /run/omarchy-install/state.json" >"$RUN_DIR/state.json" 2>/dev/null || true
+  # What the kernel saw: an I/O error in the installer is only explainable
+  # with the block and filesystem messages behind it.
+  ssh_live_root "dmesg" >"$RUN_DIR/dmesg.txt" 2>/dev/null || true
+  ssh_live_root "journalctl -b --no-pager -o short-precise | tail -n 400" >"$RUN_DIR/journal-tail.txt" 2>/dev/null || true
+  ssh_live_root "lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS; df -h /mnt /mnt/boot 2>/dev/null; btrfs device stats /mnt 2>/dev/null" >"$RUN_DIR/target-state.txt" 2>/dev/null || true
+  # Live root's login shell is zsh (NOMATCH enabled), so run under bash with
+  # nullglob: an unbound USB interface with no host* child yet must still print.
+  ssh_live_root "bash -c 'shopt -s nullglob; ls -la /dev/disk/by-label /run/cidata 2>&1; lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,TRAN,MOUNTPOINTS 2>&1; lsusb 2>&1 || true; for d in /sys/bus/usb/devices/*:*; do [ -r \"\$d/bInterfaceClass\" ] && [ \"\$(cat \"\$d/bInterfaceClass\")\" = \"08\" ] && echo \"\$d drv=\$(readlink \"\$d/driver\" 2>/dev/null || echo none) hosts=\$(echo \"\$d\"/host*)\"; done'" >"$RUN_DIR/live-usb-cidata.txt" 2>/dev/null || true
 }
 
 # Wait out an unattended cidata install to its reboot into the installed
@@ -911,14 +1038,16 @@ installed_system_started() {
 # authorized_keys enables sshd there, and the live environment has no such
 # user, so there is no false positive from the installer phase). Presses the
 # Reboot Now prompt if one appears. Screenshot names take the given prefix so
-# each caller's artifacts stay apart; on a stopped install the live system's
-# log and state are saved best-effort (root SSH may not be authorized yet).
-# Given the VM's serial log, it also says when the install is over and the
-# first boot is what is being waited for.
+# each caller's artifacts stay apart; on a stopped install, greeter fallback,
+# or pre-reboot timeout the live system's log and state are saved best-effort
+# (root SSH may not be authorized yet). Given the VM's serial log, it also says
+# when the install is over and the first boot is what is being waited for.
 wait_for_unattended_install() {
   local prefix="$1" serial_log="${2:-}"
+  local started=$SECONDS elapsed=0 next_shot=0 next_note=0 next_unlock=0
+  local post_reboot_timeout="${BOOT_TIMEOUT:-300}"
   # shellcheck disable=SC2034 # answer_luks_prompt counts in blank_screens
-  local waited=0 text progress_name blank_screens=0 first_boot_at=""
+  local text progress_name blank_screens=0 greeter_screens=0 unlock_attempts=0 saw_installer=0 first_boot_at=""
 
   log "Waiting for the unattended install to finish (timeout ${INSTALL_TIMEOUT}s)"
   while true; do
@@ -928,22 +1057,89 @@ wait_for_unattended_install() {
       return 0
     fi
 
+    elapsed=$((SECONDS - started))
+
+    # Once the installed system has started, the install is over and what is
+    # being waited for is the first boot: say so, or a hung first boot reads
+    # as a slow install. Track this before timeout/greeter checks so a post-
+    # reboot timeout never tries to inspect the live ISO.
+    if [[ -n $serial_log && -z $first_boot_at ]] && installed_system_started "$serial_log"; then
+      first_boot_at=$elapsed
+      log "Install finished after about ${elapsed}s. Waiting for the installed system's first boot."
+    fi
+
     # Checked first, so every branch below that types and waits (the
-    # passphrase prompts) counts against the budget too.
-    if ((waited >= INSTALL_TIMEOUT)); then
+    # passphrase prompts) counts against the budget too. Once the installed
+    # system has started, cap first boot to post_reboot_timeout instead of
+    # burning the entire install budget on a hung unlock or boot.
+    if [[ -n $first_boot_at ]] && ((elapsed - first_boot_at >= post_reboot_timeout)); then
       capture_console "failure-$prefix-timeout"
+      if declare -F capture_vm_state >/dev/null; then
+        capture_vm_state "failure-$prefix-timeout" || true
+      fi
+      echo "Timed out after ${post_reboot_timeout}s waiting for first boot" >&2
+      return 1
+    fi
+    if ((elapsed >= INSTALL_TIMEOUT)); then
+      capture_console "failure-$prefix-timeout"
+      if declare -F capture_vm_state >/dev/null; then
+        capture_vm_state "failure-$prefix-timeout" || true
+      fi
+      if [[ -z $first_boot_at ]] && declare -F collect_live_failure_artifacts >/dev/null; then
+        collect_live_failure_artifacts bounded
+      fi
       echo "Timed out after ${INSTALL_TIMEOUT}s waiting for install" >&2
       return 1
     fi
 
     text=$(ocr_screen)
 
-    # An encrypted install reboots into a passphrase prompt, which nothing
-    # else in an unattended run is there to answer.
-    if [[ $ENCRYPT == true ]] && answer_luks_prompt "$text" blank_screens install-luks-prompt; then
-      sleep 10
-      ((waited += 10))
-      continue
+    # If the live ISO missed the cidata drive it drops to the interactive
+    # greeter instead of starting an unattended install. Require two
+    # consecutive samples so a caller that just restarted the installer from a
+    # greeter screen (full-nvram) does not trip on stale text during poll 0.
+    if [[ -z $first_boot_at ]] && grep -qiE "Press Return to Start Install|Start Install|Linux by [DO]HH|Select keyboard layout" <<<"$text"; then
+      # shellcheck disable=SC2034 # answer_luks_prompt counts in blank_screens
+      blank_screens=0
+      if ((++greeter_screens >= 2)); then
+        capture_console "failure-$prefix-greeter"
+        if declare -F collect_live_failure_artifacts >/dev/null; then
+          collect_live_failure_artifacts
+        fi
+        echo "Unattended install fell back to the interactive greeter (cidata drive missed) — artifacts saved to ${RUN_DIR:-unknown}" >&2
+        return 1
+      fi
+    else
+      greeter_screens=0
+
+      # The install reboots into a passphrase prompt, which nothing else in
+      # an unattended run is there to answer. On UEFI with a serial log, wait
+      # until the installed boot loader has started (first_boot_at) so slow
+      # live-ISO boots (e.g. USB2) never burn unlock attempts before reboot.
+      # Cool down 15 s after typing and fail fast if repeated unlocks stick.
+      if grep -qiE "Tip:|Installing|Reboot Now" <<<"$text"; then
+        saw_installer=1
+      fi
+      if [[ -n $first_boot_at || $saw_installer == 1 || -z $serial_log || ${FIRMWARE:-uefi} == bios ]]; then
+        if ((elapsed >= next_unlock)); then
+          if ((unlock_attempts >= 5)); then
+            capture_console "failure-$prefix-luks-stuck"
+            if declare -F capture_vm_state >/dev/null; then
+              capture_vm_state "failure-$prefix-luks-stuck" || true
+            fi
+            echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+            return 1
+          fi
+          if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+            ((++unlock_attempts))
+            next_unlock=$((SECONDS - started + 15))
+            sleep 2
+            continue
+          elif ((blank_screens == 0)); then
+            unlock_attempts=0
+          fi
+        fi
+      fi
     fi
 
     if grep -qi "Reboot Now" <<<"$text"; then
@@ -954,18 +1150,10 @@ wait_for_unattended_install() {
 
     if grep -qi "installation stopped" <<<"$text"; then
       capture_console "failure-$prefix-stopped"
-      # The unattended path does not authorize root SSH on the live ISO, so
-      # without this the log copies below come back empty. The installer has
-      # exited to a shell on tty1; tty3 is free for the console login.
-      ssh_live_root true 2>/dev/null || bootstrap_live_root_ssh 2>/dev/null || true
-      ssh_live_root "cat /var/log/omarchy-install.log" >"$RUN_DIR/omarchy-install.log" 2>/dev/null || true
-      ssh_live_root "cat /run/omarchy-install/state.json" >"$RUN_DIR/state.json" 2>/dev/null || true
-      # What the kernel saw: an I/O error in the installer is only explainable
-      # with the block and filesystem messages behind it.
-      ssh_live_root "dmesg" >"$RUN_DIR/dmesg.txt" 2>/dev/null || true
-      ssh_live_root "journalctl -b --no-pager -o short-precise | tail -n 400" >"$RUN_DIR/journal-tail.txt" 2>/dev/null || true
-      ssh_live_root "lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS; df -h /mnt /mnt/boot 2>/dev/null; btrfs device stats /mnt 2>/dev/null" >"$RUN_DIR/target-state.txt" 2>/dev/null || true
-      echo "Install failed — artifacts saved to $RUN_DIR" >&2
+      if declare -F collect_live_failure_artifacts >/dev/null; then
+        collect_live_failure_artifacts
+      fi
+      echo "Install failed — artifacts saved to ${RUN_DIR:-unknown}" >&2
       return 1
     fi
 
@@ -976,27 +1164,29 @@ wait_for_unattended_install() {
 
     # A line every 30 s so a slow runner never looks hung; a screenshot of
     # the installer's dashboard every 2 min, which is enough to see progress.
-    if ((waited % 120 == 0)); then
-      printf -v progress_name 'success-%s-progress-%04ds' "$prefix" "$waited"
+    if ((elapsed >= next_shot)); then
+      printf -v progress_name 'success-%s-progress-%04ds' "$prefix" "$elapsed"
       capture_console "$progress_name"
+      while ((next_shot <= elapsed)); do
+        ((next_shot += 120))
+      done
     fi
-    # Once the installed system has started, the install is over and what is
-    # being waited for is the first boot: say so, or a hung first boot reads
-    # as a slow install.
-    if [[ -n $serial_log && -z $first_boot_at ]] && installed_system_started "$serial_log"; then
-      first_boot_at=$waited
-      log "Install finished after about ${waited}s. Waiting for the installed system's first boot."
-    fi
-    if ((waited % 30 == 0)); then
+    if ((elapsed >= next_note)); then
       if [[ -n $first_boot_at ]]; then
-        echo "    ... first boot ($((waited - first_boot_at))s, install took about ${first_boot_at}s)"
+        echo "    ... first boot ($((elapsed - first_boot_at))s, install took about ${first_boot_at}s)"
       else
-        echo "    ... installing (${waited}s)"
+        echo "    ... installing (${elapsed}s)"
       fi
+      while ((next_note <= elapsed)); do
+        ((next_note += 30))
+      done
     fi
 
-    sleep 10
-    ((waited += 10))
+    if [[ -n $first_boot_at ]]; then
+      sleep 2
+    else
+      sleep 10
+    fi
   done
 }
 

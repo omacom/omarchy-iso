@@ -515,6 +515,40 @@ if (( ! offlinedb_seeded )); then
   pacman --config "$online_pacman_conf" --noconfirm -Sy --dbpath /tmp/offlinedb >/dev/null
 fi
 
+# Extract required and optional runtime metadata in a single bsdtar pass.
+# bsdtar exits 1 with "<pattern>: Not found in archive" for every --include
+# pattern that matches nothing, even after extracting all present members.
+# Tolerate that condition alone so optional files absent from older runtimes
+# do not abort the build (and missing required files reach the actionable
+# errors below), while still surfacing any real archive or I/O failure.
+extract_runtime_metadata() {
+  local pkg=$1 dest=$2 err_file rc=0 unexpected
+  err_file=$(mktemp)
+  LC_ALL=C bsdtar -xf "$pkg" -C "$dest" \
+    --include='usr/share/omarchy/install/omarchy-base.packages' \
+    --include='usr/share/omarchy/install/omarchy-other.packages' \
+    --include='usr/share/omarchy/install/provisioning/setup-form.sh' \
+    --include='usr/share/omarchy/install/provisioning/progress-icon.sh' \
+    --include='usr/share/omarchy/install/provisioning/kmscon.sh' \
+    --include='usr/share/omarchy/install/provisioning/console-font.sh' \
+    --include='usr/share/omarchy/install/provisioning/console-font.py' \
+    --include='usr/share/omarchy/install/user/mise-work.sh' \
+    --include='usr/share/omarchy/install/omarchy-aarch64*.packages' \
+    --include='usr/share/omarchy/install/omarchy-other-aarch64.packages' \
+    --include='usr/share/omarchy/install/omarchy-x86_64-only.packages' \
+    --include='usr/bin/omarchy-hw-platform' \
+    2>"$err_file" || rc=$?
+  if (( rc != 0 )); then
+    unexpected=$(grep -Ev '^bsdtar: (.+: Not found in archive|Error exit delayed from previous errors)$' "$err_file" || true)
+    if [[ -n $unexpected ]] || ! grep -Eq '^bsdtar: .+: Not found in archive$' "$err_file"; then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      return "$rc"
+    fi
+  fi
+  rm -f "$err_file"
+}
+
 # Build the offline mirror: everything pacstrap might want during the target
 # install. With --local-source, the omarchy* packages we just built are
 # already in the mirror and we filter them out below. Without it, pacman -Sw
@@ -547,21 +581,7 @@ else
     exit 1
   fi
   mkdir -p /tmp/omarchy-pkglists
-  # Extract required and optional runtime metadata in a single archive pass
-  # (--include tolerates optional members absent from older runtimes).
-  bsdtar -xf "$omarchy_pkg" -C /tmp/omarchy-pkglists \
-    --include='usr/share/omarchy/install/omarchy-base.packages' \
-    --include='usr/share/omarchy/install/omarchy-other.packages' \
-    --include='usr/share/omarchy/install/provisioning/setup-form.sh' \
-    --include='usr/share/omarchy/install/provisioning/progress-icon.sh' \
-    --include='usr/share/omarchy/install/provisioning/kmscon.sh' \
-    --include='usr/share/omarchy/install/provisioning/console-font.sh' \
-    --include='usr/share/omarchy/install/provisioning/console-font.py' \
-    --include='usr/share/omarchy/install/user/mise-work.sh' \
-    --include='usr/share/omarchy/install/omarchy-aarch64*.packages' \
-    --include='usr/share/omarchy/install/omarchy-other-aarch64.packages' \
-    --include='usr/share/omarchy/install/omarchy-x86_64-only.packages' \
-    --include='usr/bin/omarchy-hw-platform'
+  extract_runtime_metadata "$omarchy_pkg" /tmp/omarchy-pkglists
   base_pkg_lists=(/tmp/omarchy-pkglists/usr/share/omarchy/install/omarchy-base.packages /tmp/omarchy-pkglists/usr/share/omarchy/install/omarchy-other.packages)
   for required_list in "${base_pkg_lists[@]}"; do
     if [[ ! -f $required_list ]]; then

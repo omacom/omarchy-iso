@@ -222,51 +222,6 @@ for state in none half; do
 done
 pass "cold and partial-cache corrupt frames fail cleanly without deadlocking"
 
-# Partial-cache runs drop source page cache (POSIX_FADV_DONTNEED) so low-RAM
-# machines do not fill RAM with already-consumed image pages; fully cached runs
-# take the fast path without touching page cache eviction.
-resident_pages() {
-  python3 - "$1" <<'PY'
-import ctypes, mmap, os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-size = os.fstat(fd).st_size
-page = os.sysconf("SC_PAGE_SIZE")
-npages = (size + page - 1) // page
-libc = ctypes.CDLL(None)
-libc.mmap.restype = ctypes.c_void_p
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
-assert addr != ctypes.c_void_p(-1).value
-vec = (ctypes.c_ubyte * npages)()
-assert libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec) == 0
-resident = sum(b & 1 for b in vec)
-libc.munmap(ctypes.c_void_p(addr), size)
-os.close(fd)
-print(resident, npages)
-PY
-}
-
-cache half
-target "$work/target" 0
-run write-squashfs "$disk/image.sfs" "$work/target" 3
-[[ $status == 0 ]] || fail "partial-cache write for cache-drop check succeeds" "$(cat "$work/stderr")"
-read -r res tot < <(resident_pages "$disk/image.sfs")
-# POSIX_FADV_DONTNEED uses folio_trylock and skips pages still locked by
-# in-flight POSIX_FADV_SEQUENTIAL async readahead on virtualized disks; require
-# at most 10% residency so a few in-flight readahead pages do not flake while
-# broken cache eviction still fails.
-((res * 10 <= tot)) || fail "partial-cache write drops consumed source pages" "got $res/$tot resident"
-pass "partial-cache write drops consumed source pages"
-
-cache all
-target "$work/target" 0
-run write-squashfs "$disk/image.sfs" "$work/target" 3
-[[ $status == 0 ]] || fail "full-cache write for residency check succeeds" "$(cat "$work/stderr")"
-read -r res tot < <(resident_pages "$disk/image.sfs")
-((res == tot)) || fail "full-cache fast path leaves cached pages untouched" "got $res/$tot resident"
-pass "full-cache fast path leaves cached pages untouched"
-
 # Sparse blocks are left unwritten: over a target of 170s, frames 4 and 5 keep
 # the 170s and everything else is the image.
 target "$work/target" 170
@@ -540,6 +495,14 @@ OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-threads" faulted "pthread_create 1 
   fail "writes with the threads that start" "status $status: $(cat "$work/stderr")"
 pass "writes with the threads that start"
 
+# With part of the image cached, all of it is dropped after the cached frames
+# and again at the end. Not checked by what stays in the cache: readahead still
+# in flight at the last drop stays, and that is a quarter of this image.
+FAULT_LOG="$work/half-drops" faulted "" half
+[[ $status == 0 && $(tail -n +2 "$work/half-drops" | uniq) == $'pwrite\ndrop 0 0\npwrite\ndrop 0 0\nfsync' ]] ||
+  fail "a partly cached write drops the image from the cache" "status $status: $(uniq "$work/half-drops")"
+pass "a partly cached write drops the image from the cache"
+
 # The drive has the data before the tool says so: the target is opened past the
 # page cache and for this tool alone, and synced once every write is done.
 faulted_log="$work/calls"
@@ -550,6 +513,11 @@ FAULT_LOG="$faulted_log" faulted "" all
 [[ $(grep -c '^fsync$' "$faulted_log") == 1 && $(tail -n 1 "$faulted_log") == fsync ]] ||
   fail "syncs the target after the last write" "$(cat "$faulted_log")"
 pass "opens the target O_DIRECT and O_EXCL, and syncs it after the last write"
+
+if grep -q "^drop" "$faulted_log"; then
+  fail "a fully cached write leaves the page cache alone" "$(grep "^drop" "$faulted_log")"
+fi
+pass "a fully cached write leaves the page cache alone"
 
 # --- fuzz ----------------------------------------------------------------------
 # The parser on mutated images (image-write-fuzz.c): small ones, with 4 KiB

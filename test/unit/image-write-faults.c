@@ -7,7 +7,8 @@
  *   FAULT="pwrite 0 zero"          the first pwrite returns 0
  *   FAULT="pthread_create 1 EAGAIN" every thread after the first fails to start
  *   FAULT="fsync 0 EIO"
- *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite" and "fsync" as they happen
+ *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite", "fsync" and "drop OFFSET SIZE"
+ *                                  (POSIX_FADV_DONTNEED on the image) as they happen
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -133,4 +134,11 @@ int pthread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *)
 	const char *kind = fault("pthread_create", &count);
 
 	return kind ? error(kind) : REAL(pthread_create)(t, attr, fn, arg);
+}
+
+int posix_fadvise(int fd, off_t off, off_t n, int advice)
+{
+	if (advice == POSIX_FADV_DONTNEED && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
+		record("drop %lld %lld\n", (long long)off, (long long)n);
+	return REAL(posix_fadvise)(fd, off, n, advice);
 }

@@ -65,8 +65,16 @@ class PrebuiltUkiProvisioningTest(unittest.TestCase):
         self.assertFalse(cal_file.exists())
 
     def test_single_root_encrypted_partition_gates_fast_staged_format(self):
-        root_btrfs = types.SimpleNamespace(mountpoint=None, btrfs=[types.SimpleNamespace(mountpoint="/")])
-        srv_part = types.SimpleNamespace(mountpoint="/srv", btrfs=[])
+        # Named as archinstall's PartitionModification names them: the JSON's
+        # "btrfs" is btrfs_subvols on the object.
+        root_btrfs = types.SimpleNamespace(
+            mountpoint=None,
+            btrfs_subvols=[
+                types.SimpleNamespace(mountpoint=Path("/")),
+                types.SimpleNamespace(mountpoint=Path("/home")),
+            ],
+        )
+        srv_part = types.SimpleNamespace(mountpoint=Path("/srv"), btrfs_subvols=[])
         ctx = types.SimpleNamespace(user_configuration={})
 
         cfg_root_only = types.SimpleNamespace(

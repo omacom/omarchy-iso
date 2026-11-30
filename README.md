@@ -152,7 +152,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--rc`, or `--no-make` (publishes the latest existing build).
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso>` writes `<iso>.sig` using the signing key from the shared Omarchy 1Password vault.
-- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`).
+- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
 
 ### What is published, and where
 

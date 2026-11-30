@@ -72,10 +72,10 @@ for name in ARCH_IMAGE ARCH_ARM_IMAGE; do
   [[ ${!name} =~ ^[a-z./-]+@sha256:[0-9a-f]{64}$ ]] || fail "$name is not pinned by digest: ${!name}"
 done
 # The unit tests are the exception: they run on GitHub's machines.
-if named=$(grep -rnE 'archlinux/archlinux|menci/archlinuxarm' --exclude-dir=unit --exclude=images.env --exclude=unit-test.yml \
-  "$ROOT/bin" "$ROOT/builder" "$ROOT/test" "$ROOT/.github"); then
-  fail "an image is named outside builder/images.env: $named"
-fi
+status=0
+named=$(grep -rnE 'archlinux/archlinux|menci/archlinuxarm' --exclude-dir=unit --exclude=images.env --exclude=unit-test.yml \
+  "$ROOT/bin" "$ROOT/builder" "$ROOT/test" "$ROOT/.github") || status=$?
+(( status == 1 )) || fail "an image is named outside builder/images.env: $named"
 printf 'ok - builder/images.env names every image, by digest\n'
 
 run_builder || fail "warm builder launch failed"

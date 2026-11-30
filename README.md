@@ -51,7 +51,7 @@ The rest of this file covers how to build, test, and publish the ISO, and how th
 
 ## Creating the ISO
 
-The builder image is pinned by digest in `bin/omarchy-iso-make`; update it through review and build on a disposable host without credentials (pinning does not remove the container's `--privileged` access).
+The builder image is pinned by digest in `builder/images.env`; update it through review and build on a disposable host without credentials (pinning does not remove the container's `--privileged` access).
 
 Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `omarchy` and `omarchy-settings` from the stable mirror. Pass `--edge` (or `--dev`) for `omarchy-dev` and `omarchy-settings-dev` tracking `quattro` from the edge mirror, `--rc` for the release-candidate channel, or `--fast` for minimal zstd compression (`-fast-<ref>.iso`, never selected by `omarchy-iso-release`). For local development against sibling checkouts:
 

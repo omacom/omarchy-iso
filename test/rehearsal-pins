@@ -61,7 +61,7 @@ else
 fi
 
 if [[ $arch == x86_64 ]]; then
-  image=ghcr.io/archlinux/archlinux:latest
+  image=docker.io/archlinux/archlinux:latest
 else
   # One place names the image: the build.
   image=$(sed -n 's/^ *CONTAINER_IMAGE=\(ghcr\.io\/menci\/archlinuxarm@sha256:[0-9a-f]*\)$/\1/p' "$here/bin/omarchy-iso-make")

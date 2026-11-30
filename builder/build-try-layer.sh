@@ -290,58 +290,13 @@ WantedBy=sysinit.target
 EOF
 in_try systemctl enable omarchy-try-reprobe.service >/dev/null
 
-# The installer's starting screen, on a console of its own while the live
-# system stops (the configurator's try_console). The soft reboot ends on tty1
-# with every other console freed (systemd's reduce_vt()), so it is drawn there
-# first thing, from what the installer left in /run, and stays until the
-# desktop takes it over (omarchy-try-hold, below).
-install -Dm755 "$scripts/omarchy-try-console" "$merged/usr/local/lib/omarchy-try/omarchy-try-console"
-install -Dm644 /dev/stdin "$merged/etc/systemd/system/omarchy-try-console.service" <<'EOF'
-[Unit]
-Description=Try Omarchy: the installer's starting screen until the desktop
-DefaultDependencies=no
-ConditionPathExists=/run/omarchy-try/console
-After=systemd-vconsole-setup.service
-Before=sysinit.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/lib/omarchy-try/omarchy-try-console
-
-[Install]
-WantedBy=sysinit.target
-EOF
-in_try systemctl enable omarchy-try-console.service >/dev/null
-
-# The desktop takes the starting screen over as an install's takes its boot
-# splash's last frame: Hyprland adopts the picture it finds lit
-# (AQ_SPLASH_ADOPT) until its startup cover is up, rather than starting on
-# black. omarchy-try leaves tty1 in graphics mode (omarchy-try-kdmode), so
-# nothing written on the console reaches the screen, greetd's clear included.
-# omarchy-try-hold waits for the GPU's driver as greetd does, draws the screen
-# again on a framebuffer that replaced the first, vouches for the picture until
-# a session has taken the display, and gives the console back if none does.
+# The installer's starting screen stays on screen until the desktop is up.
+# omarchy-try draws it on tty1, where the soft reboot ends, and leaves tty1 in
+# graphics mode with this layer's omarchy-try-kdmode, so nothing written on the
+# console reaches the screen, greetd's clear included. Hyprland then adopts
+# the picture it finds lit until its startup cover is up, as an install's does
+# its boot splash's last frame, by the flag omarchy-try sets with it.
 install -Dm755 "$scripts/omarchy-try-kdmode" "$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"
-install -Dm755 "$scripts/omarchy-try-hold" "$merged/usr/local/lib/omarchy-try/omarchy-try-hold"
-install -Dm644 /dev/stdin "$merged/etc/systemd/system/omarchy-try-hold.service" <<'EOF'
-[Unit]
-Description=Try Omarchy: hand the starting screen to the desktop
-ConditionPathExists=/run/omarchy-try/console
-After=systemd-logind.service omarchy-try-console.service
-Before=display-manager.service
-BindsTo=display-manager.service
-
-[Service]
-Type=notify
-NotifyAccess=all
-TimeoutStartSec=45
-ExecStart=/usr/local/lib/omarchy-try/omarchy-try-hold
-RuntimeDirectory=omarchy-splash-hold
-
-[Install]
-WantedBy=graphical.target
-EOF
-in_try systemctl enable omarchy-try-hold.service >/dev/null
 # With tty1 in graphics mode, a shell that takes the console needs it back in
 # text mode, as an install's boot splash arranges for emergency.service.
 for unit in emergency.service rescue.service; do

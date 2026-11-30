@@ -1,13 +1,12 @@
 #!/usr/bin/python3 -I
 #
-# Try Omarchy: put a console in text or graphics mode (KDSETMODE), for
-# omarchy-try-hold.
+# Try Omarchy: put a console in text or graphics mode (KDSETMODE). The live
+# system's omarchy-try runs it from the session root as it soft-reboots.
 #
 # In graphics mode the kernel's console draws nothing more and leaves the
 # picture it last drew on the display: greetd's clear and the kernel's own
 # messages do not reach the screen, and the desktop's compositor finds the
-# display lit and takes the picture over (AQ_SPLASH_ADOPT). Text mode gives
-# the console back.
+# display lit and takes the picture over (AQ_SPLASH_ADOPT).
 #
 # Usage: omarchy-try-kdmode <tty> text|graphics
 

@@ -183,7 +183,8 @@ check "no unit failed" no_unit_failed
 # The soft reboot's transaction stops every unit at once, and a cycle among
 # their orderings makes systemd drop one of the stops, the starting screen's
 # among them.
-check "the soft reboot found no ordering cycle" try_ssh '! sudo journalctl -m -b -o cat | grep -q "Found ordering cycle"'
+check "the soft reboot found no ordering cycle" try_ssh \
+  'log=$(sudo journalctl -b -o cat) && [ -n "$log" ] && ! grep -q "Found ordering cycle" <<<"$log"'
 # The soft reboot ends on tty1 (systemd's reduce_vt()), where omarchy-try
 # leaves the starting screen, and Hyprland adopts the picture it finds lit
 # (AQ_SPLASH_ADOPT) rather than starting on black. The flag that offers it is

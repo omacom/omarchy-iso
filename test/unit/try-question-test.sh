@@ -523,10 +523,13 @@ printf 'sleep 3\n' >"$wl/install/user/first-run/wifi.sh"
 run_welcome() {
   rm -f "$wl/home/.local/state/omarchy/try-welcomed"
   : >"$wl/calls"
+  local status
   : >"$wl/adopt"
   env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" OMARCHY_TRY_WELCOME_WAIT="${1:-10}" \
     OMARCHY_TRY_ADOPT="$wl/adopt" bash "$LAYER_SCRIPTS/omarchy-try-welcome"
+  status=$?
   [[ ! -e $wl/adopt ]] || fail "the session left the starting screen's adopt flag for a later compositor"
+  return "$status"
 }
 : >"$wl/home/.local/state/omarchy/done/first-run-user"
 bash "$wl/install/user/first-run/wifi.sh" &

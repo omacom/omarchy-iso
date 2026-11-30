@@ -2,42 +2,30 @@
  * omarchy-image-write: put the root image on the install target at the speed
  * of the drive.
  *
- * `zstdcat image.zst | dd oflag=direct` is one thread that decodes, copies
- * and writes in turn, so the drive sees one request at a time and sits idle
- * while zstd works. Here the image is a sequence of independent zstd frames of
- * FRAME_SIZE bytes each, followed by a seek table listing every frame's
- * compressed and decompressed size (zstd's seekable format, as in the zstd
- * tree's contrib/seekable_format). From the table alone the target offset of
- * every frame is known before anything is decoded, and N threads can each
- * take the next frame, decode it into their own buffer and pwrite() it with
- * O_DIRECT. The seek table sits in a skippable frame, so the file stays an
- * ordinary .zst: `zstd -d` reads it unchanged.
- *
- *   omarchy-image-write pack           RAW IMAGE.zst
- *   omarchy-image-write write          IMAGE.zst TARGET [THREADS]
  *   omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]
  *
- * write-squashfs writes the one file inside a squashfs built for it, the
- * ISO's omarchy-root.sfs, without mounting it. squashfs compresses every
- * block of a file on its own and lists their sizes in the file's inode, so
- * that list is a seek table too: each block becomes a frame, decoded here
- * with libzstd like the frames of write. Read through a mount instead, the
- * kernel's squashfs decodes the same blocks behind one loop device and takes
- * 1.7 s for this image where libzstd takes 1.0 s (i5-12600K, page cache warm),
- * and the page cache it fills is the decoded file's, so the order below
- * could not tell what the verify left cached. The squashfs must hold one
- * regular file, compressed with zstd, without a fragment (mksquashfs
- * -no-fragments).
+ * One thread that decodes, copies and writes in turn (zstdcat | dd) gives the
+ * drive one request at a time, and it sits idle while zstd works. The ISO's
+ * omarchy-root.sfs is a squashfs holding one file, the raw root image.
+ * squashfs compresses every block of a file on its own and lists their sizes
+ * in the file's inode, so from that list alone the target offset of every
+ * block is known before anything is decoded. N threads each take the next
+ * block, decode it with libzstd into their own buffer and pwrite() it with
+ * O_DIRECT, without mounting the squashfs. Read through a mount instead, the
+ * kernel decodes the same blocks behind one loop device and takes 1.7 s for
+ * this image where libzstd takes 1.0 s (i5-12600K, page cache warm), and the
+ * page cache it fills is the decoded file's, so the order below could not tell
+ * what the verify left cached. The squashfs must hold one regular file,
+ * compressed with zstd, without a fragment (mksquashfs -no-fragments).
  *
- * write and write-squashfs leave frames that are all zeros unwritten, as dd
- * conv=sparse does: the target must not care what those blocks hold (a freshly
- * formatted partition, where btrfs references none of them).
+ * Blocks that are all zeros are left unwritten, as dd conv=sparse does: the
+ * target must not care what they hold (a freshly formatted partition, where
+ * btrfs references none of them).
  *
- * Exit status of write and write-squashfs: 0 written and synced; 2 the image
- * is not one this tool writes (no valid seek table, a squashfs of another
- * shape, or bad arguments), nothing written, so the caller can write it
- * another way; 1 failed: the target could not be used (missing, in use, too
- * small) or the write failed partway.
+ * Exit status: 0 written and synced; 2 the image is not one this tool writes
+ * (a squashfs of another shape, or bad arguments), nothing written, so the
+ * caller can write it another way; 1 failed: the target could not be used
+ * (missing, in use, too small) or the write failed partway.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -58,20 +46,11 @@
 #include <unistd.h>
 #include <zstd.h>
 
-#define FRAME_SIZE	(256 << 10)	/* pack: image bytes per frame */
-#define MAX_FRAME	(16 << 20)	/* write: largest frame accepted */
+#define MAX_FRAME	(16 << 20)	/* largest block accepted */
 #define ALIGN		4096		/* O_DIRECT: sizes and offsets */
-#define LEVEL		3
 #define MAX_THREADS	64
 #define MAX_BATCH	16		/* max consecutive frames per worker grab */
 #define DROP_WINDOW	(16 << 20)	/* drop uncached source pages after this many bytes */
-
-/* The seekable format: a skippable frame of 8-byte entries and a footer. */
-#define SEEK_TABLE_MAGIC	0x184D2A5Eu	/* skippable frame magic */
-#define SEEKABLE_MAGIC		0x8F92EAB1u	/* last 4 bytes of the file */
-#define SKIP_HEADER		8		/* magic, frame size */
-#define FOOTER			9		/* frames, descriptor, magic */
-#define ENTRY			8		/* compressed, decompressed size */
 
 /* squashfs 4.0, as in the kernel's fs/squashfs/squashfs_fs.h. */
 #define SQUASHFS_MAGIC		0x73717368u
@@ -101,18 +80,14 @@ static size_t nframes, max_dsize, max_csize, cached_frames, frame_batch = 1;
 static size_t stage_end, drop_start;
 static int src_fd = -1, target_fd, serialize_reads;
 static pthread_mutex_t read_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t *zero_frame;
-static size_t zero_frame_size;
 static _Alignas(64) atomic_size_t next_frame;
 static atomic_size_t bytes_written, zero_frames;
 static atomic_int failed;
 static pthread_mutex_t done_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t done_cv;
 static int done_count, expected_workers;
-static int squashfs_input;	/* write-squashfs: frames are squashfs blocks */
 /* Thread-nanoseconds, summed over the workers: reading and decoding the source
- * frames, in pwrite, and checking for zeros (the compressed bytes against the
- * zero frame, or a decoded frame for all zeros). */
+ * frames, in pwrite, and checking decoded frames for all zeros. */
 static atomic_uint_fast64_t decode_ns, write_ns, skip_ns;
 static volatile sig_atomic_t writing;
 
@@ -153,311 +128,26 @@ static uint64_t get_le64(const uint8_t *p)
 	return get_le32(p) | (uint64_t)get_le32(p + 4) << 32;
 }
 
-static void put_le32(uint8_t *p, uint32_t v)
-{
-	p[0] = v;
-	p[1] = v >> 8;
-	p[2] = v >> 16;
-	p[3] = v >> 24;
-}
-
-static const uint8_t *map_fd(int fd, const char *path, size_t *size, int status)
+static const uint8_t *map_fd(int fd, const char *path, size_t *size)
 {
 	struct stat st;
 	void *p;
 
 	if (fstat(fd, &st) < 0)
-		die(status, "%s: %s", path, strerror(errno));
+		die(REFUSED, "%s: %s", path, strerror(errno));
 	if (st.st_size == 0)
-		die(status, "%s: empty", path);
+		die(REFUSED, "%s: empty", path);
 	p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (p == MAP_FAILED)
-		die(status, "%s: %s", path, strerror(errno));
+		die(REFUSED, "%s: %s", path, strerror(errno));
 	*size = st.st_size;
 	return p;
-}
-
-static const uint8_t *map_file(const char *path, size_t *size, int status)
-{
-	const uint8_t *p;
-	int fd;
-
-	fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		die(status, "%s: %s", path, strerror(errno));
-	p = map_fd(fd, path, size, status);
-	close(fd);
-	return p;
-}
-
-/* How pack compresses a frame; write encodes its zero frame the same way. */
-static ZSTD_CCtx *pack_cctx(void)
-{
-	ZSTD_CCtx *cctx = ZSTD_createCCtx();
-
-	if (!cctx)
-		die(FAILED, "out of memory");
-	ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, LEVEL);
-	ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
-	return cctx;
 }
 
 /* All zero: the first byte is 0 and every byte equals the next one. */
 static int all_zero(const uint8_t *p, size_t n)
 {
 	return p[0] == 0 && memcmp(p, p + 1, n - 1) == 0;
-}
-
-struct pack_slot {
-	uint8_t *buf;
-	size_t csize;
-	size_t dsize;
-	int zero;
-	int ready;
-};
-
-struct pack_ctx {
-	const uint8_t *in;
-	size_t size, nframes, bound, ring;
-	const uint8_t *zero_frame;
-	size_t zero_frame_size;
-	struct pack_slot *slots;
-	atomic_size_t next;
-	size_t written;
-	pthread_mutex_t mu;
-	pthread_cond_t cv;
-	atomic_int failed;
-};
-
-static void *pack_worker(void *arg)
-{
-	struct pack_ctx *ctx = arg;
-	ZSTD_CCtx *cctx = pack_cctx();
-
-	for (;;) {
-		size_t k = atomic_fetch_add(&ctx->next, 1);
-		size_t pos, len, c;
-		struct pack_slot *slot;
-		int is_zero;
-
-		if (k >= ctx->nframes || atomic_load(&ctx->failed))
-			break;
-		pos = k * FRAME_SIZE;
-		len = ctx->size - pos < FRAME_SIZE ? ctx->size - pos : FRAME_SIZE;
-		slot = &ctx->slots[k % ctx->ring];
-
-		pthread_mutex_lock(&ctx->mu);
-		while (k >= ctx->written + ctx->ring && !atomic_load(&ctx->failed))
-			pthread_cond_wait(&ctx->cv, &ctx->mu);
-		pthread_mutex_unlock(&ctx->mu);
-		if (atomic_load(&ctx->failed))
-			break;
-
-		is_zero = all_zero(ctx->in + pos, len);
-		if (is_zero && len == FRAME_SIZE && ctx->zero_frame_size > 0) {
-			memcpy(slot->buf, ctx->zero_frame, ctx->zero_frame_size);
-			c = ctx->zero_frame_size;
-		} else {
-			c = ZSTD_compress2(cctx, slot->buf, ctx->bound, ctx->in + pos, len);
-			if (ZSTD_isError(c)) {
-				if (!atomic_exchange(&ctx->failed, 1))
-					fprintf(stderr, "omarchy-image-write: frame %zu: %s\n",
-						k, ZSTD_getErrorName(c));
-				pthread_mutex_lock(&ctx->mu);
-				pthread_cond_broadcast(&ctx->cv);
-				pthread_mutex_unlock(&ctx->mu);
-				break;
-			}
-		}
-
-		pthread_mutex_lock(&ctx->mu);
-		slot->csize = c;
-		slot->dsize = len;
-		slot->zero = is_zero;
-		slot->ready = 1;
-		pthread_cond_broadcast(&ctx->cv);
-		pthread_mutex_unlock(&ctx->mu);
-	}
-	ZSTD_freeCCtx(cctx);
-	return NULL;
-}
-
-static int pack(const char *raw, const char *out)
-{
-	size_t size, n, i, tsize, zeros = 0, packed = 0, bound = ZSTD_compressBound(FRAME_SIZE);
-	const uint8_t *in = map_file(raw, &size, FAILED);
-	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-	int threads = cpus < 1 ? 1 : cpus > 16 ? 16 : (int)cpus, started = 0;
-	pthread_t tid[MAX_THREADS];
-	uint8_t *bufs = NULL, *zbuf = NULL, *table;
-	void *zraw = NULL;
-	struct pack_ctx ctx;
-	ZSTD_CCtx *zcctx;
-	FILE *f;
-
-	if (size % ALIGN)
-		die(FAILED, "%s: %zu bytes, not a multiple of %d", raw, size, ALIGN);
-	n = (size + FRAME_SIZE - 1) / FRAME_SIZE;
-	if (n > (UINT32_MAX - FOOTER) / ENTRY)
-		die(FAILED, "%s: too big for a seek table", raw);
-	if ((size_t)threads > n)
-		threads = (int)n;
-	tsize = SKIP_HEADER + n * ENTRY + FOOTER;
-	table = malloc(tsize);
-	f = fopen(out, "wbe");
-
-	memset(&ctx, 0, sizeof(ctx));
-	ctx.in = in;
-	ctx.size = size;
-	ctx.nframes = n;
-	ctx.bound = bound;
-	ctx.ring = (size_t)threads * 4;
-	ctx.slots = calloc(ctx.ring, sizeof(*ctx.slots));
-	bufs = malloc(ctx.ring * bound);
-	zbuf = malloc(bound);
-	zraw = calloc(1, FRAME_SIZE);
-	if (!f || !table || !ctx.slots || !bufs || !zbuf || !zraw)
-		die(FAILED, "%s: %s", out, strerror(errno));
-	for (i = 0; i < ctx.ring; i++)
-		ctx.slots[i].buf = bufs + i * bound;
-
-	/* Pre-encode a full zero frame once so workers copy it instead of recompressing. */
-	zcctx = pack_cctx();
-	ctx.zero_frame_size = ZSTD_compress2(zcctx, zbuf, bound, zraw, FRAME_SIZE);
-	if (ZSTD_isError(ctx.zero_frame_size))
-		ctx.zero_frame_size = 0;
-	ctx.zero_frame = zbuf;
-	ZSTD_freeCCtx(zcctx);
-	free(zraw);
-
-	pthread_mutex_init(&ctx.mu, NULL);
-	pthread_cond_init(&ctx.cv, NULL);
-	for (int t = 0; t < threads; t++) {
-		if (pthread_create(&tid[t], NULL, pack_worker, &ctx) != 0)
-			break;
-		started++;
-	}
-	if (started == 0)
-		die(FAILED, "cannot start a thread");
-
-	for (i = 0; i < n; i++) {
-		struct pack_slot *slot = &ctx.slots[i % ctx.ring];
-		size_t c, len;
-
-		pthread_mutex_lock(&ctx.mu);
-		while (!slot->ready && !atomic_load(&ctx.failed))
-			pthread_cond_wait(&ctx.cv, &ctx.mu);
-		if (atomic_load(&ctx.failed)) {
-			pthread_mutex_unlock(&ctx.mu);
-			break;
-		}
-		c = slot->csize;
-		len = slot->dsize;
-		zeros += (size_t)slot->zero;
-		pthread_mutex_unlock(&ctx.mu);
-
-		packed += c;
-		if (fwrite(slot->buf, 1, c, f) != c) {
-			if (!atomic_exchange(&ctx.failed, 1))
-				fprintf(stderr, "omarchy-image-write: %s: %s\n", out, strerror(errno));
-			pthread_mutex_lock(&ctx.mu);
-			pthread_cond_broadcast(&ctx.cv);
-			pthread_mutex_unlock(&ctx.mu);
-			break;
-		}
-		put_le32(table + SKIP_HEADER + i * ENTRY, c);
-		put_le32(table + SKIP_HEADER + i * ENTRY + 4, len);
-
-		pthread_mutex_lock(&ctx.mu);
-		slot->ready = 0;
-		ctx.written = i + 1;
-		pthread_cond_broadcast(&ctx.cv);
-		pthread_mutex_unlock(&ctx.mu);
-	}
-
-	while (started--)
-		pthread_join(tid[started], NULL);
-	pthread_cond_destroy(&ctx.cv);
-	pthread_mutex_destroy(&ctx.mu);
-
-	if (atomic_load(&ctx.failed)) {
-		fclose(f);
-		free(ctx.slots);
-		free(bufs);
-		free(zbuf);
-		free(table);
-		munmap((void *)in, size);
-		return FAILED;
-	}
-
-	put_le32(table, SEEK_TABLE_MAGIC);
-	put_le32(table + 4, n * ENTRY + FOOTER);
-	put_le32(table + SKIP_HEADER + n * ENTRY, n);
-	table[SKIP_HEADER + n * ENTRY + 4] = 0;		/* no per-entry checksums */
-	put_le32(table + SKIP_HEADER + n * ENTRY + 5, SEEKABLE_MAGIC);
-	if (fwrite(table, 1, tsize, f) != tsize || fclose(f))
-		die(FAILED, "%s: %s", out, strerror(errno));
-	fprintf(stderr, "omarchy-image-write: packed %.2f GiB as %zu frames (%zu zero) into %.2f GiB\n",
-		size / 1073741824.0, n, zeros, (packed + tsize) / 1073741824.0);
-
-	free(ctx.slots);
-	free(bufs);
-	free(zbuf);
-	free(table);
-	munmap((void *)in, size);
-	return 0;
-}
-
-/*
- * Place every frame from the seek table at the end of the file, touching none
- * of the frames. Everything the table claims is checked against the file: the
- * frames must cover it exactly up to the table, and each must decode to a size
- * O_DIRECT can write. A frame whose data disagrees with its entry fails later,
- * when it decodes to a different size or its checksum does not match.
- */
-static off_t read_seek_table(size_t size)
-{
-	const uint8_t *footer;
-	size_t n, table, pos = 0;
-	off_t dst = 0;
-
-	if (size < SKIP_HEADER + FOOTER)
-		die(REFUSED, "no seek table: not an image packed by omarchy-image-write");
-	footer = image + size - FOOTER;
-	if (get_le32(footer + 5) != SEEKABLE_MAGIC)
-		die(REFUSED, "no seek table: not an image packed by omarchy-image-write");
-	n = get_le32(footer);
-	if (footer[4] != 0)
-		die(REFUSED, "seek table: unsupported descriptor 0x%02x", footer[4]);
-	if (n == 0 || n > (size - SKIP_HEADER - FOOTER) / ENTRY)
-		die(REFUSED, "seek table: %zu frames do not fit a %zu-byte file", n, size);
-	table = size - FOOTER - n * ENTRY - SKIP_HEADER;
-	if (get_le32(image + table) != SEEK_TABLE_MAGIC ||
-	    get_le32(image + table + 4) != n * ENTRY + FOOTER)
-		die(REFUSED, "seek table: bad frame header at byte %zu", table);
-
-	frames = calloc(n, sizeof(*frames));
-	if (!frames)
-		die(REFUSED, "out of memory");
-	size_t max_bound = ZSTD_compressBound(MAX_FRAME);
-
-	for (nframes = 0; nframes < n; nframes++) {
-		const uint8_t *e = image + table + SKIP_HEADER + nframes * ENTRY;
-		size_t c = get_le32(e), d = get_le32(e + 4);
-
-		if (c == 0 || c > table - pos || c > max_bound || d == 0 || d > MAX_FRAME || d % ALIGN)
-			die(REFUSED, "seek table: frame %zu: %zu bytes decoding to %zu", nframes, c, d);
-		frames[nframes] = (struct frame){ pos, c, dst, d, 0 };
-		if (d > max_dsize)
-			max_dsize = d;
-		if (c > max_csize)
-			max_csize = c;
-		pos += c;
-		dst += d;
-	}
-	if (pos != table)
-		die(REFUSED, "seek table: frames cover %zu of the %zu bytes before it", pos, table);
-	return dst;
 }
 
 /*
@@ -504,7 +194,7 @@ static uint8_t *squashfs_inodes(uint64_t start, uint64_t end, size_t *len)
 }
 
 /*
- * write-squashfs: the frames are the data blocks of the squashfs's one file,
+ * The frames are the data blocks of the squashfs's one file,
  * read from its inode. mksquashfs writes a directory's entries before the
  * directory, so with one file and the root directory the file's inode comes
  * first. Its blocks lie back to back from start_block, each the size its list
@@ -597,30 +287,6 @@ static off_t squashfs_frames(size_t size)
 	return dst;
 }
 
-/*
- * pack's encoding of a full-size frame of zeros, made here the same way. zstd
- * encodes the same input with the same settings to the same bytes, so a frame
- * identical to it decodes to zeros and is skipped without decoding: 7,162 of
- * the root image's 26,124 frames. If the libzstd that packed the image
- * encoded zeros differently, nothing matches and every frame is decoded,
- * which is only slower.
- */
-static void encode_zero_frame(void)
-{
-	size_t bound = ZSTD_compressBound(max_dsize);
-	ZSTD_CCtx *cctx = pack_cctx();
-	void *zeros = calloc(1, max_dsize);
-
-	zero_frame = malloc(bound);
-	if (!zeros || !zero_frame)
-		die(FAILED, "out of memory");
-	zero_frame_size = ZSTD_compress2(cctx, zero_frame, bound, zeros, max_dsize);
-	if (ZSTD_isError(zero_frame_size))
-		zero_frame_size = 0;
-	free(zeros);
-	ZSTD_freeCCtx(cctx);
-}
-
 static uint64_t now_ns(void)
 {
 	struct timespec t;
@@ -709,18 +375,7 @@ static int decode_and_write(ZSTD_DCtx *dctx, uint8_t *buf, const uint8_t *cbuf,
 		fail("frame %zu: read at byte %zu: %s", k, f->src, strerror(-err));
 		return -1;
 	}
-	if (f->stored) {
-		n = f->dsize;
-	} else {
-		if (!squashfs_input && f->dsize == max_dsize &&
-		    f->csize == zero_frame_size &&
-		    memcmp(cbuf, zero_frame, zero_frame_size) == 0) {
-			(*local_zeros)++;
-			*skip += now_ns() - t0;
-			return 0;
-		}
-		n = ZSTD_decompressDCtx(dctx, buf, f->dsize, cbuf, f->csize);
-	}
+	n = f->stored ? f->dsize : ZSTD_decompressDCtx(dctx, buf, f->dsize, cbuf, f->csize);
 	t1 = now_ns();
 	*decode += t1 - t0;
 	if (ZSTD_isError(n) || n != f->dsize) {
@@ -873,7 +528,7 @@ static int frame_cached(const unsigned char *vec, const struct frame *f, size_t 
 
 /*
  * Which pages of the image the page cache holds, taken before this tool reads
- * any of it: reading the seek table faults in its surroundings too (btrfs
+ * any of it: reading the inode table faults in its surroundings too (btrfs
  * reads ahead at least 4 MiB), which says nothing about what the verify left.
  */
 static unsigned char *cache_snapshot(size_t size)
@@ -1008,14 +663,9 @@ static int write_image(const char *path, const char *target, int threads)
 	src_fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (src_fd < 0)
 		die(REFUSED, "%s: %s", path, strerror(errno));
-	image = map_fd(src_fd, path, &size, REFUSED);
+	image = map_fd(src_fd, path, &size);
 	cached = cache_snapshot(size);
-	if (squashfs_input) {
-		total = squashfs_frames(size);
-	} else {
-		total = read_seek_table(size);
-		encode_zero_frame();
-	}
+	total = squashfs_frames(size);
 	plan_order(cached);
 	/*
 	 * Unmap before workers start and read frames with pread() in batches:
@@ -1100,9 +750,7 @@ int main(int argc, char **argv)
 {
 	signal(SIGBUS, on_sigbus);
 
-	if (argc == 4 && !strcmp(argv[1], "pack"))
-		return pack(argv[2], argv[3]);
-	if ((argc == 4 || argc == 5) && (!strcmp(argv[1], "write") || !strcmp(argv[1], "write-squashfs"))) {
+	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "write-squashfs")) {
 		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 		int threads = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
 
@@ -1116,10 +764,7 @@ int main(int argc, char **argv)
 		}
 		if (threads < 1 || threads > MAX_THREADS)
 			die(REFUSED, "threads: 1 to %d", MAX_THREADS);
-		squashfs_input = !strcmp(argv[1], "write-squashfs");
 		return write_image(argv[2], argv[3], threads);
 	}
-	die(REFUSED, "usage: omarchy-image-write pack RAW IMAGE.zst\n"
-	    "       omarchy-image-write write IMAGE.zst TARGET [THREADS]\n"
-	    "       omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]");
+	die(REFUSED, "usage: omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]");
 }

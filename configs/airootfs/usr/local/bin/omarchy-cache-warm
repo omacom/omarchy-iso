@@ -34,8 +34,7 @@ wait_for_boot_checks() {
 warm_offline_mirror() {
   local arch_dir image mem_avail_kb half_kb headroom_kb budget_kb spent_kb=0 size_kb path
   arch_dir="$bootmnt/arch/$(uname -m)"
-  image="$arch_dir/omarchy-root.img.zst"
-  [[ -f $image ]] || image="$arch_dir/omarchy-root.sfs"
+  image="$arch_dir/omarchy-root.sfs"
   [[ -f $image || -d $mirror ]] || return 0
 
   # Reserve 2 GiB for the live system, wizard, and installer; fall back to

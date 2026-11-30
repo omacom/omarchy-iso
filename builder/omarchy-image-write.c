@@ -357,134 +357,132 @@ static void drop_behind(size_t src_end, size_t page)
 	}
 }
 
-static int decode_and_write(ZSTD_DCtx *dctx, uint8_t *buf, const uint8_t *cbuf,
-			    size_t k, int err, uint64_t t0, uint64_t *decode,
-			    uint64_t *write, uint64_t *skip,
-			    size_t *local_bytes, size_t *local_zeros)
+/* One worker thread: its buffers, the frames it has taken, and its share of
+ * the totals, added up once at the end. */
+struct worker {
+	ZSTD_DCtx *dctx;
+	uint8_t *buf, *cbuf;	/* the decoded frame, aligned for O_DIRECT; the compressed one */
+	size_t next, end;	/* its batch, in order[] */
+	size_t page;
+	uint64_t decode, write, skip;
+	size_t bytes, zeros;
+};
+
+static int read_frame(struct worker *w, const struct frame *f)
 {
-	const struct frame *f = &frames[k];
+	if (f->csize == 0)
+		return 0;
+	return pread_all(src_fd, f->stored ? w->buf : w->cbuf, f->csize, (off_t)f->src);
+}
+
+/*
+ * Take the next frame and read it. NULL when there is none left or a worker
+ * has failed.
+ *
+ * Uncached frames are read in file order under a lock, so kernel readahead
+ * stays sequential; decode and O_DIRECT pwrite() still run in parallel.
+ * Cached frames are taken in batches and read in parallel.
+ */
+static const struct frame *take_frame(struct worker *w, int *err)
+{
+	const struct frame *f = NULL;
+
+	if (atomic_load(&failed))
+		return NULL;
+	if (serialize_reads) {
+		pthread_mutex_lock(&read_mu);
+		w->next = atomic_fetch_add(&next_frame, 1);
+		if (w->next < stage_end && !atomic_load(&failed)) {
+			f = &frames[order[w->next]];
+			*err = read_frame(w, f);
+			if (!*err && f->csize > 0)
+				drop_behind(f->src + f->csize, w->page);
+		}
+		pthread_mutex_unlock(&read_mu);
+		return atomic_load(&failed) ? NULL : f;
+	}
+	if (w->next == w->end) {
+		w->next = atomic_fetch_add(&next_frame, frame_batch);
+		if (w->next >= stage_end)
+			return NULL;
+		w->end = w->next + frame_batch < stage_end ? w->next + frame_batch : stage_end;
+	}
+	f = &frames[order[w->next++]];
+	*err = read_frame(w, f);
+	return f;
+}
+
+/* Decode a frame that was read since t0, and write it unless it is zeros. */
+static int decode_and_write(struct worker *w, const struct frame *f, int err, uint64_t t0)
+{
+	size_t k = f - frames, n;
 	uint64_t t1;
-	size_t n;
 
 	if (f->csize == 0) {
-		(*local_zeros)++;
-		*skip += now_ns() - t0;
+		w->zeros++;
+		w->skip += now_ns() - t0;
 		return 0;
 	}
 	if (err) {
 		fail("frame %zu: read at byte %zu: %s", k, f->src, strerror(-err));
 		return -1;
 	}
-	n = f->stored ? f->dsize : ZSTD_decompressDCtx(dctx, buf, f->dsize, cbuf, f->csize);
+	n = f->stored ? f->dsize : ZSTD_decompressDCtx(w->dctx, w->buf, f->dsize, w->cbuf, f->csize);
 	t1 = now_ns();
-	*decode += t1 - t0;
+	w->decode += t1 - t0;
 	if (ZSTD_isError(n) || n != f->dsize) {
 		fail("frame %zu: %s", k, ZSTD_isError(n) ?
 		     ZSTD_getErrorName(n) : "decoded to the wrong size");
 		return -1;
 	}
-	if (all_zero(buf, n)) {
-		(*local_zeros)++;
-		*skip += now_ns() - t1;
+	if (all_zero(w->buf, n)) {
+		w->zeros++;
+		w->skip += now_ns() - t1;
 		return 0;
 	}
 	t0 = now_ns();
-	*skip += t0 - t1;
-	err = pwrite_all(target_fd, buf, n, f->dst);
-	*write += now_ns() - t0;
+	w->skip += t0 - t1;
+	err = pwrite_all(target_fd, w->buf, n, f->dst);
+	w->write += now_ns() - t0;
 	if (err) {
 		fail("write at byte %lld: %s", (long long)f->dst, strerror(-err));
 		return -1;
 	}
-	*local_bytes += n;
+	w->bytes += n;
 	return 0;
 }
 
 static void *worker(void *arg)
 {
-	ZSTD_DCtx *dctx = ZSTD_createDCtx();
-	uint8_t *buf = NULL, *cbuf = NULL;
-	uint64_t decode = 0, write = 0, skip = 0, t0;
-	size_t local_bytes = 0, local_zeros = 0;
-	size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	struct worker w = { .dctx = ZSTD_createDCtx(), .page = sysconf(_SC_PAGESIZE) };
+	const struct frame *f;
+	uint64_t t0;
+	int err = 0;
 
 	(void)arg;
-	if (!dctx || posix_memalign((void **)&buf, ALIGN, max_dsize) ||
-	    (max_csize > 0 && !(cbuf = malloc(max_csize)))) {
+	if (!w.dctx || posix_memalign((void **)&w.buf, ALIGN, max_dsize) ||
+	    !(w.cbuf = malloc(max_csize + 1))) {
 		fail("out of memory");
-		goto out;
-	}
-	if (serialize_reads) {
-		/*
-		 * Cold/uncached stage: serialize pread() in strict file order
-		 * so kernel readahead stays sequential; decode and O_DIRECT
-		 * pwrite() still run in parallel across all workers.
-		 */
-		while (!atomic_load(&failed)) {
-			size_t idx, k = 0;
-			const struct frame *f;
-			int err = 0;
-
-			t0 = now_ns();
-			pthread_mutex_lock(&read_mu);
-			idx = atomic_fetch_add(&next_frame, 1);
-			if (idx < stage_end && !atomic_load(&failed)) {
-				k = order[idx];
-				f = &frames[k];
-				if (f->csize > 0) {
-					err = pread_all(src_fd, f->stored ? buf : cbuf,
-							f->stored ? f->dsize : f->csize,
-							(off_t)f->src);
-					if (!err)
-						drop_behind(f->src + f->csize, page);
-				}
-			}
-			pthread_mutex_unlock(&read_mu);
-			if (idx >= stage_end || atomic_load(&failed))
-				break;
-			if (decode_and_write(dctx, buf, cbuf, k, err, t0,
-					     &decode, &write, &skip,
-					     &local_bytes, &local_zeros) < 0)
-				goto out;
-		}
 	} else {
-		while (!atomic_load(&failed)) {
-			size_t base = atomic_fetch_add(&next_frame, frame_batch);
-			size_t end = base + frame_batch < stage_end ? base + frame_batch : stage_end;
-
-			if (base >= stage_end)
-				break;
-			for (size_t idx = base; idx < end && !atomic_load(&failed); idx++) {
-				size_t k = order[idx];
-				const struct frame *f = &frames[k];
-				int err = 0;
-
-				t0 = now_ns();
-				if (f->csize > 0)
-					err = pread_all(src_fd, f->stored ? buf : cbuf,
-							f->stored ? f->dsize : f->csize,
-							(off_t)f->src);
-				if (decode_and_write(dctx, buf, cbuf, k, err, t0,
-						     &decode, &write, &skip,
-						     &local_bytes, &local_zeros) < 0)
-					goto out;
-			}
-		}
+		do {
+			t0 = now_ns();
+			f = take_frame(&w, &err);
+		} while (f && !decode_and_write(&w, f, err, t0));
 	}
-out:
-	atomic_fetch_add(&bytes_written, local_bytes);
-	atomic_fetch_add(&zero_frames, local_zeros);
-	atomic_fetch_add(&decode_ns, decode);
-	atomic_fetch_add(&write_ns, write);
-	atomic_fetch_add(&skip_ns, skip);
+
+	atomic_fetch_add(&bytes_written, w.bytes);
+	atomic_fetch_add(&zero_frames, w.zeros);
+	atomic_fetch_add(&decode_ns, w.decode);
+	atomic_fetch_add(&write_ns, w.write);
+	atomic_fetch_add(&skip_ns, w.skip);
 	pthread_mutex_lock(&done_mu);
 	done_count++;
 	if (done_count >= expected_workers)
 		pthread_cond_broadcast(&done_cv);
 	pthread_mutex_unlock(&done_mu);
-	free(cbuf);
-	free(buf);
-	ZSTD_freeDCtx(dctx);
+	free(w.cbuf);
+	free(w.buf);
+	ZSTD_freeDCtx(w.dctx);
 	return NULL;
 }
 

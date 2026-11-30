@@ -88,6 +88,9 @@ squashfs() { # output, mksquashfs options
 seal() {
   "$tool" seal "$1" 2>"$work/stderr" || fail "seals $1" "$(cat "$work/stderr")"
 }
+damage() { # what, input, output, options; see image_write_images.py
+  python3 "$ROOT/test/unit/image_write_images.py" "$@"
+}
 image="$work/image.sfs"
 squashfs "$image" -comp zstd -b 256K -no-fragments
 cp "$image" "$work/unsealed.sfs"
@@ -358,19 +361,8 @@ a block list longer than the inode table|24|0x40000000|block list runs past the 
 LIES
 
 # The inode table cut short: the file's inode does not fit in it.
-short_inode() { # output, inode type, bytes left
-  python3 - "$work/plain-inodes.sfs" "$@" <<'PY'
-import struct, sys
-data = bytearray(open(sys.argv[1], "rb").read())
-kind, size = int(sys.argv[3]), int(sys.argv[4])
-table = struct.unpack_from("<Q", data, 64)[0]
-struct.pack_into("<HH", data, table, 0x8000 | size, kind)
-struct.pack_into("<Q", data, 72, table + 2 + size)
-open(sys.argv[2], "wb").write(data)
-PY
-}
 while IFS='|' read -r description kind size message; do
-  short_inode "$work/short-inode.sfs" "$kind" "$size"
+  damage short-inode "$work/plain-inodes.sfs" "$work/short-inode.sfs" "$kind" "$size"
   target "$work/target" 170
   run write-squashfs "$work/short-inode.sfs" "$work/target"
   untouched 2 "write-squashfs refuses $description" "$work/target"
@@ -454,32 +446,17 @@ pass "a damaged checksum fails the write"
 
 # A block that was bad before it was sealed: its checksum is right, so only
 # decoding it can tell.
-bad_block() { # output, contents
-  python3 - "$work/unsealed.sfs" "$1" "$2" "$text" <<'PY'
-import sys
-data, text = bytearray(open(sys.argv[1], "rb").read()), int(sys.argv[4])
-size = data.index(b"\x28\xb5\x2f\xfd", text + 1) - text  # up to the next block
-if sys.argv[3] == "zeros":
-    block = bytes(size)
-else:  # a whole zstd frame of too few bytes: one raw block
-    n = size - 9
-    assert 0 < n < 256, n
-    block = b"\x28\xb5\x2f\xfd\x20" + bytes([n]) + (n << 3 | 1).to_bytes(3, "little") + b"x" * n
-data[text:text + size] = block
-open(sys.argv[2], "wb").write(data)
-PY
-  seal "$1"
-}
 while IFS='|' read -r contents message; do
-  bad_block "$work/bad-block.sfs" "$contents"
+  damage bad-block "$work/unsealed.sfs" "$work/bad-block.sfs" "$text" "$contents"
+  seal "$work/bad-block.sfs"
   target "$work/target" 0
   run write-squashfs "$work/bad-block.sfs" "$work/target" 3
   [[ $status == 1 ]] && grep -q "frame 6: $message" "$work/stderr" ||
-    fail "a sealed block of $contents fails the write" "status $status: $(cat "$work/stderr")"
-  pass "a sealed block of $contents fails the write"
+    fail "a block sealed bad ($contents) fails the write" "status $status: $(cat "$work/stderr")"
+  pass "a block sealed bad ($contents) fails the write"
 done <<'BAD'
 zeros|Unknown frame descriptor
-too few bytes|decoded to the wrong size
+short|decoded to the wrong size
 BAD
 
 # --- faults ------------------------------------------------------------------

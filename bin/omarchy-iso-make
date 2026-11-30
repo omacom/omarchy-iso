@@ -149,8 +149,8 @@ while [[ $# -gt 0 ]]; do
   # The release rehearsal: --local-source holds omarchy-pkgs with omarchy and
   # omarchy-settings pinned the way a release is (test/rehearsal-pins). Those
   # two are built from it, under their release names, and omarchy-boot-systemd
-  # with them where it is there; omarchy-nvim and every other package come
-  # from edge as published. The ISO ends in -rehearsal.
+  # with them for OMARCHY_ISO_BOOT_LOADER=systemd-boot; omarchy-nvim and every
+  # other package come from edge as published. The ISO ends in -rehearsal.
   --rehearsal)
     REHEARSAL=1
     shift
@@ -176,9 +176,10 @@ if [[ -n $REHEARSAL ]]; then
   OMARCHY_ISO_REF=rehearsal
   OMARCHY_MIRROR=edge
   # omarchy-boot-systemd is released in lockstep with them, where the pkgs
-  # checkout has it.
+  # checkout has it. It provides omarchy-boot, so a Limine ISO built with it
+  # would resolve it as omarchy's boot stack, and it conflicts with limine.
   rehearsal_packages="omarchy-settings omarchy"
-  [[ ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
+  [[ ${OMARCHY_ISO_BOOT_LOADER:-} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
   : "${OMARCHY_LOCAL_PACKAGES:=$rehearsal_packages}"
 fi
 

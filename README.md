@@ -130,7 +130,7 @@ Pass `--release-iso` to `test/integration` when starting from a shipped release 
 
 ### Release rehearsal and RC validation
 
-Twice a day, "Install test" builds `quattro`'s tip as a release using `test/rehearsal-pins` (`bin/omarchy-pkgs release rc`, lockstep `omarchy-boot-systemd` when present, `--local-source --rehearsal` producing `*-rehearsal.iso`, all other packages from edge) and runs every install job. Trigger or build it manually:
+Twice a day, "Install test" builds `quattro`'s tip as a release using `test/rehearsal-pins` (`bin/omarchy-pkgs release rc`, lockstep `omarchy-boot-systemd` with `OMARCHY_ISO_BOOT_LOADER=systemd-boot`, `--local-source --rehearsal` producing `*-rehearsal.iso`, all other packages from edge) and runs every install job. Trigger or build it manually:
 
 ```bash
 gh workflow run install-test.yml --ref <branch> -f channel=rehearsal

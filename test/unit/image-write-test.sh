@@ -358,18 +358,28 @@ a block list longer than the inode table|24|0x40000000|block list runs past the 
 LIES
 
 # The inode table cut short: the file's inode does not fit in it.
-python3 - "$work/plain-inodes.sfs" "$work/short-inode.sfs" <<'PY'
+short_inode() { # output, inode type, bytes left
+  python3 - "$work/plain-inodes.sfs" "$@" <<'PY'
 import struct, sys
 data = bytearray(open(sys.argv[1], "rb").read())
+kind, size = int(sys.argv[3]), int(sys.argv[4])
 table = struct.unpack_from("<Q", data, 64)[0]
-struct.pack_into("<H", data, table, 0x8000 | 40)
-struct.pack_into("<Q", data, 72, table + 42)
+struct.pack_into("<HH", data, table, 0x8000 | size, kind)
+struct.pack_into("<Q", data, 72, table + 2 + size)
 open(sys.argv[2], "wb").write(data)
 PY
-target "$work/target" 170
-run write-squashfs "$work/short-inode.sfs" "$work/target"
-untouched 2 "write-squashfs refuses an inode cut short" "$work/target"
-grep -qF "short inode" "$work/stderr" || fail "says the inode is cut short" "$(cat "$work/stderr")"
+}
+while IFS='|' read -r description kind size message; do
+  short_inode "$work/short-inode.sfs" "$kind" "$size"
+  target "$work/target" 170
+  run write-squashfs "$work/short-inode.sfs" "$work/target"
+  untouched 2 "write-squashfs refuses $description" "$work/target"
+  grep -qF "$message" "$work/stderr" || fail "says why it refuses $description" "$(cat "$work/stderr")"
+done <<'SHORT'
+an extended inode cut short|9|40|short inode
+a basic inode cut short|2|20|short inode
+an inode table shorter than any inode|9|10|empty inode table
+SHORT
 
 target "$work/small" 170 $((raw_size - 4096))
 run write-squashfs "$image" "$work/small"
@@ -442,6 +452,36 @@ run write-squashfs "$work/bad-sum.sfs" "$work/target" 1
 [[ $status == 1 ]] || fail "a damaged checksum fails the write" "status $status: $(cat "$work/stderr")"
 pass "a damaged checksum fails the write"
 
+# A block that was bad before it was sealed: its checksum is right, so only
+# decoding it can tell.
+bad_block() { # output, contents
+  python3 - "$work/unsealed.sfs" "$1" "$2" "$text" <<'PY'
+import sys
+data, text = bytearray(open(sys.argv[1], "rb").read()), int(sys.argv[4])
+size = data.index(b"\x28\xb5\x2f\xfd", text + 1) - text  # up to the next block
+if sys.argv[3] == "zeros":
+    block = bytes(size)
+else:  # a whole zstd frame of too few bytes: one raw block
+    n = size - 9
+    assert 0 < n < 256, n
+    block = b"\x28\xb5\x2f\xfd\x20" + bytes([n]) + (n << 3 | 1).to_bytes(3, "little") + b"x" * n
+data[text:text + size] = block
+open(sys.argv[2], "wb").write(data)
+PY
+  seal "$1"
+}
+while IFS='|' read -r contents message; do
+  bad_block "$work/bad-block.sfs" "$contents"
+  target "$work/target" 0
+  run write-squashfs "$work/bad-block.sfs" "$work/target" 3
+  [[ $status == 1 ]] && grep -q "frame 6: $message" "$work/stderr" ||
+    fail "a sealed block of $contents fails the write" "status $status: $(cat "$work/stderr")"
+  pass "a sealed block of $contents fails the write"
+done <<'BAD'
+zeros|Unknown frame descriptor
+too few bytes|decoded to the wrong size
+BAD
+
 # --- faults ------------------------------------------------------------------
 # What a bad drive or stick does to the tool, injected by a preloaded library
 # (image-write-faults.c). Built without the sanitizers, whose own preload does
@@ -454,12 +494,13 @@ compile -O1 -g -o "$plain" "$source"
 compile -O1 -shared -fPIC -o "$work/faults.so" "$ROOT/test/unit/image-write-faults.c"
 
 # $1: the fault. Runs on a cold image when $2 is "none", so the serialized
-# reads take it, and on a cached one when it is "all".
+# reads take it, and on a cached one when it is "all". The target is filled with
+# $3, zeros if not given, and written with $4 threads, 3 if not given.
 faulted() {
   cache "$2" "$disk/image.sfs"
-  target "$work/target" 0
+  target "$work/target" "${3:-0}"
   status=0
-  FAULT="$1" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/image.sfs" "$work/target" 3 \
+  FAULT="$1" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/image.sfs" "$work/target" "${4:-3}" \
     2>"$work/stderr" || status=$?
 }
 
@@ -494,6 +535,65 @@ OMARCHY_IMAGE_WRITE_PROGRESS="$work/progress-threads" faulted "pthread_create 1 
   [[ $(cat "$work/progress-threads") == "11 11" ]] ||
   fail "writes with the threads that start" "status $status: $(cat "$work/stderr")"
 pass "writes with the threads that start"
+
+# A read error on the stick while the image is mapped arrives as SIGBUS: here,
+# from a mapping longer than the file. Nothing is written, and status 2 lets the
+# caller write the image another way.
+faulted "fstat 0 grow" all 170
+grep -q "read error on the image" "$work/stderr" || fail "says the image could not be read" "$(cat "$work/stderr")"
+untouched 2 "a read error on the mapped image leaves the target untouched" "$work/target"
+
+faulted "mincore 0 ENOMEM" all
+[[ $status == 0 ]] && cmp -s "$work/target" "$raw" && grep -q " 0 cached," "$work/stderr" ||
+  fail "writes when the page cache cannot be asked" "status $status: $(cat "$work/stderr")"
+pass "writes when the page cache cannot be asked"
+
+# Every allocation fails once. The write may do without it, refuse before it
+# wrote anything, or fail, and says so in one message. One thread, so that no
+# other writes the frames of one that could not start.
+declare -A ends=([0]=0 [1]=0 [2]=0)
+for ((i = 0; i < 30; i++)); do
+  faulted "alloc $i" all 170 1
+  case $status in
+    0) cmp -s -n $((4 * frame)) "$work/target" "$raw" && cmp -s -i $((6 * frame)) "$work/target" "$raw" ||
+      fail "a write without allocation $i is whole" ;;
+    1 | 2) [[ $(wc -l <"$work/stderr") == 1 ]] || fail "says once that allocation $i failed" "$(cat "$work/stderr")" ;;
+    *) fail "ends cleanly without allocation $i" "status $status: $(cat "$work/stderr")" ;;
+  esac
+  ((ends[$status] += 1))
+  if ((status == 2)); then
+    ((ends[1] == 0)) || fail "refuses only before it starts to write" "allocation $i: $(cat "$work/stderr")"
+    untouched 2 "writes nothing without allocation $i" "$work/target" >/dev/null
+  fi
+done
+((status == 0 && ends[1] > 0 && ends[2] > 0)) ||
+  fail "every allocation failed once" "statuses: 0 ${ends[0]}, 1 ${ends[1]}, 2 ${ends[2]}; the last was $status"
+pass "a failed allocation refuses or fails the write (${ends[2]} refused, ${ends[1]} failed)"
+
+cp "$work/unsealed.sfs" "$work/full.sfs"
+status=0
+FAULT="pwrite 0 ENOSPC" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/full.sfs" 2>"$work/stderr" || status=$?
+[[ $status == 1 ]] && grep -q "No space left on device" "$work/stderr" && cmp -s "$work/full.sfs" "$work/unsealed.sfs" ||
+  fail "a seal that cannot be written fails" "status $status: $(cat "$work/stderr")"
+pass "a seal that cannot be written fails"
+
+# The uncached reads drop the pages behind them every 16 MiB, and never a page
+# still to be read, so a machine that cannot hold the image does not fill its
+# memory.
+mkdir "$work/long"
+python3 -c 'import random, sys; open(sys.argv[1], "wb").write(random.Random(2).randbytes(40 << 20))' "$work/long/omarchy-root.img"
+mksquashfs "$work/long" "$disk/long.sfs" -noappend -no-xattrs -quiet -no-progress -comp zstd -b 1M -no-fragments -noD >/dev/null
+seal "$disk/long.sfs"
+cache none "$disk/long.sfs"
+target "$work/long.target" 0 $((40 << 20))
+status=0
+FAULT_LOG="$work/drops" LD_PRELOAD="$work/faults.so" "$plain" write-squashfs "$disk/long.sfs" "$work/long.target" 4 \
+  2>"$work/stderr" || status=$?
+[[ $status == 0 ]] && cmp -s "$work/long.target" "$work/long/omarchy-root.img" ||
+  fail "writes an image of more than one drop window" "status $status: $(cat "$work/stderr")"
+[[ $(grep "^drop .* [1-9]" "$work/drops") == $'drop 0 16777216\ndrop 16777216 16777216' ]] ||
+  fail "uncached reads drop the pages behind them" "$(grep "^drop" "$work/drops")"
+pass "uncached reads drop the pages behind them"
 
 # With part of the image cached, all of it is dropped after the cached frames
 # and again at the end. Not checked by what stays in the cache: readahead still

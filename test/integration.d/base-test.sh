@@ -433,7 +433,7 @@ ocr_screen_once() {
 }
 
 wait_for_screen() {
-  local text="$1" timeout="$2" waited=0 slug
+  local text="$1" timeout="$2" started=$SECONDS slug
 
   until ocr_screen | grep -qi "$text"; do
     if ! vm_running; then
@@ -441,7 +441,7 @@ wait_for_screen() {
       return 1
     fi
 
-    if ((waited >= timeout)); then
+    if ((SECONDS - started >= timeout)); then
       slug=${text,,}
       slug=${slug// /-}
       slug=${slug//[^a-z0-9-]/}
@@ -450,8 +450,7 @@ wait_for_screen() {
       return 1
     fi
 
-    sleep 3
-    ((waited += 3))
+    sleep 2
   done
 
   sleep 1
@@ -537,23 +536,28 @@ installed_boot_loader() {
 # systemd-boot install, every omarchy-splash Limine install, and legacy BIOS
 # or rebuilt Limine installs) asks with the splash's field, or Plymouth's
 # lock field, under the
-# logo: OCR reads the logo ("OMARCHY", "OMARCHS" at this size, "0MMARCHY"
-# with tesseract 5.5) and nothing else: one short word around "arch". Once an encrypted run has
-# shown nothing but the logo for two samples in a row, nothing but that
-# prompt is listening to the keyboard, so type the passphrase blind. The
-# installer's dashboard always carries more text ("Installing Omarchy",
-# the tip line), and so does a booted system; the splash between the reboot
-# and the prompt discards keystrokes. Takes the screen's text, the name of
-# the caller's count of logo-only samples and a name for the screenshot,
-# and succeeds when it typed the passphrase.
+# logo: OCR reads the bitmap logo (which can garble with shading/themes into
+# "OMARCHY", "OMARCHS", "0MMARCHY", "nmaeryy", "nmAgray", or blank, optionally
+# with a 2-letter layout badge like "DE") and no real UI text. Once an encrypted
+# run has shown a logo-only screen for two samples in a row, nothing but that
+# prompt is listening to the keyboard, so type the passphrase blind. Reject
+# real console/UI words so login prompts, "Reboot Now", boot menus, installer
+# screens, and errors never receive blind keystrokes. Takes the screen's text,
+# the name of the caller's count of logo-only samples and a name for the
+# screenshot, and succeeds when it typed the passphrase.
 answer_luks_prompt() {
   local text="$1" shot="$3" screen_words=${1//[^[:alpha:]]/}
   local -n logo_samples="$2"
 
   if grep -qiE "password is required|enter passphrase|unlocking" <<<"$text"; then
     capture_console "success-$shot"
-  elif [[ ${screen_words,,} =~ ^([a-z]{0,3}arch[a-z]{0,3})?$ ]]; then
-    ((++logo_samples >= 2)) || return 1
+  elif (( ${#screen_words} <= 10 )) && ! grep -qiE "login|reboot|install|error|panic|shell|grub|limine|boot|root|archiso" <<<"$text"; then
+    # Require 4 samples for a completely blank screen so early UEFI black frames
+    # never trigger a premature unlock cooldown before the splash appears;
+    # a rendered logo word unlocks on the 2nd sample (~2 s).
+    local needed=2
+    [[ -n $screen_words ]] || needed=4
+    ((++logo_samples >= needed)) || return 1
     capture_console "success-$shot-blind"
     logo_samples=0
   else
@@ -570,7 +574,7 @@ answer_luks_prompt() {
 wait_for_ssh() {
   local timeout="$1" failure_name="${2:-failure-ssh-timeout}"
   # shellcheck disable=SC2034 # answer_luks_prompt counts in logo_screens
-  local started=$SECONDS next_note=30 next_unlock=0 logo_screens=0 progress_name
+  local started=$SECONDS next_note=30 next_unlock=0 logo_screens=0 unlock_attempts=0 progress_name
 
   while ! ssh_guest true 2>/dev/null; do
     if ! vm_running; then
@@ -579,10 +583,20 @@ wait_for_ssh() {
     fi
 
     # Every boot of an install stops in the initramfs asking for the
-    # passphrase, scenario overlays included.
+    # passphrase, scenario overlays included. Poll at the loop cadence so boot
+    # timing does not absorb 15-30 s of harness sleep, cool down for 15 s after
+    # typing so LUKS has time to unlock, and fail fast if it never unlocks.
     if ((SECONDS - started >= next_unlock)); then
-      ((next_unlock += 15))
-      answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt || true
+      if ((unlock_attempts >= 5)); then
+        capture_console "$failure_name"
+        capture_vm_state "$failure_name"
+        echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+        return 1
+      fi
+      if answer_luks_prompt "$(ocr_screen)" logo_screens boot-luks-prompt; then
+        ((++unlock_attempts))
+        next_unlock=$((SECONDS - started + 15))
+      fi
     fi
 
     if ((SECONDS - started >= timeout)); then
@@ -972,7 +986,12 @@ detect_packages() {
 # The firmware names what it starts on the serial port: the ISO's medium while
 # the installer runs, the installed disk's boot loader once the install is over.
 installed_system_started() {
-  grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null
+  grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$1" 2>/dev/null && return 0
+  # Fallback UEFI boots (such as full-nvram booting EFI/BOOT/BOOTX64.EFI) have
+  # no named NVRAM entry; a second BdsDxe boot line marks the post-install reboot.
+  local count
+  count=$(grep -ac 'BdsDxe: starting Boot' "$1" 2>/dev/null) || true
+  (( ${count:-0} >= 2 ))
 }
 
 # Save the live ISO's installer log, state, kernel/journal logs, target disks,
@@ -1025,9 +1044,10 @@ collect_live_failure_artifacts() {
 # when the install is over and the first boot is what is being waited for.
 wait_for_unattended_install() {
   local prefix="$1" serial_log="${2:-}"
-  local started=$SECONDS elapsed=0 next_shot=0 next_note=0
+  local started=$SECONDS elapsed=0 next_shot=0 next_note=0 next_unlock=0
+  local post_reboot_timeout="${BOOT_TIMEOUT:-300}"
   # shellcheck disable=SC2034 # answer_luks_prompt counts in blank_screens
-  local text progress_name blank_screens=0 greeter_screens=0 first_boot_at=""
+  local text progress_name blank_screens=0 greeter_screens=0 unlock_attempts=0 saw_installer=0 first_boot_at=""
 
   log "Waiting for the unattended install to finish (timeout ${INSTALL_TIMEOUT}s)"
   while true; do
@@ -1049,7 +1069,17 @@ wait_for_unattended_install() {
     fi
 
     # Checked first, so every branch below that types and waits (the
-    # passphrase prompts) counts against the budget too.
+    # passphrase prompts) counts against the budget too. Once the installed
+    # system has started, cap first boot to post_reboot_timeout instead of
+    # burning the entire install budget on a hung unlock or boot.
+    if [[ -n $first_boot_at ]] && ((elapsed - first_boot_at >= post_reboot_timeout)); then
+      capture_console "failure-$prefix-timeout"
+      if declare -F capture_vm_state >/dev/null; then
+        capture_vm_state "failure-$prefix-timeout" || true
+      fi
+      echo "Timed out after ${post_reboot_timeout}s waiting for first boot" >&2
+      return 1
+    fi
     if ((elapsed >= INSTALL_TIMEOUT)); then
       capture_console "failure-$prefix-timeout"
       if declare -F capture_vm_state >/dev/null; then
@@ -1083,10 +1113,32 @@ wait_for_unattended_install() {
       greeter_screens=0
 
       # The install reboots into a passphrase prompt, which nothing else in
-      # an unattended run is there to answer.
-      if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
-        sleep 10
-        continue
+      # an unattended run is there to answer. On UEFI with a serial log, wait
+      # until the installed boot loader has started (first_boot_at) so slow
+      # live-ISO boots (e.g. USB2) never burn unlock attempts before reboot.
+      # Cool down 15 s after typing and fail fast if repeated unlocks stick.
+      if grep -qiE "Tip:|Installing|Reboot Now" <<<"$text"; then
+        saw_installer=1
+      fi
+      if [[ -n $first_boot_at || $saw_installer == 1 || -z $serial_log || ${FIRMWARE:-uefi} == bios ]]; then
+        if ((elapsed >= next_unlock)); then
+          if ((unlock_attempts >= 5)); then
+            capture_console "failure-$prefix-luks-stuck"
+            if declare -F capture_vm_state >/dev/null; then
+              capture_vm_state "failure-$prefix-luks-stuck" || true
+            fi
+            echo "LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2
+            return 1
+          fi
+          if answer_luks_prompt "$text" blank_screens install-luks-prompt; then
+            ((++unlock_attempts))
+            next_unlock=$((SECONDS - started + 15))
+            sleep 2
+            continue
+          elif ((blank_screens == 0)); then
+            unlock_attempts=0
+          fi
+        fi
       fi
     fi
 
@@ -1130,7 +1182,11 @@ wait_for_unattended_install() {
       done
     fi
 
-    sleep 10
+    if [[ -n $first_boot_at ]]; then
+      sleep 2
+    else
+      sleep 10
+    fi
   done
 }
 

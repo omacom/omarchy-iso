@@ -38,6 +38,7 @@ live_modules=${OMARCHY_TRY_LIVE_MODULES:-/usr/lib/modules}
 omarchy_path=${OMARCHY_PATH:-/usr/share/omarchy}
 offline_mirror=${OMARCHY_TRY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
 live_pacman_conf=${OMARCHY_TRY_PACMAN_CONF:-/etc/pacman.conf}
+tty1=${OMARCHY_TRY_TTY1:-/dev/tty1}
 
 mounted=()
 started=false
@@ -101,6 +102,9 @@ mountpoint -q "$image" || fail "the root image is not mounted at $image"
 if mountpoint -q "$nextroot"; then
   umount -R "$nextroot" || umount -R -l "$nextroot" || fail "$nextroot is mounted and could not be unmounted"
 fi
+# So is its screen's unit (below), whose stop draws nothing without the root.
+systemctl stop omarchy-try-screen.service 2>/dev/null || true
+systemctl reset-failed omarchy-try-screen.service 2>/dev/null || true
 
 mount_at -t squashfs -o ro,loop "$medium/omarchy-try.sfs" "$run/layer" ||
   fail "could not mount $medium/omarchy-try.sfs"
@@ -180,7 +184,28 @@ for device in "$sysfs"/bus/pci/devices/*; do
   esac
 done
 
-if ! systemctl soft-reboot; then
+# The soft reboot ends on tty1 (the configurator's try_console), which
+# getty@tty1 resets as it stops, and zsh under it then prints a warning as it
+# is hung up. So the starting screen goes on tty1 after that, from a unit
+# ordered before getty@tty1, which stops after it, and tty1 then goes to
+# graphics mode with the session's own omarchy-try-kdmode: the switch to it
+# shows the same screen without drawing it again, and the new systemd's reset
+# of the console, which erased it from the cursor down, does not reach the
+# screen. Only while the session root is mounted, so a refused soft reboot
+# leaves the installer's own reboot nothing to do, and the unit goes either
+# way, for a Try picked again to make it anew. Which framebuffer it is drawn
+# on goes along, for the session to tell whether its GPU's driver replaced it
+# (builder/try-layer/omarchy-try-hold). No wall message, which went to tty1 as
+# well.
+if [[ -r $run/console ]]; then
+  cat "$sysfs/class/graphics/fb0/name" >"$run/console-fb" 2>/dev/null || true
+  systemd-run --quiet --unit=omarchy-try-screen.service --service-type=oneshot --remain-after-exit \
+    -p CollectMode=inactive-or-failed -p Before=getty@tty1.service \
+    -p "ExecStop=-/bin/sh -c \"mountpoint -q $nextroot && cat $run/console >$tty1 && exec $nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode $tty1 graphics\"" \
+    /bin/true || true
+fi
+
+if ! systemctl --no-wall soft-reboot; then
   for device in "${released[@]}"; do
     printf '%s' "$device" >"$sysfs/bus/pci/drivers_probe" 2>/dev/null || true
   done

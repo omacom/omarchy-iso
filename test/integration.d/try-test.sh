@@ -184,6 +184,13 @@ check "no unit failed" no_unit_failed
 # is drawn there until the session takes the screen.
 check "Try drew the starting screen again on tty1" try_ssh \
   'sudo journalctl -b -u omarchy-try-console -o cat | grep -qx "Drew the starting screen on tty1"'
+# It stays on screen until the desktop takes it over: Hyprland adopts the
+# picture it finds lit (AQ_SPLASH_ADOPT) rather than starting on black, and the
+# flag that offers it goes once the session has the display (omarchy-try-hold).
+check "the desktop took the starting screen over" try_ssh \
+  'sudo journalctl -b -u omarchy-try-hold -o cat | grep -qx "A session took the display" &&
+    [ ! -e /run/omarchy-splash-hold/adopt ] &&
+    grep -q "adopts the picture" "$(ls -t /run/user/$(id -u)/hypr/*/hyprland.log | head -1)"'
 # The hardware setup an install runs for this machine ran in the session
 # (omarchy-try-hardware), from the stick's offline repository.
 # The system part runs beside the desktop's start, so it may still run here.

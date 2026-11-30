@@ -332,9 +332,9 @@ notice() {
 # starts them on 1 to 6), and the screen switches to it while the live system
 # stops. At the end, systemd switches back to tty1 and frees every other
 # console (reduce_vt() in its src/core/main.c). So the screen is also kept in
-# /run, which the soft reboot keeps, and the Try system draws it on tty1 first
-# thing (builder/try-layer/omarchy-try-console). It stays there until the
-# session takes the screen.
+# /run, which the soft reboot keeps: omarchy-try draws it on tty1 once getty
+# has let go of it, so the switch lands on it, and the Try system keeps it
+# there until the desktop takes it over (builder/try-layer/omarchy-try-console).
 TRY_VT="${TRY_VT:-7}"
 TRY_CONSOLE="${TRY_CONSOLE:-/dev/tty$TRY_VT}"
 TRY_SCREEN="${TRY_SCREEN:-/run/omarchy-try/console}"
@@ -396,8 +396,11 @@ try_console() {
 start_try() {
   local error on_console=false
 
-  step "$(t start.starting)"
+  # The installer's own screen only when the starting console cannot be had:
+  # drawn first, it showed for a moment, its logo at the top, before the
+  # switch to the centred one.
   try_console 2>/dev/null && on_console=true
+  $on_console || step "$(t start.starting)"
   if error=$(omarchy-try 2>&1 >/dev/null); then
     # The soft reboot is under way, and it ends this installer with the
     # rest of the live system. Returning would start an install. Wait in

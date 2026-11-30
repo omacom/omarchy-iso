@@ -294,7 +294,7 @@ in_try systemctl enable omarchy-try-reprobe.service >/dev/null
 # system stops (the configurator's try_console). The soft reboot ends on tty1
 # with every other console freed (systemd's reduce_vt()), so it is drawn there
 # first thing, from what the installer left in /run, and stays until the
-# session takes the screen.
+# desktop takes it over (omarchy-try-hold, below).
 install -Dm755 "$scripts/omarchy-try-console" "$merged/usr/local/lib/omarchy-try/omarchy-try-console"
 install -Dm644 /dev/stdin "$merged/etc/systemd/system/omarchy-try-console.service" <<'EOF'
 [Unit]
@@ -312,6 +312,44 @@ ExecStart=/usr/local/lib/omarchy-try/omarchy-try-console
 WantedBy=sysinit.target
 EOF
 in_try systemctl enable omarchy-try-console.service >/dev/null
+
+# The desktop takes the starting screen over as an install's takes its boot
+# splash's last frame: Hyprland adopts the picture it finds lit
+# (AQ_SPLASH_ADOPT) until its startup cover is up, rather than starting on
+# black. omarchy-try leaves tty1 in graphics mode (omarchy-try-kdmode), so
+# nothing written on the console reaches the screen, greetd's clear included.
+# omarchy-try-hold waits for the GPU's driver as greetd does, draws the screen
+# again on a framebuffer that replaced the first, vouches for the picture until
+# a session has taken the display, and gives the console back if none does.
+install -Dm755 "$scripts/omarchy-try-kdmode" "$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"
+install -Dm755 "$scripts/omarchy-try-hold" "$merged/usr/local/lib/omarchy-try/omarchy-try-hold"
+install -Dm644 /dev/stdin "$merged/etc/systemd/system/omarchy-try-hold.service" <<'EOF'
+[Unit]
+Description=Try Omarchy: hand the starting screen to the desktop
+ConditionPathExists=/run/omarchy-try/console
+After=systemd-logind.service omarchy-try-console.service
+Before=display-manager.service
+BindsTo=display-manager.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=45
+ExecStart=/usr/local/lib/omarchy-try/omarchy-try-hold
+RuntimeDirectory=omarchy-splash-hold
+
+[Install]
+WantedBy=graphical.target
+EOF
+in_try systemctl enable omarchy-try-hold.service >/dev/null
+# With tty1 in graphics mode, a shell that takes the console needs it back in
+# text mode, as an install's boot splash arranges for emergency.service.
+for unit in emergency.service rescue.service; do
+  install -Dm644 /dev/stdin "$merged/etc/systemd/system/$unit.d/10-omarchy-try.conf" <<'EOF'
+[Service]
+TTYReset=yes
+EOF
+done
 
 # The soft reboot carries the installer's units over, and one it stopped
 # mid-run (a keyring, a hash) comes over failed. Those units do not exist in

@@ -7,8 +7,11 @@
 # The installer draws its starting screen on a console of its own and keeps a
 # copy in /run (the configurator's try_console), which the soft reboot keeps.
 # The soft reboot ends on tty1, with every other console freed (reduce_vt() in
-# systemd's src/core/main.c), so without this the screen stays black until
-# the session takes it.
+# systemd's src/core/main.c), where omarchy-try drew the screen as the live
+# system stopped and left the console in graphics mode, which keeps it on the
+# display. The new systemd's reset of the console erased it from the cursor
+# down, so it is drawn again for whenever the console is back in text mode.
+# omarchy-try-hold keeps it there until the desktop takes it over.
 
 sysfs=${OMARCHY_SYSFS:-/sys}
 screens=${OMARCHY_TRY_SCREENS:-/run/omarchy-try}

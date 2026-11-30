@@ -716,7 +716,7 @@ def arch_install_system(ctx: InstallContext) -> None:
         with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             # The btrfs archinstall makes here is overwritten by the root
             # image a moment later, so it need not TRIM the device first.
-            with arch.defer_argon2_keyslot() as deferred_keyslots:
+            with arch.defer_argon2_keyslot(staged_keyslot=ctx.defer_provisioning) as deferred_keyslots:
                 arch.perform_filesystem_operations(
                     config,
                     throwaway_root_fs=True,
@@ -3956,6 +3956,21 @@ def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> No
     files_dropin.parent.mkdir(parents=True, exist_ok=True)
     files_dropin.write_text("FILES+=(/etc/omarchy/provisioning.key)\n")
 
+    _stage_provisioning_luks_calibration(provisioning_dir)
+
+
+def _stage_provisioning_luks_calibration(provisioning_dir: Path) -> None:
+    """Persist this boot's validated Argon2id calibration for first-boot LUKS
+    re-keying so omarchy-provision-owner avoids a ~7 s live PBKDF benchmark."""
+    from .luks_calibration import wait_for_calibration
+
+    data = wait_for_calibration(wait=5.0)
+    if data is None:
+        return
+    cal_file = provisioning_dir / "luks-calibration.json"
+    cal_file.write_text(json.dumps(data) + "\n")
+    cal_file.chmod(0o600)
+
 
 def _initramfs_carries_provisioning_key(target: Path) -> bool:
     """Whether the initramfs has to carry the per-machine provisioning unlock
@@ -6460,6 +6475,7 @@ def create_factory_snapshot(ctx: InstallContext) -> None:
 FACTORY_SCRUB_PATHS = (
     "var/lib/omarchy/provisioning/authorized_keys",
     "var/lib/omarchy/provisioning/luks-key",
+    "var/lib/omarchy/provisioning/luks-calibration.json",
     "etc/omarchy/provisioning.key",
     "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf",
     "etc/cmdline.d/99-omarchy-provisioning-unlock.conf",

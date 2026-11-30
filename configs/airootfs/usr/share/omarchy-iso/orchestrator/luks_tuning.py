@@ -134,17 +134,22 @@ def _run_command(self, cmd: str, peek_output: bool = False):
 
 
 _deferred_keyslots: list | None = None
+_staged_keyslot: bool = False
 
 
 @contextmanager
-def defer_argon2_keyslot() -> Iterator[list]:
+def defer_argon2_keyslot(*, staged_keyslot: bool = False) -> Iterator[list]:
     """Allow Luks2.encrypt inside this block to defer Argon2id slot-0
     enrollment so the orchestrator can overlap it with post-image-write setup.
+    When staged_keyslot is True (deferred provisioning), format the throwaway
+    keyslot synchronously with minimal PBKDF2 instead.
     Standalone callers outside this block stay synchronous."""
-    global _deferred_keyslots
+    global _deferred_keyslots, _staged_keyslot
     previous = _deferred_keyslots
+    previous_staged = _staged_keyslot
     collected: list = []
     _deferred_keyslots = collected
+    _staged_keyslot = staged_keyslot
     try:
         yield collected
     except BaseException:
@@ -153,6 +158,7 @@ def defer_argon2_keyslot() -> Iterator[list]:
         raise
     finally:
         _deferred_keyslots = previous
+        _staged_keyslot = previous_staged
 
 
 def _with_calibration(original_encrypt):
@@ -188,6 +194,7 @@ def _with_calibration(original_encrypt):
                 run_deferred=run_deferred,
                 run_sync=run_sync,
                 allow_defer=_deferred_keyslots is not None and deferred_entry is None,
+                staged_keyslot=_staged_keyslot,
                 stop_calibration_first=not calibration_stopped,
             )
             calibration_stopped = True

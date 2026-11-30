@@ -41,6 +41,29 @@ class PrebuiltUkiProvisioningTest(unittest.TestCase):
             phases_impl._stage_provisioning_luks_unlock(ctx, provisioning)
         self.assertTrue(phases_impl._initramfs_carries_provisioning_key(self.root))
 
+    def test_staged_luks_calibration_is_persisted_and_scrubbed_from_factory(self):
+        import importlib
+        import json
+
+        luks_calibration = importlib.import_module(f"{phases_impl.__package__}.luks_calibration")
+        ctx = types.SimpleNamespace(target=self.root)
+        provisioning = self.root / "var/lib/omarchy/provisioning"
+        provisioning.mkdir(parents=True)
+        cal = {
+            "schema": 1, "iter_time": 2000, "key_size": 512,
+            "iterations": 12, "memory": 1048576, "parallel": 4, "cpus": 8,
+        }
+        with mock.patch.object(phases_impl, "_provision_encryption_password", return_value="secret"), \
+                mock.patch.object(phases_impl, "info", lambda _message: None), \
+                mock.patch.object(luks_calibration, "wait_for_calibration", return_value=cal):
+            phases_impl._stage_provisioning_luks_unlock(ctx, provisioning)
+        cal_file = provisioning / "luks-calibration.json"
+        self.assertTrue(cal_file.is_file())
+        self.assertEqual(cal_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(cal_file.read_text()), cal)
+        phases_impl._scrub_factory_snapshot(self.root)
+        self.assertFalse(cal_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

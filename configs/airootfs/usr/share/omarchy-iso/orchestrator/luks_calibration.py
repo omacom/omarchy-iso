@@ -258,19 +258,19 @@ def stop_calibration(wait: float = 20) -> None:
         stop_early_keyring()
 
 
-def cached_options(iter_time: int, key_size: int) -> list[str]:
+def cached_calibration(iter_time: int, key_size: int) -> dict | None:
     if iter_time != ITER_TIME or key_size != KEY_SIZE:
-        return []
+        return None
     try:
         # Do not follow symlinks or accept user-writable calibration data.
         fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 4096:
-                return []
+                return None
             data = json.load(stream)
         if not isinstance(data, dict):
-            return []
+            return None
         validate_cost(data)
         if (data.get("schema") != 1
                 or data.get("iter_time") != iter_time or data.get("key_size") != key_size
@@ -278,8 +278,15 @@ def cached_options(iter_time: int, key_size: int) -> list[str]:
                 or data["memory"] != MAX_MEMORY
                 or memory_total() < 4 * 1024 * 1024
                 or data["memory"] + 256 * 1024 > memory_available()):
-            return []
+            return None
     except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return data
+
+
+def cached_options(iter_time: int, key_size: int) -> list[str]:
+    data = cached_calibration(iter_time, key_size)
+    if data is None:
         return []
     return ["--pbkdf-force-iterations", str(data["iterations"]),
             "--pbkdf-memory", str(data["memory"]), "--pbkdf-parallel", str(data["parallel"])]
@@ -450,6 +457,48 @@ def can_overlap_image_write(image_bytes: int) -> bool:
         )
     except OSError:
         return False
+
+
+def fast_staged_format_command(
+    command: list[str],
+    volume_key: Path | None = None,
+) -> list[str] | None:
+    """Format a deferred-provisioning throwaway keyslot with minimal PBKDF2
+    cost (~20 ms).
+
+    The staged key is a high-entropy random keyfile stored in the initramfs and
+    retired on first boot once the owner sets their password. Running 2 s
+    Argon2id on it adds no security while slowing first-boot unlock and every
+    re-key operation. Preserves 4096-byte sectors and Adiantum on CPUs without
+    AES instructions. Returns None for non-standard LUKS policies so custom
+    configurations stay untouched.
+    """
+    if not _can_use_cached_calibration(command):
+        return None
+    fast_cmd = with_cipher(with_sector_size(command))
+    pbkdf_idx = fast_cmd.index("--pbkdf")
+    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
+    iter_idx = fast_cmd.index("--iter-time")
+    fast_cmd = fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+    if volume_key is not None:
+        fast_cmd = fast_cmd[:1] + ["--volume-key-file", str(volume_key)] + fast_cmd[1:]
+    print("Formatting staged LUKS keyslot with fast PBKDF2", file=sys.stderr)
+    return fast_cmd
+
+
+def wait_for_calibration(wait: float = 5.0) -> dict | None:
+    """Return this boot's validated Argon2id calibration, waiting briefly if the
+    background calibration service is still finishing."""
+    data = cached_calibration(ITER_TIME, KEY_SIZE)
+    if data is not None:
+        return data
+    try:
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and _calibration_pending():
+            time.sleep(0.2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return cached_calibration(ITER_TIME, KEY_SIZE)
 
 
 def deferred_format_command(
@@ -654,13 +703,20 @@ def run_luks_format(
     run_deferred: Callable[[list[str]], _T],
     run_sync: Callable[[list[str]], _T],
     allow_defer: bool = True,
+    staged_keyslot: bool = False,
     sync_command: list[str] | None = None,
     stop_calibration_first: bool = True,
 ) -> tuple[_T, DeferredKeyslot | None]:
-    """Run a LUKS2 format on either the deferred or calibrated synchronous path.
+    """Run a LUKS2 format on either the fast-staged, deferred, or calibrated
+    synchronous path.
 
     Shared by both full-disk (`luks_tuning._with_calibration`) and free-space
     (`format_and_open_luks`) installers.
+
+    When `staged_keyslot` is True (deferred provisioning), the slot holds a
+    throwaway random keyfile retired on first boot; format synchronously with
+    minimal PBKDF2 (~20 ms) and leave boot calibration running so its result
+    can be persisted for first-boot Argon2id re-keying.
 
     When `stop_calibration_first` is True, waits for any in-flight calibration
     when `command` can consume the cached calibration, or stops it immediately
@@ -677,6 +733,11 @@ def run_luks_format(
     Otherwise formats via `format_command()` + `pretouch_for_format()` using
     `run_sync`, and returns `(result, None)`.
     """
+    if staged_keyslot:
+        fast_argv = fast_staged_format_command(command if sync_command is None else sync_command, volume_key)
+        if fast_argv is not None:
+            return run_sync(fast_argv), None
+
     if stop_calibration_first:
         if _can_use_cached_calibration(command):
             stop_calibration()
@@ -724,6 +785,7 @@ def format_and_open_luks(
     passphrase: bytes,
     *,
     open_flags: tuple[str, ...] = OPEN_FLAGS,
+    staged_keyslot: bool = False,
 ) -> DeferredKeyslot | None:
     """Format `device` as LUKS2 (4096-byte sectors when size divides 4096) and
     open it at `/dev/mapper/<mapper_name>` with the generated volume key.
@@ -760,6 +822,7 @@ def format_and_open_luks(
             passphrase=passphrase_bytes,
             run_deferred=lambda cmd: subprocess.run(cmd, check=True),
             run_sync=lambda cmd: subprocess.run(cmd, input=passphrase_bytes, check=True),
+            staged_keyslot=staged_keyslot,
             sync_command=sync_base_cmd,
         )
         subprocess.run(

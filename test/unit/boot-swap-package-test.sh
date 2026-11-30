@@ -75,8 +75,9 @@ unset -f pacman
 echo "ok - a local omarchy-boot-systemd ships with every dependency it was built with"
 
 # ------------------------------------------------------- the release rehearsal
-mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home" "$work/omarchy" "$work/pkgs"
+mkdir -p "$work/repo/bin" "$work/repo/builder" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home" "$work/omarchy" "$work/pkgs"
 cp "$ROOT/bin/omarchy-iso-make" "$work/repo/bin/"
+cp "$ROOT/builder/images.env" "$work/repo/builder/"
 cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
 printf '#!/bin/bash\nexit 0\n' >"$work/stubs/git"
 cat >"$work/stubs/docker" <<'STUB'

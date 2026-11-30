@@ -236,11 +236,8 @@ fi
 # otherwise, as on x86_64, and make one image for every board, on the
 # linux-omarchy that repository publishes.
 # build-iso.sh refuses a runtime without the platform support.
-# The x86_64 builder is an Arch image of 2026-09-26, pinned by digest. Its tools
-# are upgraded to the channel's Arch snapshot with pacman -Syu, which does not
-# downgrade them, so the image must be older than every channel's snapshot.
-# :latest broke stable builds once Arch moved to openssl 4.
-CONTAINER_IMAGE=docker.io/archlinux/archlinux@sha256:a1cd6a460b8c8d2c9e9482d7853b7acab4888f448a7914fdc676ce037ff0a5dc
+source "${BASH_SOURCE[0]%/*}/../builder/images.env"
+CONTAINER_IMAGE=$ARCH_IMAGE
 CONTAINER_PLATFORM_ARGS=()
 OMARCHY_KERNEL=linux-omarchy
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
@@ -264,11 +261,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
       exit 1
     fi
   fi
-  # Pinned by digest: this container runs with the privileges archiso needs,
-  # so a mutable third-party tag is not acceptable. From GitHub's registry:
-  # the same build Menci pushes to Docker Hub, without Docker Hub's limit on
-  # anonymous pulls, which failed the aarch64 jobs with 429s.
-  CONTAINER_IMAGE=ghcr.io/menci/archlinuxarm@sha256:3e1074c407fc1a57c2a2117af6920c96a7cc906fa6f1f2da8a4a7fd3aa2c2f4e
+  CONTAINER_IMAGE=$ARCH_ARM_IMAGE
   CONTAINER_PLATFORM_ARGS=(--platform linux/arm64)
 elif [[ -n $PACKAGE_DIR || -n $N1X_DEV_SSH_KEY ]]; then
   echo "Error: --package-dir and --dev-ssh are only valid with --arch aarch64" >&2

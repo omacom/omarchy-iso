@@ -5054,11 +5054,27 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
         subprocess.run(command, check=True)
 
+    _stage_splash_scale_credential(ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/"))
+
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],
         check=False,
         capture_output=True,
     )
+
+
+def _stage_splash_scale_credential(esp_root: Path) -> None:
+    """Record the live display's EDID-derived splash scale on the ESP so
+    omarchy-splash matches native KMS scaling while running on simpledrm."""
+    if not esp_root.is_dir():
+        return
+    try:
+        from .splash_scale import write_splash_scale_credential
+        written = write_splash_scale_credential(esp_root)
+        if written is not None:
+            info(f"› recorded display scale hint for boot splash ({written.name})")
+    except OSError as exc:
+        info(f"› could not record boot splash scale hint: {exc}")
 
 
 def finalize_limine_boot(ctx: InstallContext) -> None:
@@ -5405,6 +5421,9 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                 ["arch-chroot", str(ctx.target), "limine-mkinitcpio"],
                 check=True,
             )
+
+    if has_uefi:
+        _stage_splash_scale_credential(esp_root)
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],

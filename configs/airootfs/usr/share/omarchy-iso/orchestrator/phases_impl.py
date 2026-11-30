@@ -179,8 +179,8 @@ def _time_step(label: str):
 
 # The root image: the invariant target system as a btrfs filesystem image
 # (build-root-image.sh), shipped as omarchy-root.sfs: a squashfs holding the raw
-# image as omarchy-root.img, which the kernel can mount. The install mounts it
-# and writes the image onto the target partition in place of pacstrapping it;
+# image as omarchy-root.img, which the kernel can mount. The install writes
+# the image onto the target partition in place of pacstrapping it, unmounted;
 # Try Omarchy boots the same image (/usr/local/bin/omarchy-try).
 # build-iso.sh ships it as a plain file on the ISO, read straight off the boot
 # medium, with its sha256 next to it. Its one subvolume becomes @.
@@ -503,7 +503,7 @@ def verify_pre_mounted_root_empty(ctx: InstallContext, device: str) -> None:
 def verify_install_medium(ctx: InstallContext) -> None:
     """The image (and the package mirror) are present and hash to what the
     build recorded. A truncated or corrupt copy (a badly flashed USB is the
-    common case) would also fail the write's per-frame checksums, but only
+    common case) would also fail the write's per-block checksums, but only
     after the disk is formatted.
 
     ROOT_IMAGE_VERIFY_HELPER is the single source of truth: it collects the

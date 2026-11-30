@@ -3,6 +3,7 @@
  * of the drive.
  *
  *   omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]
+ *   omarchy-image-write seal IMAGE.sfs
  *
  * One thread that decodes, copies and writes in turn (zstdcat | dd) gives the
  * drive one request at a time, and it sits idle while zstd works. The ISO's
@@ -18,14 +19,22 @@
  * what the verify left cached. The squashfs must hold one regular file,
  * compressed with zstd, without a fragment (mksquashfs -no-fragments).
  *
+ * seal, which the ISO build runs, appends the XXH64 of every block to the
+ * image, and write-squashfs checks each block against it before writing. The
+ * boot verifies the whole image, but a machine whose RAM cannot hold it reads
+ * some of it off the stick again for the write, and squashfs blocks have no
+ * checksum of their own. The table is covered by the image's SHA-256, and the
+ * kernel mounts the image as before: it reads no further than the superblock
+ * says.
+ *
  * Blocks that are all zeros are left unwritten, as dd conv=sparse does: the
  * target must not care what they hold (a freshly formatted partition, where
  * btrfs references none of them).
  *
- * Exit status: 0 written and synced; 2 the image is not one this tool writes
- * (a squashfs of another shape, or bad arguments), nothing written, so the
- * caller can write it another way; 1 failed: the target could not be used
- * (missing, in use, too small) or the write failed partway.
+ * Exit status: 0 sealed, or written and synced; 2 the image is not one this
+ * tool writes (a squashfs of another shape, or bad arguments), nothing written,
+ * so the caller can write it another way; 1 failed: the target could not be
+ * used (missing, in use, too small) or the write failed partway.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -44,6 +53,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 #include <zstd.h>
 
 #define MAX_FRAME	(16 << 20)	/* largest block accepted */
@@ -63,6 +74,11 @@
 #define SQUASHFS_REG_TYPE	2
 #define SQUASHFS_LREG_TYPE	9
 
+/* The end of a sealed image: zeros up to a whole sector, the blocks' XXH64
+ * values, and this, all little-endian. */
+#define SUMS_MAGIC	0x314d55534b4c424fu	/* "OBLKSUM1" */
+#define SUM		8
+
 enum { FAILED = 1, REFUSED = 2 };
 
 struct frame {
@@ -71,6 +87,7 @@ struct frame {
 	off_t dst;	/* offset on the target */
 	size_t dsize;	/* decompressed size */
 	int stored;	/* a squashfs block kept uncompressed: copied as it is */
+	uint64_t sum;	/* XXH64 of the csize bytes */
 };
 
 static const uint8_t *image;
@@ -126,6 +143,12 @@ static uint16_t get_le16(const uint8_t *p)
 static uint64_t get_le64(const uint8_t *p)
 {
 	return get_le32(p) | (uint64_t)get_le32(p + 4) << 32;
+}
+
+static void put_le64(uint8_t *p, uint64_t v)
+{
+	for (int i = 0; i < 8; i++)
+		p[i] = v >> 8 * i;
 }
 
 static const uint8_t *map_fd(int fd, const char *path, size_t *size)
@@ -275,7 +298,7 @@ static off_t squashfs_frames(size_t size)
 			die(REFUSED, "squashfs: block %zu: %zu bytes at byte %llu", k, c, (unsigned long long)pos);
 		if ((e & SQUASHFS_BLOCK_STORED) && c != d)
 			die(REFUSED, "squashfs: stored block %zu is %zu bytes, not %zu", k, c, d);
-		frames[k] = (struct frame){ pos, c, dst, d, !!(e & SQUASHFS_BLOCK_STORED) };
+		frames[k] = (struct frame){ pos, c, dst, d, !!(e & SQUASHFS_BLOCK_STORED), 0 };
 		if (d > max_dsize)
 			max_dsize = d;
 		if (c > max_csize)
@@ -285,6 +308,18 @@ static off_t squashfs_frames(size_t size)
 	}
 	free(in);
 	return dst;
+}
+
+/* The sums seal() put at the end, after the squashfs. */
+static void read_sums(size_t size)
+{
+	uint64_t used = get_le64(image + 40);
+	size_t k;
+
+	if (get_le64(image + size - SUM) != SUMS_MAGIC || (size - used) / SUM <= nframes)
+		die(REFUSED, "no block checksums: not an image sealed by omarchy-image-write");
+	for (k = 0; k < nframes; k++)
+		frames[k].sum = get_le64(image + size - SUM - (nframes - k) * SUM);
 }
 
 static uint64_t now_ns(void)
@@ -425,6 +460,11 @@ static int decode_and_write(struct worker *w, const struct frame *f, int err, ui
 	}
 	if (err) {
 		fail("frame %zu: read at byte %zu: %s", k, f->src, strerror(-err));
+		return -1;
+	}
+	if (XXH64(f->stored ? w->buf : w->cbuf, f->csize, 0) != f->sum) {
+		fail("frame %zu: the install medium returned bad data at byte %zu: "
+		     "try another port or stick, or re-flash it", k, f->src);
 		return -1;
 	}
 	n = f->stored ? f->dsize : ZSTD_decompressDCtx(w->dctx, w->buf, f->dsize, w->cbuf, f->csize);
@@ -663,6 +703,7 @@ static int write_image(const char *path, const char *target, int threads)
 	image = map_fd(src_fd, path, &size);
 	cached = cache_snapshot(size);
 	total = squashfs_frames(size);
+	read_sums(size);
 	plan_order(cached);
 	/*
 	 * Unmap before workers start and read frames with pread() in batches:
@@ -743,10 +784,43 @@ static int write_image(const char *path, const char *target, int threads)
 	return 0;
 }
 
+static int seal(const char *path)
+{
+	size_t size, len, k;
+	uint8_t *end, *sums;
+	int fd;
+
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		die(REFUSED, "%s: %s", path, strerror(errno));
+	image = map_fd(fd, path, &size);
+	squashfs_frames(size);
+	if (get_le64(image + size - SUM) == SUMS_MAGIC)
+		die(REFUSED, "%s: already sealed", path);
+
+	len = (nframes + 1) * SUM;
+	len += -(size + len) % ALIGN;
+	end = calloc(1, len);
+	if (!end)
+		die(FAILED, "out of memory");
+	sums = end + len - (nframes + 1) * SUM;
+	for (k = 0; k < nframes; k++)
+		put_le64(sums + k * SUM, XXH64(image + frames[k].src, frames[k].csize, 0));
+	put_le64(sums + nframes * SUM, SUMS_MAGIC);
+	writing = 1;
+	errno = -pwrite_all(fd, end, len, size);
+	if (errno || close(fd))
+		die(FAILED, "%s: %s", path, strerror(errno));
+	free(end);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	signal(SIGBUS, on_sigbus);
 
+	if (argc == 3 && !strcmp(argv[1], "seal"))
+		return seal(argv[2]);
 	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "write-squashfs")) {
 		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 		int threads = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
@@ -763,5 +837,6 @@ int main(int argc, char **argv)
 			die(REFUSED, "threads: 1 to %d", MAX_THREADS);
 		return write_image(argv[2], argv[3], threads);
 	}
-	die(REFUSED, "usage: omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]");
+	die(REFUSED, "usage: omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]\n"
+	    "       omarchy-image-write seal IMAGE.sfs");
 }

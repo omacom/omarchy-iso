@@ -1721,5 +1721,6 @@ sfs_zstd_level=19
 mkdir -p "$work/sfs"
 ln "$backing" "$work/sfs/omarchy-root.img"
 mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b 256K -no-fragments -noappend -no-xattrs -quiet
+omarchy-image-write seal "$output"
 rm -f "$work/sfs/omarchy-root.img"
 echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${shrink_mb}M apparent input)"

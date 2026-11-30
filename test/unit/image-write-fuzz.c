@@ -145,6 +145,7 @@ int main(int argc, char **argv)
 		nframes = max_dsize = max_csize = 0;
 		if (!setjmp(refused)) {
 			check_frames(size, squashfs_frames(size));
+			read_sums(size);
 			placed++;
 		} else {
 			if (run < argc - 2)

@@ -55,6 +55,24 @@ class ServiceCompletion(unittest.TestCase):
                 guest.wait_for_calibration('calibration.service')
 
 
+class RanAlone(unittest.TestCase):
+    CALIBRATION = types.SimpleNamespace(UNIT='calibrate', EARLY_KEYRING_UNIT='keyring', CACHE_WARM_UNIT='warm')
+
+    def check(self, started):
+        stamps = {'calibrate': 100, **started}
+        with mock.patch.object(guest, 'command', side_effect=lambda argv, **_: (
+                types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0)):
+            guest.check_ran_alone(self.CALIBRATION, {})
+
+    def test_jobs_that_wait_or_have_not_started_pass(self):
+        self.check({'omarchy-mirror-verify.service': 100, 'keyring': 101})
+
+    def test_a_job_beside_the_benchmark_fails(self):
+        for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service', 'keyring', 'warm'):
+            with self.subTest(unit=unit), self.assertRaisesRegex(AssertionError, unit):
+                self.check({unit: 99})
+
+
 class FormatCoverage(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -83,9 +101,10 @@ class FormatCoverage(unittest.TestCase):
             forced = mode == 'cached'
             return types.SimpleNamespace(stderr=b'Using this boot' if forced else b''), 2 if forced else 8
         if argv[1] == 'luksDump':
-            # In the skipped case each normal format may choose a different
-            # memory cap. There is no cached policy to compare it against.
-            memory = 1048576 if self.has_cache else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
+            # A format that runs its own benchmark may choose a different
+            # memory cap, cache or not.
+            cached = self.has_cache and mode in ('cached', 'archinstall')
+            memory = 1048576 if cached else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
             kdf = dict(type='argon2id', time=self.iterations.get(mode, 13), memory=memory, cpus=4, salt=mode)
             return types.SimpleNamespace(stdout=json.dumps({'keyslots': {'0': {'key_size': 64, 'kdf': kdf}}})), 0
         self.assertEqual(argv[1], 'open')
@@ -129,18 +148,18 @@ class FormatCoverage(unittest.TestCase):
         self.assertAlmostEqual(self.report['cached_to_ordinary_iterations_ratio'], 10 / 13)
         self.assertLess(self.report['cached_to_ordinary_unlock_ratio'], 0.70)
 
-    def test_a_single_noisy_ordinary_benchmark_does_not_fail_a_quiet_cache(self):
-        # CI run 45881254985: cached=14 (1.92 s) and absent=14 (2.06 s) matched
-        # while a 14 s host CPU steal burst slowed malformed to 5 iters (1.78 s).
-        self.format_with_cache(dict(cached=14, absent=14, malformed=5, archinstall=14),
-                               dict(cached=1.92, absent=2.06, malformed=1.78, archinstall=1.95))
-        self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], 1.0)
-
-    def test_a_materially_weaker_or_stronger_cache_fails(self):
-        for cached in (8, 19):
-            with self.subTest(cached=cached), self.assertRaisesRegex(AssertionError, 'iterations_ratio'):
+    def test_noisy_ordinary_benchmarks_do_not_fail_a_sound_cache(self):
+        # CI runs 46433026936, 46432670421 and 45881254985: no bound on the
+        # ratio of two benchmarks holds, in either direction.
+        for cached, absent, malformed in ((10, 7, 6), (6, 7, 10), (14, 14, 5)):
+            with self.subTest(cached=cached, absent=absent, malformed=malformed):
                 self.report = {'runs': []}
-                self.format_with_cache(dict(cached=cached, absent=13, malformed=13, archinstall=cached))
+                self.format_with_cache(dict(cached=cached, absent=absent, malformed=malformed, archinstall=cached))
+                self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], cached / max(absent, malformed))
+
+    def test_a_keyslot_that_does_not_carry_the_cached_cost_fails(self):
+        with self.assertRaises(AssertionError):
+            self.format_with_cache(dict(cached=13, absent=13, malformed=13, archinstall=4))
 
     def test_small_memory_expectation_still_rejects_an_unexpected_cache(self):
         self.has_cache = True

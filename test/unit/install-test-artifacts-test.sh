@@ -102,4 +102,73 @@ grep -Eq '^ +name: "aarch64: \$\{\{ matrix\.name \}\}"$' "$WORKFLOW" \
 grep -Eq '^ +- name: install it unattended, boot the result$' "$WORKFLOW" \
   || fail "aarch64 default job name changed (test/install-test-comment expects it)"
 
+# Every scenario in default's except list must be owned by another job, every
+# scenario named in the matrix must exist, every live: true scenario must run
+# without a saved base image or a default-variant guard, and the Ventoy stick
+# step must match the job(s) that run ventoy.
+except_list=$(awk '
+  /^ +- variant: default$/ { in_def = 1; next }
+  in_def && /^ +- / { in_def = 0 }
+  in_def && /^ +except: / { sub(/^ +except: /, ""); print; exit }
+' "$WORKFLOW")
+[[ -n $except_list ]] || fail "x86_64 default variant has no except list"
+for name in $except_list; do
+  grep -Eq "^ +scenarios: (.* )?$name( |$)" "$WORKFLOW" \
+    || fail "scenario $name is in default except: but no other job runs it"
+done
+
+while read -r line; do
+  for name in $line; do
+    [[ -f "$ROOT/test/integration.d/$name-test.sh" ]] \
+      || fail "matrix references missing scenario $name"
+  done
+done < <(sed -nE 's/^ +scenarios: (.*)$/\1/p' "$WORKFLOW")
+
+live_scenarios=$(awk '
+  function flush() { if (live && scen != "") print scen; live = 0; scen = "" }
+  /^ +- variant: / { flush(); next }
+  /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
+  /^ +live: true$/ { live = 1 }
+  END { flush() }
+' "$WORKFLOW")
+for name in $live_scenarios; do
+  script="$ROOT/test/integration.d/$name-test.sh"
+  grep -Eq '(^|[^_A-Za-z0-9])base_image_ready([^_A-Za-z0-9]|$)' "$script" \
+    && fail "live scenario $name calls base_image_ready (would fail without install_phase)"
+  grep -Eq 'VARIANT:-default.*!= default' "$script" \
+    && fail "live scenario $name skips when VARIANT != default"
+done
+
+ventoy_step=$(awk '
+  /^ *- name: Make a Ventoy stick with the ISO$/ { keep = 1; next }
+  keep && /^ *- / { exit }
+  keep { print }
+' "$WORKFLOW")
+grep -Fq 'if: matrix.ventoy' <<<"$ventoy_step" \
+  || fail "Make a Ventoy stick step must be gated on if: matrix.ventoy"
+
+awk '
+  function flush() {
+    if (v == "") return
+    has_ventoy = ((" " scen " ") ~ / ventoy /)
+    if (flag && !has_ventoy) { print v " sets ventoy: true without running ventoy"; bad = 1 }
+    if (!flag && has_ventoy) { print v " runs ventoy without setting ventoy: true"; bad = 1 }
+  }
+  /^ +- variant: / { flush(); v = $3; scen = ""; flag = 0; next }
+  /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
+  /^ +ventoy: true$/ { flag = 1; vcount++ }
+  END { flush(); if (!vcount) { print "no job sets ventoy: true"; bad = 1 } exit bad }
+' "$WORKFLOW" || fail "ventoy: true flag and ventoy scenario assignment disagree"
+
+# boot-test.sh records systemd-analyze before running read-only command and
+# bootloader checks in the same boot, avoiding extra cold boots.
+boot_script="$ROOT/test/integration.d/boot-test.sh"
+analyze_line=$(grep -n 'systemd-analyze.txt' "$boot_script" | head -1 | cut -d: -f1)
+cmd_line=$(grep -n 'required-commands.txt' "$boot_script" | head -1 | cut -d: -f1)
+fw_line=$(grep -n 'installed_boot_loader' "$boot_script" | head -1 | cut -d: -f1)
+[[ -n $analyze_line && -n $cmd_line && -n $fw_line ]] \
+  || fail "boot-test.sh must run required-commands and firmware/bootloader checks in the same boot"
+((cmd_line > analyze_line && fw_line > analyze_line)) \
+  || fail "boot-test.sh must collect systemd-analyze before post-boot checks"
+
 echo "install test artifact names passed"

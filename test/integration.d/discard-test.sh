@@ -16,7 +16,9 @@
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
-base_image_ready || { echo "No base image; run this through ./test/integration" >&2; exit 1; }
+[[ -f $SSH_KEY ]] || ssh-keygen -t ed25519 -N "" -q -C "omarchy-integration" -f "$SSH_KEY"
+detect_packages
+build_cidata
 
 DISCARD_DISK="$RUN_DIR/discard.qcow2"
 qemu-img create -f qcow2 "$DISCARD_DISK" "${DISK_GB}G" >/dev/null

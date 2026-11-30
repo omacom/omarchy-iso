@@ -259,15 +259,21 @@ jobs:
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: used-disk full-nvram live-lowmem pxe slow-medium corrupt-image luks-calibration live-fontconfig
+            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard
+          # Heavy default-install scenarios in isolated jobs so default stays
+          # fast and its timing numbers have no concurrent VM contention.
+          - variant: default-factory-reset
+            scenarios: factory-reset
+          - variant: default-hibernate
+            scenarios: hibernate
           # Reinstalls over a disk the base install has used, and over
           # firmware with a full NVRAM. live-lowmem boots the live ISO with
           # the UEFI variables the shared install leaves, so it runs after
           # one.
           - variant: default-reinstall
             scenarios: used-disk full-nvram live-lowmem
-          # The live ISO, without the shared install: pxe installs over the
-          # network itself, the others stop before any disk is formatted.
+          # The live ISO, without the shared install: pxe and discard install
+          # themselves, the others stop before any disk is formatted.
           - variant: live-pxe
             scenarios: pxe
             live: true
@@ -276,6 +282,13 @@ jobs:
             live: true
           - variant: live-misc
             scenarios: luks-calibration live-fontconfig
+            live: true
+          - variant: live-boot
+            scenarios: try ventoy
+            live: true
+            ventoy: true
+          - variant: live-discard
+            scenarios: discard
             live: true
           # One keyboard variant, the harder case: de, not uk:
           # its y and z are swapped, so the passphrase omarchy only unlocks at
@@ -299,7 +312,7 @@ jobs:
             scenarios: boot
             memory: 2048
           - variant: bios
-            scenarios: boot firmware-boot
+            scenarios: boot
             options: --bios
           - variant: uki
             scenarios: boot
@@ -331,10 +344,9 @@ jobs:
       # The ventoy scenario boots the ISO from a real Ventoy stick. Making
       # one takes loop devices and a mount: the runner's own container has
       # no loop devices, so a privileged container with the host's /dev
-      # makes it, as the ISO build does, for the jobs that run every
-      # scenario.
+      # makes it, as the ISO build does, for the job that runs ventoy.
       - name: Make a Ventoy stick with the ISO
-        if: matrix.scenarios == ''
+        if: matrix.ventoy
         run: |
           mkdir -p ventoy
           docker run --rm --privileged -v /dev:/dev -v "$PWD:/w" -w /w \

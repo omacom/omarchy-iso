@@ -379,7 +379,12 @@ def execute_free_space_plan(ctx) -> None:
 
     with _time_step("FS.free_space_luks"):
         passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
-        deferred = format_and_open_luks(root_dev, "omarchy_root", passphrase)
+        deferred = format_and_open_luks(
+            root_dev,
+            "omarchy_root",
+            passphrase,
+            staged_keyslot=bool(getattr(ctx, "defer_provisioning", False)),
+        )
         if deferred is not None:
             ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
         root_mapper = "/dev/mapper/omarchy_root"

@@ -36,6 +36,20 @@ The region follows `timezone`, exactly as in an interactive install and as the r
 
 A deferred-provisioning install has no owner timezone yet, so it takes the media's region, or the one `region` names. Unless `region` is set, it also writes the media's region as `REGION=` in the target's `/etc/omarchy/form-defaults`, and first-boot setup settles it against the owner's timezone by the same rule. The installer writes the region marker after unpacking the shared root image; the runtime's finalizers then apply the profile's mirrors, web apps and starting theme. A profile adds no packages or extra repositories — its mirrors serve the same repositories — so a regional install needs no extra packages or network either. Current regional mirrors are x86-only: ARM records the selected region but keeps its platform's original channel templates.
 
+## Custom commands
+
+`custom_commands` in `user_configuration.json` is archinstall's field for commands to run in the installed system. Use it to finish setting up a machine during the install. The configurator always leaves it empty.
+
+The commands run in order, as root, inside the new system (under `arch-chroot`). They run after everything else is installed, before the boot checks and the factory snapshot, so a factory reset keeps their changes. If a command fails, the install fails.
+
+Commands can use other files from the drive: `$CIDATA` is the path to the drive, including subfolders. It is read-only, and it is not copied: the drive is mounted while the commands run and unmounted after, so its files, including `user_credentials.json`, do not stay in the new system. To keep a file, copy it out of `$CIDATA`.
+
+```json
+"custom_commands": [ "$CIDATA/kiosk/setup" ]
+```
+
+The commands run before the first boot, so no services are running. Write files and enable units instead of calling `systemctl start`, `nmcli` or `hostnamectl`. The network may not be available, because an autoinstall can run without one.
+
 ## Building the drive
 
 ```bash

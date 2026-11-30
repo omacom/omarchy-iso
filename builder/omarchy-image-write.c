@@ -91,7 +91,7 @@ static int done_count, expected_workers;
 static atomic_uint_fast64_t decode_ns, write_ns, skip_ns;
 static volatile sig_atomic_t writing;
 
-static void die(int status, const char *fmt, ...)
+static _Noreturn void die(int status, const char *fmt, ...)
 {
 	va_list ap;
 
@@ -500,7 +500,6 @@ static uint64_t target_size(int fd, const char *path)
 	if (S_ISBLK(st.st_mode) && ioctl(fd, BLKGETSIZE64, &size) == 0)
 		return size;
 	die(FAILED, "%s: not a block device or a regular file", path);
-	return 0;
 }
 
 /*

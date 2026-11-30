@@ -4,7 +4,8 @@
 # of the squashfs the ISO ships the root image in and writes them to the target
 # with parallel O_DIRECT writes at install time. It is compiled here with the
 # address and undefined-behaviour sanitizers, so a memory error fails the test
-# even where the output happens to come out right.
+# even where the output happens to come out right. image-write-race-test.sh runs
+# the same tests with the thread sanitizer.
 #
 # The synthetic image is laid out in 256 KiB blocks, each a frame of the tool:
 #   0-3   random, which mksquashfs stores uncompressed
@@ -32,12 +33,21 @@ fail() {
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+source="$ROOT/builder/omarchy-image-write.c"
+compile() {
+  gcc -std=gnu11 -Wall -Wextra -Werror -pthread "$@" -lzstd ||
+    fail "compiles" "needs gcc and the libzstd headers (Arch: zstd, Debian: libzstd-dev)"
+}
+
+sanitize=${IMAGE_WRITE_SANITIZE:-address,undefined}
 tool="$work/omarchy-image-write"
-${CC:-cc} -std=gnu11 -O1 -g -Wall -Wextra -Werror -pthread \
-  -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -o "$tool" "$ROOT/builder/omarchy-image-write.c" -lzstd ||
-  fail "compiles" "needs a C compiler and the libzstd headers (Arch: zstd, Debian: libzstd-dev)"
-pass "compiles with -Wall -Wextra -Werror and the sanitizers"
+compile -O1 -g -fsanitize="$sanitize" -fno-sanitize-recover=all -o "$tool" "$source"
+pass "compiles with -Wall -Wextra -Werror and -fsanitize=$sanitize"
+
+if [[ $sanitize == address,undefined ]]; then
+  compile -O2 -fanalyzer -c -o /dev/null "$source"
+  pass "gcc -fanalyzer finds nothing"
+fi
 
 frame=$((256 * 1024))
 raw="$work/raw.img"

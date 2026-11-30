@@ -245,8 +245,9 @@ static off_t squashfs_frames(size_t size)
 	used = get_le64(sb + 40);
 	start = get_le64(sb + 64);
 	end = get_le64(sb + 72);
-	if (blog < 12 || blog > 24 || bs != ((size_t)1 << blog) || bs % ALIGN ||
-	    bs > MAX_FRAME || used > size || start < SQUASHFS_SUPER || start >= end || end > used)
+	/* 4 KiB, which is ALIGN, to 16 MiB, which is MAX_FRAME */
+	if (blog < 12 || blog > 24 || bs != ((size_t)1 << blog) || used > size ||
+	    start < SQUASHFS_SUPER || start >= end || end > used)
 		die(REFUSED, "squashfs: bad superblock");
 
 	in = squashfs_inodes(start, end, &len);

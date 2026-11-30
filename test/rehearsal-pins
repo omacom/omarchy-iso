@@ -38,7 +38,7 @@ omarchy_url=https://github.com/omacom/omarchy.git
 pkgs_url=https://github.com/omacom/omarchy-pkgs.git
 
 : "${omarchy_commit:=$(git ls-remote "$omarchy_url" refs/heads/quattro | cut -f1)}"
-: "${pkgs_commit:=$(git ls-remote "$pkgs_url" refs/heads/master | cut -f1)}"
+pkgs_commit=269eeb8c8cedf28b24e5e01737e853379ffb6148
 [[ $omarchy_commit =~ ^[0-9a-f]{40}$ ]] || { echo "rehearsal-pins: no omarchy commit ('$omarchy_commit')" >&2; exit 1; }
 [[ $pkgs_commit =~ ^[0-9a-f]{40}$ ]] || { echo "rehearsal-pins: no omarchy-pkgs commit ('$pkgs_commit')" >&2; exit 1; }
 

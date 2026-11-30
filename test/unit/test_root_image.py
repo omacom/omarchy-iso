@@ -363,7 +363,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         for name in ("verify_protected_mounts", "verify_install_medium",
-                     "verify_root_image_layout", "verify_pre_mounted_root_empty"):
+                     "verify_root_image_layout", "verify_pre_mounted_root_empty", "_release_install_disk"):
             patch = mock.patch.object(
                 phases_impl, name, side_effect=lambda *a, _n=name, **k: self.calls.append(_n)
             )
@@ -386,7 +386,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def test_full_disk_checks_json_layout_then_image(self):
         ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
         phases_impl.prepare_install_target(ctx)
-        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium"])
+        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium", "_release_install_disk"])
 
     def test_an_install_that_would_not_be_encrypted_fails_before_the_disk(self):
         # Every install is encrypted: an autoinstall configuration that asks
@@ -632,7 +632,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         phases_impl._start_target_keyring_init(self.ctx)
         self.assertEqual(len(self.popens), 1)
 
-    def test_prepare_live_starts_keyring_before_disk_cleanup_when_live_keyrings_exist(self):
+    def test_prepare_live_starts_keyring_when_live_keyrings_exist(self):
         live_keyrings = Path(self.tmp.name) / "live-keyrings"
         live_keyrings.mkdir()
         (live_keyrings / "archlinux.gpg").write_bytes(b"a")
@@ -664,8 +664,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(events[0], ("keyring", live_keyrings))
-        self.assertEqual(events[1][0], "cleanup")
+        self.assertEqual(events, [("keyring", live_keyrings)])
 
     def test_prepare_live_skips_keyring_when_live_keyrings_are_missing(self):
         missing_keyrings = Path(self.tmp.name) / "empty-keyrings"
@@ -697,8 +696,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0][0], "cleanup")
+        self.assertEqual(events, [])
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"

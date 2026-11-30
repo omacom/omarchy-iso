@@ -3,16 +3,17 @@
 Phase ordering (full-disk and protected/pre-mounted):
 
     prepare_live           → start the staged per-machine pacman keyring unit
-                             in tmpfs, disk cleanup when wiping, load
-                             configurator handlers (archinstall patch happens
-                             in the wrapper before Python imports it)
+                             in tmpfs, load configurator handlers (archinstall
+                             patch happens in the wrapper before Python imports
+                             it)
     prepare_install_target → everything that can fail before the disk is
                              touched: the pre-mounted target/ESP when the JSON
                              uses pre_mounted_config (a freshly made btrfs,
                              since the image replaces all of it), the root
                              image and its checksum, the package mirror's
                              checksums, and a disk layout the image can land
-                             on, and that the install is encrypted
+                             on, and that the install is encrypted; then disk
+                             cleanup when wiping
     arch_install_system    → one archinstall flow for partition/mount-or-use,
                              root image write, per-machine
                              package delta, Limine setup, useradd, fstab; the
@@ -246,9 +247,8 @@ def _root_image_required_packages() -> list[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# prepare_live: ready the live ISO for the install — tear down any previous
-# holders on the install disk (via the bash helper), then parse the
-# configurator output.
+# prepare_live: ready the live ISO for the install and parse the configurator
+# output.
 #
 # The live pacman keyring is deliberately NOT waited on. The offline repo is
 # SigLevel = Never (see configs/pacman-offline.conf for why that is required:
@@ -294,27 +294,29 @@ def prepare_live(ctx: InstallContext) -> None:
         _start_target_keyring_init(ctx, keyrings_dir=LIVE_KEYRINGS_DIR)
 
     _stage_qualcomm_firmware()
-    if ctx.is_protected:
-        info("› protected mode: skipping whole-disk cleanup")
-    else:
-        disk = _install_disk(ctx)
-        if disk:
-            info(f"› cleaning up holders on install disk: {disk}")
-            with _time_step("LIVE.cleanup_disk"):
-                result = capture(["omarchy-iso-cleanup-disk", disk])
-            for line in (result.stdout + result.stderr).splitlines():
-                info(f"  {line}")
-            if result.returncode != 0:
-                # Its last line says what still holds the disk, for the failure screen.
-                lines = result.stdout.strip().splitlines()
-                raise RuntimeError(lines[-1] if lines else f"Could not release {disk}")
-
     info("› loading configurator output")
     with _time_step("LIVE.load_arch_config"):
         ctx.state["arch_config_handler"] = arch.load_arch_config(
             ctx.arch_config_path, ctx.creds_path
         )
         ctx.state["mirror_handler"] = arch.make_mirror_handler(offline=True)
+
+
+def _release_install_disk(ctx: InstallContext) -> None:
+    """Release the disk being wiped. This wipes the signatures on it, so it
+    runs after everything that can refuse the install."""
+    disk = _install_disk(ctx)
+    if not disk:
+        return
+    info(f"› cleaning up holders on install disk: {disk}")
+    with _time_step("LIVE.cleanup_disk"):
+        result = capture(["omarchy-iso-cleanup-disk", disk])
+    for line in (result.stdout + result.stderr).splitlines():
+        info(f"  {line}")
+    if result.returncode != 0:
+        # Its last line says what still holds the disk, for the failure screen.
+        lines = result.stdout.strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"Could not release {disk}")
 
 
 def _install_disk(ctx: InstallContext) -> str | None:
@@ -339,7 +341,8 @@ def prepare_install_target(ctx: InstallContext) -> None:
     partitions, formats and encrypts as its first step, and a failure after
     that leaves a wiped and encrypted disk with no system on it: so the
     image, its checksum, a layout the image can land on and its encryption
-    are all checked here, where failing costs nothing."""
+    are all checked here, where failing costs nothing. The disk is released
+    last."""
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
@@ -358,6 +361,8 @@ def prepare_install_target(ctx: InstallContext) -> None:
         verify_root_image_layout(ctx.user_configuration.get("disk_config") or {})
         verify_disk_encryption(ctx)
     verify_install_medium(ctx)
+    if not ctx.is_protected:
+        _release_install_disk(ctx)
 
 
 def verify_disk_encryption(ctx: InstallContext) -> None:

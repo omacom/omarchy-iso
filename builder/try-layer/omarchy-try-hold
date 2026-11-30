@@ -1,0 +1,86 @@
+#!/bin/bash
+#
+# Try Omarchy: hand the starting screen to the desktop. omarchy-try-hold.service
+# runs it before the display manager starts.
+#
+# omarchy-try left the starting screen on tty1 in graphics mode, where the
+# kernel draws nothing more on it and leaves the picture on the display:
+# greetd's clear and the kernel's messages do not reach the screen. Omarchy's
+# login screen and desktop session set AQ_SPLASH_ADOPT while
+# /run/omarchy-splash-hold/adopt exists, and Hyprland then keeps the picture it
+# finds lit until its startup cover is up, instead of starting on black: the
+# handoff an install's boot splash makes ("The handoff to the desktop" in
+# Omarchy's docs/boot-splash.md). As there, the file goes once a session has
+# taken a display, so a later login starts as usual.
+# If none takes one in time, or the display manager stops first, the console
+# goes back to text mode for whatever greetd or a console login then shows.
+#
+# The GPU's own driver can bind after the starting screen was drawn (simpledrm
+# replaced, or nouveau by the NVIDIA driver), and the kernel's console draws
+# nothing of a console in graphics mode on the new framebuffer. So this waits
+# for the driver as greetd does, and for its framebuffer, which registers after
+# its card, and on a framebuffer other than the one omarchy-try drew on shows
+# the screen in text mode before going back to graphics.
+
+set -uo pipefail
+
+cap=${OMARCHY_TRY_HOLD_CAP:-90}
+adopt=${OMARCHY_TRY_ADOPT:-/run/omarchy-splash-hold/adopt}
+screens=${OMARCHY_TRY_SCREENS:-/run/omarchy-try}
+console=${OMARCHY_TRY_TTY1:-/dev/tty1}
+sysfs=${OMARCHY_SYSFS:-/sys}
+proc=${OMARCHY_PROC:-/proc}
+dri=${OMARCHY_DRI:-/dev/dri}
+wait_drm=${OMARCHY_TRY_WAIT_DRM:-/usr/bin/omarchy-system-wait-drm}
+kdmode=${OMARCHY_TRY_KDMODE:-/usr/local/lib/omarchy-try/omarchy-try-kdmode}
+
+# Whether logind holds a card for a session, whose compositor has it then.
+taken() {
+  local logind fd
+  logind=$(pidof systemd-logind) || return 1
+  for fd in "$proc/$logind/fd/"*; do
+    [[ $(readlink "$fd") == "$dri"/card* ]] && return 0
+  done
+  return 1
+}
+
+give_back() {
+  rm -f "$adopt"
+  taken && return
+  "$kdmode" "$console" text && echo "$1; the console is back"
+}
+trap 'give_back "Stopped before a session took the display"; exit 0' TERM
+
+[[ -x $wait_drm ]] && "$wait_drm"
+fb=""
+for _ in {1..20}; do
+  fb=$(cat "$sysfs/class/graphics/fb0/name" 2>/dev/null) && [[ -n $fb ]] && break
+  sleep 0.25 &
+  wait $!
+done
+drawn_fb=$(cat "$screens/console-fb" 2>/dev/null)
+# Into the console's text first, so text mode shows the screen as it draws.
+if [[ -n $fb && $fb != "$drawn_fb" ]] && cat -- "$screens/console" >"$console" && "$kdmode" "$console" text; then
+  echo "Drew the starting screen again on $fb, which replaced ${drawn_fb:-none}"
+fi
+
+if ! "$kdmode" "$console" graphics; then
+  give_back "Could not keep the starting screen on $console"
+  systemd-notify --ready
+  exit 0
+fi
+touch "$adopt"
+systemd-notify --ready
+echo "Keeping the starting screen on $console for the desktop"
+
+deadline=$((SECONDS + cap))
+until taken; do
+  if ((SECONDS >= deadline)); then
+    give_back "No session took the display within ${cap}s"
+    exit 0
+  fi
+  sleep 0.25 &
+  wait $!
+done
+rm -f "$adopt"
+echo "A session took the display"

@@ -337,7 +337,7 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$RCLONE_CONFIG_R2_ACCESS_KEY_ID" ] || { echo "::error::the nightly environment has no bucket key"; exit 1; }
-          curl -fsSL --retry 3 -o rclone.deb "https://github.com/rclone/rclone/releases/download/$PINNED_RCLONE/rclone-$PINNED_RCLONE-linux-amd64.deb"
+          curl -fsSL --retry 3 --retry-all-errors -o rclone.deb "https://github.com/rclone/rclone/releases/download/$PINNED_RCLONE/rclone-$PINNED_RCLONE-linux-amd64.deb"
           echo "$PINNED_RCLONE_SHA256  rclone.deb" | sha256sum -c -
           sudo dpkg -i rclone.deb >/dev/null
           rclone version | head -1

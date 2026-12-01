@@ -5085,14 +5085,174 @@ def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     return inputs
 
 
+def _omarchy_boot_switch_supports_initramfs(target: Path) -> bool:
+    """Return False if the target's omarchy-boot-switch script is present and
+    predates --initramfs support."""
+    for rel in ("usr/bin/omarchy-boot-switch", "usr/share/omarchy/bin/omarchy-boot-switch"):
+        script = target / rel
+        if script.is_file():
+            try:
+                return "--initramfs" in script.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+    return True
+
+
+def _prebuilt_initramfs_for_systemd_boot(
+    ctx: InstallContext,
+) -> tuple[str, Path, list[tuple[str, bytes]]] | None:
+    """Return (kernel_pkgbase, prebuilt_uki_path, extra_fw_payload) when the
+    image's pre-built splash UKI initrd can be handed directly to
+    omarchy-boot-switch install --initramfs instead of running mkinitcpio."""
+    prebuilt_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+    prebuilt_uki = prebuilt_dir / "prebuilt-uki.efi"
+    n1x_uki_candidate = prebuilt_dir / "prebuilt-uki-n1x.efi"
+    qualcomm_uki_candidate = prebuilt_dir / "prebuilt-uki-qualcomm.efi"
+    if not (prebuilt_uki.is_file() or n1x_uki_candidate.is_file() or qualcomm_uki_candidate.is_file()):
+        return None
+
+    if not _omarchy_boot_switch_supports_initramfs(ctx.target):
+        info("› omarchy-boot-switch lacks --initramfs; building boot images on this machine")
+        return None
+
+    # Only splash pre-built UKIs derive their hooks from 00-omarchy-hooks.conf
+    # (including omarchy-snapshot-overlay and omarchy-restore). Legacy Plymouth
+    # UKIs lack omarchy-restore, so systemd-boot builds on the machine there.
+    splash_marker = prebuilt_dir / "prebuilt-uki.splash"
+    if not (splash_marker.exists() or splash_marker.is_symlink()):
+        return None
+    if not splash_marker.is_file():
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+    try:
+        baked_splash = splash_marker.read_bytes()
+    except OSError:
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+
+    prebuilt_kernel, prebuilt_kernel_ok = _read_prebuilt_kernel(ctx.target, "linux")
+    prebuilt_kernel_unreadable = not prebuilt_kernel_ok
+    kernel_dirs = _kernel_directories(ctx)
+    installed_kernels = list(dict.fromkeys(name for _, name in kernel_dirs))
+    kver_file = prebuilt_dir / "prebuilt-uki.kver"
+    baked_kver: str | None = None
+    if kver_file.exists() or kver_file.is_symlink():
+        if not kver_file.is_file():
+            prebuilt_kernel_unreadable = True
+        else:
+            try:
+                baked_kver = kver_file.read_text(encoding="utf-8").strip()
+                if not baked_kver:
+                    prebuilt_kernel_unreadable = True
+            except (OSError, UnicodeDecodeError):
+                prebuilt_kernel_unreadable = True
+    if prebuilt_kernel_unreadable or baked_kver is None:
+        info("› pre-built UKI kernel release record is missing or unreadable; building boot images on this machine")
+        return None
+
+    # Require an unambiguous single release match for prebuilt_kernel: if a
+    # package transaction upgraded the kernel while kernel-modules-hook kept
+    # the old modules directory around, omarchy-boot-rebuild selects the
+    # package-owned release and looks up --initramfs by pkgbase alone, which
+    # would pair the old initramfs with the new kernel.
+    matching_kvers = [d.name for d, name in kernel_dirs if name == prebuilt_kernel]
+    if matching_kvers != [baked_kver]:
+        if not matching_kvers:
+            detail = (
+                "is not installed"
+                if not installed_kernels
+                else f"was replaced ({', '.join(installed_kernels)})"
+            )
+        else:
+            detail = f"release mismatch (baked {baked_kver}, target {', '.join(matching_kvers)})"
+        info(f"› image kernel {prebuilt_kernel} {detail}; "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    try:
+        added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+    except (OSError, UnicodeDecodeError):
+        info("› pre-built module metadata is unreadable; building boot images on this machine")
+        return None
+    n1x_uki = (
+        _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
+        if n1x_uki_candidate.is_file()
+        else None
+    )
+    if n1x_uki:
+        info("› N1x: using the image's N1x initramfs, built with this machine's initramfs modules")
+        prebuilt_uki = n1x_uki
+        added_modules = []
+    qualcomm_plan = (
+        _qualcomm_prebuilt_uki(ctx.target, hw_platform())
+        if not n1x_uki and qualcomm_uki_candidate.is_file()
+        else None
+    )
+    qualcomm_uki, qualcomm_fw_payload = qualcomm_plan if qualcomm_plan else (None, [])
+    if qualcomm_uki:
+        info("› Qualcomm: using the image's Snapdragon initramfs, built with shared Snapdragon modules")
+        prebuilt_uki = qualcomm_uki
+        added_modules = []
+
+    if not prebuilt_uki.is_file():
+        return None
+    if not (n1x_uki or qualcomm_uki or not _arm_platform_boot()):
+        return None
+    if added_modules:
+        info(f"› hardware setup added initramfs modules ({'; '.join(added_modules)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
+    if changed_configs:
+        info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    baked_keymap = _baked_keymap(ctx.target)
+    if not _splash_layout_matches(ctx.target, baked_splash, baked_keymap):
+        info("› keyboard layout differs from the pre-built splash UKI; "
+             "building boot images on this machine so the LUKS prompt uses it")
+        return None
+
+    if _initramfs_carries_provisioning_key(ctx.target):
+        info("› the first boot unlocks with the provisioning key; "
+             "building boot images on this machine so the initramfs carries it")
+        return None
+
+    from .uki_cmdline import uki_sections_intact
+    if not uki_sections_intact(prebuilt_uki):
+        info("› pre-built UKI is truncated or malformed; building boot images on this machine")
+        return None
+
+    # Verify the target ESP can hold the larger generic UKI (plus omarchy-boot-sync's
+    # 8 MiB headroom and profile/loader slack). On tight shared ESPs, fall back to
+    # building the smaller autodetected machine-specific UKI locally.
+    esp_root = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    if esp_root.is_dir():
+        try:
+            extra_bytes = sum(len(data) for _, data in qualcomm_fw_payload)
+            need_bytes = prebuilt_uki.stat().st_size + extra_bytes + 16 * 1024 * 1024
+            free_bytes = shutil.disk_usage(esp_root).free
+        except OSError:
+            info("› could not check ESP free space for the pre-built initramfs; building boot images on this machine")
+            return None
+        if free_bytes <= need_bytes:
+            info(f"› ESP has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
+                 "building a smaller boot image on this machine")
+            return None
+
+    return prebuilt_kernel, prebuilt_uki, qualcomm_fw_payload
+
+
 def finalize_systemd_boot(ctx: InstallContext) -> None:
     """Build and publish the boot images once target setup has written every
     boot drop-in (hibernation, hardware quirks, the provisioning unlock).
     omarchy-boot-switch install does it in the target, the way a factory reset
-    of this install will: the boot store, mkinitcpio, a UKI per kernel with
-    snapshot profiles, loader.conf and the fallback loader. The pre-built UKI
-    is Limine's fast path and isn't used here: omarchy-boot-switch builds
-    and registers per-kernel snapshot profiles in its own boot store."""
+    of this install will: the boot store, a UKI per kernel with snapshot
+    profiles, loader.conf and the fallback loader. When the image carries a
+    matching pre-built splash UKI, its .initrd is extracted and passed via
+    --initramfs so omarchy-boot-switch skips mkinitcpio and only runs ukify."""
     _skip_unused_t2_preset(ctx)
 
     snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
@@ -5115,8 +5275,45 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     if selected:
         command += ["--prefer", selected]
         info(f"› {selected} boots first")
-    with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
-        subprocess.run(command, check=True)
+
+    staged_initramfs: Path | None = None
+    step_label = "BOOT.omarchy-boot-switch install (boot images built on this machine)"
+    prebuilt = _prebuilt_initramfs_for_systemd_boot(ctx)
+    try:
+        if prebuilt is not None:
+            prebuilt_kernel, prebuilt_uki, extra_fw = prebuilt
+            from .uki_cmdline import extract_initrd
+            extra_cpio = b""
+            if extra_fw:
+                from .uki_initrd_append import build_newc_cpio
+                extra_cpio = build_newc_cpio(extra_fw)
+            # Stage under /var/lib/omarchy-iso, not /tmp: arch-chroot mounts a
+            # fresh tmpfs over <target>/tmp, which would hide a file staged there.
+            stage_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            fd, staged_name = tempfile.mkstemp(
+                prefix=".prebuilt-initramfs-",
+                suffix=".img",
+                dir=stage_dir,
+            )
+            os.close(fd)
+            staged_initramfs = Path(staged_name)
+            with _time_step("BOOT.extract_prebuilt_initrd"):
+                extracted = extract_initrd(prebuilt_uki, staged_initramfs, extra_cpio=extra_cpio)
+            if extracted:
+                info(f"› using pre-built initramfs for {prebuilt_kernel} ({staged_initramfs.stat().st_size >> 20} MiB)")
+                command += ["--initramfs", f"{prebuilt_kernel}=/var/lib/omarchy-iso/{staged_initramfs.name}"]
+                step_label = "BOOT.omarchy-boot-switch install (using pre-built initramfs)"
+            else:
+                info("› pre-built UKI initrd extraction failed; building boot images on this machine")
+                staged_initramfs.unlink(missing_ok=True)
+                staged_initramfs = None
+
+        with _time_step(step_label):
+            subprocess.run(command, check=True)
+    finally:
+        if staged_initramfs is not None:
+            staged_initramfs.unlink(missing_ok=True)
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],

@@ -55,6 +55,7 @@ UKI="${OMARCHY_INTEGRATION_UKI:-false}"
 # the ISO ships (systemd-boot on edge); unset, either passes, as an ISO from a
 # channel without omarchy-boot-systemd rightly installs Limine.
 BOOT_LOADER="${OMARCHY_INTEGRATION_BOOT_LOADER:-}"
+# shellcheck disable=SC2034 # read by the scenarios that source this file
 EXPECTED_LOADER="${BOOT_LOADER:-${OMARCHY_INTEGRATION_EXPECTED_LOADER:-}}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the

@@ -60,15 +60,28 @@ class RanAlone(unittest.TestCase):
 
     def check(self, started):
         stamps = {'calibrate': 100, **started}
-        with mock.patch.object(guest, 'command', side_effect=lambda argv, **_: (
-                types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0)):
+        seen = set()
+        def command(argv, **_):
+            seen.add((argv[2], argv[4].removeprefix('--property=')))
+            return types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0
+        with mock.patch.object(guest, 'command', side_effect=command):
             guest.check_ran_alone(self.CALIBRATION, {})
+        return seen
+
+    def test_start_is_when_the_unit_left_inactive(self):
+        # pacman-init.service runs --init then --populate: its ExecMain start
+        # is the second command's, seconds after the unit began.
+        self.assertEqual(self.check({}), {('calibrate', 'ExecMainExitTimestampMonotonic'),
+                                          *{(unit, 'InactiveExitTimestampMonotonic') for unit in (
+                                              'omarchy-mirror-verify.service', 'omarchy-root-image-verify.service',
+                                              'keyring', 'warm', 'pacman-init.service')}})
 
     def test_jobs_that_wait_or_have_not_started_pass(self):
         self.check({'omarchy-mirror-verify.service': 100, 'keyring': 101})
 
     def test_a_job_beside_the_benchmark_fails(self):
-        for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service', 'keyring', 'warm'):
+        for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service', 'keyring', 'warm',
+                     'pacman-init.service'):
             with self.subTest(unit=unit), self.assertRaisesRegex(AssertionError, unit):
                 self.check({unit: 99})
 

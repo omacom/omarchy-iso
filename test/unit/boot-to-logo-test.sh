@@ -41,6 +41,8 @@ grep -q '^RemainAfterExit=' "$LUKS_UNIT" \
   && fail "omarchy-luks-calibrate.service must not set RemainAfterExit (wait helpers check inactive state)"
 grep -q '^After=omarchy-greeter-ready\.service$' "$LUKS_UNIT" \
   || fail "omarchy-luks-calibrate.service must run immediately after omarchy-greeter-ready.service"
+grep -q '^Before=pacman-init\.service$' "$LUKS_UNIT" \
+  || fail "omarchy-luks-calibrate.service must hold archiso's pacman-init.service (gpg) until the benchmark exits"
 GEN="$ROOT/configs/airootfs/etc/systemd/system-generators/omarchy-luks-calibrate-order"
 [[ -x $GEN ]] || fail "omarchy-luks-calibrate-order generator missing or not executable"
 grep -q '"/etc/systemd/system-generators/omarchy-luks-calibrate-order"\]="0:0:755"' "$ROOT/configs/profiledef.sh" \

@@ -13,6 +13,14 @@ Description=Calibrate LUKS Argon2id while the installer wizard is open
 # (luks_calibration.stop_calibration), and one it does not finish for uses
 # cryptsetup's ordinary calibration instead.
 After=omarchy-greeter-ready.service
+# archiso's pacman-init.service makes the live system's pacman keyring (gpg
+# master key, then every key populated: ~13 s of CPU on a Broadwell
+# laptop). It starts once the clock is synchronized, which on a networked boot
+# lands inside this benchmark: on a 4-thread Dell XPS 13 9343 the benchmark
+# then picked 0.75 of the memory an idle run picks. Nothing in the install
+# waits for the live keyring (the offline repo is SigLevel = Never), so hold
+# it until the benchmark exits.
+Before=pacman-init.service
 ConditionPathExists=/run/archiso/bootmnt
 
 [Service]

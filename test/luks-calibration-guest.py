@@ -44,14 +44,17 @@ def wait_for_calibration(unit, timeout=120):
 def check_ran_alone(calibration, report):
     """What we control of the benchmark: in a VM the boot's other jobs start
     only once it has exited."""
-    def stamp(unit, event):
-        result, _ = command(['systemctl', 'show', unit, '--value', f'--property=ExecMain{event}TimestampMonotonic'], text=True)
+    def stamp(unit, prop):
+        result, _ = command(['systemctl', 'show', unit, '--value', f'--property={prop}TimestampMonotonic'], text=True)
         return int(result.stdout)
 
-    finished = stamp(calibration.UNIT, 'Exit')
-    report['others_started'] = {unit: stamp(unit, 'Start') for unit in (
+    finished = stamp(calibration.UNIT, 'ExecMainExit')
+    # When each unit left inactive, not when its main process started: a
+    # oneshot with several ExecStart= lines (pacman-init.service's --init,
+    # then --populate) reports only the last one as its main process.
+    report['others_started'] = {unit: stamp(unit, 'InactiveExit') for unit in (
         'omarchy-mirror-verify.service', 'omarchy-root-image-verify.service',
-        calibration.EARLY_KEYRING_UNIT, calibration.CACHE_WARM_UNIT)}
+        calibration.EARLY_KEYRING_UNIT, calibration.CACHE_WARM_UNIT, 'pacman-init.service')}
     for unit, started in report['others_started'].items():
         assert started == 0 or started >= finished, f'{unit} started beside the LUKS calibration'
 

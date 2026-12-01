@@ -2531,8 +2531,9 @@ def _run_efi_boot_register(ctx: InstallContext, fn: Callable[[], None], *, defer
     Slow EFI variable stores (e.g. ~3 s for delete/create/BootNext on
     Snapdragon laptops) otherwise stall installing the target while all CPUs
     sit idle. Neither target setup nor finalize_boot (--no-efi-register)
-    touches UEFI NVRAM; run_oem_setup and validate_boot join this thread before
-    checking boot routes, and main()'s finally joins it on early failure.
+    touches UEFI NVRAM; run_oem_setup, run_custom_commands and validate_boot
+    join this thread before checking boot routes, and main()'s finally joins
+    it on early failure.
     """
     state = getattr(ctx, "state", None)
     if not defer or not isinstance(state, dict) or os.environ.get("OMARCHY_SERIAL_EFI_REGISTER") == "1":
@@ -6472,23 +6473,27 @@ def run_custom_commands(ctx: InstallContext) -> None:
     if not commands:
         return
 
-    # A command may install packages, which reads the keyring the unit writes.
+    # A command may install packages (reading the keyring) or set UEFI boot entries.
     _join_target_keyring_init(ctx)
+    _join_efi_boot_register(ctx)
 
     drive = ctx.cidata_dir if ctx.cidata_dir is not None and os.path.ismount(ctx.cidata_dir) else None
     mountpoint = ctx.target / CIDATA_IN_TARGET.relative_to("/")
     if drive is not None:
         mountpoint.mkdir(parents=True, exist_ok=True)
         subprocess.run(["mount", "--bind", "-o", "ro", str(drive), str(mountpoint)], check=True)
+    systemd_boot = _boot_loader(ctx) == "systemd-boot"
     try:
         for number, command in enumerate(commands, 1):
             info(f"› custom command {number} of {len(commands)}")
             # MISE_OFFLINE keeps Omarchy's own setup fast offline; a drive's
             # commands may need mise to download a runtime.
+            argv = ["env", "-u", "MISE_OFFLINE", f"CIDATA={CIDATA_IN_TARGET}", "/bin/bash", "-c", command]
             try:
-                _run_target_setup_command(
-                    ctx, ["env", "-u", "MISE_OFFLINE", f"CIDATA={CIDATA_IN_TARGET}", "/bin/bash", "-c", command]
-                )
+                if systemd_boot:
+                    _run_target_setup_command(ctx, _with_boot_store(ctx, argv), private_mounts=True)
+                else:
+                    _run_target_setup_command(ctx, argv)
             except subprocess.CalledProcessError as exc:
                 raise RuntimeError(f"custom command {number} exited with status {exc.returncode}") from exc
     finally:

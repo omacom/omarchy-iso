@@ -3921,7 +3921,7 @@ def _partition_mounts_root(part) -> bool:
         return any(str((sv or {}).get("mountpoint") or "") == "/" for sv in (part.get("btrfs") or ()))
     if str(getattr(part, "mountpoint", "") or "") == "/":
         return True
-    return any(str(getattr(sv, "mountpoint", "") or "") == "/" for sv in (getattr(part, "btrfs", None) or ()))
+    return any(str(getattr(sv, "mountpoint", "") or "") == "/" for sv in (getattr(part, "btrfs_subvols", None) or ()))
 
 
 def _single_root_encrypted_partition(ctx: InstallContext, config) -> bool:

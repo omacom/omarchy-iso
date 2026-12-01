@@ -1,0 +1,136 @@
+name: Build release ISOs
+
+# Manual 1-click build of all 6 release-compressed ISOs (x86_64, aarch64, and
+# Snapdragon, in both global and China presets) natively on Namespace. Uploads
+# each ISO privately to the Namespace workspace (never public GitHub artifacts,
+# no signing or R2 upload here) so an operator can download, sign, and publish
+# locally with 1Password.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Package channel to build from"
+        type: choice
+        options: [rc, stable, edge]
+        default: rc
+      version:
+        description: "Release version for download/release commands (e.g. 4.6.0rc2 or 4.6.0)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-isos-${{ github.ref }}-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: "${{ matrix.name }} (${{ inputs.channel }})"
+    runs-on: ${{ matrix.arch == 'aarch64' && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-linux-amd64-16x32' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            arch: x86_64
+            platform: --arch x86_64
+          - name: x86_64-cn
+            arch: x86_64
+            platform: --arch x86_64
+            preset: cn
+          - name: aarch64
+            arch: aarch64
+            platform: --arch aarch64
+          - name: aarch64-cn
+            arch: aarch64
+            platform: --arch aarch64
+            preset: cn
+          - name: snapdragon
+            arch: aarch64
+            platform: --snapdragon
+          - name: snapdragon-cn
+            arch: aarch64
+            platform: --snapdragon
+            preset: cn
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check disk space
+        run: |
+          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
+          [ "$avail_gb" -ge 40 ] || { echo "::error::only ${avail_gb} GB free, the ISO build needs ~40 GB"; exit 1; }
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.arch == 'x86_64'
+
+      - name: Build the ISO
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          PLATFORM: ${{ matrix.platform }}
+          PRESET: ${{ matrix.preset }}
+        run: |
+          set -euo pipefail
+          read -r -a args <<<"$PLATFORM"
+          args+=(--no-cache --no-boot-offer)
+          case "$CHANNEL" in
+            rc) args+=(--rc) ;;
+            edge) args+=(--edge) ;;
+            stable) ;;
+            *) echo "::error::unsupported channel: $CHANNEL"; exit 1 ;;
+          esac
+          [[ -z $PRESET ]] || args+=(--preset "$PRESET")
+          ./bin/omarchy-iso-make "${args[@]}"
+          shopt -s nullglob
+          isos=(release/*.iso)
+          shopt -u nullglob
+          [ "${#isos[@]}" -eq 1 ] || { echo "::error::expected one ISO in release/, found ${#isos[@]}"; exit 1; }
+          (cd release && sha256sum "${isos[0]##*/}") | tee "${isos[0]}.sha256"
+
+      - name: Upload ISO to private Namespace storage
+        uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3
+        with:
+          name: release-iso-${{ github.run_id }}-${{ matrix.name }}
+          overwrite: true
+          path: |
+            release/*.iso
+            release/*.iso.sha256
+          compression-level: 0
+          retention-days: 7
+
+      - name: Print local download and release commands
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          ARTIFACT_NAME: release-iso-${{ github.run_id }}-${{ matrix.name }}
+          PLATFORM: ${{ matrix.platform }}
+          PRESET: ${{ matrix.preset }}
+        run: |
+          set -euo pipefail
+          ver="${VERSION:-<VERSION>}"
+          if [[ -n $VERSION && ! $VERSION =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid version: $VERSION"
+            exit 1
+          fi
+          rel_flags=(--no-make)
+          [[ $CHANNEL != rc ]] || rel_flags+=(--rc)
+          read -r -a plat_flags <<<"$PLATFORM"
+          [[ $PLATFORM == "--arch x86_64" ]] || rel_flags+=("${plat_flags[@]}")
+          [[ -z $PRESET ]] || rel_flags+=(--preset "$PRESET")
+          {
+            echo "### ${{ matrix.name }} (${CHANNEL})"
+            echo ""
+            echo '```bash'
+            echo "nsc artifact download --namespace github --resume --unpack \"${{ github.run_id }}/${{ github.run_attempt }}/${ARTIFACT_NAME}.zip\" release/"
+            if [[ $CHANNEL != edge ]]; then
+              echo "./bin/omarchy-iso-release ${rel_flags[*]} ${ver}"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

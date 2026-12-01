@@ -1,0 +1,27 @@
+#!/usr/bin/python3 -I
+#
+# Try Omarchy: put a console in text or graphics mode (KDSETMODE). The live
+# system's omarchy-try runs it from the session root as it soft-reboots.
+#
+# In graphics mode the kernel's console draws nothing more and leaves the
+# picture it last drew on the display: greetd's clear and the kernel's own
+# messages do not reach the screen, and the desktop's compositor finds the
+# display lit and takes the picture over (AQ_SPLASH_ADOPT).
+#
+# Usage: omarchy-try-kdmode <tty> text|graphics
+
+import fcntl
+import os
+import sys
+
+KDSETMODE = 0x4B3A
+MODES = {"text": 0x00, "graphics": 0x01}
+
+if len(sys.argv) != 3 or sys.argv[2] not in MODES:
+    sys.exit("usage: omarchy-try-kdmode <tty> text|graphics")
+
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
+try:
+    fcntl.ioctl(fd, KDSETMODE, MODES[sys.argv[2]])
+finally:
+    os.close(fd)

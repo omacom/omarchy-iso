@@ -290,28 +290,21 @@ WantedBy=sysinit.target
 EOF
 in_try systemctl enable omarchy-try-reprobe.service >/dev/null
 
-# The installer's starting screen, on a console of its own while the live
-# system stops (the configurator's try_console). The soft reboot ends on tty1
-# with every other console freed (systemd's reduce_vt()), so it is drawn there
-# first thing, from what the installer left in /run, and stays until the
-# session takes the screen.
-install -Dm755 "$scripts/omarchy-try-console" "$merged/usr/local/lib/omarchy-try/omarchy-try-console"
-install -Dm644 /dev/stdin "$merged/etc/systemd/system/omarchy-try-console.service" <<'EOF'
-[Unit]
-Description=Try Omarchy: the installer's starting screen until the desktop
-DefaultDependencies=no
-ConditionPathExists=/run/omarchy-try/console
-After=systemd-vconsole-setup.service
-Before=sysinit.target
-
+# The installer's starting screen stays on screen until the desktop is up.
+# omarchy-try draws it on tty1, where the soft reboot ends, and leaves tty1 in
+# graphics mode with this layer's omarchy-try-kdmode, so nothing written on the
+# console reaches the screen, greetd's clear included. Hyprland then adopts
+# the picture it finds lit until its startup cover is up, as an install's does
+# its boot splash's last frame, by the flag omarchy-try sets with it.
+install -Dm755 "$scripts/omarchy-try-kdmode" "$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"
+# With tty1 in graphics mode, a shell that takes the console needs it back in
+# text mode, as an install's boot splash arranges for emergency.service.
+for unit in emergency.service rescue.service; do
+  install -Dm644 /dev/stdin "$merged/etc/systemd/system/$unit.d/10-omarchy-try.conf" <<'EOF'
 [Service]
-Type=oneshot
-ExecStart=/usr/local/lib/omarchy-try/omarchy-try-console
-
-[Install]
-WantedBy=sysinit.target
+TTYReset=yes
 EOF
-in_try systemctl enable omarchy-try-console.service >/dev/null
+done
 
 # The soft reboot carries the installer's units over, and one it stopped
 # mid-run (a keyring, a hash) comes over failed. Those units do not exist in
@@ -580,26 +573,6 @@ done
 exec /usr/bin/udiskie "${args[@]}"
 EOF
 
-# The way to the installer: restart from the stick, whose installer asks first
-# whether to install or try.
-install -Dm755 /dev/stdin "$merged/usr/local/bin/omarchy-try-install" <<'EOF'
-#!/bin/bash
-# Try Omarchy runs from the stick, and so does the installer: offer the
-# restart that gets there.
-if gum confirm "Restart into the Omarchy installer?"; then
-  systemctl reboot
-fi
-EOF
-install -Dm644 /dev/stdin "$merged/usr/local/share/applications/omarchy-try-install.desktop" <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=Install Omarchy
-Comment=Restart into the installer
-Exec=xdg-terminal-exec omarchy-try-install
-Icon=system-software-install
-Terminal=false
-EOF
-
 # The audio firmware an install adds only where the sound hardware needs it
 # (per_machine_packages in build-iso.sh), so the image leaves it out. A Try
 # session runs on whatever machine boots it: without SOF's firmware an Intel
@@ -619,6 +592,7 @@ rm -rf "$merged/home/$TRY_USER"/.local/share/nvim/lazy/*/.git
 # without duplicating ~16 MiB of media inside omarchy-try.sfs.
 try_theme_bgs="$merged/home/$TRY_USER/.local/state/omarchy/current/theme/backgrounds"
 if [[ -d $try_theme_bgs && -d $merged/usr/share/omarchy/themes ]]; then
+  command -v cmp >/dev/null || { echo "build-try-layer.sh: cmp is required to deduplicate theme backgrounds" >&2; exit 1; }
   while IFS= read -r -d '' bg; do
     rel=${bg#"$try_theme_bgs/"}
     for src in "$merged"/usr/share/omarchy/themes/*/backgrounds/"$rel"; do

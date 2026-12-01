@@ -1,0 +1,35 @@
+#!/bin/bash
+# pacstrap for the whole build (builder/build-iso.sh puts this first on its
+# PATH). pacman exits 0 when a package's scriptlet or a hook fails: it prints
+# the failure and goes on, and the image ships without what the step did. Fail
+# the build instead, also where a caller can do without this pacstrap.
+
+# What libalpm prints for a step that failed, and what a step that carries on
+# after its own failure prints.
+failures='^error: command (failed to execute correctly|terminated by signal)|^(==> )?ERROR: |: command not found$|: invalid (user|group)'
+# Arch's dconf and fontconfig compare versions with vercmp on a first install,
+# before the pacman package that holds it is in the new root. The steps they
+# skip are no loss: the 40-fontconfig-config hook makes the same configuration,
+# and the image has no dconf databases to compile.
+# omarchy-settings sets its CUPS policy before cups has made its group (until
+# omacom/omarchy-pkgs makes the group there). The installer's
+# post-install/pacman.sh sets it again.
+known=": vercmp: command not found$|^install: invalid group 'cups'$"
+
+: "${OMARCHY_SWALLOWED_ERRORS:?}"
+log=$(mktemp /tmp/omarchy-pacstrap.XXXXXX) || exit 1
+trap 'rm -f "$log"' EXIT
+
+status=0
+/usr/bin/pacstrap "$@" >"$log" 2>&1 || status=$?
+cat "$log"
+if (( status )); then
+  tail -n 20 "$log" >&2 # for a caller that drops stdout
+  exit "$status"
+fi
+found=$(awk -v failures="$failures" -v known="$known" '$0 ~ failures && $0 !~ known' "$log") || exit 1
+if [[ -n $found ]]; then
+  echo "ERROR: pacstrap went on after these failures:" >&2
+  printf '%s\n' "$found" | tee -a "$OMARCHY_SWALLOWED_ERRORS" >&2
+  exit 1
+fi

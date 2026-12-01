@@ -415,12 +415,16 @@ class VolumeKey(unittest.TestCase):
     def test_the_free_space_format_passes_its_key_file_on(self):
         with mock.patch.object(luks.sys, 'argv', ['omarchy-luks-calibrate', 'format', '/dev/vda3', '/run/key']), \
                 mock.patch.object(luks, 'stop_calibration'), \
+                mock.patch.object(luks, 'pretouch_for_format'), \
                 mock.patch.object(luks, 'STATE', Path('/nonexistent/result.json')), \
+                mock.patch.object(luks, 'has_aes_acceleration', return_value=True), \
+                mock.patch.object(luks, 'sector_size_fits', return_value=False), \
                 mock.patch.object(luks.os, 'execvp') as execvp:
             luks.main()
-        argv = execvp.call_args.args[1]
-        self.assertEqual(argv[:3], ['cryptsetup', '--volume-key-file', '/run/key'])
-        self.assertEqual(argv[-1], '-')
+        self.assertEqual(execvp.call_args.args[1], [
+            'cryptsetup', '--volume-key-file', '/run/key', 'luksFormat', '/dev/vda3',
+            '--type', 'luks2', '--batch-mode', '--pbkdf', 'argon2id',
+            '--key-size', '512', '--iter-time', '2000', '-'])
 
 
 class SectorSize(unittest.TestCase):

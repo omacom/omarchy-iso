@@ -14,6 +14,28 @@ OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}"
 # profiledef.sh reads these in the mkarchiso environment.
 export OMARCHY_ARCH OMARCHY_KERNEL OMARCHY_OEM_INSTALL OMARCHY_PRESET OMARCHY_FAST_COMPRESSION
 
+# A step that fails must fail the build wherever it runs: errexit misses it in
+# an `if`, behind `||`, and in a hardware layer the build can do without. What
+# is noted here fails the build at the end. Bash runs the function for every
+# command it cannot find, in every bash script under this one; inside a chroot
+# there is no such file, and builder/pacstrap-shim judges what runs there.
+export OMARCHY_SWALLOWED_ERRORS=/tmp/omarchy-swallowed-errors
+: >"$OMARCHY_SWALLOWED_ERRORS"
+chmod 666 "$OMARCHY_SWALLOWED_ERRORS" # --local-source runs makepkg as a user
+command_not_found_handle() {
+  echo "${BASH_SOURCE[1]:-bash}: line ${BASH_LINENO[0]:-0}: $1: command not found" >&2
+  [[ ! -f $OMARCHY_SWALLOWED_ERRORS ]] || echo "${BASH_SOURCE[1]:-bash}: $1: command not found" >>"$OMARCHY_SWALLOWED_ERRORS"
+  return 127
+}
+export -f command_not_found_handle
+fail_on_swallowed_errors() {
+  [[ ! -s $OMARCHY_SWALLOWED_ERRORS ]] && return 0
+  echo "ERROR: the build went on after these failures:" >&2
+  sort "$OMARCHY_SWALLOWED_ERRORS" | uniq -c >&2
+  return 1
+}
+export PATH="/builder/pacstrap-shim:$PATH"
+
 # shellcheck source=SCRIPTDIR/node-release.sh
 source /builder/node-release.sh
 # shellcheck source=SCRIPTDIR/arm64-kernel-image.sh
@@ -191,7 +213,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # avoids reinstalling already-current packages like e2fsprogs.
   pacman --noconfirm -Su --needed \
     arch-install-scripts dosfstools e2fsprogs libarchive libisoburn \
-    mtools squashfs-tools gcc xxhash patch jq grub btrfs-progs python \
+    mtools squashfs-tools gcc xxhash diffutils patch jq grub btrfs-progs python \
     "${local_build_packages[@]}"
   mkarchiso_command=/tmp/mkarchiso-aarch64
   cp /archiso/archiso/mkarchiso "$mkarchiso_command"
@@ -211,7 +233,7 @@ else
   # Full upgrade, not just -Sy: the pinned container can fall behind the mirror
   # it installs from. A plain -Sy install is then a partial upgrade — new packages
   # can link against a glibc the container doesn't have yet.
-  pacman --noconfirm -Syu archiso gcc xxhash jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
+  pacman --noconfirm -Syu archiso gcc xxhash diffutils jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
   # The x86_64 ISO gets a valid GPT, as the aarch64 one has
   # (builder/archiso-valid-gpt.patch says why).
   mkarchiso_command=/tmp/mkarchiso-x86_64
@@ -1749,6 +1771,9 @@ else
     "$mkarchiso_command" -v -w "$build_cache_dir/work/" -o "$iso_staging/" "$build_cache_dir/"
   echo "[timing] mkarchiso end $(date +%s)"
 fi
+
+# Before the ISO leaves the staging directory, whose trap removes it.
+fail_on_swallowed_errors || exit 1
 
 built_isos=()
 for iso in "$iso_staging"/*.iso; do

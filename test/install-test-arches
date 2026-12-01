@@ -15,7 +15,7 @@ while IFS= read -r path; do
   [[ -n $path ]] || continue
   case $path in
     *.md | LICENSE | .greptile/* | plans/* | test/unit/* | test/vm-image/* | \
-      .github/workflows/unit-test.yml | .github/workflows/nightly-build.yml)
+      .github/workflows/unit-test.yml | .github/workflows/nightly-build.yml | .github/workflows/build-release-isos.yml)
       ;;
     # test/arm64-install takes its cloud-init and package detection from it.
     test/integration.d/base-test.sh)

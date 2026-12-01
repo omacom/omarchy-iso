@@ -355,6 +355,73 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertIn("--prefer", install_cmd)
         self.assertEqual(install_cmd[install_cmd.index("--prefer") + 1], "linux-t2")
 
+    def _seed_prebuilt_splash_uki(self):
+        import hashlib
+
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", CMDLINE + "\n")
+        self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# supports --initramfs\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        self.write("usr/lib/modules/7.3-omarchy/modules.dep", "")
+        mk_conf = b"HOOKS=(base udev omarchy-splash)\n"
+        self.write("etc/mkinitcpio.conf", mk_conf)
+        digest = hashlib.sha256(mk_conf).hexdigest()
+        self.write("var/lib/omarchy-iso/prebuilt-uki.efi", uki(CMDLINE.encode()))
+        self.write("var/lib/omarchy-iso/prebuilt-uki.kernel", "linux-omarchy\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.kver", "7.3-omarchy\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.keymap", "\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.modules", "")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.dropins", f"{digest}  mkinitcpio.conf\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.splash", "")
+
+    def test_systemd_boot_reuses_prebuilt_splash_initrd_and_cleans_up(self):
+        self._seed_prebuilt_splash_uki()
+        seen_initramfs = []
+
+        def capture_install(command, **_kwargs):
+            self.commands.append(list(command))
+            if "--initramfs" in command:
+                arg = command[command.index("--initramfs") + 1]
+                pkg, _, chroot_path = arg.partition("=")
+                host_file = self.root / chroot_path.lstrip("/")
+                seen_initramfs.append((pkg, chroot_path, host_file.read_bytes()))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases.subprocess, "run", capture_install):
+            phases.finalize_systemd_boot(self.ctx)
+
+        self.assertEqual(len(seen_initramfs), 1)
+        pkg, chroot_path, data = seen_initramfs[0]
+        self.assertEqual(pkg, "linux-omarchy")
+        self.assertTrue(chroot_path.startswith("/tmp/omarchy-prebuilt-initramfs-"))
+        self.assertEqual(data, b"INITRD-BYTES-16b")
+        # Staged temp file must be removed after omarchy-boot-switch returns.
+        self.assertFalse((self.root / chroot_path.lstrip("/")).exists())
+
+    def test_systemd_boot_rebuilds_when_prebuilt_initrd_is_ineligible(self):
+        cases = (
+            ("added_early_modules", lambda: self.write("etc/mkinitcpio.conf.d/nvidia.conf", "MODULES+=(nvidia)\n")),
+            ("changed_mkinitcpio_conf", lambda: self.write("etc/mkinitcpio.conf", "HOOKS=(base udev resume)\n")),
+            ("legacy_non_splash_uki", lambda: (self.root / "var/lib/omarchy-iso/prebuilt-uki.splash").unlink()),
+            ("provisioning_key", lambda: self.write("etc/mkinitcpio.conf.d/99-key.conf", "FILES+=(/etc/omarchy/provisioning.key)\n")),
+            ("older_boot_switch", lambda: self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# old\n")),
+            ("kernel_release_changed", lambda: self.write("var/lib/omarchy-iso/prebuilt-uki.kver", "7.2-omarchy\n")),
+            ("non_us_keymap", lambda: self.write("etc/vconsole.conf", "KEYMAP=de\n")),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self._seed_prebuilt_splash_uki()
+                mutate()
+                with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+                    phases.finalize_systemd_boot(self.ctx)
+                install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+                self.assertNotIn("--initramfs", install_cmd)
+                tmp_dir = self.root / "tmp"
+                if tmp_dir.is_dir():
+                    self.assertEqual(list(tmp_dir.glob("omarchy-prebuilt-initramfs-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

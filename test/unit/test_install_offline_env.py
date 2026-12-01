@@ -82,12 +82,33 @@ class MiseOfflineTest(unittest.TestCase):
             self.assertFalse(dst.is_symlink())
             self.assertEqual(dst.read_bytes(), b"recompressed-db-bytes")
 
-    def test_prepare_target_setup_syncs_db_and_bind_mounts_mirror_readonly(self):
+    def test_package_cache_mount_syncs_db_before_the_first_pacstrap(self):
+        # A T2 Mac's kernel is not in the image, so the install pacstraps it.
+        # pacstrap's -Sy keeps the image's stale list: both lists carry the
+        # build's SOURCE_DATE_EPOCH, so the medium's never looks newer.
         with tempfile.TemporaryDirectory() as tmp:
             mirror = Path(tmp) / "mirror"
+            target = Path(tmp) / "target"
             mirror.mkdir()
             (mirror / "offline.db.tar.gz").write_bytes(b"fresh-db")
             (mirror / "offline.db").symlink_to("offline.db.tar.gz")
+            sync_dir = target / "var/lib/pacman/sync"
+            sync_dir.mkdir(parents=True)
+            (sync_dir / "offline.db").write_bytes(b"stale-image-db")
+            ctx = mock.Mock(target=target, state={})
+
+            with mock.patch.object(phases_impl, "OFFLINE_MIRROR", mirror), \
+                    mock.patch.object(phases_impl.subprocess, "run") as run_mock:
+                phases_impl._mount_offline_package_cache(ctx)
+
+            self.assertEqual((sync_dir / "offline.db").read_bytes(), b"fresh-db")
+            run_mock.assert_called_once_with(
+                ["mount", "--bind", str(mirror), str(target / "var/cache/pacman/pkg")], check=True)
+
+    def test_prepare_target_setup_bind_mounts_mirror_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = Path(tmp) / "mirror"
+            mirror.mkdir()
             live_conf = Path(tmp) / "pacman.conf"
             live_conf.write_text("[options]\n[offline]\nServer = file:///var/cache/omarchy/mirror/offline/\n")
             target = Path(tmp) / "target"
@@ -96,7 +117,6 @@ class MiseOfflineTest(unittest.TestCase):
             with mock.patch.object(phases_impl, "OFFLINE_MIRROR_DIR", str(mirror)),                     mock.patch.object(phases_impl, "NODE_PACKAGES_DIR", Path(tmp) / "no-node"),                     mock.patch.object(phases_impl, "_write_offline_target_pacman_conf"),                     mock.patch.object(phases_impl, "_copy_firmware_stage_into_target"),                     mock.patch.object(phases_impl.subprocess, "run") as run_mock:
                 phases_impl._prepare_target_setup(ctx)
 
-            self.assertEqual((target / "var/lib/pacman/sync/offline.db").read_bytes(), b"fresh-db")
             cmds = [call.args[0] for call in run_mock.call_args_list]
             target_mirror = str(target / str(mirror).lstrip("/"))
             self.assertIn(["mount", "--bind", str(mirror), target_mirror], cmds)

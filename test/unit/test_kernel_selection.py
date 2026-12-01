@@ -120,7 +120,12 @@ class KernelSelectionTest(unittest.TestCase):
                     # _start_target_keyring_init starts a real systemd-run unit
                     # on whatever machine runs the tests, left running
                     # unjoined (ResourceWarning: subprocess is still running).
-                    for name in ("_mount_offline_package_cache", "_mask_mkinitcpio_pacman_hooks",
+                    # The cache mount also makes the target's package list the
+                    # medium's, which the first pacman run must already read.
+                    stack.enter_context(mock.patch.object(
+                        phases_impl, "_mount_offline_package_cache",
+                        side_effect=lambda ctx: events.append("cache")))
+                    for name in ("_mask_mkinitcpio_pacman_hooks",
                                  "_configure_limine_boot", "_write_pre_mounted_fstab", "_install_root_image",
                                  "_start_target_keyring_init", "_start_library_warmup"):
                         stack.enter_context(mock.patch.object(phases_impl, name))
@@ -149,7 +154,7 @@ class KernelSelectionTest(unittest.TestCase):
                             phases_impl.arch_install_system(ctx)
                     else:
                         phases_impl.arch_install_system(ctx)
-                    self.assertEqual(events, ["base"] + ([missing] if missing else []))
+                    self.assertEqual(events, ["cache", "base"] + ([missing] if missing else []))
                     unmask.assert_called_once_with(ctx)
                     unmount.assert_called_once_with(ctx)
 

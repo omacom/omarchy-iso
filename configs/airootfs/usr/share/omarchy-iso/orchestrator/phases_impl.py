@@ -3004,12 +3004,16 @@ def _mount_offline_package_cache(ctx: InstallContext) -> None:
     Mount the already-populated offline repository at the target cache for the
     duration of package installation. It is unmounted before genfstab so the
     live-only bind can never leak into the installed system's fstab.
+
+    The target's package list must be the medium's before pacman reads it: a
+    T2 Mac's kernel is pacstrapped right after this.
     """
-    source = Path("/var/cache/omarchy/mirror/offline")
+    source = OFFLINE_MIRROR
     target = ctx.target / "var" / "cache" / "pacman" / "pkg"
     if not source.is_dir():
         raise RuntimeError(f"offline package cache missing: {source}")
 
+    _sync_offline_target_db(source, ctx.target)
     target.mkdir(parents=True, exist_ok=True)
     subprocess.run(["mount", "--bind", str(source), str(target)], check=True)
     ctx.state.setdefault("bind_mounts", []).append(str(target))
@@ -3483,7 +3487,8 @@ def _sync_offline_target_db(source_mirror: Path, target: Path) -> None:
     omarchy-root-image is built against the un-recompressed build cache while
     stage_shipped_mirror recompresses the shipped offline mirror packages and
     rewrites offline.db.tar.gz. Refreshing the target's cached offline.db keeps
-    omarchy-pkg-add checksums aligned with the shipped packages on the medium.
+    the checksums pacman expects aligned with the packages on the medium.
+    pacman -Sy would not: SOURCE_DATE_EPOCH gives both lists the same mtime.
     """
     offline_db = source_mirror / "offline.db"
     if not offline_db.is_file():
@@ -3502,7 +3507,6 @@ def _prepare_target_setup(ctx: InstallContext) -> None:
     _write_offline_target_pacman_conf(
         Path("/etc/pacman.conf"), ctx.target / "etc" / "pacman.conf"
     )
-    _sync_offline_target_db(Path(OFFLINE_MIRROR_DIR), ctx.target)
 
     bind_mounts = [
         (OFFLINE_MIRROR_DIR, OFFLINE_MIRROR_DIR, True),

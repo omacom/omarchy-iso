@@ -245,6 +245,10 @@ check() { # description, then a command run in the guest that must succeed
   check "it runs the kernel it was told to install" \
     "pacman -Qo /usr/lib/modules/\$(uname -r) | grep -q ' ${KERNEL:-linux-omarchy} '"
   check "the user can use sudo" "echo $GUEST_PASSWORD | sudo -S -p '' true"
+  if [[ -n ${EXPECTED_LOADER:-} ]]; then
+    check "it boots $EXPECTED_LOADER, the loader it was meant to" \
+      "[ \"\$(omarchy-boot-backend 2>/dev/null)\" = $EXPECTED_LOADER ]"
+  fi
   # Limine's is omarchy_<kernel>.efi; systemd-boot's are named for the
   # machine (omarchy-boot-sync). An Omarchy without omarchy-boot-backend can
   # only be on Limine.

@@ -83,6 +83,8 @@ report "a no-AES variant reports its -cpu-aes folder" no-aes "" \
   "OMARCHY_INTEGRATION_CPU_FLAGS=-aes" "-no-aes-luks-cpu-aes"
 report "a small disk reports its -24g folder" small-disk "" "OMARCHY_INTEGRATION_DISK_GB=24" "-small-disk-luks-24g"
 report "the UKI variant reports its -uki folder" uki "" "OMARCHY_INTEGRATION_UKI=true" "-uki-luks-uki"
+report "a Limine install reports its -limine folder" uki-limine "" \
+  "OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine" "-uki-limine-luks-uki-limine" "-uki-limine-luks-uki"
 
 # A variant that runs no everyday boot (usb2-4g runs only noop) leaves no
 # -boot folder; the step still succeeds and reports the install.

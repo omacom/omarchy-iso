@@ -114,6 +114,9 @@ BASE_DIR+="-luks"
 if [[ $UKI == true ]]; then
   BASE_DIR+="-uki"
 fi
+if [[ $BOOT_LOADER == limine ]]; then
+  BASE_DIR+="-limine"
+fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
 fi

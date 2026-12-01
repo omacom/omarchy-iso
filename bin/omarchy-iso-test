@@ -163,6 +163,10 @@ if [[ -n $OEM_CONFIG ]]; then
 fi
 
 omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng
+# --free-space writes a stand-in Windows Boot Manager onto its disk's ESP.
+if $FREE_SPACE; then
+  omarchy-pkg-add mtools
+fi
 # --battery and --acpi-hid compile their SSDT with iasl.
 if $BATTERY || ((${#ACPI_HIDS[@]})); then
   omarchy-pkg-add acpica
@@ -1418,10 +1422,9 @@ establish_session() {
 # A synthetic Windows-style disk for the free-space install: a FAT32 ESP and
 # an ext4 data partition carrying a marker file, followed by ~76GiB of
 # unallocated space. Built without root: parted partitions the raw file, the
-# filesystems are made straight into it at their offsets. Unlike
-# omarchy-iso-test-windows-disk it has no EFI/Microsoft directory (that needs
-# mtools or a mount), so the configurator reports no Windows ESP; the
-# free-space mechanics it exercises are the same either way.
+# filesystems are made straight into it at their offsets. Its ESP holds a
+# stand-in Windows Boot Manager, written with mtools, so systemd-boot has a
+# Windows to keep in its menu.
 create_free_space_disk() {
   local disk="$1" raw="$1.raw" populate="$RUN_DIR/.preserve"
   local esp_start_mib=1 esp_size_mib=512 data_end_mib=$((20 * 1024))
@@ -1435,6 +1438,10 @@ create_free_space_disk() {
     mkpart WINDOWS_DATA ext4 "$((esp_start_mib + esp_size_mib))MiB" "${data_end_mib}MiB"
 
   mkfs.fat -F32 -n WINDOWS_ESP -C "$RUN_DIR/.esp.img" $((esp_size_mib * 1024)) >/dev/null
+  echo "Windows Boot Manager stand-in" >"$RUN_DIR/.bootmgfw.efi"
+  mmd -i "$RUN_DIR/.esp.img" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
+  mcopy -i "$RUN_DIR/.esp.img" "$RUN_DIR/.bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
+  rm -f "$RUN_DIR/.bootmgfw.efi"
   dd if="$RUN_DIR/.esp.img" of="$raw" bs=1M seek="$esp_start_mib" conv=notrunc,sparse status=none
   rm -f "$RUN_DIR/.esp.img"
 
@@ -1466,6 +1473,38 @@ verify_preserved_partitions() {
     return 1
   fi
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
+}
+
+# A runtime with omarchy-boot-windows installs beside Windows with systemd-boot,
+# and the stand-in Windows on the existing ESP is in its menu from the first
+# boot: systemd-boot lists what it offered in LoaderEntries. An older runtime
+# keeps Limine there, and has nothing to check.
+verify_windows_in_menu() {
+  local report="$RUN_DIR/windows-in-menu.txt" loader helper
+  # Asked so that only the guest saying no skips, never a dropped connection.
+  helper=$(ssh_guest "if command -v omarchy-boot-windows >/dev/null; then echo present; else echo absent; fi" | tr -d '\r\n')
+  if [[ $helper == absent ]]; then
+    log "This runtime has no omarchy-boot-windows, so the free-space install keeps Limine; skipping Windows in systemd-boot's menu"
+    return 0
+  elif [[ $helper != present ]]; then
+    echo "Couldn't ask the installed system whether it has omarchy-boot-windows" >&2
+    return 1
+  fi
+  loader=$(ssh_guest "omarchy-boot-backend" | tr -d '\r\n')
+  if [[ $loader != systemd-boot ]]; then
+    capture_console "failure-free-space-not-systemd-boot"
+    echo "The free-space install boots $loader, though its runtime keeps Windows in systemd-boot's menu" >&2
+    return 1
+  fi
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
+      tail -c +5 /sys/firmware/efi/efivars/LoaderEntries-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | iconv -f UTF-16LE -t UTF-8 | tr \"\\0\" \"\\n\"
+      echo; omarchy-boot-windows status; grep -E \"^(timeout|reboot-for-bitlocker)\" /boot/loader/loader.conf'" >"$report" 2>&1 || true
+  if ! grep -qx auto-windows "$report"; then
+    capture_console "failure-free-space-windows-missing"
+    echo "systemd-boot did not offer the existing Windows in its menu; see $report" >&2
+    return 1
+  fi
+  log "systemd-boot offered Windows Boot Manager from the existing ESP: $(grep -E '^Windows:' "$report")"
 }
 
 # The installer enables Arch's built-in fstrim.timer with an overdue stamp file
@@ -1540,6 +1579,7 @@ install_phase() {
   fi
   bootstrap_ssh
   $FREE_SPACE && verify_preserved_partitions
+  $FREE_SPACE && verify_windows_in_menu
   $FREE_SPACE && verify_root_trimmed
   verify_luks_sector_size
 

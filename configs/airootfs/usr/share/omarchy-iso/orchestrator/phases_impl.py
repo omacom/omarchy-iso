@@ -2211,13 +2211,14 @@ def _boot_loader(ctx: InstallContext) -> str:
     needs, on UEFI machines; Limine on BIOS firmware, which systemd-boot cannot
     start. (Apple Silicon is never installed from this image.) Intel Macs keep
     Limine too, as omarchy-boot-switch keeps them: their firmware needs testing
-    with systemd-boot first. An install into partitions it didn't make
-    (protected mode, which a free-space install beside another system is)
-    keeps Limine too: systemd-boot lists only what is on its own ESP, so the
-    other system would drop out of the menu, and a pre-mounted ESP may sit
-    where the boot tooling doesn't look or be shared with another
-    systemd-boot; omarchy_install.boot.loader = "systemd-boot" asks for it
-    anyway.
+    with systemd-boot first. An install into partitions someone else made
+    (protected mode) keeps Limine too: a pre-mounted ESP may sit where the
+    boot tooling doesn't look or be shared with another systemd-boot. A
+    free-space install beside another system makes its own ESP, and gets
+    systemd-boot where the runtime has omarchy-boot-windows, which keeps
+    Windows from its ESP in systemd-boot's menu; without it Windows would drop
+    out of the menu, so it keeps Limine. omarchy_install.boot.loader =
+    "systemd-boot" asks for it anyway.
     omarchy_install.boot.loader = "limine" or OMARCHY_ISO_BOOT_LOADER=limine
     keeps a UEFI install on Limine, and an ISO whose mirror has no
     omarchy-boot-systemd has no other choice. Decided once per install."""
@@ -2229,7 +2230,11 @@ def _boot_loader(ctx: InstallContext) -> str:
         boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
         if (
             boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
-            and (boot.get("loader") == "systemd-boot" or not getattr(ctx, "is_protected", False))
+            and (
+                boot.get("loader") == "systemd-boot"
+                or not getattr(ctx, "is_protected", False)
+                or (free_space_plan(ctx) is not None and (ctx.target / "usr/bin/omarchy-boot-windows").exists())
+            )
             and platform.machine() in ("x86_64", "aarch64")
             and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
             and arch.has_uefi()
@@ -5111,6 +5116,22 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
         info(f"› {selected} boots first")
     with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
         subprocess.run(command, check=True)
+
+    # Beside another system, Windows joins systemd-boot's menu from its own ESP
+    # now; failing that, omarchy-boot-confirm.service does it at first boot. The
+    # sync reads the switch's phase from the boot store, which the install
+    # above unmounted again.
+    if free_space_plan(ctx) is not None:
+        with _time_step("BOOT.omarchy-boot-windows sync (Windows into the boot menu)"):
+            result = subprocess.run(
+                ["unshare", "-m", "--propagation", "private", "arch-chroot", str(ctx.target),
+                 *_with_boot_store(ctx, ["omarchy-boot-windows", "sync"])],
+                check=False, capture_output=True, text=True,
+            )
+        for line in (result.stdout or "").splitlines():
+            info(f"› {line.removeprefix('omarchy-boot-windows: ')}")
+        if result.returncode != 0:
+            info("› Windows joins the boot menu at first boot instead")
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],

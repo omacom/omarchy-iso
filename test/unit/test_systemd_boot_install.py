@@ -104,6 +104,12 @@ class SystemdBootInstallTest(unittest.TestCase):
                 setup()
                 self.assertEqual(phases._boot_loader(self.ctx), "limine")
 
+    def test_free_space_installs_get_systemd_boot_where_windows_can_join_its_menu(self):
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        self.write("usr/bin/omarchy-boot-windows", "#!/bin/bash\n")
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
     def test_installs_into_existing_partitions_keep_limine(self):
         # A free-space install beside another system is one of them.
         self.ctx.is_protected = True
@@ -338,6 +344,30 @@ class SystemdBootInstallTest(unittest.TestCase):
         install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
         self.assertIn("--prefer", install_cmd)
         self.assertEqual(install_cmd[install_cmd.index("--prefer") + 1], "linux-t2")
+
+    def test_a_free_space_install_brings_windows_in_with_the_boot_store_mounted(self):
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", CMDLINE + "\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+            phases.finalize_systemd_boot(self.ctx)
+        sync_cmd = next(c for c in self.commands if "omarchy-boot-windows" in c)
+        self.assertEqual(sync_cmd[:5], ["unshare", "-m", "--propagation", "private", "arch-chroot"])
+        self.assertIn("mount /var/lib/omarchy/boot", " ".join(sync_cmd))
+        self.assertEqual(sync_cmd[-2:], ["omarchy-boot-windows", "sync"])
+        self.assertLess(
+            next(i for i, c in enumerate(self.commands) if "omarchy-boot-switch" in c),
+            self.commands.index(sync_cmd),
+        )
+
+    def test_a_full_disk_install_has_no_windows_to_bring_in(self):
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", CMDLINE + "\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+            phases.finalize_systemd_boot(self.ctx)
+        self.assertFalse(any("omarchy-boot-windows" in c for c in self.commands))
 
 
 if __name__ == "__main__":

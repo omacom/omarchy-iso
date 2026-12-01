@@ -9,7 +9,7 @@ name: Nightly ISO Build
 #   edge-aarch64
 #           the same for aarch64, on the ARM runner with KVM: the ISO is built
 #           from the edge channel, booted, installed, and installed again as an
-#           N1x. Only the ISO is published, no VM image yet.
+#           RTX Spark. Only the ISO is published, no VM image yet.
 #   edge-snapdragon
 #           the Snapdragon laptops' own aarch64 ISO (--snapdragon), the same
 #           way: built from the edge channel, booted and installed. QEMU is no
@@ -187,8 +187,8 @@ jobs:
 
       # The install test of install-test.yml's aarch64 job, in the image the ISO
       # is built in: the live ISO to its installer, the install and two boots
-      # of the result, then the same ISO installed as an N1x (only the plain
-      # aarch64 ISO, the one N1x machines install from). No image is
+      # of the result, then the same ISO installed as an RTX Spark (only the plain
+      # aarch64 ISO, the one RTX Spark machines install from). No image is
       # sealed for aarch64 yet.
       - name: Boot, install unattended and boot the installed system (aarch64)
         if: matrix.arch == 'aarch64'

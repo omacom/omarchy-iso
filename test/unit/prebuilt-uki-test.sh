@@ -46,9 +46,9 @@ if check_uki_size_for aarch64 "$work/arm-big.efi" >/dev/null 2>&1; then fail "a 
 if check_uki_size_for x86_64 "$work/missing.efi" >/dev/null 2>&1; then fail "a missing UKI is accepted"; fi
 echo "ok - pre-built UKI size ceilings (128 MiB x86_64, 256 MiB aarch64) stop oversized or missing builds"
 
-# The N1x UKI is built with the MODULES lines omarchy's n1x.sh writes, read out
+# The RTX Spark UKI is built with the MODULES lines omarchy's n1x.sh writes, read out
 # of its heredocs and normalized the way the installer reads the target's
-# (_initramfs_module_lines), or no N1x would ever match it.
+# (_initramfs_module_lines), or no RTX Spark would ever match it.
 eval "$(sed -n '/^n1x_module_lines() {$/,/^}$/p' "$builder")"
 declare -F n1x_module_lines >/dev/null || fail "the builder has no n1x_module_lines"
 cat >"$work/n1x.sh" <<'SCRIPT'
@@ -64,13 +64,13 @@ fi
 SCRIPT
 [[ $(n1x_module_lines "$work/n1x.sh" | paste -sd '|') == "MODULES+=(i2c_mt65xx i2c_hid_acpi)|MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)" ]] ||
   fail "n1x_module_lines read: $(n1x_module_lines "$work/n1x.sh" | paste -sd '|')"
-echo "ok - the N1x UKI takes its modules from n1x.sh, as the installer will read them"
+echo "ok - the RTX Spark UKI takes its modules from n1x.sh, as the installer will read them"
 
 
 # Snapdragon ISOs install only Snapdragon laptops, so they build the Qualcomm
 # pre-built UKI and skip the unused generic UKI, while ordinary builds still
 # invoke mkinitcpio. Images with Omarchy's boot splash get busybox pre-built
-# UKIs (generic, N1x, and Qualcomm) alongside the N1x layer.
+# UKIs (generic, RTX Spark, and Qualcomm) alongside the RTX Spark layer.
 eval "$(sed -n '/^derive_splash_uki_config() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^run_generic_uki_mkinitcpio() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^_with_image_overlay() {$/,/^}$/p' "$builder")"
@@ -92,7 +92,7 @@ uki_branch=$(awk '
   !in_block && /^  if \(\( ! \$\{prebuilt_async:-0\} && ! prebuilt_ukis \)\); then$/ { in_block = 1 }
   in_block { print; if (/^  n1x_script=/) n1x = 1; if (n1x && /^  fi$/) exit }
 ' "$builder")
-[[ $uki_branch == *build_n1x_prebuilt_uki* ]] || fail "could not extract the OMARCHY_SNAPDRAGON and N1x pre-built UKI branches"
+[[ $uki_branch == *build_n1x_prebuilt_uki* ]] || fail "could not extract the OMARCHY_SNAPDRAGON and RTX Spark pre-built UKI branches"
 
 # run_uki_build <name> <splash: 1 or ""> <snapdragon: 1 or ""> <parallel: 1 or 0>
 # runs those steps in the builder's order on an aarch64 host with n1x.sh. Each
@@ -106,7 +106,7 @@ run_uki_build() {
   local root="$work/root-$name" log="$work/chroot-$name.log" calls="$work/calls-$name"
   mkdir -p "$root/var/lib/omarchy-iso" "$root/etc/kernel" "$root/usr/lib/initcpio/install" \
     "$root/usr/share/omarchy/install/hardware"
-  # What the parallel launches copy out of the image, and the N1x script.
+  # What the parallel launches copy out of the image, and the RTX Spark script.
   touch "$root"/etc/{mkinitcpio-prebuilt-uki.conf,kernel/cmdline.prebuilt-uki} \
     "$root/usr/share/omarchy/install/hardware/n1x.sh"
   if [[ $splash == "1" ]]; then
@@ -302,10 +302,10 @@ overlay_rc=0
   with_image_overlay fail_oversize
 ) >/dev/null 2>&1 || overlay_rc=$?
 (( overlay_rc == 2 )) || fail "with_image_overlay lost fatal exit status 2 on umount failure (got $overlay_rc)"
-# Verify N1x and Qualcomm splash builds actually invoke mkinitcpio with
+# Verify RTX Spark and Qualcomm splash builds actually invoke mkinitcpio with
 # LOCALE=en_US.UTF-8, and verify Qualcomm quiet-efivars insertion with base
 # first, later, and absent.
-eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up N1x/ { if (/^# Set up N1x/) exit; print }' "$builder")"
+eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up RTX Spark/ { if (/^# Set up RTX Spark/) exit; print }' "$builder")"
 eval "$(awk '/^build_qualcomm_uki_in\(\) \{$/,/^build_qualcomm_prebuilt_uki\(\) \{$/ { if (/^build_qualcomm_prebuilt_uki/) exit; print }' "$builder")"
 n1x_merged="$work/n1x-merged"
 n1x_out="$work/n1x-out"
@@ -335,7 +335,7 @@ CONF
 grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/n1x-chroot.log" ||
   fail "build_n1x_uki_stage did not invoke mkinitcpio with LOCALE=en_US.UTF-8: $(cat "$work/n1x-chroot.log")"
 grep -Fq "MODULES+=(nvidia)" "$n1x_merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" ||
-  fail "build_n1x_uki_stage did not append N1x modules"
+  fail "build_n1x_uki_stage did not append RTX Spark modules"
 
 run_qcom_in_fixture() {
   local name=$1 hooks_line=$2

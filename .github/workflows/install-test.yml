@@ -8,7 +8,7 @@ name: Install test
 # own; the other variants install a machine the default does not cover
 # (another keyboard, a small disk, little memory, BIOS firmware, a slow
 # medium) and run the scenarios that concern it. On aarch64, the live ISO,
-# the install, and the install as an N1x, each in its own job. The default
+# the install, and the install as an RTX Spark, each in its own job. The default
 # variant's build, install and boot times are what every later change is
 # measured against in its own PR.
 #
@@ -622,7 +622,7 @@ jobs:
       matrix:
         # The same on aarch64, by its own tests, in the image the ISO is
         # built in: the live ISO to its installer, the install, and the
-        # install as an N1x (the default set and the NVIDIA module that the
+        # install as an RTX Spark (the default set and the NVIDIA module that the
         # installer gives that laptop). artifact: the prefix of the job's
         # artifact; the install's has none, as the comment workflow reads it.
         include:
@@ -633,7 +633,7 @@ jobs:
             test: arm64-live-boot
             results: aarch64-live
             artifact: live-
-          - name: install it as an N1x, boot the result
+          - name: install it as an RTX Spark, boot the result
             test: arm64-install
             results: aarch64-n1x
             platform: aarch64-n1x

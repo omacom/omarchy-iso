@@ -697,7 +697,7 @@ driver_layer() { # name, script, lspci line, PCI vendor, device, class
 # for): those cards run Try on nouveau, and an install still gets 580xx.
 #
 # x86_64 only. A T2 Mac is an Intel machine, and linux-t2 and t2fanrd have no
-# aarch64 build. The ARM machines with an NVIDIA GPU (N1x, GB10) take their
+# aarch64 build. The ARM machines with an NVIDIA GPU (RTX Spark, GB10) take their
 # driver from their platform's own setup, not from nvidia.sh, so on aarch64
 # Try runs on the generic display driver.
 driver_pids=()

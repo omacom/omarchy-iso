@@ -149,8 +149,8 @@ while [[ $# -gt 0 ]]; do
   # The release rehearsal: --local-source holds omarchy-pkgs with omarchy and
   # omarchy-settings pinned the way a release is (test/rehearsal-pins). Those
   # two are built from it, under their release names, and omarchy-boot-systemd
-  # with them where it is there; omarchy-nvim and every other package come
-  # from edge as published. The ISO ends in -rehearsal.
+  # with them for OMARCHY_ISO_BOOT_LOADER=systemd-boot; omarchy-nvim and every
+  # other package come from edge as published. The ISO ends in -rehearsal.
   --rehearsal)
     REHEARSAL=1
     shift
@@ -176,9 +176,10 @@ if [[ -n $REHEARSAL ]]; then
   OMARCHY_ISO_REF=rehearsal
   OMARCHY_MIRROR=edge
   # omarchy-boot-systemd is released in lockstep with them, where the pkgs
-  # checkout has it.
+  # checkout has it. It provides omarchy-boot, so a Limine ISO built with it
+  # would resolve it as omarchy's boot stack, and it conflicts with limine.
   rehearsal_packages="omarchy-settings omarchy"
-  [[ ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
+  [[ ${OMARCHY_ISO_BOOT_LOADER:-} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
   : "${OMARCHY_LOCAL_PACKAGES:=$rehearsal_packages}"
 fi
 
@@ -188,6 +189,14 @@ if [[ -n $LOCAL_OMARCHY_PATH ]]; then
   LOCAL_OMARCHY_PATH=$(realpath "$LOCAL_OMARCHY_PATH")
   LOCAL_PKGS_PATH=$(realpath "$LOCAL_PKGS_PATH")
 fi
+
+case ${OMARCHY_ISO_BOOT_LOADER:-} in
+  ""|limine|systemd-boot) ;;
+  *)
+    echo "Error: OMARCHY_ISO_BOOT_LOADER must be 'limine' or 'systemd-boot' (got '${OMARCHY_ISO_BOOT_LOADER}')" >&2
+    exit 1
+    ;;
+esac
 
 # A preset answers what the installer would ask: language, keyboard (a label
 # of the setup form's list) and timezone, plus region (an Omarchy region
@@ -329,6 +338,9 @@ DOCKER_ARGS=(
   -e "OMARCHY_SETTINGS_PACKAGE=${OMARCHY_SETTINGS_PACKAGE:-}"
   # Which of them --local-source builds; all of them unless this names fewer.
   -e "OMARCHY_LOCAL_PACKAGES=${OMARCHY_LOCAL_PACKAGES:-}"
+  # Fresh-install boot loader for UEFI builds (limine by default for 4.6;
+  # systemd-boot opts the ISO mirror into omarchy-boot-systemd).
+  -e "OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-}"
   -e "HOST_UID=$(id -u)"
   -e "HOST_GID=$(id -g)"
   -v "$BUILD_RELEASE_PATH/:/out/"

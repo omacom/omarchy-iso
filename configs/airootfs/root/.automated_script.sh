@@ -19,8 +19,6 @@ set -euo pipefail
 # here after this script needs it back.
 [[ ${OMARCHY_KMSCON:-} == 1 ]] || trap 'printf "\e[?25h" >/dev/tty1 2>/dev/null' EXIT
 
-# The N1x recovery boot entry is a diagnostic shell, never the installer: record
-# the hardware probe, show how to reach the machine, and leave tty1 at a prompt.
 signal_greeter_ready() {
   local marker=${OMARCHY_GREETER_READY_FILE:-/run/omarchy-iso/greeter-ready}
   [[ -e $marker ]] && return 0
@@ -28,6 +26,8 @@ signal_greeter_ready() {
   cut -d' ' -f1 /proc/uptime >"$marker" 2>/dev/null || : >"$marker" 2>/dev/null || true
 }
 
+# The N1x recovery boot entry is a diagnostic shell, never the installer: record
+# the hardware probe, show how to reach the machine, and leave tty1 at a prompt.
 if grep -qw 'omarchy.n1x_recovery=1' /proc/cmdline; then
   signal_greeter_ready
   /usr/local/sbin/omarchy-n1x-live-probe || true
@@ -86,11 +86,6 @@ if [[ ${OMARCHY_INSTALL_DEBUG:-} == "1" ]]; then
   [[ -f /usr/share/omarchy-iso/build-info ]] && cat /usr/share/omarchy-iso/build-info
   pacman -Q omarchy-settings omarchy-keyring 2>/dev/null || true
   echo "================================"
-fi
-
-# Restore the cursor on exit if the wizard or installer left it hidden.
-if [[ ${OMARCHY_KMSCON:-} != 1 ]]; then
-  trap 'printf "\e[?25h" >/dev/tty1 2>/dev/null' EXIT
 fi
 
 cd /root
@@ -176,7 +171,6 @@ rm -f /run/omarchy-install/state.json
   /usr/local/bin/omarchy-iso-install \
     --config /root/user_configuration.json \
     --creds /root/user_credentials.json \
-    --encrypt-file /root/user_encrypt_installation.txt \
     --authorized-keys-file /root/authorized_keys \
     --tailscale-authkey-file /root/tailscale_authkey \
     --defer-provisioning-file /root/defer-provisioning \

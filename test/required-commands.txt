@@ -3,7 +3,7 @@
 # system. Most of them arrive as dependencies of something else, which is how
 # Ubuntu lost curl and xxd from its 26.04 minimal images: a package nobody
 # had listed vanished when the package that dragged it in was dropped. This
-# list is the contract; commands-test.sh checks it on the installed system.
+# list is the contract; boot-test.sh checks it on the installed system.
 # Of 403 distinct commands in command position, the ones below are those
 # whose package is not named in any Omarchy package list.
 # Not listed, on purpose: commands a script installs itself first

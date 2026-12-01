@@ -50,7 +50,9 @@ fi
 source "$INSTALLER_I18N"
 i18n_load en
 
-LOGO_WIDTH=$(awk '{ if (length > max) max = length } END { print max+0 }' "$LOGO_PATH")
+# Count UTF-8 codepoints in every locale: under C locale awk's length counts
+# bytes, which triples box-drawing glyphs and clamps left padding to zero.
+LOGO_WIDTH=$(LC_ALL=C awk '{ gsub(/[\200-\277]/, ""); if (length > max) max = length } END { print max+0 }' "$LOGO_PATH")
 
 export GUM_CONFIRM_PROMPT_FOREGROUND="6"
 export GUM_CONFIRM_SELECTED_FOREGROUND="0"
@@ -330,9 +332,9 @@ notice() {
 # starts them on 1 to 6), and the screen switches to it while the live system
 # stops. At the end, systemd switches back to tty1 and frees every other
 # console (reduce_vt() in its src/core/main.c). So the screen is also kept in
-# /run, which the soft reboot keeps, and the Try system draws it on tty1 first
-# thing (builder/try-layer/omarchy-try-console). It stays there until SDDM
-# takes the screen.
+# /run, which the soft reboot keeps: omarchy-try draws it on tty1 once getty
+# has let go of it and keeps it there in graphics mode, so the switch lands on
+# it and it stays until the desktop takes it over.
 TRY_VT="${TRY_VT:-7}"
 TRY_CONSOLE="${TRY_CONSOLE:-/dev/tty$TRY_VT}"
 TRY_SCREEN="${TRY_SCREEN:-/run/omarchy-try/console}"
@@ -394,8 +396,11 @@ try_console() {
 start_try() {
   local error on_console=false
 
-  step "$(t start.starting)"
+  # The installer's own screen only when the starting console cannot be had:
+  # drawn first, it showed for a moment, its logo at the top, before the
+  # switch to the centred one.
   try_console 2>/dev/null && on_console=true
+  $on_console || step "$(t start.starting)"
   if error=$(omarchy-try 2>&1 >/dev/null); then
     # The soft reboot is under way, and it ends this installer with the
     # rest of the live system. Returning would start an install. Wait in
@@ -462,7 +467,7 @@ language_label() {
   jq -r --arg code "$1" --arg field "$field" '.[$code][$field] // $code' "$LANGUAGES_JSON" 2>/dev/null || printf '%s' "$1"
 }
 
-# "label<TAB>code" rows, English first and the rest alphabetical by what is shown.
+# "label<TAB>code" rows, current language first and the rest alphabetical by what is shown.
 language_rows() {
   local translated code
   # Native names only for catalogs this console can draw: a CJK name would be
@@ -470,10 +475,10 @@ language_rows() {
   translated=$(for code in $(cd "$OMARCHY_ISO_I18N_DIR" && printf '%s\n' *.json | sed 's/\.json$//'); do
     i18n_translated "$code" && printf '%s\n' "$code"
   done | jq -R . | jq -sc .)
-  jq -r --argjson translated "$translated" '
+  jq -r --argjson translated "$translated" --arg selected "$language" '
     to_entries
     | map({code: .key, label: (if (.key | IN($translated[])) then .value.name else .value.englishName end)})
-    | sort_by(.code != "en", (.label | sub("^Í"; "I") | sub("^Č"; "C") | ascii_downcase))
+    | sort_by(.code != $selected, (.label | sub("^Í"; "I") | sub("^Č"; "C") | ascii_downcase))
     | .[] | "\(.label)\t\(.code)"
   ' "$LANGUAGES_JSON"
 }
@@ -483,7 +488,7 @@ language_rows() {
 # read in English.
 # Callers re-check defer_provisioning after this returns.
 language_form() {
-  local choice status
+  local choice status rows
 
   if [[ -z $preset_language && -r $LANGUAGES_JSON ]]; then
     while true; do
@@ -492,9 +497,15 @@ language_form() {
       say "$(t keyboard.intro)"
       say --foreground 8 "$(t keyboard.anotherOwner)"
       echo
-      choice=$(language_rows | gum choose --height 10 --label-delimiter $'\t' \
-        --selected "$(language_label "$language")" --header "$(t language.header)") && status=0 || status=$?
-      ((status == 0)) && [[ -n $choice ]] && break
+      # Keep the default first and the search empty, as on the timezone picker.
+      # gum filter returns the label; map it back to its language code below.
+      rows=$(language_rows)
+      choice=$(cut -f1 <<<"$rows" | gum filter --height 10 \
+        --header "$(t language.header)") && status=0 || status=$?
+      if ((status == 0)) && [[ -n $choice ]]; then
+        choice=$(awk -F '\t' -v label="$choice" '$1 == label {print $2; exit}' <<<"$rows")
+        [[ -n $choice ]] && break
+      fi
 
       # shellcheck disable=SC2154 # set by setup-form.sh, which comes from Omarchy
       if ((status == OMARCHY_FORM_SIGNAL)) && confirm_prepare_for_another_owner; then
@@ -739,8 +750,6 @@ get_root_disk() {
   fi
 }
 
-# partition_path lives in disk-partitioning.sh alongside the creation helpers.
-
 # BitLocker writes the "-FVE-FS-" signature at offset 3 of the partition.
 # tr drops the NUL bytes other partitions have there (LUKS, ext4, btrfs)
 # before bash reads them: bash drops them too, but warns on the installer's
@@ -785,7 +794,14 @@ qualcomm_firmware_uncovered() {
 # Save vendor-signed Qualcomm firmware before a full-disk install removes Windows.
 # Missing firmware does not abort installation. Firmware a maker's package
 # covers is not missing: the install brings that package.
+#
+# Runs silently and records any warning in firmware_notice_lines so the
+# overwrite confirmation renders it inline instead of flashing a transient
+# screen that confirm_disk_overwrite immediately clears.
+firmware_notice_lines=()
+
 stage_qualcomm_firmware() {
+  firmware_notice_lines=()
   command -v qcom-firmware-extract >/dev/null 2>&1 || return 0
   [[ -d /sys/firmware/devicetree/base ]] || return 0
 
@@ -797,7 +813,6 @@ stage_qualcomm_firmware() {
   missing=${#uncovered[@]}
   ((missing > 0)) || return 0
 
-  step "$(t firmware.title)"
   # The redirection needs /run/omarchy; without it the shell never ran the
   # staging and every machine read "No Windows firmware found".
   mkdir -p "${log%/*}"
@@ -817,18 +832,39 @@ stage_qualcomm_firmware() {
     fi
   done
   if ((saved >= missing)); then
-    say "$(t firmware.saved "$saved")"
+    return 0
   elif ((saved > 0)); then
-    say "$(t firmware.partial "$saved" "$missing")"
+    firmware_notice_lines=(
+      "$(t firmware.partial "$saved" "$missing")"
+      "$(t firmware.degraded)"
+      "$(t firmware.extract "\`sudo qcom-firmware-extract\`")"
+    )
   else
-    say --foreground 1 "$(t firmware.none)"
+    firmware_notice_lines=("$(t firmware.none)")
     if grep -q BitLocker "$log" 2>/dev/null; then
-      say "$(t firmware.bitlocker)"
-      say "$(t firmware.bitlockerHint)"
+      firmware_notice_lines+=(
+        "$(t firmware.bitlocker)"
+        "$(t firmware.bitlockerHint)"
+      )
     fi
-    say "$(t firmware.degraded)"
-    say "$(t firmware.extract "\`sudo qcom-firmware-extract\`")"
+    firmware_notice_lines+=(
+      "$(t firmware.degraded)"
+      "$(t firmware.extract "\`sudo qcom-firmware-extract\`")"
+    )
   fi
+  printf '%s\n' "${firmware_notice_lines[@]}" >>"$log"
+}
+
+render_firmware_notice() {
+  (( ${#firmware_notice_lines[@]} > 0 )) || return 0
+  local i
+  for i in "${!firmware_notice_lines[@]}"; do
+    if (( i == 0 )); then
+      say --foreground 1 "${firmware_notice_lines[i]}"
+    else
+      say "${firmware_notice_lines[i]}"
+    fi
+  done
   echo
 }
 
@@ -891,32 +927,12 @@ else
             {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
 fi
 
-# wait_for_device lives in disk-partitioning.sh: it now reports failure, and
-# every caller here aborts on it.
-
-# disk_step and create_partition fail through this rather than abort() so a
-# half-built layout is undone before the user is handed back their disk.
-disk_abort_hook() {
-  # A format or an open that failed leaves the volume key it was given.
-  [[ -z ${luks_volume_key:-} ]] || rm -f "$luks_volume_key"
-  # Release the target before reclaiming its partitions: a mounted filesystem
-  # or an open LUKS mapping would keep parted from removing them.
-  umount -R /mnt 2>/dev/null || true
-  umount /mnt/btrfs-root 2>/dev/null || true
-  rmdir /mnt/btrfs-root 2>/dev/null || true
-  cryptsetup close omarchy_root 2>/dev/null || true
-  rollback_created_parts "$disk"
-  abort "$1"
-}
-
-# Save the configurator answers the installer consumes: encryption choice as a
-# plain file, account details as archinstall credentials. The git identity is
-# asked for after first login rather than here.
-# Deferred-provisioning installs defer the user to first boot: no credentials, and on encrypted
-# targets the orchestrator generates a throwaway LUKS passphrase itself.
+# Save the account details the installer consumes as archinstall credentials,
+# the LUKS passphrase among them. The git identity is asked for after first
+# login rather than here.
+# Deferred-provisioning installs defer the user to first boot: no credentials, and the
+# orchestrator generates a throwaway LUKS passphrase itself.
 write_user_files() {
-  printf '%s\n' "$encrypt_installation" >user_encrypt_installation.txt
-
   if $defer_provisioning; then
     cat <<-_EOF_ >user_credentials.json
 {
@@ -931,14 +947,9 @@ _EOF_
   password_hash_escaped=$(echo -n "$password_hash" | jq -Rsa)
   username_escaped=$(echo -n "$username" | jq -Rsa)
 
-  local credentials_encryption_line=""
-  if [[ $encrypt_installation == true ]]; then
-    credentials_encryption_line="    \"encryption_password\": $password_escaped,"
-  fi
-
   cat <<-_EOF_ >user_credentials.json
 {
-$credentials_encryption_line
+    "encryption_password": $password_escaped,
     "root_enc_password": $password_hash_escaped,
     "users": [
         {
@@ -960,10 +971,7 @@ print_dry_run_files() {
   echo -e "\n\nUser Credentials:"
   cat user_credentials.json
 
-  echo -e "\n\nDisk Encryption:"
-  cat user_encrypt_installation.txt
-
-  rm -f user_configuration.json user_credentials.json user_encrypt_installation.txt
+  rm -f user_configuration.json user_credentials.json
 }
 
 # Shared error screen for every "can't fit Omarchy here" outcome of the
@@ -981,8 +989,51 @@ not_enough_space() {
   return 1
 }
 
-# Decide half of the free-space install: checks, free-space analysis, and the
-# encryption confirm. Sets the globals run_partition_execute needs. Returns 1
+# Largest unallocated region on $1 as "<start_b> <end_b> <size_b>", or empty
+# if parted reports no free region with positive size.
+largest_free_region() {
+  local target_disk="$1"
+  # -s (script mode) keeps parted from prompting on stderr for warnings
+  # like a stale GPT backup; without it the configurator hangs invisibly.
+  parted -ms "$target_disk" unit B print free </dev/null 2>/dev/null | \
+    awk -F: '
+      $NF ~ /free/ {
+        start=$2; end=$3; size=$4;
+        gsub(/B/, "", start);
+        gsub(/B/, "", end);
+        gsub(/B/, "", size);
+        if (size+0 > max_size+0) {
+          max_size=size; max_start=start; max_end=end;
+        }
+      }
+      END {
+        if (max_size+0 > 0) printf "%s %s %s\n", max_start, max_end, max_size;
+      }'
+}
+
+# Confirm the install. Every install is encrypted: a machine that should boot
+# with nobody there turns on Passwordless Login (Setup > Security) instead.
+# Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
+confirm_install() {
+  local heading="$1" prompt="$2" notice="${3:-}" confirm_status
+
+  clear_logo
+  echo
+  [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  say "$heading"
+  echo
+  gum confirm --affirmative "$(t install.yes)" --negative "$(t common.change)" "$prompt"
+  confirm_status=$?
+
+  case $confirm_status in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) abort ;;
+  esac
+}
+
+# Plan half of the free-space install: checks, free-space analysis, and the
+# install confirm. Sets the globals write_free_space_config needs. Returns 1
 # to fall back to the install-mode picker.
 run_partition_decide() {
   step "$(t bitlocker.checking "$disk")"
@@ -1003,9 +1054,9 @@ run_partition_decide() {
   # Omarchy always creates its own dedicated ESP in free space and never
   # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
   # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, and a shared
-  # ESP forces the install unencrypted. A separate Linux ESP keeps Windows
-  # and Omarchy fully isolated and keeps LUKS on the table.
+  # Windows ESP is far too small for our Unified Kernel Images, which an
+  # encrypted install boots from. A separate Linux ESP keeps Windows and
+  # Omarchy fully isolated.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
@@ -1018,7 +1069,7 @@ run_partition_decide() {
 
   step "$(t space.analyzing "$disk")"
   partprobe "$disk" 2>/dev/null || true
-  settle_devices
+  settle_devices "$disk"
 
   # An unlabeled disk has no partition table for parted to scan, so we
   # synthesize a whole-disk free region and mklabel gpt before mkpart.
@@ -1035,22 +1086,7 @@ run_partition_decide() {
       needs_mklabel=true
     fi
   else
-    # -s (script mode) keeps parted from prompting on stderr for warnings
-    # like a stale GPT backup; without it the configurator hangs invisibly.
-    FREE_SPACE_INFO=$(parted -ms "$disk" unit B print free </dev/null 2>/dev/null | \
-      awk -F: '
-        $NF ~ /free/ {
-          start=$2; end=$3; size=$4;
-          gsub(/B/, "", start);
-          gsub(/B/, "", end);
-          gsub(/B/, "", size);
-          if (size+0 > max_size+0) {
-            max_size=size; max_start=start; max_end=end;
-          }
-        }
-        END {
-          if (max_size+0 > 0) printf "%s %s %s\n", max_start, max_end, max_size;
-        }')
+    FREE_SPACE_INFO=$(largest_free_region "$disk")
   fi
 
   if [[ -z "$FREE_SPACE_INFO" ]]; then
@@ -1083,212 +1119,33 @@ run_partition_decide() {
     return $?
   fi
 
-  # Default to encrypted and hide the unencrypted path behind Ctrl+C,
-  # matching the full-disk flow. The dedicated Omarchy ESP always supports
-  # LUKS, so encryption is always on the table here.
-  local mode="encrypted" affirmative confirm_status
-
-  while true; do
-    clear_logo
-    echo
-    say "$(t freeSpace.title "$(to_gb $INSTALL_MAX_B)")"
-
-    case $mode in
-      encrypted)
-        say --foreground 8 "$(t encryption.hint)"
-        affirmative="$(t install.yes)"
-        ;;
-      unencrypted)
-        affirmative="$(t install.yesUnencrypted)"
-        ;;
-    esac
-    echo
-
-    gum confirm --affirmative "$affirmative" --negative "$(t common.change)" "$(t freeSpace.prompt "$disk")"
-    confirm_status=$?
-
-    case $confirm_status in
-      0)
-        [[ $mode == "encrypted" ]] && encrypt_installation=true || encrypt_installation=false
-        break
-        ;;
-      1)
-        return 1
-        ;;
-      130)
-        case $mode in
-          encrypted) mode="unencrypted" ;;
-          unencrypted) mode="encrypted" ;;
-        esac
-        ;;
-      *)
-        abort
-        ;;
-    esac
-  done
-
-  if [[ "$encrypt_installation" == "true" ]]; then
-    esp_mount_in_target=/boot
-  else
-    esp_mount_in_target=/efi
-  fi
+  confirm_install \
+    "$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")" \
+    "$(t freeSpace.prompt "$disk")" || return 1
 
   kernel_choice=$(detect_kernel)
 
-  # Partition numbers are not knowable until parted assigns them (it fills the
-  # lowest free GPT slot, and freeing space by deleting a partition leaves one
-  # below the highest). run_partition_execute reads them back after creation;
-  # a dry run has nothing to read.
-  efi_part_num=""
-  root_part_num=""
-  efi_dev="<assigned at creation>"
-  root_partition_device="<assigned at creation>"
-  root_mapper="<assigned at creation>"
-  if [[ "$encrypt_installation" == "true" ]]; then
-    root_mapper="/dev/mapper/omarchy_root"
-  fi
 }
 
-# Execute half of the free-space install: partition, format, mount, and write
-# the pre-mounted (protected) install configuration. Runs after the user step
-# so LUKS can be formatted with the user's password.
-run_partition_execute() {
-  local dry=false subvol
-  [[ "${1:-}" == "dry" ]] && dry=true
-
-  if $dry; then
+# Emit the pre-mounted (protected) install configuration carrying the
+# free-space partition plan. The orchestrator verifies the install medium,
+# validates the plan, and executes partitioning, LUKS, formatting, and mounts
+# under the install dashboard, matching full-disk sequencing and timing.
+write_free_space_config() {
+  if [[ "${1:-}" == "dry" ]]; then
     $needs_mklabel && say "[dry] would initialize GPT on $disk"
     say "[dry] would create an EFI partition and a root partition in the free region"
     say "[dry] partition numbers are assigned by parted at creation, then read back"
-    say "[dry] encrypted=$encrypt_installation kernel=$kernel_choice"
-  else
-    step "$(t partitions.creating "$disk")"
-    if $needs_mklabel; then
-      disk_step "initializing GPT on $disk" parted --script "$disk" mklabel gpt
-      partprobe "$disk" 2>/dev/null || true
-      settle_devices
-    fi
-
-    # create_partition reports the number parted actually used; nothing here
-    # may assume it. It sets created_partition_number rather than printing so
-    # the rollback bookkeeping survives (a $(...) would subshell it away).
-    create_partition "$disk" "$EFI_START_B" "$EFI_END_B" fat32 OMARCHY_EFI ||
-      disk_abort_hook "$(t partitions.efiFailed "$disk")"
-    efi_part_num="$created_partition_number"
-
-    create_partition "$disk" "$ROOT_START_B" "$ROOT_END_B" btrfs OMARCHY_ROOT ||
-      disk_abort_hook "$(t partitions.rootFailed "$disk")"
-    root_part_num="$created_partition_number"
-
-    disk_step "flagging partition $efi_part_num as ESP" \
-      parted --script "$disk" set "$efi_part_num" esp on
-
-    efi_dev=$(partition_path "$disk" "$efi_part_num")
-    root_partition_device=$(partition_path "$disk" "$root_part_num")
-
-    # Its warnings go to stderr, which reaches the tty unpadded; keep them in
-    # the log.
-    partprobe "$disk" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
-    sync
-    settle_devices
-
-    wait_for_device "$efi_dev" || disk_abort_hook "$(t partitions.efiMissing "$efi_dev")"
-    wait_for_device "$root_partition_device" ||
-      disk_abort_hook "$(t partitions.rootMissing "$root_partition_device")"
-
-    # Both partitions are ours and brand new, but the space they occupy may
-    # carry signatures from whatever was deleted to free it.
-    disk_step "clearing stale signatures on $efi_dev" wipefs -af "$efi_dev"
-    disk_step "clearing stale signatures on $root_partition_device" wipefs -af "$root_partition_device"
-
-    if [[ "$encrypt_installation" == "true" ]]; then
-      step "$(t partitions.luks "$root_partition_device")"
-      # Through disk_step like the rest of the layout, so what cryptsetup and
-      # the calibration print lands in the install log, not unpadded on the
-      # screen. The passphrase comes from printf, a builtin, through a pipe:
-      # never an argv the process table can show, and no trailing newline,
-      # which cryptsetup would read as part of the key.
-      # The same persistent open flags as orchestrator/luks_tuning.py: the
-      # free-space path formats and opens here, before the orchestrator runs,
-      # so that tuning does not reach it.
-      # The open uses the volume key the format was given, in a root-only
-      # file on tmpfs, so it does not derive the passphrase's key a second
-      # time (2 s). The file goes once the volume is open, or when either
-      # step fails (disk_abort_hook).
-      luks_volume_key=$(omarchy-luks-calibrate volume-key)
-      disk_step "Formatting LUKS2 on $root_partition_device" \
-        omarchy-luks-calibrate format "$root_partition_device" "$luks_volume_key" < <(printf "%s" "$password")
-      disk_step "Opening the encrypted root on $root_partition_device" \
-        cryptsetup open --persistent --allow-discards --perf-no_read_workqueue \
-          --volume-key-file "$luks_volume_key" "$root_partition_device" omarchy_root
-      rm -f "$luks_volume_key"
-      luks_volume_key=""
-      root_mapper="/dev/mapper/omarchy_root"
-    else
-      root_mapper="$root_partition_device"
-    fi
-
-    step "$(t partitions.btrfs)"
-    # -K: no whole-device TRIM first. mkfs.btrfs discards the entire
-    # partition by default, which through dm-crypt takes seconds on a 1 TB
-    # SSD (and much longer on a DRAM-less one), before the install timer even
-    # starts. The root image is written over this filesystem anyway, and the
-    # orchestrator trims the filesystem's free space once the install timer
-    # has stopped (phases_impl.trim_target). The full-disk path passes -K too
-    # (archinstall_adapter).
-    disk_step "creating the Btrfs filesystem on $root_mapper" \
-      mkfs.btrfs -K -f -L OMARCHY "$root_mapper"
-    wait_for_device "$root_mapper" || disk_abort_hook "$(t partitions.deviceMissing "$root_mapper")"
-
-    mkdir -p /mnt/btrfs-root
-    disk_step "mounting $root_mapper" mount "$root_mapper" /mnt/btrfs-root
-    for subvol in @ @home @log @pkg; do
-      disk_step "creating subvolume $subvol" btrfs subvolume create "/mnt/btrfs-root/$subvol"
-    done
-    umount /mnt/btrfs-root 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
-    rmdir /mnt/btrfs-root 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"
-
-    disk_step "mounting the target root" \
-      mount -o noatime,compress=zstd,subvol=@ "$root_mapper" /mnt
-    mkdir -p /mnt/home /mnt/var/log /mnt/var/cache/pacman/pkg /mnt"$esp_mount_in_target"
-    disk_step "mounting /home" \
-      mount -o noatime,compress=zstd,subvol=@home "$root_mapper" /mnt/home
-    disk_step "mounting /var/log" \
-      mount -o noatime,compress=zstd,subvol=@log "$root_mapper" /mnt/var/log
-    disk_step "mounting the package cache" \
-      mount -o noatime,compress=zstd,subvol=@pkg "$root_mapper" /mnt/var/cache/pacman/pkg
-
-    disk_step "creating the ESP filesystem on $efi_dev" mkfs.fat -F32 -n OMARCHY_EFI "$efi_dev"
-    # Typed, not probed: an unrecognised probe walks /proc/filesystems, and on
-    # the live ISO squashfs answers first.
-    disk_step "mounting the ESP" mount -t vfat "$efi_dev" /mnt"$esp_mount_in_target"
-
-    # The orchestrator's first act is to verify this handoff. Check it here so
-    # a failure names the step that broke rather than surfacing later as
-    # "protected mode: /mnt is not a mountpoint".
-    mountpoint -q /mnt ||
-      disk_abort_hook "$(t partitions.targetUnmounted)"
-    mountpoint -q "/mnt$esp_mount_in_target" ||
-      disk_abort_hook "$(t partitions.espUnmounted "/mnt$esp_mount_in_target")"
-  fi
-
-  local luks_uuid_json="null" luks_uuid
-  if [[ "$encrypt_installation" == "true" ]]; then
-    if $dry; then
-      luks_uuid="00000000-0000-0000-0000-000000000000"
-    else
-      luks_uuid=$(blkid -s UUID -o value "$root_partition_device")
-    fi
-    luks_uuid_json="\"$luks_uuid\""
+    say "[dry] kernel=$kernel_choice"
   fi
 
   # enable_fallback writes the loader to EFI/BOOT/BOOTX64.EFI as well as
   # EFI/limine. That path is only ever claimed on the Omarchy ESP, which
-  # run_partition_execute just created, wipefs'd and mkfs.fat'd in free
-  # space; the Windows ESP is never mounted here. Firmware that drops or
-  # ignores the "Limine" NVRAM entry (some AMI/MSI boards) still finds the
-  # install through the removable-media path, which is the only route left
-  # when a boot variable does not survive.
+  # the orchestrator creates, wipefs's and mkfs.fat's in free space; the
+  # Windows ESP is never mounted here. Firmware that drops or ignores the
+  # "Limine" NVRAM entry (some AMI/MSI boards) still finds the install
+  # through the removable-media path, which is the only route left when a
+  # boot variable does not survive.
   cat <<-_EOF_ >user_configuration.json
 {
     "app_config": null,
@@ -1304,17 +1161,25 @@ run_partition_execute() {
         "mode": "protected",
         "target_mount": "/mnt",
         "boot": {
-            "esp_mount": "$esp_mount_in_target",
+            "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
             "efi_binary": "$limine_efi_binary",
             "enable_fallback": true
         },
         "storage": {
-            "esp_device": "$efi_dev",
-            "root_device": "$root_partition_device",
-            "root_mapper": "$root_mapper",
-            "luks_uuid": $luks_uuid_json,
+            "esp_device": null,
+            "root_device": null,
+            "root_mapper": null,
+            "luks_uuid": null,
             "kernel": "$kernel_choice"
+        },
+        "free_space_plan": {
+            "disk": "$disk",
+            "needs_mklabel": $needs_mklabel,
+            "efi_start_b": $EFI_START_B,
+            "efi_end_b": $EFI_END_B,
+            "root_start_b": $ROOT_START_B,
+            "root_end_b": $ROOT_END_B
         }
     },
     "disk_config": {
@@ -1407,7 +1272,7 @@ disk_form() {
 # The fixed sleeps that stood here (1-2 s each) waited longer than that on
 # every machine and not long enough on a slow one.
 settle_devices() {
-  udevadm settle --timeout=10 2>/dev/null || true
+  settle_disk_devices "${1:-}" 10
 }
 
 # STEP 4: INSTALL MODE
@@ -1424,30 +1289,20 @@ open_partition_tool() {
   cfdisk "$disk" || true
   partprobe "$disk" 2>/dev/null || true
   sync
-  settle_devices
+  settle_devices "$disk"
 }
 
 # If the disk has no partition table or no unallocated free space, the only
 # viable paths write the whole disk, so the free-space mode is not offered.
 requires_full_disk_install() {
-  local pt_type free_space_b
+  local pt_type
   pt_type=$(partition_table_type "$disk")
 
   # a) No partition table: disk is empty
   [[ -z "$pt_type" ]] && return 0
 
   # b) No usable free space
-  free_space_b=$(parted -ms "$disk" unit B print free </dev/null 2>/dev/null | \
-    awk -F: '
-      $NF ~ /free/ {
-        size=$4;
-        gsub(/B/, "", size);
-        if (size+0 > max+0) max=size;
-      }
-      END {
-        print max+0;
-      }')
-  [[ -z "$free_space_b" || "$free_space_b" -eq 0 ]]
+  [[ -z $(largest_free_region "$disk") ]]
 }
 
 # Returns gum's status: OMARCHY_FORM_BACK for Esc, OMARCHY_FORM_SIGNAL for
@@ -1479,53 +1334,19 @@ install_mode_form() {
 }
 
 confirm_disk_overwrite() {
-  local mode="encrypted"
-  local affirmative confirm_status disk_details
+  local disk_details
 
   # The disk as the disk list describes it (size, model, partitions), which a
   # machine with one disk now reaches without seeing that list. It is what the
   # confirmation names.
   disk_details=$(get_disk_info "$disk")
-
-  while true; do
-    clear_logo
-    echo
-    say "$(t overwrite.warning)"
-
-    if [[ $mode == "encrypted" ]]; then
-      say --foreground 8 "$(t encryption.hint)"
-      affirmative="$(t install.yes)"
-    else
-      affirmative="$(t install.yesUnencrypted)"
-    fi
-
-    echo
-    gum confirm --affirmative "$affirmative" --negative "$(t common.change)" "$(t overwrite.prompt "$disk_details")"
-    confirm_status=$?
-
-    case $confirm_status in
-      0)
-        [[ $mode == "encrypted" ]] && encrypt_installation=true || encrypt_installation=false
-        return 0
-        ;;
-      1)
-        return 1
-        ;;
-      130)
-        [[ $mode == "encrypted" ]] && mode="unencrypted" || mode="encrypted"
-        ;;
-      *)
-        abort
-        ;;
-    esac
-  done
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
 }
 
-# Decide what and how to install: sets install_target (full_disk|free_space),
-# install_target and encrypt_installation. Nothing is written to disk yet —
-# the user step runs between this and the execution below. (deferred provisioning never
-# reaches here; it's armed by Ctrl+C on the keyboard screen and goes straight to
-# disk selection.)
+# Decide what and how to install: sets install_target (full_disk|free_space).
+# Nothing is written to disk yet — the configurator
+# only emits user_configuration.json for the orchestrator. (Deferred
+# provisioning never reaches here; it is always a full-disk install.)
 select_installation() {
   local full_disk_only status
 
@@ -1632,8 +1453,8 @@ fi
 if $defer_provisioning; then
   # Deferred provisioning: no user setup, and the keyboard is deferred to the machine's first
   # boot. A defined default keymap so it boots before then; the owner picks
-  # their real layout in the OOBE, which re-keys the console and, on encrypted
-  # installs, rebuilds the initramfs so the LUKS prompt matches.
+  # their real layout in the OOBE, which re-keys the console and rebuilds
+  # the initramfs so the LUKS prompt matches.
   keyboard="us"
   keyboard_input_method="none"
   keyboard_xkb_layout=""
@@ -1646,11 +1467,10 @@ if $defer_provisioning; then
   hostname="omarchy"
   timezone=${preset_timezone:-UTC}
 
-  # Jump straight to disk selection + overwrite confirmation (encrypted by
-  # default, Ctrl+C toggles unencrypted). deferred provisioning is always a full-disk install.
+  # Jump straight to disk selection + overwrite confirmation. Deferred
+  # provisioning is always a full-disk install.
   if $oem_install; then
     disk=$(python3 /usr/share/omarchy-iso/oem-disk.py) || exit 1
-    encrypt_installation=true
     clear_logo
     say "OEM install: preparing $disk for another owner"
     stage_qualcomm_firmware
@@ -1669,30 +1489,12 @@ else
   select_installation
 fi
 
-clear
+[[ ${1:-} == "dry" ]] && clear
 
 write_user_files
 
 if [[ $install_target == "free_space" ]]; then
-  # Refuse a corrupt or missing install medium before we partition or format
-  # anything. The full-disk path clears this in the orchestrator before
-  # archinstall formats; the free-space path formats here, in the configurator,
-  # so it runs the same gate first. omarchy-wait-root-image-verify collects the
-  # boot-time hasher's verdict, waiting for it if it is still running. (2>&1
-  # 1>/dev/null captures stderr, where the failure message is, and drops the
-  # boot-medium/scheduler line on stdout — the orchestrator logs that later.
-  # OMARCHY_VERIFY_PROGRESS routes a live percent line straight to the
-  # terminal while the hash is still running, so a wait on a slow medium
-  # shows movement instead of a frozen step header.)
-  if [[ ${1:-} != "dry" ]]; then
-    step "$(t verify.title)"
-    if ! verify_error=$(OMARCHY_VERIFY_PROGRESS=/dev/tty OMARCHY_VERIFY_PROGRESS_INDENT="$PADDING_LEFT" \
-      omarchy-wait-root-image-verify 2>&1 1>/dev/null); then
-      abort "$(head -1 <<<"$verify_error")"
-    fi
-  fi
-
-  run_partition_execute "$@"
+  write_free_space_config "$@"
 
   if [[ ${1:-} == "dry" ]]; then
     print_dry_run_files
@@ -1715,16 +1517,15 @@ main_partition_size=$((disk_size_in_mib - main_partition_start - gpt_backup_rese
 
 kernel_choice=$(detect_kernel)
 
-if [[ $encrypt_installation == true ]]; then
-  # Deferred-provisioning installs carry no password: the orchestrator generates a throwaway
-  # LUKS passphrase and stages it for the first-boot re-key.
-  if $defer_provisioning; then
-    encryption_password_line=""
-  else
-    encryption_password_line=",
+# Deferred-provisioning installs carry no password: the orchestrator generates a throwaway
+# LUKS passphrase and stages it for the first-boot re-key.
+if $defer_provisioning; then
+  encryption_password_line=""
+else
+  encryption_password_line=",
             \"encryption_password\": $(echo -n "$password" | jq -Rsa)"
-  fi
-  disk_encryption_config=$(cat <<-_EOF_
+fi
+disk_encryption_config=$(cat <<-_EOF_
 ,
         "disk_encryption": {
             "encryption_type": "luks",
@@ -1734,9 +1535,6 @@ if [[ $encrypt_installation == true ]]; then
         }
 _EOF_
 )
-else
-  disk_encryption_config=""
-fi
 
 cat <<-_EOF_ >user_configuration.json
 {
@@ -1800,7 +1598,7 @@ cat <<-_EOF_ >user_configuration.json
                         "dev_path": null,
                         "flags": [],
                         "fs_type": "btrfs",
-                        "mount_options": [ "compress=zstd" ],
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
                         "mountpoint": null,
                         "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
                         "size": {
@@ -1859,6 +1657,6 @@ $archinstall_custom_servers
 }
 _EOF_
 
-if [[ $1 == "dry" ]]; then
+if [[ ${1:-} == "dry" ]]; then
   print_dry_run_files
 fi

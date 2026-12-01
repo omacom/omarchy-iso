@@ -41,7 +41,7 @@ OVMF_VARS_TEMPLATE="$work/OVMF_VARS.template"
 RUN_DIR="$work"
 ISO="$work/omarchy.iso"
 BOOT_TIMEOUT=60
-FREE_SPACE=false PROVISION=false ENCRYPT=false NO_NETWORK=true
+FREE_SPACE=false PROVISION=false NO_NETWORK=true
 OEM=false
 touch "$SSH_KEY" "$OVMF_VARS_TEMPLATE"
 
@@ -49,6 +49,7 @@ log() { :; }
 qemu-img() { :; }
 start_vm() { :; }
 drive_configurator() { :; }
+unlock_luks() { :; }
 wait_for_install() { :; } # pressed Reboot Now and returned, as it does
 bootstrap_ssh() { fail "bootstrap_ssh needs a network"; }
 vm_running() { true; }
@@ -134,7 +135,7 @@ naming=$(sed -n '/^BASE_NAME="/,/^BASE_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base image with BASE_NAME"
 base_name() { # [VAR=value | VAR+=(value)]...
   ISO="$work/omarchy.iso" KEYBOARD_LABEL="English (US)" REPO_DIR="$work"
-  ENCRYPT=false PROVISION=false FREE_SPACE=false
+  PROVISION=false FREE_SPACE=false
   FAKE_PCI=() SMBIOS=() CPU_ID="" BATTERY=false ACPI_HIDS=() NO_NETWORK=false
   local setting
   for setting; do eval "$setting"; done
@@ -143,7 +144,9 @@ base_name() { # [VAR=value | VAR+=(value)]...
   echo "$BASE_NAME"
 }
 
-[[ $(base_name) == omarchy ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
+# Every install is encrypted: its base image keeps the name encrypted ones had,
+# so a saved unencrypted one is never reused for it.
+[[ $(base_name) == omarchy-encrypted ]] || fail "the install's base image moved to $(base_name), so existing ones are not reused"
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \
@@ -360,7 +363,7 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
   take drive_configurator
   source "$ROOT/configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh"
   mapfile -t modes < <(install_mode_choices true false)
-  FREE_SPACE=true PROVISION=false ENCRYPT=true
+  FREE_SPACE=true PROVISION=false
   KEYBOARD_LABEL="English (US)" GUEST_USER=omarchy GUEST_PASSWORD=omarchy
   picking=false selected=0 choice=""
   type_text() { :; }
@@ -385,3 +388,59 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
   drive_configurator
 )
 echo "ok - the free-space wizard harness preserves the fixture's existing partitions"
+
+# wait_for_install retries Enter past ttfx celebration and transient OCR drops,
+# and fails promptly if the reboot prompt stays stuck or the VM exits.
+(
+  take wait_for_install
+  INSTALL_TIMEOUT=60 PROVISION=false
+  presses=0
+  press() { [[ $1 == ret ]] && ((presses += 1)); }
+  # 1) Celebration title, transient blank OCR miss, button renders, then two cleared frames.
+  screens "Installed Omarchy in 12.5s" "" "Reboot Now" "" ""
+  wait_for_install || fail "wait_for_install did not confirm reboot after celebration"
+  ((presses == 2)) || fail "expected 2 Enter presses (celebration + button), got $presses"
+
+  # 2) Stuck reboot prompt fails closed with screenshot.
+  presses=0 captured=()
+  screens "Installed Omarchy in 12.5s" "Reboot Now"
+  if wait_for_install 2>"$work/reboot-err"; then
+    fail "wait_for_install succeeded even though Reboot Now never cleared"
+  fi
+  grep -q "Timed out waiting for the reboot prompt to clear" "$work/reboot-err"     || fail "unexpected stuck-reboot message: $(cat "$work/reboot-err")"
+  [[ " ${captured[*]} " == *" failure-installer-reboot-stuck "* ]]     || fail "missing failure-installer-reboot-stuck capture: ${captured[*]}"
+
+  # 3) VM exit after a cleared frame still reports exit instead of counting a stale frame.
+  polls=0
+  alive=1
+  sleep() { ((polls += 1)); ((polls == 2)) && alive=0 || true; }
+  vm_running() { ((alive)); }
+  screens "Installed Omarchy in 12.5s" "" ""
+  if wait_for_install 2>"$work/exit-err"; then
+    fail "wait_for_install succeeded after VM exited"
+  fi
+  grep -q "VM exited while confirming the reboot prompt" "$work/exit-err"     || fail "unexpected VM-exit message: $(cat "$work/exit-err")"
+
+  # 4) Failed OCR reads never count toward cleared frames (state in a file because
+  # ocr_screen runs inside a command substitution subshell).
+  vm_running() { true; }
+  sleep() { :; }
+  presses=0 captured=()
+  rm -f "$work/ocr-called"
+  ocr_screen() {
+    if [[ ! -e $work/ocr-called ]]; then
+      touch "$work/ocr-called"
+      echo "Installed Omarchy in 12.5s"
+      return 0
+    fi
+    [[ ${OCR_STRICT:-0} != 1 ]]
+  }
+  if wait_for_install 2>"$work/ocr-err"; then
+    fail "wait_for_install counted failed OCR reads as a cleared reboot screen"
+  fi
+  ((presses == 1)) || fail "expected only the initial Enter across failed OCR reads, got $presses"
+  grep -q "Timed out waiting for the reboot prompt to clear" "$work/ocr-err" \
+    || fail "unexpected OCR-failure message: $(cat "$work/ocr-err")"
+
+)
+echo "ok - wait_for_install retries Enter until the reboot screen clears"

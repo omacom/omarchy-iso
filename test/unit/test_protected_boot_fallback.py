@@ -60,7 +60,6 @@ def make_ctx(tmp: Path, omarchy_install: dict) -> InstallContext:
     return InstallContext(
         config_path=tmp / "user_configuration.json",
         creds_path=tmp / "user_credentials.json",
-        encrypt=False,
         authorized_keys_path=None,
         tailscale_authkey_path=None,
         user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
@@ -85,8 +84,8 @@ PROTECTED_INSTALL = {
     "storage": {
         "esp_device": "/dev/nvme0n1p6",
         "root_device": "/dev/nvme0n1p7",
-        "root_mapper": "/dev/nvme0n1p7",
-        "luks_uuid": None,
+        "root_mapper": "/dev/mapper/omarchy_root",
+        "luks_uuid": "dead-beef",
         "kernel": "linux",
     },
 }
@@ -153,6 +152,7 @@ class LimineDefaultsTest(unittest.TestCase):
         (templates / "limine.conf").write_text("# limine.conf\n")
 
         (self.dir / "target" / "boot").mkdir(parents=True)
+        (self.dir / "target" / "etc").mkdir()
 
     def write_defaults(self, install):
         ctx = make_ctx(self.dir, install)

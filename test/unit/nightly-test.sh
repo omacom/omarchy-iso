@@ -260,21 +260,56 @@ bash -n "$named"
 mkdir -p "$tmp/iso-curl"
 cat >"$tmp/iso-curl/curl" <<'STUB'
 #!/bin/bash
-echo "${@: -1}" >>"$ISO_LOG"
+url=${@: -1}
+echo "$url" >>"$ISO_LOG"
 [[ $ISO_STATUS == down ]] && { printf 000; echo "curl: (6) Could not resolve host" >&2; exit 6; }
-printf '%s' "$ISO_STATUS"
+if [[ -n ${ISO_FOUND:-} ]]; then
+  [[ ${url##*/} == "$ISO_FOUND" ]] && printf 200 || printf 404
+else
+  printf '%s' "$ISO_STATUS"
+fi
 STUB
 chmod +x "$tmp/iso-curl/curl"
-iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" "$named" "$2"; }
+iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" ISO_FOUND="${3:-}" "$named" "$2"; }
 
 : >"$tmp/iso.log"
 equal "iso name: a release published with its architecture" "$(iso_name 200 4.5.0)" "omarchy-4.5.0-x86.iso"
 equal "iso name: the -x86 name is the one asked for" "$(cat "$tmp/iso.log")" "https://iso.example/omarchy-4.5.0-x86.iso"
 equal "iso name: a release from before 4.5.0" "$(iso_name 404 4.0.6)" "omarchy-4.0.6.iso"
+equal "iso name: a hyphenated RC published with -x86" "$(iso_name "" 4.6.0-rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: an unhyphenated RC input finds the hyphenated -x86 ISO" "$(iso_name "" 4.6.0rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: a hyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0-rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
+equal "iso name: an unhyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
 refused "iso name: another answer than 200 or 404" iso_name 503 4.5.0
 grep -q 'answered 503' "$tmp/refused.err" || fail "iso name: the answer was not named"
 refused "iso name: a network error" iso_name down 4.5.0
 grep -q 'could not reach' "$tmp/refused.err" || fail "iso name: a network error was not reported as one"
+
+# upgrade-test.yml's version regex accepts stable releases and both RC spellings.
+upgrade_re=$(sed -nE 's/.*\[\[ \$version =~ ([^ ]+) \]\].*/\1/p' "$ROOT/.github/workflows/upgrade-test.yml")
+[[ -n $upgrade_re ]] || fail "upgrade-test: version regex not found"
+for v in 4.5.0 4.0.6 4.6.0-rc1 4.5.0rc1; do
+  [[ $v =~ $upgrade_re ]] || fail "upgrade-test: version regex rejected $v"
+done
+for v in 4.6.0--rc1 4.6.0-rc 4.6.0rc 4.6.0-beta1 ../4.6.0; do
+  [[ ! $v =~ $upgrade_re ]] || fail "upgrade-test: version regex accepted $v"
+done
+
+# ------------------------------------------------------------- release-kernel
+# upgrade-test.yml installs a release with the kernel it shipped.
+kernel="$ROOT/test/vm-image/release-kernel"
+bash -n "$kernel"
+equal "kernel: a release before 4.0.4 installed linux" "$("$kernel" 4.0.3)" "linux"
+equal "kernel: 4.0.4 moved to linux-omarchy" "$("$kernel" 4.0.4)" "linux-omarchy"
+equal "kernel: a later release" "$("$kernel" 4.5.0)" "linux-omarchy"
+equal "kernel: a hyphenated RC counts as its release" "$("$kernel" 4.5.0-rc2)" "linux-omarchy"
+equal "kernel: an unhyphenated RC counts as its release" "$("$kernel" 4.6.0rc1)" "linux-omarchy"
+equal "kernel: an RC of a release before 4.0.4" "$("$kernel" 4.0.3rc1)" "linux"
+"$kernel" 4.0.3 >/dev/null || fail "kernel: a release before 4.0.4 is not answered successfully"
+refused "kernel: something other than a version" "$kernel" ../4.0.4
+refused "kernel: a suffix other than an RC" "$kernel" 4.0.4-beta1
+grep -qE '^ +kernel=\$\(\./test/vm-image/release-kernel "\$version"\)$' "$ROOT/.github/workflows/upgrade-test.yml" ||
+  fail "upgrade-test: the install no longer takes its kernel from release-kernel"
 
 # -------------------------------------------------------------- nightly-rclone
 wrapped="$ROOT/test/vm-image/nightly-rclone"
@@ -382,5 +417,55 @@ if installed_system_started "$tmp/serial"; then fail "loading Limine counts as h
 printf '%s\r\n' 'BdsDxe: starting Boot0005 "Limine" from HD(1,GPT,774175D2,0x800,0x400000)/\EFI\limine\limine_x64.efi' >>"$tmp/serial"
 installed_system_started "$tmp/serial" || fail "the installed system's Limine starting is not noticed"
 if installed_system_started "$tmp/no-such-log"; then fail "a missing serial log counts as a started system"; fi
+
+
+# ------------------------------------------------------------ vm-seal autologin
+# vm-seal seals both edge (omarchy-system-login / greetd) and older stable
+# releases (4.5.0, SDDM without omarchy-system-login).
+seal_autologin=$(awk '
+  /^  if command -v omarchy-system-login / { in_block = 1 }
+  in_block { print; if (/^  fi$/) exit }
+' "$ROOT/test/vm-image/vm-seal")
+[[ $seal_autologin == *omarchy-system-login* && $seal_autologin == *autologin.conf* ]] ||
+  fail "could not extract vm-seal autologin block"
+
+run_seal_autologin() {
+  local mode=$1 dir="$tmp/seal-$1" body
+  mkdir -p "$dir/bin"
+  ln -sf "$(command -v install)" "$dir/bin/install"
+  case $mode in
+    greetd)
+      cat >"$dir/bin/omarchy-system-login" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >"$SEAL_LOG"
+STUB
+      chmod +x "$dir/bin/omarchy-system-login"
+      ;;
+    sddm)
+      printf '#!/bin/bash\nexit 0\n' >"$dir/bin/sddm"
+      chmod +x "$dir/bin/sddm"
+      ;;
+    none) ;;
+  esac
+  # Quote the rewritten path via SEAL_ROOT so TMPDIR values with spaces work,
+  # and keep PATH strictly to $dir/bin so real host binaries never leak in.
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${seal_autologin//\/etc\/sddm.conf.d\/autologin.conf/'"$SEAL_ROOT/etc/sddm.conf.d/autologin.conf"'}
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${body//install -d \/etc\/sddm.conf.d/'install -d "$SEAL_ROOT/etc/sddm.conf.d"'}
+  env -i PATH="$dir/bin" SEAL_ROOT="$dir" SEAL_LOG="$dir/calls" "$BASH" -ec "$body"
+}
+
+run_seal_autologin greetd || fail "vm-seal autologin failed with omarchy-system-login"
+equal "vm-seal uses omarchy-system-login when present" "$(cat "$tmp/seal-greetd/calls")" "omarchy --autologin"
+
+run_seal_autologin sddm || fail "vm-seal autologin failed on SDDM release without omarchy-system-login"
+equal "vm-seal writes SDDM autologin.conf when omarchy-system-login is absent" \
+  "$(tr '\n' '|' <"$tmp/seal-sddm/etc/sddm.conf.d/autologin.conf")" \
+  "[Autologin]|User=omarchy|Session=omarchy.desktop|"
+
+refused "vm-seal fails when neither omarchy-system-login nor sddm exists" run_seal_autologin none
+grep -Fxq "vm-seal: neither omarchy-system-login nor sddm found" "$tmp/refused.err" ||
+  fail "vm-seal missing-login diagnostic mismatch: $(cat "$tmp/refused.err")"
 
 echo "nightly tests passed"

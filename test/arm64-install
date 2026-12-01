@@ -64,8 +64,8 @@ eval "$(sed -n '/^detect_packages() {$/,/^}$/p' "$ROOT/test/integration.d/base-t
 eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$ROOT/test/integration.d/base-test.sh"; echo '}')"
 eval "$(sed -n '/^cidata_cloud_init() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 # ... and the harness's settings, with its defaults, which build_cidata reads:
-# the disk it lays the partitions out for, the UKI, encryption and keyboard
-# choices. All of them, so a setting the harness adds later comes along too.
+# the disk it lays the partitions out for, the UKI and keyboard choices. All
+# of them, so a setting the harness adds later comes along too.
 eval "$(grep -E '^[A-Z_]+="\$\{OMARCHY_INTEGRATION_[A-Z_]+:-[^}]*\}"$' "$ROOT/test/integration.d/base-test.sh")"
 ISO=$iso detect_packages
 build_cidata
@@ -128,6 +128,29 @@ screen() { # file -> the text on the screen
   qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$1\",\"format\":\"png\"}}" 2>/dev/null || return 0
   tesseract "$1" - 2>/dev/null | grep -v '^\s*$' || true
 }
+# Every boot of the installed system asks for the disk's passphrase. Types it
+# on the prompt's own words, or on the logo alone twice running (OCR reads it
+# as OMARCHS and the like), since the splash before the prompt drops keys: as
+# test/integration.d's answer_luks_prompt does. The guest password is
+# lowercase letters, each its own QEMU key code.
+logo_ticks=0
+unlock_disk() { # the text on the screen; returns 0 when it typed the passphrase
+  local key words=${1//[^[:alpha:]]/}
+  if (( ${#words} <= 10 )) && ! grep -qiE 'login|reboot|install|error|panic|shell|grub|limine|boot|root|archiso' <<<"$1"; then
+    local needed=2
+    [[ -n $words ]] || needed=4
+    (( ++logo_ticks >= needed )) || return 1
+  elif ! grep -qiE 'password is required|enter passphrase|unlocking' <<<"$1"; then
+    logo_ticks=0
+    return 1
+  fi
+  logo_ticks=0
+  echo "  unlocking the disk"
+  for key in $(grep -o . <<<"$GUEST_PASSWORD") ret; do
+    qmp "{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"$key\"}]}}"
+  done
+  return 0
+}
 guest() { # a command, run on the installed system as its user
   ssh -n -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 -o LogLevel=ERROR "$GUEST_USER@127.0.0.1" "$@"
@@ -135,17 +158,26 @@ guest() { # a command, run on the installed system as its user
 
 # --- install and first boot ------------------------------------------------
 # The live ISO runs sshd too, but only the installed system has this user.
-start=$(date +%s) timeout=${TIMEOUT:-1500} tick=0
+start=$(date +%s) timeout=${TIMEOUT:-1500} boot_timeout=${BOOT_TIMEOUT:-300}
+tick=0 greeter_ticks=0 unlock_attempts=0 next_unlock=0 first_boot_at=""
 until guest true 2>/dev/null; do
   elapsed=$(( $(date +%s) - start ))
   if ! kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null; then
     echo "arm64-install: qemu exited after $elapsed s" >&2; exit 1
   fi
+  if [[ -z $first_boot_at ]] && grep -aqE 'starting Boot.*"(Limine|Omarchy Boot)"' "$out/serial.log" 2>/dev/null; then
+    first_boot_at=$elapsed
+    echo "  $elapsed s: installed system started; waiting for first boot"
+  fi
+  if [[ -n $first_boot_at ]] && (( elapsed - first_boot_at > boot_timeout )); then
+    screen "$out/shots/timeout.png" | tail -n 12 >&2
+    echo "arm64-install: installed system did not reach SSH within ${boot_timeout} s of reboot" >&2; exit 1
+  fi
   if (( elapsed > timeout )); then
     screen "$out/shots/timeout.png" | tail -n 12 >&2
     echo "arm64-install: no installed system on SSH after $timeout s" >&2; exit 1
   fi
-  if (( ++tick % 2 == 0 )); then
+  if [[ -n $first_boot_at ]] || (( ++tick % 2 == 0 )); then
     shot=$out/shots/$(printf '%04d' "$elapsed").png
     text=$(screen "$shot")
     echo "  $elapsed s: $(tail -n 2 <<<"$text" | tr '\n' ' ' | cut -c1-120)"
@@ -159,12 +191,35 @@ until guest true 2>/dev/null; do
       echo "$text" >&2
       echo "arm64-install: the installer stopped after $elapsed s (shots/halted.png)" >&2; exit 1
     fi
+    if [[ -z $first_boot_at ]] && grep -qiE 'Press Return to Start Install|Start Install|Linux by [DO]HH|Select keyboard layout' <<<"$text"; then
+      if (( ++greeter_ticks >= 2 )); then
+        cp "$shot" "$out/shots/greeter.png"
+        echo "$text" >&2
+        echo "arm64-install: fell back to interactive greeter (cidata drive missed) after $elapsed s (shots/greeter.png)" >&2; exit 1
+      fi
+    else
+      greeter_ticks=0
+    fi
     if grep -qi 'Reboot Now' <<<"$text"; then
       echo "  $elapsed s: the installer is done; rebooting"
       qmp '{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}'
     fi
+    if [[ -n $first_boot_at ]] && (( elapsed >= next_unlock )); then
+      if (( unlock_attempts >= 5 )); then
+        cp "$shot" "$out/shots/luks-stuck.png"
+        echo "arm64-install: LUKS prompt did not unlock after ${unlock_attempts} attempts" >&2; exit 1
+      fi
+      if unlock_disk "$text"; then
+        (( ++unlock_attempts ))
+        next_unlock=$(( elapsed + 15 ))
+      fi
+    fi
   fi
-  sleep 10
+  if [[ -n $first_boot_at ]]; then
+    sleep 3
+  else
+    sleep 10
+  fi
 done
 echo "installed_system_seconds=$(( $(date +%s) - start ))" | tee "$out/timing"
 
@@ -238,9 +293,22 @@ screen "$out/shots/installed.png" >/dev/null
 mkdir -p "$out/runs/everyday-boot"
 booted=$(guest 'cat /proc/sys/kernel/random/boot_id')
 guest "echo $GUEST_PASSWORD | sudo -S -p '' systemctl reboot" >/dev/null 2>&1 || true
-for _ in $(seq 1 60); do
-  sleep 5
+eb_start=$(date +%s) eb_next_unlock=0 eb_unlock_attempts=0
+while (( $(date +%s) - eb_start < boot_timeout )); do
+  sleep 2
+  kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null || break
   now=$(guest 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ $now != "$booted" ]] && break
+  eb_elapsed=$(( $(date +%s) - eb_start ))
+  if (( eb_elapsed >= eb_next_unlock )); then
+    if (( eb_unlock_attempts >= 5 )); then
+      echo "arm64-install: everyday boot LUKS prompt did not unlock after ${eb_unlock_attempts} attempts" >&2
+      break
+    fi
+    if unlock_disk "$(screen "$out/shots/everyday-boot.png")"; then
+      (( ++eb_unlock_attempts ))
+      eb_next_unlock=$(( eb_elapsed + 15 ))
+    fi
+  fi
 done
 guest 'timeout 180 systemctl is-system-running --wait; systemd-analyze' 2>/dev/null |
   grep -a '^Startup finished' >"$out/runs/everyday-boot/systemd-analyze.txt" ||

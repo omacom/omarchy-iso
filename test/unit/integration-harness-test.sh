@@ -144,11 +144,9 @@ echo "ok - the guest's script waits for the owner, installs the key once and ope
 
 # --------------------------------------- the install wait keeps to its budget
 #
-# An encrypted BIOS install whose Plymouth prompt is typed into blind, sample
-# after sample, still times out after INSTALL_TIMEOUT, not later.
+# A BIOS install whose unlock prompt is typed into blind, sample after sample, still times out after INSTALL_TIMEOUT, not later.
 
 take wait_for_unattended_install answer_luks_prompt
-ENCRYPT=true
 INSTALL_TIMEOUT=600
 ssh_guest() { false; }
 ocr_screen() { echo "OMARCHY"; } # the logo and nothing else, for ever
@@ -158,10 +156,10 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the logo"
-((status == 1)) || fail "a boot stuck at the logo did not time out (status $status): $(tail -n3 "$work/out")"
-grep -q "Timed out after ${INSTALL_TIMEOUT}s" "$work/out" || fail "no timeout message: $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s"
-echo "ok - typing the passphrase blind counts against the install timeout"
+((status == 1)) || fail "a boot stuck at the logo did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a stuck logo prompt did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a boot stuck at the logo fails fast after repeated unlock attempts"
 
 # The same for a passphrase prompt OCR can read, typed into again and again
 # (a passphrase the guest keeps refusing).
@@ -172,9 +170,176 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the prompt"
-((status == 1)) || fail "a refused passphrase did not time out (status $status): $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s at the passphrase prompt"
-echo "ok - typing at the passphrase prompt counts against the install timeout"
+((status == 1)) || fail "a refused passphrase did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a refused passphrase did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a refused passphrase fails fast without burning the install timeout"
+
+# Wall-clock budget: each poll's SSH/OCR time counts against INSTALL_TIMEOUT,
+# not only the loop's sleep 10. (ssh_guest runs directly in the loop rather
+# than in a subshell, so advancing SECONDS via sleep 5 mirrors ConnectTimeout
+# and OCR latency in wall time.)
+ssh_guest() { sleep 5; false; }
+ocr_screen() { echo "Installing Omarchy"; }
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+run wait_for_unattended_install install
+slept=$(<"$work/slept")
+((status == 1)) || fail "a slow install wait did not time out (status $status): $(tail -n3 "$work/out")"
+grep -q "Timed out after ${INSTALL_TIMEOUT}s" "$work/out" || fail "no timeout message: $(tail -n3 "$work/out")"
+((slept <= INSTALL_TIMEOUT + 15)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s with 5 s polls"
+echo "ok - wait_for_unattended_install keeps to its wall-clock budget when polls take time"
+
+# Dropping to the interactive greeter (cidata drive missed) fails fast on two
+# consecutive polls, without typing the LUKS passphrase blind into the greeter.
+ssh_guest() { false; }
+ocr_screen() { printf '%s\n' "Beautiful, Fun & Agentic Linux by OHH" "Press Return to Start Install"; }
+capture_console() { echo "$1" >>"$work/shots"; }
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/shots"
+run wait_for_unattended_install install
+slept=$(<"$work/slept")
+((status == 1)) || fail "falling back to the interactive greeter did not fail (status $status): $(cat "$work/out")"
+((slept <= 20)) || fail "the greeter fallback waited ${slept}s instead of failing fast"
+[[ ! -s $work/pressed ]] || fail "the passphrase was typed into the interactive greeter: $(paste -sd' ' "$work/pressed")"
+grep -qx "failure-install-greeter" "$work/shots" || fail "no greeter failure screenshot captured: $(cat "$work/shots")"
+grep -q "Unattended install fell back to the interactive greeter" "$work/out" ||
+  fail "no greeter-fallback message: $(cat "$work/out")"
+echo "ok - wait_for_unattended_install fails fast on interactive greeter fallback without typing"
+
+# A single transient greeter screen on poll 0 (as after full-nvram restarts
+# the installer over a stale kmscon screen) does not abort the install.
+poll_count="$work/poll-count"
+rm -f "$poll_count"
+ssh_guest() {
+  local n
+  n=$(cat "$poll_count" 2>/dev/null || echo 0)
+  ((n >= 2))
+}
+ocr_screen() {
+  local n=$(($(cat "$poll_count" 2>/dev/null || echo 0) + 1))
+  echo "$n" >"$poll_count"
+  if ((n == 1)); then
+    echo "Press Return to Start Install"
+  else
+    echo "Installing Omarchy"
+  fi
+}
+
+echo 0 >"$work/slept"
+: >"$work/pressed"
+: >"$work/shots"
+run wait_for_unattended_install install
+((status == 0)) || fail "a single transient greeter screen aborted the install (status $status): $(cat "$work/out")"
+! grep -qx "failure-install-greeter" "$work/shots" || fail "captured a greeter failure on a transient screen"
+grep -qx "success-install-first-boot" "$work/shots" || fail "did not reach first-boot success: $(cat "$work/shots")"
+capture_console() { :; }
+echo "ok - wait_for_unattended_install tolerates a single transient greeter screen"
+
+# Failure collection: pre-reboot timeout bounds live console bootstrap
+# (LIVE_CONSOLE_TIMEOUT=24, LIVE_SSH_ATTEMPTS=1) and saves all six diagnostic
+# files; greeter fallback collects unbounded; unreachable live SSH leaves no
+# empty files; and a post-reboot timeout skips live collection altogether.
+take collect_live_failure_artifacts installed_system_started
+RUN_DIR="$work/fail-artifacts"
+bootstrap_log="$work/bootstrap-calls"
+ssh_live_flag="$work/live-ssh-up"
+ssh_live_cmds="$work/live-ssh-cmds"
+ssh_live_root() {
+  if [[ ${1:-} == true ]]; then
+    [[ -e $ssh_live_flag ]]
+    return
+  fi
+  echo "$1" >>"$ssh_live_cmds"
+  printf 'collected: %s\n' "$1"
+}
+bootstrap_live_root_ssh() {
+  echo "timeout=${LIVE_CONSOLE_TIMEOUT:-default} attempts=${LIVE_SSH_ATTEMPTS:-default}" >>"$bootstrap_log"
+  if [[ ${BOOTSTRAP_SUCCEEDS:-1} == 1 ]]; then
+    : >"$ssh_live_flag"
+    return 0
+  fi
+  return 1
+}
+
+# 1) Pre-reboot timeout -> bounded bootstrap + all 6 diagnostic files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+INSTALL_TIMEOUT=30
+ssh_guest() { false; }
+ocr_screen() { echo "Installing Omarchy"; }
+run wait_for_unattended_install install
+((status == 1)) || fail "timeout collection test did not fail (status $status)"
+grep -qx "timeout=24 attempts=1" "$bootstrap_log" ||
+  fail "timeout did not bound live console bootstrap: $(cat "$bootstrap_log")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ -s $RUN_DIR/$artifact ]] || fail "timeout collection did not write $artifact"
+done
+grep -q "bash -c 'shopt -s nullglob;" "$ssh_live_cmds" ||
+  fail "USB diagnostic did not run under bash with nullglob: $(cat "$ssh_live_cmds")"
+echo "ok - timeout collects live failure artifacts with bounded console bootstrap"
+
+# 2) Greeter fallback -> unbounded bootstrap + all 6 diagnostic files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+ocr_screen() { printf '%s\n' "Beautiful, Fun & Agentic Linux by OHH" "Press Return to Start Install"; }
+run wait_for_unattended_install install
+((status == 1)) || fail "greeter collection test did not fail (status $status)"
+grep -qx "timeout=default attempts=default" "$bootstrap_log" ||
+  fail "greeter fallback did not use default bootstrap bounds: $(cat "$bootstrap_log")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ -s $RUN_DIR/$artifact ]] || fail "greeter collection did not write $artifact"
+done
+echo "ok - greeter fallback collects live failure artifacts"
+
+# 3) Unreachable live SSH -> returns early without creating empty files.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+BOOTSTRAP_SUCCEEDS=0 run wait_for_unattended_install install
+((status == 1)) || fail "unreachable SSH collection test did not fail (status $status)"
+[[ ! -s $ssh_live_cmds ]] || fail "unreachable SSH still ran collection commands: $(cat "$ssh_live_cmds")"
+for artifact in omarchy-install.log state.json dmesg.txt journal-tail.txt target-state.txt live-usb-cidata.txt; do
+  [[ ! -e $RUN_DIR/$artifact ]] || fail "unreachable SSH left an empty $artifact behind"
+done
+echo "ok - unreachable live SSH leaves no empty failure artifact files"
+
+# 4) Post-reboot timeout -> skips live collection entirely.
+rm -rf "$RUN_DIR" "$ssh_live_flag"
+mkdir -p "$RUN_DIR"
+: >"$bootstrap_log"
+: >"$ssh_live_cmds"
+serial_rebooted="$work/serial-rebooted.log"
+echo 'BdsDxe: starting Boot0001 "Limine"' >"$serial_rebooted"
+ocr_screen() { echo "Booting"; }
+run wait_for_unattended_install install "$serial_rebooted"
+((status == 1)) || fail "post-reboot timeout did not fail (status $status)"
+[[ ! -s $bootstrap_log && ! -s $ssh_live_cmds ]] ||
+  fail "post-reboot timeout tried to collect from the live ISO: $(cat "$bootstrap_log" "$ssh_live_cmds")"
+echo "ok - post-reboot timeout skips live failure artifact collection"
+
+# 5) Fallback UEFI reboot (full-nvram, no named Limine/Omarchy Boot entry) still
+# sets first_boot_at via the second BdsDxe boot line and unlocks the disk.
+serial_fallback="$work/serial-fallback.log"
+printf '%s\n'   'BdsDxe: starting Boot0002 "UEFI QEMU QEMU CD-ROM "'   'BdsDxe: starting Boot0001 "UEFI Misc Device"' >"$serial_fallback"
+installed_system_started "$serial_fallback" || fail "fallback UEFI reboot was not detected by installed_system_started"
+echo "ok - fallback UEFI reboot (full-nvram) is detected as installed system start"
+: >"$work/serial-empty.log"
+err=$(installed_system_started "$work/serial-empty.log" 2>&1) && fail "empty serial log matched installed_system_started"
+[[ -z $err ]] || fail "empty serial log printed error: $err"
+err=$(installed_system_started "$work/serial-missing.log" 2>&1) && fail "missing serial log matched installed_system_started"
+[[ -z $err ]] || fail "missing serial log printed error: $err" 
+
+unset -f collect_live_failure_artifacts installed_system_started ssh_live_root bootstrap_live_root_ssh
+unset RUN_DIR
 
 # -------------------------------------------- typing under the guest's layout
 #
@@ -432,53 +597,61 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 
 # ------------------------------------------- the boot wait unlocks the disk
 #
-# Every boot of an encrypted install stops at the LUKS prompt, scenario
-# overlays included. An initramfs built on the machine (BIOS, or a layout
-# the pre-built UKI lacks) asks with Plymouth's lock field, which OCR reads
-# as the logo and nothing else; wait_for_ssh types into it as the install
-# wait does, and not into a booted console.
+# Every boot of an install stops at the LUKS prompt, scenario
+# overlays included. A busybox initramfs (systemd-boot's, omarchy-splash
+# Limine installs, and legacy BIOS or rebuilt Limine installs) asks
+# with the splash's field or Plymouth's lock field, which OCR reads as the logo
+# and nothing else; wait_for_ssh types into it as the install wait does, and
+# not into a booted console.
 
 take wait_for_ssh answer_luks_prompt type_text
-ENCRYPT=true KB_LAYOUT=uk TYPE_LAYOUT=uk
+KB_LAYOUT=uk TYPE_LAYOUT=uk
 ssh_guest() { [[ $(paste -sd' ' "$work/pressed") == *"o m a r c h y ret"* ]]; }
-for screen in "OMARCHY" "A password is required to access the root volume:"; do
-  ocr_screen() { echo "$screen"; }
+for screen in "OMARCHY" "nmaeryy" "nmAgray" "$(printf 'nmAgray\nDE')" "" "A password is required to access the root volume:"; do
+  ocr_screen() { printf '%s' "$screen"; }
+  echo 0 >"$work/slept"
   : >"$work/pressed"
   run wait_for_ssh 300
+  slept=$(<"$work/slept")
   ((status == 0)) || fail "a boot at the prompt reading \"$screen\" was not unlocked: $(tail -n3 "$work/out")"
+  limit=6; [[ -n $screen ]] || limit=10
+  ((slept <= limit)) || fail "wait_for_ssh took ${slept}s to unlock \"$screen\" (expected <= ${limit}s)"
 done
-echo "ok - wait_for_ssh types the passphrase at a logo-only prompt and a readable one"
+echo "ok - wait_for_ssh unlocks shaded/garbled logo prompts fast (<= 6s)"
 
-ocr_screen() { echo "omarchy-test login:"; }
-: >"$work/pressed"
-run wait_for_ssh 60
-((status == 1)) || fail "a booted console without SSH did not time out (status $status): $(tail -n3 "$work/out")"
-[[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into a booted console: $(paste -sd' ' "$work/pressed")"
-echo "ok - wait_for_ssh types nothing into a booted console"
+for non_luks in "omarchy-test login:" "login:" "Reboot Now" "Booting"; do
+  ocr_screen() { echo "$non_luks"; }
+  : >"$work/pressed"
+  run wait_for_ssh 20
+  ((status == 1)) || fail "non-LUKS screen \"$non_luks\" did not time out (status $status): $(tail -n3 "$work/out")"
+  [[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into \"$non_luks\": $(paste -sd' ' "$work/pressed")"
+done
+echo "ok - wait_for_ssh never types into login, reboot, or boot screens"
 
 # ------------------------------------------ --reuse-base and the settings
 #
 # --reuse-base boots the base image a saved install left in BASE_DIR, so
 # every setting that changes what was installed must give it its own folder:
-# the firmware, the variant, the keyboard, encryption, the UKI and the disk
-# size. The default settings keep the folder they always had, so the bases
-# already saved are still found.
+# the firmware, the variant, the keyboard, the UKI, the disk size and the
+# kernel. The default settings keep the folder encrypted installs always had,
+# so the bases already saved are still found, and an unencrypted one from
+# before is not.
 
 # The naming is the top-level block from BASE_DIR= to RUN_DIR=.
 naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    ENCRYPT=false UKI=false DISK_GB=40 SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
 }
 
-[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration ]] ||
+[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk ENCRYPT=true UKI=true DISK_GB=24; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting

@@ -12,6 +12,7 @@ _write_root_image_dd is run for real, dd against temp files.
 """
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -152,9 +153,10 @@ class WriteRootImageParallelTest(unittest.TestCase):
 
     def test_killed_tool_is_an_error(self):
         self.stub(0)
-        self.tool.write_text("#!/bin/bash\nkill -BUS $$\n")
-        with self.assertRaises(subprocess.CalledProcessError):
+        self.tool.write_text("#!/bin/bash\nkill -TERM $$\n")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
             self.write()
+        self.assertEqual(caught.exception.returncode, -signal.SIGTERM)
 
 
 class WriteRootImageDdTest(unittest.TestCase):
@@ -185,6 +187,39 @@ class WriteRootImageDdTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as caught:
             phases_impl._write_root_image_dd(self.image, str(self.tmp / "no" / "such" / "target"))
         self.assertEqual(caught.exception.cmd[0], "dd")
+
+
+class OverlapLuksWithImageWriteTest(unittest.TestCase):
+    def test_fails_closed_when_image_unavailable_and_honors_memory_headroom(self):
+        from orchestrator import luks_calibration
+
+        with mock.patch.object(phases_impl, "_root_image", side_effect=RuntimeError("no image")):
+            self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty.sfs"
+            empty.write_bytes(b"")
+            with mock.patch.object(phases_impl, "_root_image", return_value=empty):
+                self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
+            sized = Path(tmp) / "root.sfs"
+            sized.write_bytes(b"\0" * 4096)
+            with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
+                 mock.patch.object(luks_calibration, "memory_available",
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY + 4), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM):
+                self.assertTrue(phases_impl._can_overlap_luks_with_image_write())
+            with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
+                 mock.patch.object(luks_calibration, "memory_available",
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY + 4), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM - 1):
+                self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
+            with mock.patch.object(phases_impl, "_root_image", return_value=sized), \
+                 mock.patch.object(luks_calibration, "memory_available",
+                                   return_value=luks_calibration.ASYNC_MIN_MEMORY), \
+                 mock.patch.object(luks_calibration, "memory_free",
+                                   return_value=luks_calibration.FREE_HEADROOM):
+                self.assertFalse(phases_impl._can_overlap_luks_with_image_write())
 
 
 if __name__ == "__main__":

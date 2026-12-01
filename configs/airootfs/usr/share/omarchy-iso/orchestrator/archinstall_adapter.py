@@ -18,7 +18,7 @@ The canonical call sequence (mirrored from archinstall.scripts.guided.py) is:
         if disk_config.config_type != DiskLayoutType.Pre_mount:
             inst.mount_ordered_layout()
         sanity_check(inst)
-        inst.generate_key_files()                     # encrypted only
+        inst.generate_key_files()
         inst.set_mirrors(handler, mirror_config, on_target=False)
         inst.minimal_installation(...)                # base + linux pacstrap
                                                       # (we unpack the root image
@@ -44,6 +44,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,10 +60,11 @@ from archinstall.lib.hardware import SysInfo
 from archinstall.lib.installer import Installer
 from archinstall.lib.mirror.mirror_handler import MirrorListHandler
 from archinstall.lib.models import Bootloader
-from archinstall.lib.models.device import DiskLayoutType, EncryptionType
+from archinstall.lib.models.device import DiskLayoutType
 from archinstall.lib.pacman.config import PacmanConfig
 from archinstall.lib.models.users import User
 
+from . import disk_udev
 from .command import capture
 from .ui import info
 
@@ -169,6 +171,30 @@ def make_mirror_handler(offline: bool = True) -> MirrorListHandler:
 # How long a committed partition table may take to show up as device nodes.
 PARTITION_NODES_TIMEOUT = 10.0
 
+# Re-exports / delegates to orchestrator.disk_udev (kept here so existing tests
+# patching module attributes continue to intercept the watchdog cleanly).
+_SETTLE_NUDGE_DELAYS = disk_udev.SETTLE_NUDGE_DELAYS
+_SYS_BLOCK = disk_udev.SYS_BLOCK
+_whole_disk_block_device = disk_udev.whole_disk_block_device
+
+
+def _nudge_if_disk_unlocked(disk_path: str, done: threading.Event | None = None) -> bool:
+    return disk_udev.nudge_if_disk_unlocked(
+        disk_path,
+        done,
+        whole_disk_fn=_whole_disk_block_device,
+        sys_block=_SYS_BLOCK,
+    )
+
+
+def _settle_disk(disk_path: str | None, settle_fn: Callable[[], object]):
+    return disk_udev.settle_disk(
+        disk_path,
+        settle_fn,
+        delays=_SETTLE_NUDGE_DELAYS,
+        nudge_fn=_nudge_if_disk_unlocked,
+    )
+
 
 @contextmanager
 def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
@@ -185,8 +211,9 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     dm-crypt it takes seconds, and much longer on a DRAM-less drive. When a
     root image is about to be written over that filesystem the TRIM only
     delays the install: the image lands two seconds later, and the
-    orchestrator trims the filesystem's free space once the install timer has
-    stopped (phases_impl.trim_target). Nothing else about the step changes.
+    orchestrator stages a one-time first-boot trim for the filesystem's free
+    space (phases_impl.stage_first_boot_trim). Nothing else about the step
+    changes.
 
     archinstall's partition() runs wipefs on each new partition the moment
     parted's commit returns. parted closing the disk after writing the table
@@ -260,7 +287,8 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     def commit_wrapper(original):
         def wrapper(disk, *args, **kwargs):
             result = original(disk, *args, **kwargs)
-            dh_module.udev_sync()
+            disk_path = getattr(getattr(disk, "device", None), "path", None)
+            _settle_disk(disk_path, dh_module.udev_sync)
             nodes = [Path(partition.path) for partition in disk.partitions]
             deadline = time.monotonic() + PARTITION_NODES_TIMEOUT
             while missing := [str(node) for node in nodes if not node.exists()]:
@@ -628,13 +656,6 @@ def setup_zram_swap(installer: Installer) -> None:
         installer.pacman.strap("zram-generator")
     installer.enable_service("systemd-zram-setup@zram0.service")
     installer._zram_enabled = True
-
-
-def is_encrypted(arch_config: ArchConfig) -> bool:
-    disk = arch_config.disk_config
-    if not disk or not disk.disk_encryption:
-        return False
-    return disk.disk_encryption.encryption_type != EncryptionType.NO_ENCRYPTION
 
 
 def is_pre_mount(arch_config: ArchConfig) -> bool:

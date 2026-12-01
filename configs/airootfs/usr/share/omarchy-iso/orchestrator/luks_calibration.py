@@ -1,6 +1,7 @@
 """Boot-local Argon2id calibration; never stores a passphrase or a header."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import mmap
 import os
@@ -12,6 +13,9 @@ import sys
 import tempfile
 import threading
 import time
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 STATE = Path("/run/omarchy-luks-calibration/result.json")
 # The live system's other boot-time install jobs, stopped before luksFormat
@@ -24,13 +28,20 @@ KEY_SIZE = 512
 MIN_MEMORY = 65536
 MAX_MEMORY = 1048576
 PRETOUCH_MEMORY = MAX_MEMORY + 128 * 1024  # 1152 MiB: clears 1 GiB + kswapd watermark headroom
-FREE_HEADROOM = MAX_MEMORY + 384 * 1024    # 1408 MiB: skip pretouch when MemFree already exceeds this
+FREE_HEADROOM = MAX_MEMORY + 384 * 1024    # 1408 MiB: free RAM needed for 1 GiB Argon2id + watermarks (pretouch & write overlap)
 SECTOR_SIZE = 4096
 VOLUME_KEY_DIR = Path("/run")
 ASYNC_MIN_CPUS = 4
 ASYNC_MIN_MEMORY = 2560 * 1024  # 2.5 GiB available so 1 GiB Argon2id never pressures install
 ATOM_CPUS_PATH = Path("/sys/devices/cpu_atom/cpus")
 ONLINE_CPUS_PATH = Path("/sys/devices/system/cpu/online")
+CPUINFO_PATH = Path("/proc/cpuinfo")
+# Without AES instructions, AES-XTS runs in software at a fraction of the
+# disk's speed and through table lookups that leak timing. Adiantum is built
+# for those CPUs: XChaCha12 and NH do the bulk work, and AES runs once per
+# sector. Its key is 256 bits; aes-xts-plain64 takes 512.
+ADIANTUM_CIPHER = "xchacha12,aes-adiantum-plain64"
+ADIANTUM_KEY_SIZE = 256
 
 
 def _parse_cpu_set(spec: str) -> set[int]:
@@ -88,9 +99,9 @@ def memory_free() -> int:
 def _pretouch_benchmark_memory(target_kib: int = PRETOUCH_MEMORY) -> None:
     """Reclaim clean page cache before cryptsetup starts its wall-clock timer.
 
-    The verify units fill RAM with clean page cache right before this service
-    runs, leaving MemFree around 200-300 MiB on an 8 GiB machine. Without free
-    pages ready, cryptsetup's first 1 GiB Argon2id trial pays 1-2 s of kswapd
+    Page cache (for example after verify or during an uncached format) can
+    leave MemFree around 200-300 MiB on an 8 GiB machine. Without free pages
+    ready, cryptsetup's first 1 GiB Argon2id trial pays 1-2 s of kswapd
     reclaim and THP compaction inside clock_gettime(), which can push a low
     iteration count into cryptsetup's [1900, 2200] ms acceptance window or end
     Phase 1 early at 4 iterations. Allocating and faulting ~1.1 GiB once
@@ -113,9 +124,13 @@ def _pretouch_benchmark_memory(target_kib: int = PRETOUCH_MEMORY) -> None:
         pass
 
 
+def _has_flag(command: list[str], *flags: str) -> bool:
+    prefixes = tuple(f"{flag}=" for flag in flags)
+    return any(arg in flags or arg.startswith(prefixes) for arg in command)
+
+
 def _has_fixed_iterations(command: list[str]) -> bool:
-    return any(arg == "--pbkdf-force-iterations" or arg.startswith("--pbkdf-force-iterations=")
-               for arg in command)
+    return _has_flag(command, "--pbkdf-force-iterations")
 
 
 def stop_early_keyring() -> None:
@@ -212,9 +227,9 @@ def stop_calibration(wait: float = 20) -> None:
     """Before the format: let a benchmark that is under way finish, then stop
     the unit, so the format's own PBKDF never allocates memory beside it.
 
-    The unit starts when the hashes of the medium end, which is also when an
-    install that was waiting for them begins: an unattended one, or a wizard
-    answered before the stick was read. Cancelling the benchmark there threw
+    When calibration overlaps medium verification or runs beside an
+    unattended install, the format can begin while the benchmark is still in
+    flight. Cancelling the benchmark there threw
     its work away and had the format run the same search from the start (a
     7.6 s format against 1.5 s with the costs known, where the benchmark
     itself takes 5 s). The wait is bounded: a benchmark that outlasts it is
@@ -243,19 +258,19 @@ def stop_calibration(wait: float = 20) -> None:
         stop_early_keyring()
 
 
-def cached_options(iter_time: int, key_size: int) -> list[str]:
+def cached_calibration(iter_time: int, key_size: int) -> dict | None:
     if iter_time != ITER_TIME or key_size != KEY_SIZE:
-        return []
+        return None
     try:
         # Do not follow symlinks or accept user-writable calibration data.
         fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 4096:
-                return []
+                return None
             data = json.load(stream)
         if not isinstance(data, dict):
-            return []
+            return None
         validate_cost(data)
         if (data.get("schema") != 1
                 or data.get("iter_time") != iter_time or data.get("key_size") != key_size
@@ -263,8 +278,15 @@ def cached_options(iter_time: int, key_size: int) -> list[str]:
                 or data["memory"] != MAX_MEMORY
                 or memory_total() < 4 * 1024 * 1024
                 or data["memory"] + 256 * 1024 > memory_available()):
-            return []
+            return None
     except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return data
+
+
+def cached_options(iter_time: int, key_size: int) -> list[str]:
+    data = cached_calibration(iter_time, key_size)
+    if data is None:
         return []
     return ["--pbkdf-force-iterations", str(data["iterations"]),
             "--pbkdf-memory", str(data["memory"]), "--pbkdf-parallel", str(data["parallel"])]
@@ -300,13 +322,54 @@ def with_sector_size(command: list[str]) -> list[str]:
     return command[:index + 1] + ["--sector-size", str(SECTOR_SIZE)] + command[index + 1:]
 
 
-def new_volume_key(key_size: int = KEY_SIZE) -> Path:
+def has_aes_acceleration() -> bool:
+    """Whether every CPU has AES instructions: `aes` in `flags` on x86_64
+    (AES-NI) or in `Features` on aarch64 (the Armv8 crypto extensions), the
+    CPU features the kernel's AES-NI and AES-CE code load on. Unreadable
+    cpuinfo, or a CPU that lists neither line, keeps cryptsetup's default."""
+    try:
+        text = CPUINFO_PATH.read_text(errors="replace")
+    except OSError:
+        return True
+    for line in text.splitlines():
+        field, sep, value = line.partition(":")
+        if sep and field.strip() in ("flags", "Features") and "aes" not in value.split():
+            return False
+    return True
+
+
+def volume_key_size() -> int:
+    """Bits of the volume key the installer's format uses on this CPU."""
+    return KEY_SIZE if has_aes_acceleration() else ADIANTUM_KEY_SIZE
+
+
+def with_cipher(command: list[str]) -> list[str]:
+    """Format with Adiantum (256-bit key) on CPUs without AES instructions,
+    in place of any cipher and key size the command names, so the format
+    always matches volume_key_size(). Leaves other commands unchanged."""
+    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
+            or has_aes_acceleration()):
+        return command
+    print(f"No AES instructions on this CPU: formatting with {ADIANTUM_CIPHER}", file=sys.stderr)
+    out = [command[0], "--cipher", ADIANTUM_CIPHER, "--key-size", str(ADIANTUM_KEY_SIZE)]
+    args = iter(command[1:])
+    for arg in args:
+        if arg in ("--cipher", "-c", "--key-size", "-s"):
+            next(args, None)
+        elif not arg.startswith(("--cipher=", "--key-size=")):
+            out.append(arg)
+    return out
+
+
+def new_volume_key(key_size: int | None = None) -> Path:
     """A random volume key in a root-only file on tmpfs, for luksFormat
     --volume-key-file. Opening the new volume with the same file takes no key
     derivation, where opening it by passphrase repeats the Argon2id the
     format just did (2 s at the installer's iter-time). The kernel's
     generator, as luksFormat --use-urandom would use; the caller removes the
-    file once the volume is open."""
+    file once the volume is open. Sized for this CPU's cipher by default."""
+    if key_size is None:
+        key_size = volume_key_size()
     fd, name = tempfile.mkstemp(dir=VOLUME_KEY_DIR, prefix="omarchy-volume-key-")
     with os.fdopen(fd, "wb") as stream:
         stream.write(os.urandom(key_size // 8))
@@ -315,11 +378,34 @@ def new_volume_key(key_size: int = KEY_SIZE) -> Path:
 
 def format_command(command: list[str], volume_key: Path | None = None) -> list[str]:
     """The installer's luksFormat: 4096-byte sectors, this boot's Argon2id
-    calibration, and the volume key the open will use."""
-    command = calibrated_command(with_sector_size(command))
+    calibration, Adiantum on a CPU without AES instructions, and the volume
+    key the open will use. The cipher comes after the calibration, whose
+    cache is keyed on the request's 512-bit --key-size."""
+    command = with_cipher(calibrated_command(with_sector_size(command)))
     if volume_key is not None:
         command = command[:1] + ["--volume-key-file", str(volume_key)] + command[1:]
     return command
+
+
+def _can_use_cached_calibration(command: list[str]) -> bool:
+    """Whether `command` matches the standard LUKS2/Argon2id contract that can
+    consume this boot's cached calibration."""
+    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
+            or _has_flag(command, "--pbkdf-force-iterations", "--pbkdf-memory", "--pbkdf-parallel")):
+        return False
+
+    def value(flag: str) -> str | None:
+        if command.count(flag) != 1:
+            return None
+        idx = command.index(flag) + 1
+        return command[idx] if idx < len(command) else None
+
+    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
+        return False
+    try:
+        return int(value("--iter-time") or "") == ITER_TIME and int(value("--key-size") or "") == KEY_SIZE
+    except ValueError:
+        return False
 
 
 def calibrated_command(command: list[str]) -> list[str]:
@@ -329,21 +415,9 @@ def calibrated_command(command: list[str]) -> list[str]:
     particular archinstall defaults to 10 s unless the config asks for 2 s.
     --iter-time and --pbkdf-force-iterations cannot be combined.
     """
-    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
-            or any(flag in command for flag in
-                   ("--pbkdf-force-iterations", "--pbkdf-memory", "--pbkdf-parallel"))):
+    if not _can_use_cached_calibration(command):
         return command
-    def value(flag):
-        if command.count(flag) != 1:
-            return None
-        index = command.index(flag) + 1
-        return command[index] if index < len(command) else None
-    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
-        return command
-    try:
-        options = cached_options(int(value("--iter-time")), int(value("--key-size")))
-    except (ValueError, TypeError):
-        return command
+    options = cached_options(ITER_TIME, KEY_SIZE)
     if not options:
         return command
     index = command.index("--iter-time")
@@ -362,6 +436,60 @@ def can_defer_keyslot() -> bool:
     )
 
 
+def can_overlap_image_write(image_bytes: int) -> bool:
+    """Heuristic for whether RAM can hold the root image cache alongside
+    Argon2id's 1 GiB memory arena with low risk of evicting cached image
+    pages back to slow media.
+
+    Linux's MemAvailable counts reclaimable page cache, including both the
+    cached root image and the offline mirror (and the live squashfs pages it
+    is read through). On an 8 GiB machine MemAvailable can still exceed
+    image_bytes + ASYNC_MIN_MEMORY while MemFree is only a few hundred MiB, so
+    faulting Argon2id's 1 GiB arena can trigger reclaim of cached
+    omarchy-root.sfs pages mid-write. Also requiring MemFree >= FREE_HEADROOM
+    holds Argon2id until after F1.image_write when unused pages cannot absorb
+    its 1 GiB arena plus kernel watermark headroom."""
+    try:
+        image_kib = max(0, image_bytes) // 1024
+        return (
+            memory_available() >= image_kib + ASYNC_MIN_MEMORY
+            and memory_free() >= FREE_HEADROOM
+        )
+    except OSError:
+        return False
+
+
+def _fast_pbkdf2_command(command: list[str]) -> list[str]:
+    """Rewrite a standard Argon2id luksFormat command to minimal PBKDF2 (~20 ms)
+    while preserving 4096-byte sectors and Adiantum on CPUs without AES."""
+    fast_cmd = with_cipher(with_sector_size(command))
+    pbkdf_idx = fast_cmd.index("--pbkdf")
+    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
+    iter_idx = fast_cmd.index("--iter-time")
+    return fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+
+
+def fast_staged_format_command(
+    command: list[str],
+    volume_key: Path | None = None,
+) -> list[str] | None:
+    """Format a deferred-provisioning throwaway keyslot with minimal PBKDF2
+    cost (~20 ms).
+
+    The staged key is a high-entropy random keyfile stored in the initramfs and
+    retired on first boot once the owner sets their password. Preserves
+    4096-byte sectors and Adiantum on CPUs without AES instructions, and
+    returns None for non-standard LUKS policies so custom configs stay untouched.
+    """
+    if not _can_use_cached_calibration(command):
+        return None
+    fast_cmd = _fast_pbkdf2_command(command)
+    if volume_key is not None:
+        fast_cmd = fast_cmd[:1] + ["--volume-key-file", str(volume_key)] + fast_cmd[1:]
+    print("Formatting staged LUKS keyslot with fast PBKDF2", file=sys.stderr)
+    return fast_cmd
+
+
 def deferred_format_command(
     command: list[str],
     volume_key: Path,
@@ -378,41 +506,23 @@ def deferred_format_command(
     had not finished before format) and kills slot 1. Returns None when
     conditions are not met, leaving the caller on the synchronous path.
     """
-    if not can_defer_keyslot():
-        return None
-    if (not command or command[0] != "cryptsetup" or "luksFormat" not in command
-            or any(flag in command for flag in (
-                "--pbkdf-force-iterations", "--pbkdf-memory", "--pbkdf-parallel",
-                "--key-slot", "--key-file", "-d"))):
+    if (not can_defer_keyslot()
+            or not _can_use_cached_calibration(command)
+            or _has_flag(command, "--key-slot", "--key-file")
+            or "-d" in command):
         return None
     luks_index = command.index("luksFormat")
     if luks_index + 2 != len(command):
         return None
     device = command[luks_index + 1]
+    hash_alg = None
+    if command.count("--hash") == 1:
+        hash_idx = command.index("--hash") + 1
+        if hash_idx < len(command):
+            hash_alg = command[hash_idx]
+    options = cached_options(ITER_TIME, KEY_SIZE) or ["--iter-time", str(ITER_TIME)]
 
-    def value(flag: str) -> str | None:
-        if command.count(flag) != 1:
-            return None
-        idx = command.index(flag) + 1
-        return command[idx] if idx < len(command) else None
-
-    if value("--type") != "luks2" or value("--pbkdf") != "argon2id":
-        return None
-    try:
-        iter_time = int(value("--iter-time"))
-        key_size = int(value("--key-size"))
-    except (ValueError, TypeError):
-        return None
-    if iter_time != ITER_TIME or key_size != KEY_SIZE:
-        return None
-    options = cached_options(iter_time, key_size) or ["--iter-time", str(iter_time)]
-
-    hash_alg = value("--hash")
-    fast_cmd = with_sector_size(command)
-    pbkdf_idx = fast_cmd.index("--pbkdf")
-    fast_cmd = fast_cmd[:pbkdf_idx] + ["--pbkdf", "pbkdf2"] + fast_cmd[pbkdf_idx + 2:]
-    iter_idx = fast_cmd.index("--iter-time")
-    fast_cmd = fast_cmd[:iter_idx] + ["--pbkdf-force-iterations", "1000"] + fast_cmd[iter_idx + 2:]
+    fast_cmd = _fast_pbkdf2_command(command)
     fast_cmd = (
         fast_cmd[:1]
         + ["--volume-key-file", str(volume_key), "--key-slot", "1"]
@@ -503,22 +613,12 @@ class DeferredKeyslot:
             pass
         return ""
 
-    @classmethod
-    def _on_all_cpus(cls, cmd: list[str]) -> list[str]:
-        """The command, on efficiency cores where a hybrid CPU has enough of
-        them online, or else on every CPU the installer started with.
-
-        On a hybrid CPU omarchy-iso-install pins the installer to performance
-        cores and records the original mask in OMARCHY_INSTALLER_ALL_CPUS.
-        Running the four Argon2id threads on cpu_atom keeps the P-cores free
-        for omarchy-image-write and setup with 0 ms penalty on F1.image_write."""
-        cpus = os.environ.get("OMARCHY_INSTALLER_ALL_CPUS")
-        if not cpus:
-            return cmd
-        atom = cls._online_atom_cpus(cmd, cpus)
-        return ["taskset", "-c", atom or cpus, *cmd]
-
     def _worker(self) -> None:
+        # On a hybrid CPU omarchy-iso-install pins the installer to performance
+        # cores and records the original mask in OMARCHY_INSTALLER_ALL_CPUS.
+        # Running the Argon2id threads on cpu_atom (when enough E-cores are
+        # online) keeps P-cores free for image write and setup; otherwise fall
+        # back to all installer CPUs (and retry there if taskset fails affinity).
         try:
             all_cpus = os.environ.get("OMARCHY_INSTALLER_ALL_CPUS")
             atom = self._online_atom_cpus(self.enroll_cmd, all_cpus) if all_cpus else ""
@@ -575,6 +675,158 @@ class DeferredKeyslot:
             self._thread.join(timeout=5)
         self._cleanup_files()
         self._done = True
+
+
+OPEN_FLAGS = ("--persistent", "--allow-discards", "--perf-no_read_workqueue")
+
+
+def run_luks_format(
+    command: list[str],
+    *,
+    volume_key: Path,
+    passphrase: bytes | bytearray | None,
+    run_deferred: Callable[[list[str]], _T],
+    run_sync: Callable[[list[str]], _T],
+    allow_defer: bool = True,
+    staged_keyslot: bool = False,
+    sync_command: list[str] | None = None,
+    stop_calibration_first: bool = True,
+) -> tuple[_T, DeferredKeyslot | None]:
+    """Run a LUKS2 format on either the fast-staged, deferred, or calibrated
+    synchronous path.
+
+    Shared by both full-disk (`luks_tuning._with_calibration`) and free-space
+    (`format_and_open_luks`) installers.
+
+    When `staged_keyslot` is True (deferred provisioning), the slot holds a
+    throwaway random keyfile retired on first boot; once calibration and
+    cache warm-up are stopped, format synchronously with minimal PBKDF2
+    (~20 ms) so the uncontended calibration result can be persisted for
+    first-boot Argon2id re-keying.
+
+    When `stop_calibration_first` is True, waits for any in-flight calibration
+    when `command` can consume the cached calibration, or stops it immediately
+    (`wait=0`) for custom policies that cannot.
+
+    When `allow_defer` is True, `passphrase` is non-empty bytes, and
+    `can_defer_keyslot()` holds, attempts `deferred_format_command()`. On
+    success, stops the early keyring when the deferred enrollment will run an
+    uncached benchmark, executes `fast_cmd` via `run_deferred`, and returns
+    `(result, DeferredKeyslot)`. If anything raises (including
+    `KeyboardInterrupt`) before `DeferredKeyslot` takes ownership, the
+    temporary slot-1 keyfile is unlinked before re-raising.
+
+    Otherwise formats via `format_command()` + `pretouch_for_format()` using
+    `run_sync`, and returns `(result, None)`.
+    """
+    if stop_calibration_first:
+        if _can_use_cached_calibration(command):
+            stop_calibration()
+        else:
+            stop_calibration(wait=0)
+
+    if staged_keyslot:
+        fast_argv = fast_staged_format_command(command if sync_command is None else sync_command, volume_key)
+        if fast_argv is not None:
+            return run_sync(fast_argv), None
+
+    can_try_defer = (
+        allow_defer
+        and isinstance(passphrase, (bytes, bytearray))
+        and bool(passphrase)
+        and can_defer_keyslot()
+    )
+    if can_try_defer:
+        temp_keyfile = new_volume_key(256)
+        try:
+            split = deferred_format_command(command, volume_key, temp_keyfile)
+            if split is not None:
+                fast_cmd, enroll_cmd, kill_cmd = split
+                if not _has_fixed_iterations(enroll_cmd):
+                    stop_early_keyring()
+                device = command[command.index("luksFormat") + 1]
+                result = run_deferred(fast_cmd)
+                entry = DeferredKeyslot(
+                    device=device,
+                    volume_key=volume_key,
+                    temp_keyfile=temp_keyfile,
+                    enroll_cmd=enroll_cmd,
+                    kill_cmd=kill_cmd,
+                    passphrase=bytes(passphrase),
+                )
+                return result, entry
+        except BaseException:
+            temp_keyfile.unlink(missing_ok=True)
+            raise
+        temp_keyfile.unlink(missing_ok=True)
+
+    argv = format_command(command if sync_command is None else sync_command, volume_key)
+    pretouch_for_format(argv)
+    return run_sync(argv), None
+
+
+def format_and_open_luks(
+    device: str,
+    mapper_name: str,
+    passphrase: bytes,
+    *,
+    open_flags: tuple[str, ...] = OPEN_FLAGS,
+    staged_keyslot: bool = False,
+) -> DeferredKeyslot | None:
+    """Format `device` as LUKS2 (4096-byte sectors when size divides 4096) and
+    open it at `/dev/mapper/<mapper_name>` with the generated volume key.
+
+    When `can_defer_keyslot()` holds, formats with a fast temporary PBKDF2
+    slot 1 (~20 ms), opens via `--volume-key-file` (keeping the volume key
+    alive), and returns a `DeferredKeyslot` ready to enroll Argon2id slot 0
+    and kill slot 1 in the background. Otherwise runs calibrated synchronous
+    Argon2id `luksFormat`, opens via `--volume-key-file`, deletes the volume
+    key, and returns None.
+
+    Passphrase bytes are piped on stdin and never appear in argv. Temporary
+    key files are always unlinked on error before re-raising.
+    """
+    if not isinstance(passphrase, (bytes, bytearray)) or not passphrase:
+        raise RuntimeError("LUKS encryption requires a non-empty passphrase")
+    passphrase_bytes = bytes(passphrase)
+    volume_key = new_volume_key()
+    deferred_entry: DeferredKeyslot | None = None
+    try:
+        base_cmd = [
+            "cryptsetup", "--type", "luks2", "--batch-mode",
+            "--pbkdf", "argon2id", "--key-size", str(KEY_SIZE),
+            "--iter-time", str(ITER_TIME), "luksFormat", device,
+        ]
+        sync_base_cmd = [
+            "cryptsetup", "luksFormat", device, "--type", "luks2",
+            "--batch-mode", "--pbkdf", "argon2id",
+            "--key-size", str(KEY_SIZE), "--iter-time", str(ITER_TIME), "-",
+        ]
+        _, deferred_entry = run_luks_format(
+            base_cmd,
+            volume_key=volume_key,
+            passphrase=passphrase_bytes,
+            run_deferred=lambda cmd: subprocess.run(cmd, check=True),
+            run_sync=lambda cmd: subprocess.run(cmd, input=passphrase_bytes, check=True),
+            staged_keyslot=staged_keyslot,
+            sync_command=sync_base_cmd,
+        )
+        subprocess.run(
+            [
+                "cryptsetup", "open", *open_flags,
+                "--volume-key-file", str(volume_key), device, mapper_name,
+            ],
+            check=True,
+        )
+    except BaseException:
+        if deferred_entry is not None:
+            deferred_entry.abort()
+        else:
+            volume_key.unlink(missing_ok=True)
+        raise
+    if deferred_entry is None:
+        volume_key.unlink(missing_ok=True)
+    return deferred_entry
 
 
 def main() -> None:

@@ -242,7 +242,6 @@ class LayerWorkerTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(phases_impl, "_set_timezone_direct", return_value=True))
             stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", side_effect=kb_step))
             stack.enter_context(mock.patch.object(phases_impl.arch, "is_pre_mount", create=True, return_value=True))
-            stack.enter_context(mock.patch.object(phases_impl.arch, "is_encrypted", create=True, return_value=False))
             stack.enter_context(mock.patch.object(phases_impl.arch, "sanity_check", create=True))
             stack.enter_context(mock.patch.object(phases_impl.arch, "root_user", create=True, return_value=None))
             stack.enter_context(mock.patch.object(phases_impl.arch, "target_missing_packages", create=True, return_value=[]))

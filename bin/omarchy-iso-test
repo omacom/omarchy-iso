@@ -4,7 +4,7 @@
 # drives the real interactive install flow the way a user would — reading
 # each screen through QMP screendumps + OCR, and answering with virtual
 # keystrokes. Nothing in the product is bypassed or stubbed: the configurator
-# wizard, install dashboard, reboot prompt, and SDDM login are all exercised.
+# wizard, install dashboard, reboot prompt, and login screen are all exercised.
 #
 # After first boot it logs into a console TTY (typed, like everything else)
 # to authorize an SSH key, snapshots the installed disk, then boots a
@@ -16,7 +16,6 @@
 #   --keyboard LABEL   English (US/UK), Japanese, Japanese (US keyboard), Korean,
 #                      or Chinese (Simplified, Pinyin), Taiwan (Zhuyin) or Hong Kong (Cangjie).
 #                      OMARCHY_PATH must be the source tree used to build the ISO.
-#   --encrypt          Drive the encrypted install flow (default: unencrypted)
 #   --provision              Drive the deferred-provisioning install flow: no user during install, the
 #                      first boot runs omarchy-provision-owner and creates it there
 #   --oem              Test an OEM ISO: it installs onto the VM's one disk with
@@ -50,7 +49,6 @@ SSH_PORT=2222
 MEMORY=8192
 INSTALL_TIMEOUT=2400
 BOOT_TIMEOUT=600
-ENCRYPT=false
 PROVISION=false
 OEM=false
 OEM_CONFIG=""
@@ -102,11 +100,10 @@ GUEST_HOSTNAME="omarchy-vm"
 while (($#)); do
   case "$1" in
     --keyboard) KEYBOARD_LABEL="$2"; shift ;;
-    --encrypt) ENCRYPT=true ;;
     --provision) PROVISION=true ;;
     # An OEM install is a deferred-provisioning install nobody answers for:
     # always full-disk and encrypted (the configurator's --oem path).
-    --oem) OEM=true; PROVISION=true; ENCRYPT=true ;;
+    --oem) OEM=true; PROVISION=true ;;
     --oem-config) OEM_CONFIG="$2"; shift ;;
     --free-space) FREE_SPACE=true ;;
     --reuse-base) REUSE_BASE=true ;;
@@ -178,7 +175,9 @@ BASE_NAME="$(basename "$ISO" .iso)"
 if [[ $KEYBOARD_LABEL != "English (US)" ]]; then
   BASE_NAME+="-$(printf '%s' "$KEYBOARD_LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')"
 fi
-$ENCRYPT && BASE_NAME+="-encrypted"
+# Every install is encrypted; the name still says so, so a saved guest from
+# before, unencrypted, is never reused as one.
+BASE_NAME+="-encrypted"
 $PROVISION && BASE_NAME+="-provision"
 $FREE_SPACE && BASE_NAME+="-free-space"
 $NO_NETWORK && BASE_NAME+="-no-network"
@@ -407,9 +406,12 @@ DSL
 
 ocr_screen() {
   local shot="$RUN_DIR/.screen.ppm" prepped="$RUN_DIR/.screen.png"
+  local fail_rc=0
+  [[ ${OCR_STRICT:-0} == 1 ]] && fail_rc=1
 
+  rm -f "$shot" "$prepped"
   screendump "$shot"
-  [[ -s $shot ]] || return 0
+  [[ -s $shot ]] || return "$fail_rc"
   # Black on white: the negated grays alone read the focused button on the
   # finished install, dark text on a light bar, as "Reboot Nou".
   # Gray by the brightest channel, not by luminance: kmscon draws the form's
@@ -417,8 +419,8 @@ ocr_screen() {
   # brightened them to its palette, and by luminance they fall with the dim
   # hints the harness must not read. --psm 4, a column of lines: as one block
   # of text (6) a lone thin prompt under the logo is dropped.
-  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return 0
-  tesseract "$prepped" - --psm 4 2>/dev/null || true
+  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return "$fail_rc"
+  tesseract "$prepped" - --psm 4 2>/dev/null || return "$fail_rc"
 }
 
 # Wait until the console shows the given text. Saves the offending screen as
@@ -913,16 +915,7 @@ drive_configurator() {
       press ret
     fi
     wait_for_screen "recovery possible" 60
-    capture_console "success-installer-04-prepare-disk-warning-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c
-      # The toggled confirm ("Yes, install without encryption") is a highlighted
-      # button OCR cannot read, so don't wait for it. A failed toggle still
-      # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-      # and SSH never comes up.
-      sleep 2
-      capture_console "success-installer-05-prepare-disk-warning-unencrypted"
-    fi
+    capture_console "success-installer-04-prepare-disk-warning"
     press ret
     sleep 2
     capture_console "success-installer-13-install-started"
@@ -987,13 +980,7 @@ drive_configurator() {
     press ret
     # BitLocker/ESP checks and the free-space analysis run, then the confirm.
     wait_for_screen "of free space" 120
-    capture_console "success-installer-12-free-space-confirm-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c # toggles the confirm to the unencrypted flow
-      # Same highlighted button OCR cannot read as the full-disk confirm below.
-      sleep 2
-      capture_console "success-installer-13-free-space-confirm-unencrypted"
-    fi
+    capture_console "success-installer-12-free-space-confirm"
     press ret
     sleep 2
     capture_console "success-installer-14-install-started"
@@ -1006,16 +993,7 @@ drive_configurator() {
   fi
 
   wait_for_screen "recovery possible" 60
-  capture_console "success-installer-12-disk-warning-encrypted"
-  if ! $ENCRYPT; then
-    press ctrl-c # toggles the confirm to the unencrypted flow
-    # The toggled confirm ("Yes, install without encryption") is a highlighted
-    # button OCR cannot read, so don't wait for it. A failed toggle still
-    # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-    # and SSH never comes up.
-    sleep 2
-    capture_console "success-installer-13-disk-warning-unencrypted"
-  fi
+  capture_console "success-installer-12-disk-warning"
   press ret
 
   sleep 2
@@ -1085,8 +1063,8 @@ verify_oem_setup() {
 }
 
 # The deferred-provisioning first boot runs the user form on tty1 (omarchy-provision-owner) before
-# SDDM. Encrypted deferred-provisioning installs auto-unlock from the staged keyfile, so there
-# is no LUKS prompt to answer here either way.
+# the login screen. Encrypted deferred-provisioning installs auto-unlock from the staged keyfile,
+# so there is no LUKS prompt to answer here either way.
 drive_provision_owner() {
   log "Driving the deferred-provisioning first-boot setup"
 
@@ -1215,11 +1193,37 @@ wait_for_install() {
     text=$(ocr_screen)
 
     # The button, or the line above it: dark on its light bar, the button is
-    # the one thing on the screen OCR drops in some fonts.
+    # the one thing on the screen OCR drops in some fonts. "Installed Omarchy in"
+    # renders before ttfx finishes and gum draws Reboot Now, so keep pressing
+    # Enter until the finish screen clears on two consecutive reads.
     if grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
       log "Install finished. Confirming the reboot prompt."
       capture_console "success-installer-15-reboot"
+      local confirm_waited=0 cleared=0
       press ret
+      while ((cleared < 2)); do
+        if ((confirm_waited >= 20)); then
+          capture_console "failure-installer-reboot-stuck"
+          echo "Timed out waiting for the reboot prompt to clear" >&2
+          return 1
+        fi
+        sleep 2
+        ((confirm_waited += 2))
+        local ocr_ok=0
+        text=$(OCR_STRICT=1 ocr_screen) || ocr_ok=$?
+        if ! vm_running; then
+          echo "VM exited while confirming the reboot prompt" >&2
+          return 1
+        fi
+        if ((ocr_ok != 0)); then
+          cleared=0
+        elif grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
+          cleared=0
+          press ret
+        else
+          ((cleared += 1))
+        fi
+      done
       return 0
     fi
 
@@ -1260,7 +1264,7 @@ wait_for_install() {
   done
 }
 
-# Encrypted boots stop at the LUKS passphrase prompt. Plymouth's prompt isn't
+# Encrypted boots stop at the LUKS passphrase prompt. The unlock prompt isn't
 # reliably OCR-able, so type the passphrase on an interval until a console
 # login becomes reachable; early keystrokes are harmlessly discarded.
 unlock_luks() {
@@ -1372,46 +1376,30 @@ EOF
 }
 
 # Get a freshly booted system to a running Hyprland session, typing at the
-# LUKS prompt and/or SDDM greeter exactly like a user would.
+# LUKS prompt exactly like a user would.
 establish_session() {
-  if $ENCRYPT; then
-    local waited=0
-    sleep 10
-    capture_console "success-session-01-luks-prompt"
-    until ssh_guest true 2>/dev/null; do
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-luks-passphrase"
-      fi
-      press ret
-      sleep 15
-      ((waited += 16))
-
-      if ((waited >= BOOT_TIMEOUT)); then
-        capture_console "failure-session-luks-timeout"
-        echo "Timed out unlocking LUKS" >&2
-        return 1
-      fi
-    done
-    # Encrypted installs autologin once the disk is unlocked
-  else
-    wait_for_ssh "$BOOT_TIMEOUT" "failure-session-ssh-timeout"
-    sleep 5
-  fi
-
   local waited=0
-  until session_started; do
-    if ! $ENCRYPT; then
-      # SDDM remembers the user and focuses the password field
-      if ((waited == 0)); then
-        capture_console "success-session-01-login"
-      fi
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-password"
-      fi
-      press ret
+  sleep 10
+  capture_console "success-session-01-luks-prompt"
+  until ssh_guest true 2>/dev/null; do
+    type_text "$GUEST_PASSWORD"
+    if ((waited == 0)); then
+      capture_console "success-session-02-luks-passphrase"
     fi
+    press ret
+    sleep 15
+    ((waited += 16))
+
+    if ((waited >= BOOT_TIMEOUT)); then
+      capture_console "failure-session-luks-timeout"
+      echo "Timed out unlocking LUKS" >&2
+      return 1
+    fi
+  done
+  # Installs autologin once the disk is unlocked
+
+  waited=0
+  until session_started; do
     sleep 10
     ((waited += 11))
 
@@ -1480,19 +1468,23 @@ verify_preserved_partitions() {
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
 }
 
-# The installer trims the new root once the install timer has stopped
-# (phases_impl.trim_target). The configurator mounts and opens this target
-# itself, so only this job sees the trim reach a free-space root through its
-# mapping; the install log has the outcome.
+# The installer enables Arch's built-in fstrim.timer with an overdue stamp file
+# (phases_impl.stage_first_boot_trim). Verify the timer is enabled, run
+# fstrim.service now, and check its journal output so we know discards reach a
+# free-space root through its mapping.
 verify_root_trimmed() {
   local report="$RUN_DIR/root-trim.txt"
-  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' grep -a 'trim: ' /var/log/omarchy-install.log" \
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
+    systemctl is-enabled -q fstrim.timer &&
+    test -f /var/lib/systemd/timers/stamp-fstrim.timer &&
+    systemctl start fstrim.service &&
+    journalctl -u fstrim.service --no-pager -o cat'" \
     >"$report" 2>&1 || true
-  if ! grep -q 'trimmed in ' "$report"; then
-    echo "The free-space install did not trim its new root; see $report" >&2
+  if ! grep -qE '^/: .* trimmed( |$)' "$report"; then
+    echo "The free-space install did not trim its new root via fstrim.service; see $report" >&2
     return 1
   fi
-  log "The new root was trimmed: $(head -n 1 "$report")"
+  log "The new root was trimmed via fstrim.service: $(grep -E '^/: .* trimmed( |$)' "$report" | head -n 1)"
 }
 
 # The installer encrypts in 4096-byte sectors, which cryptsetup refuses on a
@@ -1534,7 +1526,7 @@ install_phase() {
 
   if $PROVISION; then
     drive_provision_owner
-  elif $ENCRYPT; then
+  else
     unlock_luks
   fi
   if $NO_NETWORK; then
@@ -1549,7 +1541,7 @@ install_phase() {
   bootstrap_ssh
   $FREE_SPACE && verify_preserved_partitions
   $FREE_SPACE && verify_root_trimmed
-  $ENCRYPT && verify_luks_sector_size
+  verify_luks_sector_size
 
   # SSH can come up (console bootstrap logs in on a spare TTY) while
   # omarchy-provision-owner is still finalizing the user and re-keying LUKS. Saving
@@ -1599,8 +1591,9 @@ install_phase() {
       echo "WARN: timezone is '${got_tz:-<empty>}' (expected the owner's choice, not UTC)" >&2
     fi
 
-    # Deferred first-boot setup hands straight off to SDDM once the oneshot
-    # service exits — no celebration screen, no Start Omarchy button to confirm.
+    # Deferred first-boot setup hands straight off to the login screen once
+    # the oneshot service exits — no celebration screen, no Start Omarchy
+    # button to confirm.
     capture_console "success-provision-09-handoff"
   fi
 

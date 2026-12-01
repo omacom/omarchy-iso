@@ -176,7 +176,9 @@ jobs:
               qemu-system-x86_64 --version | head -1
               ./test/integration release/*.iso boot ${{ matrix.channel == 'stable' && '--release-iso' || '' }} --no-preview --memory 8192 --timeout 1800
 
-              base=$(ls -d test-runs/*-integration)
+              # The install is encrypted, as every one is; vm-seal turns on
+              # Passwordless Login, so the sealed image boots by itself.
+              base=$(ls -d test-runs/*-integration-luks)
               ./test/vm-image/vm-seal "$base" sealed
               ./test/vm-image/vm-verify sealed | tee vm-verify.txt
               ./test/vm-image/vm-boot sealed "pacman -Qq omarchy omarchy-dev 2>/dev/null | xargs pacman -Q; pacman -Qo /usr/lib/modules/\$(uname -r)/pkgbase; uname -r" >vm-packages.txt

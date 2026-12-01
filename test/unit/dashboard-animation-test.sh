@@ -114,6 +114,85 @@ got_dur=$(
 )
 check "install_duration uses monotonic duration field when present" "3.67s" "$got_dur"
 
+
+# 5. Configurator must not clear the screen unconditionally between
+#    select_installation and write_user_files (progress_icon_static clears).
+CONFIGURATOR="$ROOT/configs/airootfs/root/configurator"
+[[ -r $CONFIGURATOR ]] || { echo "FAIL: missing $CONFIGURATOR"; fails=1; }
+handoff_start=$(grep -n '^[[:space:]]*select_installation$' "$CONFIGURATOR" | tail -n1 | cut -d: -f1 || true)
+handoff_end=$(grep -n '^write_user_files$' "$CONFIGURATOR" | head -n1 | cut -d: -f1 || true)
+if [[ -z $handoff_start || -z $handoff_end ]] || (( handoff_start >= handoff_end )); then
+  echo "FAIL: configurator handoff block (select_installation..write_user_files) not found"
+  fails=1
+elif sed -n "${handoff_start},${handoff_end}p" "$CONFIGURATOR" \
+  | grep -Eq '^[[:space:]]*(command[[:space:]]+)?clear([[:space:]]|$)'; then
+  echo "FAIL: configurator still clears unconditionally in dashboard handoff block"
+  fails=1
+else
+  echo "ok: configurator does not clear into a blank screen before dashboard handoff"
+fi
+
+# 6. set_now parses /proc/uptime centiseconds (incl. 08/09 and 99->00 rollover)
+#    and install_progress tracks sub-second ticks, post-UKI bands, and slow paths.
+if ! INSTALLER_I18N="$ROOT/configs/airootfs/usr/share/omarchy-iso/i18n.sh" \
+  OMARCHY_DASHBOARD_TTY=/dev/null \
+  OMARCHY_PATH="$BOX/omarchy" \
+  PROGRESS_ICON="$BOX/progress-icon.sh" \
+  OMARCHY_UPTIME_FILE="$BOX/uptime" \
+  bash -euo pipefail -c '
+    source "$1" "$2" "$3" -- true
+    tick() { printf "%s 0.00\n" "$1" >"$OMARCHY_UPTIME_FILE"; set_now; }
+    set_phase() {
+      if [[ -n ${2:-} ]]; then
+        printf "{\"current_phase\":\"%s\",\"phase_progress\":%s,\"target\":\"%s/mnt\"}\n" "$1" "$2" "$BOX_DIR" >"$STATE_FILE"
+      else
+        printf "{\"current_phase\":\"%s\",\"target\":\"%s/mnt\"}\n" "$1" "$BOX_DIR" >"$STATE_FILE"
+      fi
+    }
+    assert() {
+      local desc=$1 expr=$2
+      if (( expr )); then echo "ok: $desc"; else echo "FAIL: $desc"; exit 1; fi
+    }
+    BOX_DIR=$4
+
+    tick 0.08; assert "set_now 0.08 -> 0s/8cs" "NOW == 0 && NOW_CS == 8"
+    tick 0.09; assert "set_now 0.09 -> 9cs" "NOW_CS == 9"
+    tick 99.99; assert "set_now 99.99 -> 9999cs" "NOW_CS == 9999"
+    tick 100.00; assert "set_now 100.00 -> 100s/10000cs" "NOW == 100 && NOW_CS == 10000"
+
+    rm -f "$STATE_FILE"; DASH_T0=$NOW PHASE_T0_CS=$NOW_CS
+    install_progress; p0=$PROGRESS_PM
+    tick 100.40; install_progress
+    assert "progress advances before state.json exists ($p0 -> $PROGRESS_PM)" "PROGRESS_PM > p0"
+
+    set_phase "Installing Arch + Omarchy"
+    tick 200.00; install_progress
+    tick 206.00; install_progress; p6=$PROGRESS_PM
+    tick 210.00; install_progress
+    assert "no-signal Installing advances past 6s ($p6 -> $PROGRESS_PM)" "PROGRESS_PM > p6"
+
+    set_phase "Installing Arch + Omarchy" 1.0
+    tick 211.00; install_progress
+    assert "Installing reaches >= 790 on image completion ($PROGRESS_PM)" "PROGRESS_PM >= 790"
+
+    set_phase "Configuring system"
+    tick 300.00; install_progress; c0=$PROGRESS_PM
+    tick 300.50; install_progress; c1=$PROGRESS_PM
+    tick 306.00; install_progress; c6=$PROGRESS_PM
+    tick 315.00; install_progress
+    assert "Configuring advances on 0.5s tick and slow DKMS ($c0->$c1, 6s..15s $c6->$PROGRESS_PM)" \
+      "c1 > c0 && PROGRESS_PM > c6 && PROGRESS_PM < 910"
+
+    set_phase "Finalizing boot and user"
+    tick 400.00; install_progress; f0=$PROGRESS_PM
+    tick 402.00; install_progress; f2=$PROGRESS_PM
+    tick 406.00; install_progress; f6=$PROGRESS_PM
+    tick 1400.00; install_progress
+    assert "Finalizing enters >= 920, stays smooth, caps <= 979 ($f0->$f2->$f6->$PROGRESS_PM)" \
+      "f0 >= 920 && f2 < 955 && f6 > f2 && PROGRESS_PM <= 979"
+  ' _ "$BOX/defs.sh" "$BOX/install.log" "$BOX/missing-state.json" "$BOX"; then
+  fails=1
+fi
 if (( fails )); then
   echo "dashboard animation test: FAILED"
   exit 1

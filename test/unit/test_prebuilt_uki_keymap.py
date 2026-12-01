@@ -438,7 +438,7 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         self.assertTrue(any("--add-uki" in c for c in calls))
         self.assertFalse(any("limine-mkinitcpio" in c for c in calls))
 
-        # Any tampering inside an N1x drop-in (unset HOOKS, HOOKS=(), extra hook)
+        # Any tampering inside an RTX Spark drop-in (unset HOOKS, HOOKS=(), extra hook)
         # or adding an unrelated drop-in must rebuild.
         for label, fname, body in (
             ("tampered_input", "omarchy-n1x-input.conf", "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nHOOKS+=(resume)\n"),
@@ -568,7 +568,7 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
                 self.assertTrue(any("limine-mkinitcpio" in c for c in c_leg))
                 self.assertFalse(any("--add-uki" in c for c in c_leg))
 
-        # Missing zz-omarchy-n1x-boot-brightness.conf on N1x must rebuild.
+        # Missing zz-omarchy-n1x-boot-brightness.conf on RTX Spark must rebuild.
         t_n1x_missing = self._make_target()
         b_n1x = self._write_n1x_script(t_n1x_missing)
         (t_n1x_missing / "etc/mkinitcpio.conf.d/omarchy-n1x-input.conf").write_text(b_n1x["omarchy-n1x-input.conf"])
@@ -807,11 +807,11 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
 
         # Without prebuilt-uki-n1x.efi, finalize_limine_boot must not run _installed_arm_platform.
         t_no_n1x = self._make_target()
-        with mock.patch.object(phases_impl, "_installed_arm_platform", side_effect=AssertionError("must not probe N1x without artifact")):
+        with mock.patch.object(phases_impl, "_installed_arm_platform", side_effect=AssertionError("must not probe RTX Spark without artifact")):
             calls_no_n1x = self._run_finalize(t_no_n1x)
         self.assertTrue(any("--add-uki" in c for c in calls_no_n1x))
 
-        # Corrupted non-UTF-8 byte inside N1x or legacy .modules record must not silently
+        # Corrupted non-UTF-8 byte inside RTX Spark or legacy .modules record must not silently
         # disappear into a false match against a newly added module.
         t_n1x_corrupt = self._make_target()
         b_nc = self._write_n1x_script(t_n1x_corrupt)

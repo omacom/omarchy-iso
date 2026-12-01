@@ -19,7 +19,7 @@
 #      MEM (12G), MACHINE (virt with ACPI; test/arm64-live-boot says why the GIC
 #      is set as it is), KERNEL (linux-omarchy),
 #      PLATFORM (aarch64-n1x: the VM's firmware carries what Omarchy reads
-#      from an NVIDIA N1x's, test/arm64-n1x, so Omarchy's own detector names
+#      from an NVIDIA RTX Spark's, test/arm64-n1x, so Omarchy's own detector names
 #      the machine one and installs and sets it up as one),
 #      MIRROR (where the installed system gets Arch Linux ARM's packages:
 #      Omarchy's own mirror of them).
@@ -83,7 +83,7 @@ mcopy -i "$CIDATA_IMG" "$state"/cidata/* ::/
 cp "$answers" "$out/user_configuration.json"
 
 # --- machine ---------------------------------------------------------------
-# An N1x's firmware describes its NVDA0200 I2C controllers in ACPI and has the
+# An RTX Spark's firmware describes its NVDA0200 I2C controllers in ACPI and has the
 # GPU memory variable; this VM's gets both from an option ROM on its RNG.
 rng=virtio-rng-pci
 if [[ -n ${PLATFORM:-} ]]; then
@@ -97,7 +97,7 @@ cp "$vars" "$state/vars.fd"
 : >"$out/serial.log"
 # The empty disk is first in the boot order: the firmware falls through to the
 # ISO now and finds Limine there after the install. The machine is described to
-# what it boots by ACPI, as an N1x laptop or an Arm server is, so no device tree
+# what it boots by ACPI, as an RTX Spark laptop or an Arm server is, so no device tree
 # is passed and MSIs reach the GICv2m through the MADT's MSI frame.
 # test/arm64-live-boot boots the ISO with the device tree.
 qemu-system-aarch64 -machine "${MACHINE:-virt,gic-version=3,msi=gicv2m,acpi=on}" -accel kvm -cpu host \
@@ -232,7 +232,7 @@ check() { # description, then a command run in the guest that must succeed
 {
   check "the system reaches running or degraded" \
     's=$(timeout 180 systemctl is-system-running --wait); [ "$s" = running ] || [ "$s" = degraded ]'
-  # The N1x run fakes the laptop's PCI IDs in a VM with no GPU behind them, so
+  # The RTX Spark run fakes the laptop's PCI IDs in a VM with no GPU behind them, so
   # nvidia-container-toolkit's CDI refresh, which asks nvidia-smi for the GPU,
   # can only fail there: it retries until systemd's start limit. On the
   # hardware it writes the CDI spec Podman hands the GPU to containers with.

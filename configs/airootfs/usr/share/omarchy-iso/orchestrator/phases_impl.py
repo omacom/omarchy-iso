@@ -873,7 +873,7 @@ def arch_install_system(ctx: InstallContext) -> None:
                         installer.add_additional_packages(missing_headers)
 
                 # The image holds the plain default set. A board with a default set
-                # of its own (the N1x, the Snapdragon laptops) gets what that set
+                # of its own (the RTX Spark, the Snapdragon laptops) gets what that set
                 # adds, in this masked-hooks transaction like the rest of the delta.
                 platform_packages = _platform_delta_packages(installer.target)
                 if platform_packages:
@@ -1443,7 +1443,7 @@ def _install_root_image(ctx: InstallContext) -> None:
 
 def _platform_layer(directory: Path = ROOT_IMAGE_DIR) -> Path | None:
     """The layer build-root-image.sh packed for this machine's platform next to
-    the root image (the N1x's NVIDIA stack), or None. Listed in the image's
+    the root image (the RTX Spark's NVIDIA stack), or None. Listed in the image's
     sha256 file, so omarchy-root-image-verify checked it with the image."""
     detected = hw_platform()
     if not detected:
@@ -1510,7 +1510,7 @@ def _apply_platform_layer(
     database entries, and the module index, linker cache and system users their
     hooks left, all made against this same image at build time. Nothing then
     installs them again: _platform_delta_packages finds them present, and so
-    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an N1x
+    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an RTX Spark
     that pacstrap took 22.6s, most of it depmod and ldconfig reading the new
     disk cold.
 
@@ -4246,11 +4246,11 @@ def _changed_initramfs_configs(target: Path, *, allow_n1x: bool = False) -> list
 
 
 def _n1x_prebuilt_uki(target: Path, arm_platform: str) -> Path | None:
-    """The image's N1x UKI, for an N1x whose hardware setup wrote exactly the
+    """The image's RTX Spark UKI, for an RTX Spark whose hardware setup wrote exactly the
     early-loading modules it was built with (build-root-image.sh records them):
     the image's own and n1x.sh's, the NVIDIA stack and the I2C keyboard. An
-    N1x whose firmware keeps the GPU off, or that adds anything else, builds
-    its own, as every N1x did before."""
+    RTX Spark whose firmware keeps the GPU off, or that adds anything else, builds
+    its own, as every RTX Spark did before."""
     uki = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.efi"
     recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.modules"
     if arm_platform != "n1x" or not uki.is_file() or not recorded.is_file():
@@ -5237,7 +5237,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         # builds them for everyone; the pre-built one stays the fast path for
         # every machine that adds nothing.
         added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
-        # An N1x always adds the same ones, and the image carries a UKI built with
+        # An RTX Spark always adds the same ones, and the image carries a UKI built with
         # them: it takes that one instead. Check for the artifact before running
         # the platform chroot so x86_64 and Snapdragon skip it.
         n1x_uki = (
@@ -5246,7 +5246,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             else None
         )
         if n1x_uki:
-            info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
+            info("› RTX Spark: using the image's RTX Spark UKI, built with this machine's initramfs modules")
             prebuilt_uki = n1x_uki
             added_modules = []
         # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
@@ -5355,8 +5355,8 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
 
     # A board with a platform of its own boots by its hardware scripts' rules,
     # which limine-mkinitcpio applies and a UKI built in the image cannot know.
-    # The N1x's are its modules and its cmdline (the console on the panel, which
-    # validate_boot checks), and the N1x UKI carries the one while Limine's
+    # The RTX Spark's are its modules and its cmdline (the console on the panel, which
+    # validate_boot checks), and the RTX Spark UKI carries the one while Limine's
     # entry and the embedded cmdline carry the other. Every other machine, a
     # generic aarch64 one included, takes the image's UKI.
     def _run_limine_install() -> None:
@@ -5735,14 +5735,14 @@ def configure_ssh_access(ctx: InstallContext) -> None:
         raise RuntimeError(f"ufw did not record an allow rule for port 22 in {rules}")
 
 
-# DEV ONLY (N1x bring-up): only the N1x development ISO carries this script
+# DEV ONLY (RTX Spark bring-up): only the RTX Spark development ISO carries this script
 # (builder/n1x-dev-ssh), and build_phases lists this phase only when it is
 # there. It authorizes the development key for root on the installed system.
 DEV_SSH_SCRIPT = Path("/usr/local/sbin/omarchy-n1x-dev-ssh")
 
 
 def configure_dev_ssh(ctx: InstallContext) -> None:
-    info("› DEV ONLY: authorizing the N1x development SSH key for root")
+    info("› DEV ONLY: authorizing the RTX Spark development SSH key for root")
     subprocess.run([str(DEV_SSH_SCRIPT), "--target", str(ctx.target)], check=True)
 
 
@@ -5950,7 +5950,7 @@ def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_m
     cmdlines = _systemd_boot_uki_cmdlines(ctx, esp_mount)
     if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("a boot image carries no cmdline with root=")
-    # As on Limine: every N1x entry keeps the console off the SPCR serial port.
+    # As on Limine: every RTX Spark entry keeps the console off the SPCR serial port.
     if _installed_arm_platform(ctx) == "n1x":
         for cmdline in cmdlines:
             missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
@@ -6072,11 +6072,11 @@ def _validate_package_signing(ctx: InstallContext, mirror: Path = OFFLINE_MIRROR
         )
 
 
-# The N1x firmware publishes an ACPI SPCR serial console the kernel adopts
+# The RTX Spark firmware publishes an ACPI SPCR serial console the kernel adopts
 # unless told otherwise, and Limine hands each entry's cmdline to the UKI as
 # load options that replace the embedded one. So the contract has to hold in
 # the generated limine.conf itself: every entry keeps the console on the panel.
-# Losing it looks like a black screen, which is how the first N1x installs went.
+# Losing it looks like a black screen, which is how the first RTX Spark installs went.
 N1X_REQUIRED_CMDLINE = ("console=tty0", "acpi=nospcr")
 
 

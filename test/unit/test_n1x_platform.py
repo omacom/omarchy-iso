@@ -1,4 +1,4 @@
-"""aarch64 N1x images: platform kernel selection and the Limine console contract."""
+"""aarch64 RTX Spark images: platform kernel selection and the Limine console contract."""
 
 import json
 import re
@@ -94,7 +94,7 @@ class PlatformKernelTest(unittest.TestCase):
 
 class ConfiguratorMirrorsTest(unittest.TestCase):
     # The configurator pastes these lines into its user_configuration.json
-    # heredocs; a stray backslash there made the N1x installer die on
+    # heredocs; a stray backslash there made the RTX Spark installer die on
     # "Invalid \\escape" before it touched the disk.
     def test_mirror_lines_are_valid_json_in_the_heredoc(self):
         configurator = (ROOT / "configs/airootfs/root/configurator").read_text()
@@ -140,7 +140,7 @@ class N1xLimineContractTest(unittest.TestCase):
 
 class N1xPrebuiltUkiTest(unittest.TestCase):
     # build-root-image.sh records the image's MODULES lines plus n1x.sh's next
-    # to the N1x UKI; an N1x install whose lines are exactly those copies it.
+    # to the RTX Spark UKI; an RTX Spark install whose lines are exactly those copies it.
     IMAGE = ["MODULES+=(thunderbolt)"]
     N1X = ["MODULES+=(i2c_mt65xx i2c_hid_acpi)", "MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)"]
 
@@ -183,7 +183,7 @@ class N1xPrebuiltUkiTest(unittest.TestCase):
 
 
 class Aarch64ConsoleTest(unittest.TestCase):
-    # arm64 firmware (the N1x, QEMU's virt machine) publishes an ACPI serial
+    # arm64 firmware (the RTX Spark, QEMU's virt machine) publishes an ACPI serial
     # console that would take the disk passphrase prompt off the screen.
     def write_defaults(self, machine):
         tmp = tempfile.TemporaryDirectory()
@@ -262,7 +262,7 @@ class PlatformPackageListTest(unittest.TestCase):
 
     def test_a_platform_gets_what_its_set_adds_to_the_image(self):
         self.assertEqual(
-            self.delta("aarch64-n1x", "# the N1x set\nhyprland\nnvidia-open\n\nnvidia-utils\nnvidia-open\n", {"hyprland"}),
+            self.delta("aarch64-n1x", "# the RTX Spark set\nhyprland\nnvidia-open\n\nnvidia-utils\nnvidia-open\n", {"hyprland"}),
             ["nvidia-open", "nvidia-utils"],
         )
 
@@ -291,7 +291,7 @@ class PlatformBootTest(unittest.TestCase):
 
 
 class N1xHardwareGateTest(unittest.TestCase):
-    # The same image installs every board, so the N1x boot contract is enforced
+    # The same image installs every board, so the RTX Spark boot contract is enforced
     # only where the target's own detector says the machine is one.
     def installed_platform(self, returncode, machine="aarch64"):
         ctx = types.SimpleNamespace(target=Path("/mnt"))
@@ -316,7 +316,7 @@ class N1xHardwareGateTest(unittest.TestCase):
 
 
 class PlatformLayerTest(unittest.TestCase):
-    """The N1x layer replaces the install-time pacstrap of its NVIDIA stack."""
+    """The RTX Spark layer replaces the install-time pacstrap of its NVIDIA stack."""
 
     def test_layer_is_found_by_the_machines_platform(self):
         with tempfile.TemporaryDirectory() as tmp:

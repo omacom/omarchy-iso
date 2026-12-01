@@ -28,7 +28,7 @@
     },
     {
       "path": "docs/n1x.md",
-      "description": "NVIDIA N1x aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
+      "description": "NVIDIA RTX Spark aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
       "scope": [
         "bin/omarchy-iso-make",
         "builder/build-iso.sh",

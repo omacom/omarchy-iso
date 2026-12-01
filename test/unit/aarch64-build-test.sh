@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Static checks for the aarch64 / N1x build overlay. These run without Docker
+# Static checks for the aarch64 / RTX Spark build overlay. These run without Docker
 # and guard the pieces that a wrong edit would silently break: the entrypoint's
 # argument contract, the GRUB templating markers, the arm64 archiso patch
 # still applying to the pinned submodule, and the manifest filter.
@@ -106,7 +106,7 @@ for cfg in grub.cfg loopback.cfg; do
   grep -Fq 'vmlinuz-%LIVE_KERNEL%' "$src" || fail "$cfg entries do not boot the selected kernel"
   grep -Fq "if [ \"\${sys_vendor}\" == 'Apple Inc.' ]; then" "$src" || fail "$cfg boots linux-t2 on a machine Apple did not make"
   grep -Fq '%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS%' "$src" || fail "$cfg does not template boot options"
-  grep -Fq -- "--id 'n1x-recovery'" "$src" || fail "$cfg lacks the N1x recovery entry"
+  grep -Fq -- "--id 'n1x-recovery'" "$src" || fail "$cfg lacks the RTX Spark recovery entry"
   grep -Fq 'omarchy.n1x_recovery=1 acpi=nospcr' "$src" || fail "$cfg recovery entry lacks acpi=nospcr"
   source "$ROOT/builder/grub-platform.sh"
   for platform in x86_64 aarch64; do
@@ -128,7 +128,7 @@ for cfg in grub.cfg loopback.cfg; do
       grub-script-check "$fixture/$platform-$cfg" || fail "$cfg ($platform) is not valid GRUB script"
     fi
     if [[ $platform == aarch64 ]]; then
-      grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" || fail "the aarch64 menu lost the N1x recovery entry in $cfg"
+      grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" || fail "the aarch64 menu lost the RTX Spark recovery entry in $cfg"
       # No T2 Mac is arm64. Ventoy hooks the initramfs it finds by literal
       # path here; without the hook an arm64 boot from its stick can't find
       # the ISO and drops to a shell.
@@ -187,24 +187,24 @@ grep -Fq 'smbios --type 4 --get-string 7 --set cpu_maker' "$grub" || fail "GRUB 
 source "$ROOT/builder/aarch64-package-filter.sh"
 result=$(filter_aarch64_packages linux-omarchy linux linux-headers linux-omarchy linux-omarchy-headers amd-ucode broadcom-wl-dkms linux-omarchy-openrazer openrazer-driver tzupdate lib32-nvidia-utils dell-xps13-sidecar-amps linux-firmware-cirrus-dx13260 apple-bcm-firmware-fetcher facetimehd-dkms facetimehd-firmware-fetcher superwhisper-bin mise-bin nvim vi obs-studio yay-debug hyprland omarchy-dev 2>/dev/null | tr '\n' ' ')
 [[ $result == "linux-omarchy linux-omarchy-headers linux-omarchy linux-omarchy-headers tzupdate superwhisper-bin mise-bin neovim ex-vi-compat hyprland omarchy-dev " ]] || fail "manifest filter produced: $result"
-# The N1x list names linux-omarchy, and keeps the name.
+# The RTX Spark list names linux-omarchy, and keeps the name.
 result=$(filter_aarch64_packages linux-omarchy linux-omarchy linux-omarchy-headers 2>/dev/null | paste -sd' ')
 [[ $result == "linux-omarchy linux-omarchy-headers" ]] || fail "linux-omarchy lost its name on its own image: $result"
-# The Dell XPS 16's N1x haptic touchpad installs it (omacom/omarchy#20108);
+# The Dell XPS 16's RTX Spark haptic touchpad installs it (omacom/omarchy#20108);
 # it is an any-architecture package, so the mirror must carry it.
 result=$(filter_aarch64_packages linux-omarchy dell-xps-touchpad-haptics 2>/dev/null)
-[[ $result == dell-xps-touchpad-haptics ]] || fail "the N1x haptic touchpad package is dropped from aarch64: '$result'"
+[[ $result == dell-xps-touchpad-haptics ]] || fail "the RTX Spark haptic touchpad package is dropped from aarch64: '$result'"
 
 grep -Fq -- '-e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"' "$ROOT/bin/omarchy-iso-make" \
   || fail "the Omarchy package pair cannot be overridden for a --local-source build"
 
-# --- N1x packages ----------------------------------------------------------------
+# --- RTX Spark packages ----------------------------------------------------------------
 grep -Fq 'OMARCHY_PLATFORM' "$ROOT/builder/build-omarchy-packages.sh" \
   && fail "the local package build still passes a platform no recipe reads"
 grep -Fq 'lacks $required, which an aarch64 install needs' "$ROOT/builder/build-iso.sh" \
   || fail "aarch64 builds do not verify the settings package keeps the Limine drop-ins"
 grep -Fq 'depend = limine-mkinitcpio-hook' "$ROOT/builder/build-iso.sh" \
-  && fail "N1x builds still require the aarch64 runtime to depend on Limine"
+  && fail "RTX Spark builds still require the aarch64 runtime to depend on Limine"
 grep -Fq 'pacman -Qqp "$archive"' "$ROOT/builder/build-iso.sh" \
   || fail "the offline mirror does not carry every package in the platform bundle"
 grep -Fq 'archlinuxarm-keyring limine limine-mkinitcpio-hook limine-snapper-sync snapper pciutils' "$ROOT/builder/build-iso.sh" \
@@ -281,7 +281,7 @@ grep -Fq "ERROR: aarch64 builds boot linux-omarchy" "$ROOT/builder/build-iso.sh"
 grep -Fq -- '--dev-ssh is only for aarch64 images' "$ROOT/builder/build-iso.sh" \
   || fail "a dev key would reach an x86_64 image"
 grep -Fq 'kernel_options="console=tty0 acpi=nospcr initramfs_async=0"' "$ROOT/builder/build-iso.sh" \
-  || fail "the N1x firmware's serial console would take the console from the panel"
+  || fail "the RTX Spark firmware's serial console would take the console from the panel"
 # Without a bundle the [platform] repo must go: pacman refuses a repo it cannot sync.
 strip=$(grep -F "awk '/^\\[platform\\]$/" "$ROOT/builder/build-iso.sh" | sed -E "s/.*awk '([^']*)'.*/\1/")
 [[ -n $strip ]] || fail "builds without a bundle keep the [platform] repo"
@@ -393,9 +393,9 @@ fi
 
 # --- recovery entry --------------------------------------------------------------
 grep -Fq "grep -qw 'omarchy.n1x_recovery=1' /proc/cmdline" "$ROOT/configs/airootfs/root/.automated_script.sh" \
-  || fail "the N1x recovery entry would start the installer"
+  || fail "the RTX Spark recovery entry would start the installer"
 
-# --- DEV ONLY: N1x debug SSH -------------------------------------------------------
+# --- DEV ONLY: RTX Spark debug SSH -------------------------------------------------------
 dev_ssh="$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh"
 grep -Fq 'install -Dm0755 /builder/n1x-dev-ssh/omarchy-n1x-dev-ssh' "$ROOT/builder/build-iso.sh" || fail "--dev-ssh builds do not stage the dev SSH script"
 # The dev key is opt-in: only the --dev-ssh flag stages it.

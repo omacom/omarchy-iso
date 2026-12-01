@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# The N1x recovery entry boots the hardware probe that only an aarch64 image
+# The RTX Spark recovery entry boots the hardware probe that only an aarch64 image
 # can run, so it stays in that image's menu and leaves the x86_64 one.
 #
 # Only an x86_64 image picks its live kernel at boot: linux-t2 on a Mac,

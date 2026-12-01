@@ -969,7 +969,7 @@ EOF
 }
 
 # The edge/dev/local ISO installs the -dev packages, as builder/build-iso.sh
-# picks them; a stable ISO the plain ones. An aarch64 image with the N1x debug
+# picks them; a stable ISO the plain ones. An aarch64 image with the RTX Spark debug
 # key says -devssh in its name, which is no channel.
 detect_packages() {
   local name

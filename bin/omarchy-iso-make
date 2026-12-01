@@ -149,7 +149,7 @@ while [[ $# -gt 0 ]]; do
   # The release rehearsal: --local-source holds omarchy-pkgs with omarchy and
   # omarchy-settings pinned the way a release is (test/rehearsal-pins). Those
   # two are built from it, under their release names, and omarchy-boot-systemd
-  # with them for OMARCHY_ISO_BOOT_LOADER=systemd-boot; omarchy-nvim and every
+  # with them unless OMARCHY_ISO_BOOT_LOADER=limine; omarchy-nvim and every
   # other package come from edge as published. The ISO ends in -rehearsal.
   --rehearsal)
     REHEARSAL=1
@@ -176,10 +176,9 @@ if [[ -n $REHEARSAL ]]; then
   OMARCHY_ISO_REF=rehearsal
   OMARCHY_MIRROR=edge
   # omarchy-boot-systemd is released in lockstep with them, where the pkgs
-  # checkout has it. It provides omarchy-boot, so a Limine ISO built with it
-  # would resolve it as omarchy's boot stack, and it conflicts with limine.
+  # checkout has it; a Limine ISO has no use for it.
   rehearsal_packages="omarchy-settings omarchy"
-  [[ ${OMARCHY_ISO_BOOT_LOADER:-} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
+  [[ ${OMARCHY_ISO_BOOT_LOADER:-systemd-boot} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
   : "${OMARCHY_LOCAL_PACKAGES:=$rehearsal_packages}"
 fi
 
@@ -338,8 +337,7 @@ DOCKER_ARGS=(
   -e "OMARCHY_SETTINGS_PACKAGE=${OMARCHY_SETTINGS_PACKAGE:-}"
   # Which of them --local-source builds; all of them unless this names fewer.
   -e "OMARCHY_LOCAL_PACKAGES=${OMARCHY_LOCAL_PACKAGES:-}"
-  # Fresh-install boot loader for UEFI builds (limine by default for 4.6;
-  # systemd-boot opts the ISO mirror into omarchy-boot-systemd).
+  # Fresh-install boot loader for UEFI builds: systemd-boot unless limine.
   -e "OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-}"
   -e "HOST_UID=$(id -u)"
   -e "HOST_GID=$(id -g)"

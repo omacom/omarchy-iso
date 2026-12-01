@@ -50,6 +50,12 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
+# limine asks the install config for Limine, which keeps its UEFI path tested.
+# The loader a UEFI install must end up on is that, or what the workflow knows
+# the ISO ships (systemd-boot on edge); unset, either passes, as an ISO from a
+# channel without omarchy-boot-systemd rightly installs Limine.
+BOOT_LOADER="${OMARCHY_INTEGRATION_BOOT_LOADER:-}"
+EXPECTED_LOADER="${BOOT_LOADER:-${OMARCHY_INTEGRATION_EXPECTED_LOADER:-}}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase
@@ -877,7 +883,7 @@ EOF
             "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
             "efi_binary": "limine_x64.efi",
-            "enable_fallback": true
+            "enable_fallback": true$([[ $BOOT_LOADER == limine ]] && printf ',\n            "loader": "limine"')
         },
         "storage": { "kernel": "$INSTALL_KERNEL" }
     },

@@ -96,12 +96,22 @@ class SystemdBootInstallTest(unittest.TestCase):
         for setup in (
             lambda: setattr(self, "has_uefi", False),
             lambda: phases.os.environ.__setitem__("OMARCHY_ISO_BOOT_LOADER", "limine"),
+            lambda: self.ctx.omarchy_install.__setitem__("boot", {"loader": "limine"}),
             lambda: (self.mirror / "omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst").unlink(),
         ):
             with self.subTest(setup=setup):
                 self.setUp()
                 setup()
                 self.assertEqual(phases._boot_loader(self.ctx), "limine")
+
+    def test_installs_into_existing_partitions_keep_limine(self):
+        # A free-space install beside another system is one of them.
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        self.assertEqual(phases._boot_loader(self.ctx), "limine")
+        self.ctx.state.clear()
+        self.ctx.omarchy_install["boot"] = {"loader": "systemd-boot"}
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
 
     def test_intel_macs_keep_limine_as_omarchy_boot_switch_keeps_them(self):
         for setup in (
@@ -270,7 +280,7 @@ class SystemdBootInstallTest(unittest.TestCase):
     def test_validation_wants_systemd_boot_itself_beside_another_system_s_fallback_loader(self):
         self.installed()
         self.ctx.is_protected = True
-        self.ctx.omarchy_install["boot"] = {"enable_fallback": False}
+        self.ctx.omarchy_install["boot"] = {"enable_fallback": False, "loader": "systemd-boot"}
         (self.root / "boot/EFI/systemd/systemd-bootx64.efi").unlink()
         with mock.patch.object(phases, "_validate_pre_mounted_filesystems"), \
                 self.assertRaisesRegex(RuntimeError, "systemd-bootx64.efi missing"):

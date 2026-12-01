@@ -271,9 +271,12 @@ jobs:
           - variant: bios
             scenarios: boot
             options: --bios
+          # Limine on UEFI, with its pre-built UKI: free-space dual boots and
+          # Intel Macs keep Limine while every other UEFI install moves to
+          # systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
             scenarios: boot
-            env: OMARCHY_INTEGRATION_UKI=true
+            env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
           # A 30 MiB/s medium, a USB 2 stick: the install is read-bound and
           # the image does not stay cached between the verify and the write.
           - variant: usb2-4g
@@ -354,6 +357,12 @@ jobs:
           fi
           variant_env=()
           for setting in $VARIANT_ENV; do variant_env+=(-e "$setting"); done
+          # Edge and the rehearsal always ship omarchy-boot-systemd, so a UEFI
+          # install that lands on Limine there is a regression; stable and rc
+          # may predate it.
+          if [[ $CHANNEL == edge || $CHANNEL == rehearsal ]]; then
+            variant_env+=(-e OMARCHY_INTEGRATION_EXPECTED_LOADER=systemd-boot)
+          fi
           if [[ -f ventoy/ventoy.img ]]; then
             variant_env+=(-e OMARCHY_INTEGRATION_VENTOY_DISK=/w/ventoy/ventoy.img)
           fi

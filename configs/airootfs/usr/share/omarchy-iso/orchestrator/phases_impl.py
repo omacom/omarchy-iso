@@ -2211,16 +2211,25 @@ def _boot_loader(ctx: InstallContext) -> str:
     needs, on UEFI machines; Limine on BIOS firmware, which systemd-boot cannot
     start. (Apple Silicon is never installed from this image.) Intel Macs keep
     Limine too, as omarchy-boot-switch keeps them: their firmware needs testing
-    with systemd-boot first. OMARCHY_ISO_BOOT_LOADER=limine keeps a UEFI
-    install on Limine, and an ISO whose mirror has no omarchy-boot-systemd has
-    no other choice. Decided once per install."""
+    with systemd-boot first. An install into partitions it didn't make
+    (protected mode, which a free-space install beside another system is)
+    keeps Limine too: systemd-boot lists only what is on its own ESP, so the
+    other system would drop out of the menu, and a pre-mounted ESP may sit
+    where the boot tooling doesn't look or be shared with another
+    systemd-boot; omarchy_install.boot.loader = "systemd-boot" asks for it
+    anyway.
+    omarchy_install.boot.loader = "limine" or OMARCHY_ISO_BOOT_LOADER=limine
+    keeps a UEFI install on Limine, and an ISO whose mirror has no
+    omarchy-boot-systemd has no other choice. Decided once per install."""
     state = getattr(ctx, "state", None)
     loader = state.get("boot_loader") if isinstance(state, dict) else None
     if loader is None:
         loader = "limine"
         kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
+        boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
         if (
-            os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot") != "limine"
+            boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+            and (boot.get("loader") == "systemd-boot" or not getattr(ctx, "is_protected", False))
             and platform.machine() in ("x86_64", "aarch64")
             and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
             and arch.has_uefi()

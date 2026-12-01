@@ -271,9 +271,12 @@ jobs:
           - variant: bios
             scenarios: boot
             options: --bios
+          # Limine on UEFI, with its pre-built UKI: free-space dual boots and
+          # Intel Macs keep Limine while every other UEFI install moves to
+          # systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
             scenarios: boot
-            env: OMARCHY_INTEGRATION_UKI=true
+            env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
           # A 30 MiB/s medium, a USB 2 stick: the install is read-bound and
           # the image does not stay cached between the verify and the write.
           - variant: usb2-4g
@@ -354,6 +357,12 @@ jobs:
           fi
           variant_env=()
           for setting in $VARIANT_ENV; do variant_env+=(-e "$setting"); done
+          # Edge and the rehearsal always ship omarchy-boot-systemd, so a UEFI
+          # install that lands on Limine there is a regression; stable and rc
+          # may predate it.
+          if [[ $CHANNEL == edge || $CHANNEL == rehearsal ]]; then
+            variant_env+=(-e OMARCHY_INTEGRATION_EXPECTED_LOADER=systemd-boot)
+          fi
           if [[ -f ventoy/ventoy.img ]]; then
             variant_env+=(-e OMARCHY_INTEGRATION_VENTOY_DISK=/w/ventoy/ventoy.img)
           fi
@@ -419,7 +428,7 @@ jobs:
           # The variant's own install folder, named the way base-test.sh
           # names it. A job running every scenario also leaves pxe-test.sh's
           # -bios one, which can sort first and holds no install numbers.
-          firmware=uefi kb=us uki=false disk_gb=40 cpu_flags=
+          firmware=uefi kb=us uki=false disk_gb=40 cpu_flags= boot_loader=
           for setting in $VARIANT_ENV; do
             case $setting in
               OMARCHY_INTEGRATION_FIRMWARE=*) firmware=${setting#*=} ;;
@@ -427,6 +436,7 @@ jobs:
               OMARCHY_INTEGRATION_UKI=*) uki=${setting#*=} ;;
               OMARCHY_INTEGRATION_DISK_GB=*) disk_gb=${setting#*=} ;;
               OMARCHY_INTEGRATION_CPU_FLAGS=*) cpu_flags=${setting#*=} ;;
+              OMARCHY_INTEGRATION_BOOT_LOADER=*) boot_loader=${setting#*=} ;;
             esac
           done
           for option in $OPTIONS; do [ "$option" != --bios ] || firmware=bios; done
@@ -436,6 +446,7 @@ jobs:
           [ "$kb" = us ] || suffix+="-kb$kb"
           suffix+=-luks
           [ "$uki" != true ] || suffix+=-uki
+          [ "$boot_loader" != limine ] || suffix+=-limine
           [ "$disk_gb" = 40 ] || suffix+="-${disk_gb}g"
           [ -z "$cpu_flags" ] || suffix+="-cpu${cpu_flags//[^a-zA-Z0-9_-]/}"
           base=$(ls -d test-runs/*-integration"$suffix" 2>/dev/null | head -1)
@@ -654,6 +665,8 @@ jobs:
           TEST: ${{ matrix.test }}
           RESULTS: ${{ matrix.results }}
           PLATFORM: ${{ matrix.platform }}
+          # As on x86_64: edge and the rehearsal always ship omarchy-boot-systemd.
+          EXPECTED_LOADER: ${{ (env.CHANNEL == 'edge' || env.CHANNEL == 'rehearsal') && 'systemd-boot' || '' }}
         run: |
           sudo chmod 0666 /dev/kvm
           ./test/arm64-container "./test/$TEST" release/*.iso "test-runs/$RESULTS"

@@ -176,6 +176,22 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertIn("--hookdir", self.commands[1])
         self.assertEqual(self.commands[1][-2:], ["-R", "limine"])
 
+    def test_the_stack_swap_refreshes_stale_offline_db_before_running_pacman(self):
+        self.write("var/lib/pacman/sync/offline.db", b"stale-pre-recompress-db")
+        (self.mirror / "offline.db.tar.gz").write_bytes(b"recompressed-db-bytes")
+        (self.mirror / "offline.db").symlink_to("offline.db.tar.gz")
+        db_seen_by_pacman = []
+
+        def record_db(command, **_kwargs):
+            self.commands.append(list(command))
+            db_seen_by_pacman.append((self.root / "var/lib/pacman/sync/offline.db").read_bytes())
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(phases.subprocess, "run", record_db):
+            phases._install_systemd_boot_stack(self.ctx)
+
+        self.assertEqual(db_seen_by_pacman, [b"recompressed-db-bytes"])
+
     def test_the_loader_goes_on_the_esp_with_an_omarchy_boot_entry(self):
         self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
         with mock.patch.object(phases, "_register_limine_efi_entry") as register:

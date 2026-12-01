@@ -54,4 +54,38 @@ check "its checksum stays" "$sum_a" "$(published omarchy-9.9.9.iso.sha256)"
 check "its signature stays" "signature-1" "$(published omarchy-9.9.9.iso.sig)"
 check "the refusal says to use a new name" 1 "$(grep -c 'new name' "$BOX/out")"
 
+# Fast S3 multipart defaults on the ISO upload (16 x 64M) with env override.
+mkdir -p "$BOX/shim"
+REAL_RCLONE=$(command -v rclone)
+cat >"$BOX/shim/rclone" <<SHIM
+#!/bin/bash
+printf '%s %s\n' "\${RCLONE_S3_UPLOAD_CONCURRENCY-unset}" "\${RCLONE_S3_CHUNK_SIZE-unset}" >>"$BOX/rclone.env"
+exec "$REAL_RCLONE" "\$@"
+SHIM
+chmod +x "$BOX/shim/rclone"
+
+iso=$BOX/release/omarchy-9.9.10.iso
+release "image-fast" "signature-fast"
+: >"$BOX/rclone.env"
+env -u RCLONE_S3_UPLOAD_CONCURRENCY -u RCLONE_S3_CHUNK_SIZE PATH="$BOX/shim:$PATH" "$UPLOAD" "$iso" >"$BOX/out" 2>&1
+check "default ISO upload sets 16 x 64M" "16 64M" "$(sed -n '1p' "$BOX/rclone.env")"
+check "sidecars do not inherit ISO multipart tuning" "unset unset" "$(sed -n '2p' "$BOX/rclone.env")"
+check "default-tuned ISO publishes" "image-fast" "$(published omarchy-9.9.10.iso)"
+check "default-tuned checksum publishes" "$(cat "$iso.sha256")" "$(published omarchy-9.9.10.iso.sha256)"
+check "default-tuned signature publishes" "signature-fast" "$(published omarchy-9.9.10.iso.sig)"
+
+iso=$BOX/release/omarchy-9.9.11.iso
+release "image-custom" "signature-custom"
+: >"$BOX/rclone.env"
+RCLONE_S3_UPLOAD_CONCURRENCY=4 RCLONE_S3_CHUNK_SIZE=16M PATH="$BOX/shim:$PATH" "$UPLOAD" "$iso" >"$BOX/out" 2>&1
+check "caller env overrides multipart tuning" "4 16M" "$(sed -n '1p' "$BOX/rclone.env")"
+check "override-tuned ISO publishes" "image-custom" "$(published omarchy-9.9.11.iso)"
+
+iso=$BOX/release/omarchy-9.9.12.iso
+release "image-empty" "signature-empty"
+: >"$BOX/rclone.env"
+RCLONE_S3_UPLOAD_CONCURRENCY="" RCLONE_S3_CHUNK_SIZE="" PATH="$BOX/shim:$PATH" "$UPLOAD" "$iso" >"$BOX/out" 2>&1
+check "empty env falls back cleanly to 16 x 64M" "16 64M" "$(sed -n '1p' "$BOX/rclone.env")"
+check "empty env is unset on sidecars" "unset unset" "$(sed -n '2p' "$BOX/rclone.env")"
+
 exit $fails

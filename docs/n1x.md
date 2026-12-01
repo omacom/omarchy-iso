@@ -46,10 +46,13 @@ The **USB stick** boots the installer without showing a menu. Press Esc while it
 
 - **N1x recovery shell (hardware probe, no installer)**. Records the GPU, display, input and network state to `/var/log/omarchy-n1x-live-probe.log` and leaves you at a root prompt, without touching the disk.
 
-The **installed system** (Limine) offers:
+The **installed system** boots systemd-boot, straight into the desktop. Hold Space while it starts for its menu:
 
-- **linux-omarchy**, the normal desktop. It boots by default.
-- **Snapshots**, once Omarchy has taken some.
+- **Omarchy**, the normal desktop. It boots by default.
+- **Snapshots**, once Omarchy has taken some, each its own entry.
+- **Reboot Into Firmware Interface**, for the firmware setup.
+
+An install into existing partitions, or from an image built with `OMARCHY_ISO_BOOT_LOADER=limine`, boots Limine instead, which shows its menu (the normal desktop and **Snapshots**) at every start.
 
 `sudo omarchy-n1x-probe` records hardware and boot details to `/var/log/omarchy-n1x-probe.log` on demand.
 

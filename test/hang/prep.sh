@@ -13,6 +13,7 @@ guest "timeout 1800 env OMARCHY_UPDATE_LOGGED=1 omarchy-channel-set rc" >$VM/upd
 printf '%s' "$pw" | sshc 'sudo omarchy-setup-security-passwordless-login __enable always' >$VM/passwordless.log 2>&1
 guest 'pacman -Q omarchy omarchy-settings hyprland aquamarine quickshell greetd sway wlroots0.20 2>&1' | tee $VM/after-update.txt
 guest 'printf "\nhl.config({ debug = { disable_logs = false } })\n" >>~/.config/hypr/hyprland.lua'
+guest 'sudo sed -i "s#^  hl.plugin.load(TITLEBARS)#  do return end#" /usr/share/omarchy/default/hypr/workspace-modes.lua; sed -n "/^local function titlebars()/,/^end/p" /usr/share/omarchy/default/hypr/workspace-modes.lua | head -12'
 guest 'sudo pacman -Sw --noconfirm --cachedir /var/cache/pacman/pkg gdb >/dev/null 2>&1; sudo sync'
 guest 'sudo systemctl reboot' >/dev/null 2>&1 || true
 for _ in $(seq 1 120); do kill -0 "$(cat $VM/qemu.pid 2>/dev/null)" 2>/dev/null || break; sleep 1; done

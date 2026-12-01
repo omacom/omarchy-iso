@@ -5146,28 +5146,34 @@ def _prebuilt_initramfs_for_systemd_boot(
                     prebuilt_kernel_unreadable = True
             except (OSError, UnicodeDecodeError):
                 prebuilt_kernel_unreadable = True
-    if prebuilt_kernel_unreadable:
-        info("› pre-built UKI kernel record is unreadable; building boot images on this machine")
+    if prebuilt_kernel_unreadable or baked_kver is None:
+        info("› pre-built UKI kernel release record is missing or unreadable; building boot images on this machine")
         return None
 
-    prebuilt_kernel_removed = (
-        not any(d.name == baked_kver and name == prebuilt_kernel for d, name in kernel_dirs)
-        if baked_kver is not None
-        else prebuilt_kernel not in installed_kernels
-    )
-    if prebuilt_kernel_removed:
-        if not installed_kernels:
-            detail = "is not installed"
-        elif baked_kver is not None and prebuilt_kernel in installed_kernels:
-            installed_kvers = ", ".join(d.name for d, name in kernel_dirs if name == prebuilt_kernel)
-            detail = f"release changed ({baked_kver} -> {installed_kvers})"
+    # Require an unambiguous single release match for prebuilt_kernel: if a
+    # package transaction upgraded the kernel while kernel-modules-hook kept
+    # the old modules directory around, omarchy-boot-rebuild selects the
+    # package-owned release and looks up --initramfs by pkgbase alone, which
+    # would pair the old initramfs with the new kernel.
+    matching_kvers = [d.name for d, name in kernel_dirs if name == prebuilt_kernel]
+    if matching_kvers != [baked_kver]:
+        if not matching_kvers:
+            detail = (
+                "is not installed"
+                if not installed_kernels
+                else f"was replaced ({', '.join(installed_kernels)})"
+            )
         else:
-            detail = f"was replaced ({', '.join(installed_kernels)})"
+            detail = f"release mismatch (baked {baked_kver}, target {', '.join(matching_kvers)})"
         info(f"› image kernel {prebuilt_kernel} {detail}; "
              "building boot images on this machine instead of using the pre-built initramfs")
         return None
 
-    added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+    try:
+        added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+    except (OSError, UnicodeDecodeError):
+        info("› pre-built module metadata is unreadable; building boot images on this machine")
+        return None
     n1x_uki = (
         _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
         if n1x_uki_candidate.is_file()
@@ -5219,6 +5225,23 @@ def _prebuilt_initramfs_for_systemd_boot(
         info("› pre-built UKI is truncated or malformed; building boot images on this machine")
         return None
 
+    # Verify the target ESP can hold the larger generic UKI (plus omarchy-boot-sync's
+    # 8 MiB headroom and profile/loader slack). On tight shared ESPs, fall back to
+    # building the smaller autodetected machine-specific UKI locally.
+    esp_root = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    if esp_root.is_dir():
+        try:
+            extra_bytes = sum(len(data) for _, data in qualcomm_fw_payload)
+            need_bytes = prebuilt_uki.stat().st_size + extra_bytes + 16 * 1024 * 1024
+            free_bytes = shutil.disk_usage(esp_root).free
+        except OSError:
+            info("› could not check ESP free space for the pre-built initramfs; building boot images on this machine")
+            return None
+        if free_bytes <= need_bytes:
+            info(f"› ESP has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
+                 "building a smaller boot image on this machine")
+            return None
+
     return prebuilt_kernel, prebuilt_uki, qualcomm_fw_payload
 
 
@@ -5264,12 +5287,14 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
             if extra_fw:
                 from .uki_initrd_append import build_newc_cpio
                 extra_cpio = build_newc_cpio(extra_fw)
-            tmp_dir = ctx.target / "tmp"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
+            # Stage under /var/lib/omarchy-iso, not /tmp: arch-chroot mounts a
+            # fresh tmpfs over <target>/tmp, which would hide a file staged there.
+            stage_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+            stage_dir.mkdir(parents=True, exist_ok=True)
             fd, staged_name = tempfile.mkstemp(
-                prefix="omarchy-prebuilt-initramfs-",
+                prefix=".prebuilt-initramfs-",
                 suffix=".img",
-                dir=tmp_dir,
+                dir=stage_dir,
             )
             os.close(fd)
             staged_initramfs = Path(staged_name)
@@ -5277,7 +5302,7 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
                 extracted = extract_initrd(prebuilt_uki, staged_initramfs, extra_cpio=extra_cpio)
             if extracted:
                 info(f"› using pre-built initramfs for {prebuilt_kernel} ({staged_initramfs.stat().st_size >> 20} MiB)")
-                command += ["--initramfs", f"{prebuilt_kernel}=/tmp/{staged_initramfs.name}"]
+                command += ["--initramfs", f"{prebuilt_kernel}=/var/lib/omarchy-iso/{staged_initramfs.name}"]
                 step_label = "BOOT.omarchy-boot-switch install (using pre-built initramfs)"
             else:
                 info("› pre-built UKI initrd extraction failed; building boot images on this machine")

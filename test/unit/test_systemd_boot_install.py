@@ -394,7 +394,8 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(len(seen_initramfs), 1)
         pkg, chroot_path, data = seen_initramfs[0]
         self.assertEqual(pkg, "linux-omarchy")
-        self.assertTrue(chroot_path.startswith("/tmp/omarchy-prebuilt-initramfs-"))
+        # Must live on an unshadowed target path (arch-chroot mounts tmpfs on /tmp).
+        self.assertTrue(chroot_path.startswith("/var/lib/omarchy-iso/.prebuilt-initramfs-"))
         self.assertEqual(data, b"INITRD-BYTES-16b")
         # Staged temp file must be removed after omarchy-boot-switch returns.
         self.assertFalse((self.root / chroot_path.lstrip("/")).exists())
@@ -407,6 +408,11 @@ class SystemdBootInstallTest(unittest.TestCase):
             ("provisioning_key", lambda: self.write("etc/mkinitcpio.conf.d/99-key.conf", "FILES+=(/etc/omarchy/provisioning.key)\n")),
             ("older_boot_switch", lambda: self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# old\n")),
             ("kernel_release_changed", lambda: self.write("var/lib/omarchy-iso/prebuilt-uki.kver", "7.2-omarchy\n")),
+            ("missing_kver_record", lambda: (self.root / "var/lib/omarchy-iso/prebuilt-uki.kver").unlink()),
+            ("ambiguous_kernel_releases", lambda: (
+                self.write("usr/lib/modules/7.4-omarchy/pkgbase", "linux-omarchy\n"),
+                self.write("usr/lib/modules/7.4-omarchy/modules.dep", ""),
+            )),
             ("non_us_keymap", lambda: self.write("etc/vconsole.conf", "KEYMAP=de\n")),
         )
         for label, mutate in cases:
@@ -418,9 +424,26 @@ class SystemdBootInstallTest(unittest.TestCase):
                     phases.finalize_systemd_boot(self.ctx)
                 install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
                 self.assertNotIn("--initramfs", install_cmd)
-                tmp_dir = self.root / "tmp"
-                if tmp_dir.is_dir():
-                    self.assertEqual(list(tmp_dir.glob("omarchy-prebuilt-initramfs-*")), [])
+                stage_dir = self.root / "var/lib/omarchy-iso"
+                self.assertEqual(list(stage_dir.glob(".prebuilt-initramfs-*")), [])
+
+    def test_systemd_boot_rebuilds_when_esp_is_tight_or_module_metadata_is_unreadable(self):
+        self._seed_prebuilt_splash_uki()
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        tight = types.SimpleNamespace(total=64 << 20, used=56 << 20, free=8 << 20)
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases.shutil, "disk_usage", return_value=tight):
+            phases.finalize_systemd_boot(self.ctx)
+        install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+        self.assertNotIn("--initramfs", install_cmd)
+
+        self.setUp()
+        self._seed_prebuilt_splash_uki()
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases, "_prebuilt_module_lines", side_effect=OSError("I/O error")):
+            phases.finalize_systemd_boot(self.ctx)
+        install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+        self.assertNotIn("--initramfs", install_cmd)
 
 
 if __name__ == "__main__":

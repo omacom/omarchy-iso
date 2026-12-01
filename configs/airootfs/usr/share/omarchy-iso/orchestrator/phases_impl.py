@@ -846,6 +846,10 @@ def arch_install_system(ctx: InstallContext) -> None:
 
         _start_library_warmup(ctx)
         _mount_offline_package_cache(ctx)
+        # omarchy-root.sfs holds the pre-recompression offline.db from the build
+        # cache; refresh it from the shipped mirror before any Phase 2 pacman or
+        # pacstrap transaction (including the systemd-boot stack swap).
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         _mask_mkinitcpio_pacman_hooks(ctx)
         try:
             info("› installing per-machine packages (mkinitcpio deferred to final Limine UKI build)")
@@ -2263,6 +2267,7 @@ def _install_systemd_boot_stack(ctx: InstallContext) -> None:
     and limine-snapper-restore.desktop has no MimeType). Older omarchy-boot-systemd
     builds that do not conflict with limine still have limine removed afterwards."""
     with _time_step("BOOT.install omarchy-boot-systemd (replaces the Limine stack)"):
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         with tempfile.TemporaryDirectory(prefix="omarchy-boot-swap-hooks-") as hookdir:
             for name in SYSTEMD_BOOT_SWAP_MASKED_HOOKS:
                 (Path(hookdir) / name).symlink_to("/dev/null")
@@ -3483,7 +3488,8 @@ def _sync_offline_target_db(source_mirror: Path, target: Path) -> None:
     omarchy-root-image is built against the un-recompressed build cache while
     stage_shipped_mirror recompresses the shipped offline mirror packages and
     rewrites offline.db.tar.gz. Refreshing the target's cached offline.db keeps
-    omarchy-pkg-add checksums aligned with the shipped packages on the medium.
+    every offline package install (Phase 2 swaps/deltas and omarchy-pkg-add)
+    checksum-aligned with the shipped packages on the medium.
     """
     offline_db = source_mirror / "offline.db"
     if not offline_db.is_file():

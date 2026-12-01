@@ -509,41 +509,37 @@ grep -q '\$nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode' "$TRY" || fail
 grep -q '"$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"' "$layer" || fail "the layer does not install omarchy-try-kdmode where omarchy-try runs it"
 pass "the layer carries the helper omarchy-try runs"
 
-# The welcome goes on top: after Omarchy's first-run has marked itself done
-# and its prompts that wait for the network have gone, and never later than
-# its wait.
+# The welcome goes as soon as the shell takes notifications, without waiting
+# on a first-run that is still running.
 wl="$work/welcome"
-mkdir -p "$wl/bin" "$wl/home/.local/state/omarchy/done" "$wl/install/user/first-run"
+mkdir -p "$wl/bin" "$wl/home/.local/state/omarchy" "$wl/install/user/first-run"
 printf '#!/bin/bash\nexit 0\n' >"$wl/bin/omarchy-notification-wait"
 # The session's sudo needs no password; here it runs the command as is.
 printf '#!/bin/bash\n[[ $1 == -n ]] && shift\nexec "$@"\n' >"$wl/bin/sudo"
 printf '#!/bin/bash\necho "send $*" >>"$WL/calls"\n' >"$wl/bin/omarchy-notification-send"
 chmod +x "$wl/bin/"*
-printf 'sleep 3\n' >"$wl/install/user/first-run/wifi.sh"
+printf 'sleep 5\n' >"$wl/install/user/first-run/wifi.sh"
 run_welcome() {
-  rm -f "$wl/home/.local/state/omarchy/try-welcomed"
   : >"$wl/calls"
   local status
   : >"$wl/adopt"
-  env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" OMARCHY_TRY_WELCOME_WAIT="${1:-10}" \
+  env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" \
     OMARCHY_TRY_ADOPT="$wl/adopt" bash "$LAYER_SCRIPTS/omarchy-try-welcome"
   status=$?
   [[ ! -e $wl/adopt ]] || fail "the session left the starting screen's adopt flag for a later compositor"
   return "$status"
 }
-: >"$wl/home/.local/state/omarchy/done/first-run-user"
 bash "$wl/install/user/first-run/wifi.sh" &
 first_run=$!
 started=$SECONDS
 run_welcome || fail "the welcome failed"
-((SECONDS - started >= 2)) || fail "the welcome came before first-run's network prompts were done"
-wait "$first_run"
+((SECONDS - started <= 2)) || fail "the welcome waited for first-run"
 grep -q 'send .* Try Omarchy!' "$wl/calls" || fail "the welcome was not sent: $(cat "$wl/calls")"
-rm "$wl/home/.local/state/omarchy/done/first-run-user"
-started=$SECONDS
-run_welcome 2 || fail "the welcome failed with no first-run"
-{ ((SECONDS - started <= 5)) && grep -q 'Try Omarchy!' "$wl/calls"; } || fail "the welcome waited past its wait for a first-run that never ends"
-pass "the welcome comes after Omarchy's first-run notifications, and never later than its wait"
+run_welcome || fail "the welcome failed once already said"
+[[ ! -s $wl/calls ]] || fail "the welcome was said twice in one session"
+kill "$first_run" 2>/dev/null
+wait "$first_run" 2>/dev/null
+pass "the welcome comes once, as soon as the shell takes notifications"
 
 # pacman for the session's hardware setup: a kernel, its headers and a DKMS
 # module, told by their files, are recorded without them; the rest installs.

@@ -31,6 +31,17 @@ CMDLINE = "cryptdevice=PARTUUID=p:root root=/dev/mapper/root zswap.enabled=0 roo
 LUKS = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6"
 SPLIT_CMDLINE = f"cryptdevice=UUID={LUKS}:omarchy_root:allow-discards root=/dev/mapper/omarchy_root zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs"
 WINDOWS_GUID = "0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e"
+XBOOTLDR_GUID = "55555555-0000-0000-0000-00000000000b"
+
+
+def device_path(guid, path):
+    """A device path as efibootmgr 18 --verbose prints its bytes under an entry."""
+    import struct
+    import uuid as uuid_module
+    hd = struct.pack("<BBHIQQ", 4, 1, 42, 1, 2048, 204800) + uuid_module.UUID(guid).bytes_le + bytes([2, 2])
+    name = (path + "\0").encode("utf-16-le")
+    nodes = [hd, struct.pack("<BBH", 4, 4, 4 + len(name)) + name, bytes([0x7F, 0xFF, 4, 0])]
+    return " / ".join(" ".join(f"{b:02x}" for b in node) for node in nodes)
 
 
 class SystemdBootInstallTest(unittest.TestCase):
@@ -123,7 +134,13 @@ class SystemdBootInstallTest(unittest.TestCase):
             "0001": "Windows Boot Manager\tHD(4,GPT,77777777-0000-0000-0000-000000000004,0x800,0x32000)/\\EFI\\Other\\boot.efi",
             "0002": "Windows Boot Manager (old)\tHD(2,GPT,88888888-0000-0000-0000-000000000002,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
             "0003": "Windows Boot Manager\tHD(3,GPT,99999999-0000-0000-0000-000000000003,0x800,0x32000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)",
-        }, "order": ["0000"]}
+            # Switched off, or out of BootOrder: firmware never starts them.
+            "0004": "Windows Boot Manager\tHD(4,GPT,44444444-0000-0000-0000-000000000004,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            "0005": "Windows Boot Manager\tHD(5,GPT,55555555-0000-0000-0000-000000000005,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            # Optional data printed straight after the path; the bytes say where it ends.
+            "0006": "Windows Boot Manager\tHD(6,GPT,66666666-0000-0000-0000-000000000006,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi57494e444f5753",
+        }, "order": ["0000", "0003", "0004", "0006"], "inactive": {"0004"},
+           "device_paths": {"0006": device_path("66666666-0000-0000-0000-000000000006", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")}}
         with mock.patch.object(phases, "boot_beside_windows") as beside, \
                 mock.patch.object(phases, "_read_efibootmgr", return_value=efi):
             phases._boot_beside_windows(self.ctx)
@@ -135,7 +152,8 @@ class SystemdBootInstallTest(unittest.TestCase):
             del phases.os.environ["OMARCHY_ISO_BOOT_LOADER"]
             phases._boot_beside_windows(self.ctx)
             # Only the ESPs Windows Boot Manager starts bootmgfw.efi from.
-            beside.assert_called_once_with(self.ctx, {WINDOWS_GUID, "99999999-0000-0000-0000-000000000003"})
+            beside.assert_called_once_with(self.ctx, {WINDOWS_GUID, "99999999-0000-0000-0000-000000000003",
+                                                      "66666666-0000-0000-0000-000000000006"})
             # Once the loader is decided, nothing moves under it.
             self.ctx.state["boot_loader"] = "limine"
             phases._boot_beside_windows(self.ctx)
@@ -418,12 +436,14 @@ class SystemdBootInstallTest(unittest.TestCase):
                  for name, match in {
                      "rw": lambda c: c[:3] == ["mount", "-o", "remount,rw"],
                      "install": lambda c: "omarchy-boot-switch" in c,
-                     "create": lambda c: c[:2] == ["efibootmgr", "--create"],
+                     "sync": lambda c: c[:2] == ["sync", "-f"],
                      "ro": lambda c: c[:3] == ["mount", "-o", "remount,ro"],
+                     "create": lambda c: c[:2] == ["efibootmgr", "--create"],
                  }.items()}
         self.assertLess(index["rw"], index["install"])
-        self.assertLess(index["install"], index["create"])
-        self.assertLess(index["create"], index["ro"])
+        self.assertLess(index["install"], index["sync"])
+        self.assertLess(index["sync"], index["ro"])
+        self.assertLess(index["ro"], index["create"])
         self.assertFalse((self.root / "efi/EFI/BOOT").exists(), "no fallback loader on Windows' ESP")
         omarchy = next(n for n, (label, _) in firmware.entries.items() if label == "Omarchy Boot")
         self.assertEqual(firmware.order, [omarchy, "0000", "0001"], "Omarchy Boot first, Windows Boot Manager kept")
@@ -436,6 +456,28 @@ class SystemdBootInstallTest(unittest.TestCase):
             self.finalize_beside_windows(firmware)
         self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
         self.assertEqual(firmware.order, ["0000", "0001"])
+
+    def test_beside_windows_an_omarchy_entry_left_out_of_bootorder_stops_the_install(self):
+        firmware = FakeFirmware(self)
+        firmware.order_on_create = False
+        firmware.refuse_bootorder = True
+        with self.assertRaisesRegex(RuntimeError, "no active Omarchy Boot entry in BootOrder"):
+            self.finalize_beside_windows(firmware)
+        self.assertIn("firmware_before", self.ctx.state, "the rollback knows what to put back")
+
+    def test_beside_windows_a_windows_entry_that_changes_stops_the_install(self):
+        firmware = FakeFirmware(self)
+        firmware.on_create = lambda: firmware.entries.__setitem__(
+            "0000", ("Windows Boot Manager", "HD(2,GPT,77777777-0000-0000-0000-000000000007,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi"))
+        with self.assertRaisesRegex(RuntimeError, "changed Windows Boot Manager's entries"):
+            self.finalize_beside_windows(firmware)
+
+    def test_beside_windows_a_boot_partition_mounted_from_elsewhere_stops_the_install_before_the_firmware(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_source = "/dev/vda2"
+        with self.assertRaisesRegex(RuntimeError, "boot is mounted from /dev/vda2"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
 
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
@@ -457,18 +499,25 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(sorted(p.relative_to(self.root / "efi").as_posix() for p in (self.root / "efi").rglob("*")),
                          ["EFI", "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi"])
         self.assertNotIn("firmware_before", self.ctx.state)
-        self.assertNotIn("windows_esp_manifest", self.ctx.state)
+        self.assertNotIn("windows_esp_publication", self.ctx.state)
 
     def test_beside_windows_fstab_never_lets_fsck_repair_windows_esp(self):
         self.beside_windows()
-        uuids = {"/dev/mapper/omarchy_root": "ROOT", "/dev/vda1": "WINESP", "/dev/vda5": "XBOOT"}
-        with mock.patch.object(phases, "_blkid_uuid", side_effect=uuids.__getitem__):
+        uuids = {"/dev/mapper/omarchy_root": "ROOT", "/dev/vda1": "SAME", "/dev/vda5": "SAME"}
+        partuuids = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": XBOOTLDR_GUID}
+        with mock.patch.object(phases, "_blkid_uuid", side_effect=uuids.__getitem__), \
+                mock.patch.object(phases, "_partuuid", side_effect=lambda d: partuuids[d]):
             phases._write_pre_mounted_fstab(self.ctx)
-            lines = [line.split() for line in (self.root / "etc/fstab").read_text().splitlines() if line.startswith("UUID=")]
-            self.assertIn(["UUID=WINESP", "/efi", "vfat", "umask=0077", "0", "0"], lines)
-            self.assertIn(["UUID=XBOOT", "/boot", "vfat", "umask=0077", "0", "2"], lines)
+            lines = [line.split() for line in (self.root / "etc/fstab").read_text().splitlines() if "UUID=" in line]
+            # Both FAT serials are the same; the GPT partition GUIDs aren't.
+            self.assertIn([f"PARTUUID={WINDOWS_GUID}", "/efi", "vfat", "umask=0077", "0", "0"], lines)
+            self.assertIn([f"PARTUUID={XBOOTLDR_GUID}", "/boot", "vfat", "umask=0077", "0", "2"], lines)
+            partuuids["/dev/vda5"] = WINDOWS_GUID
+            with self.assertRaisesRegex(RuntimeError, "same partition"):
+                phases._write_pre_mounted_fstab(self.ctx)
+            partuuids["/dev/vda5"] = XBOOTLDR_GUID
             mounts = {str(self.root / "efi"): "/dev/vda1", str(self.root / "boot"): "/dev/vda5"}
-            partuuids = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": "55555555-0000-0000-0000-000000000005", "/dev/vda2": "bad"}
+            partuuids["/dev/vda2"] = "bad"
 
             def lookup(command, **_kwargs):
                 out = mounts.get(command[-1], "") if command[0] == "findmnt" else partuuids.get(command[-1], "")
@@ -483,7 +532,7 @@ class SystemdBootInstallTest(unittest.TestCase):
                 mounts[str(self.root / "boot")] = "/dev/vda5"
                 fstab = self.root / "etc/fstab"
                 fstab.write_text(fstab.read_text().replace("umask=0077              0 0", "umask=0077              0 2"))
-                with self.assertRaisesRegex(RuntimeError, "not UUID=WINESP"):
+                with self.assertRaisesRegex(RuntimeError, f"not PARTUUID={WINDOWS_GUID}"):
                     phases._validate_pre_mounted_filesystems(self.ctx)
                 fstab.write_text(fstab.read_text().replace("umask=0077              0 2", "umask=0077              0 0", 1)
                                  + "UUID=OTHER /boot vfat umask=0077 0 2\n")
@@ -502,9 +551,11 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.write("efi/EFI/BOOT/BOOTX64.EFI", "windows")
         with mock.patch.object(phases, "_validate_pre_mounted_filesystems"):
             self.validate()
-            image.write_bytes(uki(SPLIT_CMDLINE.replace(LUKS, "00000000-dead-beef-0000-000000000000").encode()))
-            with self.assertRaisesRegex(RuntimeError, "doesn't unlock LUKS"):
-                self.validate()
+            for wrong in (SPLIT_CMDLINE.replace(LUKS, "00000000-dead-beef-0000-000000000000"),
+                          SPLIT_CMDLINE.replace(":omarchy_root:", ":other_root:")):
+                image.write_bytes(uki(wrong.encode()))
+                with self.assertRaisesRegex(RuntimeError, "doesn't unlock LUKS"):
+                    self.validate()
             image.write_bytes(uki(SPLIT_CMDLINE.encode()))
             stray = self.root / "efi/EFI/Linux" / image.name
             stray.parent.mkdir()
@@ -530,6 +581,10 @@ class FakeFirmware:
         self.order = ["0000", "0001"]
         self.boot_next = ""
         self.commands = []
+        self.order_on_create = True
+        self.refuse_bootorder = False
+        self.on_create = lambda: None
+        self.boot_source = "/dev/vda5"
 
     def listing(self):
         lines = [f"BootCurrent: 0000"] + ([f"BootNext: {self.boot_next}"] if self.boot_next else [])
@@ -547,9 +602,13 @@ class FakeFirmware:
                 opts = dict(zip(args[1::2], args[2::2]))
                 num = f"{max(int(n, 16) for n in self.entries) + 1:04X}"
                 self.entries[num] = (opts["--label"], f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/{opts['--loader']}")
-                self.order.insert(0, num)
+                if self.order_on_create:
+                    self.order.insert(0, num)
+                self.on_create()
                 out = self.listing()
             elif args[:1] == ["--bootorder"]:
+                if self.refuse_bootorder:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="refused")
                 self.order = args[1].split(",")
             elif args[:1] == ["--bootnext"]:
                 self.boot_next = args[1]
@@ -564,9 +623,9 @@ class FakeFirmware:
         elif command[:2] == ["lsblk", "-nlo"]:
             out = f"1 {WINDOWS_GUID}\n5 55555555-0000-0000-0000-000000000005\n"
         elif command[:2] == ["findmnt", "-no"]:
-            out = "/dev/vda1" if command[-1].endswith("/efi") else ""
+            out = {"efi": "/dev/vda1", "boot": self.boot_source}.get(Path(command[-1]).name, "")
         elif command[:2] == ["lsblk", "-dno"]:
-            out = WINDOWS_GUID if command[-1] == "/dev/vda1" else ""
+            out = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": XBOOTLDR_GUID}.get(command[-1], "")
         elif "omarchy-boot-switch" in command and self.writes:
             self.test.write("efi/EFI/systemd/systemd-bootx64.efi", "systemd-boot")
             self.test.write("efi/loader/loader.conf", "timeout 0\n")

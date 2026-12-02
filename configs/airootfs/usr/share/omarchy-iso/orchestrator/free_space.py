@@ -235,15 +235,15 @@ def validate_free_space_plan(ctx) -> Path:
     return resolved
 
 
-def settle_disk_devices(disk: str, timeout: float = 30.0) -> None:
+def settle_disk_devices(disk: str, timeout: float = 30.0):
     """Settle udev for `disk` without stranding on systemd-udevd's EVENT_LOCKED
     200 ms + 1 s retry timer.
 
     Delegates to the shared `disk_udev.settle_disk` watchdog, which probes with
     non-blocking O_RDONLY `flock(LOCK_EX | LOCK_NB)` and nudges via sysfs
-    `uevent` `"change\\n"` when the disk is unlocked.
+    `uevent` `"change\\n"` when the disk is unlocked. Returns udevadm's result.
     """
-    disk_udev.settle_disk(
+    return disk_udev.settle_disk(
         disk,
         lambda: subprocess.run(
             ["udevadm", "settle", f"--timeout={int(timeout)}"],
@@ -524,9 +524,9 @@ def _set_partition_type(disk: str, part: int, device: str, parttype: str) -> boo
     written = capture(["sfdisk", "--part-type", disk, str(part)]).stdout.strip().lower()
     triggered = subprocess.run(["udevadm", "trigger", "--action=change", device],
                                capture_output=True, check=False).returncode == 0
-    settle_disk_devices(disk)
+    settled = getattr(settle_disk_devices(disk), "returncode", 1) == 0
     seen = capture(["lsblk", "-dno", "PARTTYPE", device]).stdout.strip().lower()
-    return written == parttype and triggered and seen == parttype
+    return written == parttype and triggered and settled and seen == parttype
 
 
 def _retype_boot_partition(disk: str, part: int, device: str, mountpoint: Path) -> bool:
@@ -607,56 +607,87 @@ def boot_beside_windows(ctx, windows_guids: set[str]) -> str | None:
     return windows_esp
 
 
-def set_windows_esp_writable(ctx, writable: bool) -> None:
-    """Windows' ESP is mounted read-write only while the install writes to it."""
-    saved = ctx.state.get("windows_esp_manifest")
-    if saved:
-        _run_disk_cmd(["mount", "-o", f"remount,{'rw' if writable else 'ro'}", saved["mount"]],
-                      f"remounting Windows' ESP {'read-write' if writable else 'read-only'}")
+def _mounted_windows_esp(saved: dict) -> bool:
+    """Whether what is mounted at Windows' ESP's mountpoint is still that ESP,
+    by GPT partition GUID."""
+    source = capture(["findmnt", "-no", "SOURCE", saved["mount"]]).stdout.strip()
+    mounted = capture(["lsblk", "-dno", "PARTUUID", source]).stdout.strip().lower() if source else ""
+    return bool(mounted) and mounted == saved["partuuid"]
+
+
+def start_windows_esp_publication(ctx) -> None:
+    """Before omarchy-boot-switch install writes to Windows' ESP: check it is
+    still that ESP, note what is on it, arm the rollback, and only then mount
+    it read-write."""
+    saved = ctx.state["windows_esp_manifest"]
+    if not _mounted_windows_esp(saved):
+        raise RuntimeError(f"{saved['mount']} isn't Windows' ESP {saved['device']} any more")
+    ctx.state["windows_esp_publication"] = {"before": _esp_manifest(Path(saved["mount"]))}
+    _run_disk_cmd(["mount", "-o", "remount,rw", saved["mount"]], "remounting Windows' ESP read-write")
+
+
+def finish_windows_esp_publication(ctx) -> None:
+    """Once the install has written: record exactly what it created on
+    Windows' ESP, the only paths a rollback takes off, sync, and mount it
+    read-only again."""
+    saved, publication = ctx.state["windows_esp_manifest"], ctx.state["windows_esp_publication"]
+    now = _esp_manifest(Path(saved["mount"]))
+    publication["created"] = {"files": sorted(set(now["files"]) - set(publication["before"]["files"])),
+                              "dirs": sorted(set(now["dirs"]) - set(publication["before"]["dirs"]))}
+    if subprocess.run(["sync", "-f", saved["mount"]], capture_output=True, check=False).returncode != 0:
+        raise RuntimeError("syncing Windows' ESP failed")
+    _run_disk_cmd(["mount", "-o", "remount,ro", saved["mount"]], "remounting Windows' ESP read-only")
 
 
 def restore_windows_esp(ctx) -> None:
-    """After a failed install, take off Windows' ESP every file and directory
-    that wasn't there before, once what is mounted there is checked to be that
-    ESP. Nothing of what was there is ever written, so nothing needs copying
-    back; a file of its own that changed anyway is reported. Until that and a
-    sync succeed, the record of what was there stays, in a file it names."""
+    """After a failed install, take off Windows' ESP what the install's
+    publication created and nothing else, once what is mounted there is
+    checked to be that ESP. Before publication started nothing was written,
+    and nothing is touched. Whatever else changed since the ESP was first
+    looked at is reported, never undone. Until that and a sync succeed, the
+    record stays, in a file it names."""
     state = getattr(ctx, "state", None)
     saved = state.get("windows_esp_manifest") if isinstance(state, dict) else None
-    if not saved:
+    publication = state.get("windows_esp_publication") if isinstance(state, dict) else None
+    if not saved or not publication:
         return
     esp = Path(saved["mount"])
     problems = []
-    source = capture(["findmnt", "-no", "SOURCE", str(esp)]).stdout.strip()
-    mounted = capture(["lsblk", "-dno", "PARTUUID", source]).stdout.strip().lower() if source else ""
-    if not mounted or mounted != saved["partuuid"]:
+    if not _mounted_windows_esp(saved):
         problems.append(f"{esp} isn't Windows' ESP {saved['device']} any more")
     else:
-        subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
         now = _esp_manifest(esp)
-        for rel in sorted(set(now["files"]) - set(saved["files"])):
+        # Written to the end, the record says what; cut short, what is new since it began.
+        created = publication.get("created") or {
+            "files": sorted(set(now["files"]) - set(publication["before"]["files"])),
+            "dirs": sorted(set(now["dirs"]) - set(publication["before"]["dirs"]))}
+        subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
+        for rel in created["files"]:
             try:
-                (esp / rel).unlink()
+                (esp / rel).unlink(missing_ok=True)
             except OSError as exc:
                 problems.append(f"could not remove {rel}: {exc}")
-        for rel in sorted(set(now["dirs"]) - set(saved["dirs"]), key=lambda d: d.count("/"), reverse=True):
+        for rel in sorted(created["dirs"], key=lambda d: d.count("/"), reverse=True):
             try:
-                (esp / rel).rmdir()
+                if (esp / rel).is_dir():
+                    (esp / rel).rmdir()
             except OSError as exc:
                 problems.append(f"could not remove {rel}/: {exc}")
         problems += [f"{rel} changed, and was never Omarchy's to write" for rel, digest in saved["files"].items()
                      if now["files"].get(rel, digest) != digest]
         problems += [f"{rel} is missing" for rel in saved["files"] if rel not in now["files"]]
+        problems += [f"{rel} appeared, and isn't the install's, so it stays" for rel in sorted(now["files"])
+                     if rel not in saved["files"] and rel not in created["files"]]
         if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
             problems.append("sync failed")
     if problems:
         record = Path(tempfile.mkstemp(prefix="omarchy-windows-esp-", suffix=".json")[1])
-        record.write_text(json.dumps(saved, indent=1))
+        record.write_text(json.dumps({"before": saved, "publication": publication}, indent=1))
         for problem in problems:
             info(f"› Windows' ESP: {problem}")
         info(f"› what Windows' ESP held before the install is listed in {record}")
         return
-    state.pop("windows_esp_manifest", None)
+    state.pop("windows_esp_publication", None)
     info("› Windows' ESP is as it was")
 
 

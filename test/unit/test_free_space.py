@@ -747,6 +747,9 @@ class BootBesideWindowsTests(unittest.TestCase):
         fs.start_windows_esp_publication(self.ctx)
         (self.esp / "EFI/systemd").mkdir()
         (self.esp / "EFI/systemd/systemd-bootx64.efi").write_text("ours")
+        # Someone else writes elsewhere on the ESP while the install does.
+        (self.esp / "EFI/OEM").mkdir()
+        (self.esp / "EFI/OEM/tool.efi").write_text("not ours")
         (self.esp / "loader").mkdir()
         (self.esp / "loader/loader.conf").write_text("timeout 0\n")
         if finish:
@@ -761,7 +764,7 @@ class BootBesideWindowsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "isn't Windows' ESP"):
             fs.start_windows_esp_publication(self.ctx)
         self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
-        self.assertNotIn("windows_esp_publication", self.ctx.state)
+        self.assertNotIn("windows_esp_publishing", self.ctx.state)
 
     def test_a_failure_before_publication_touches_nothing(self):
         self.beside()
@@ -772,30 +775,29 @@ class BootBesideWindowsTests(unittest.TestCase):
         self.assertTrue((self.esp / "EFI/OEM/tool.efi").exists())
         self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
 
-    def test_a_failed_install_takes_back_off_windows_esp_only_what_it_published(self):
+    def test_a_failed_install_takes_back_off_windows_esp_only_what_it_may_have_written(self):
         self.publish()
-        created = self.ctx.state["windows_esp_publication"]["created"]
-        self.assertEqual(created["files"], ["EFI/systemd/systemd-bootx64.efi", "loader/loader.conf"])
         self.assertIn(["mount", "-o", "remount,ro", str(self.esp)], self.world.commands)
-        # Someone else's file, written after the publication.
-        (self.esp / "EFI/OEM").mkdir()
-        (self.esp / "EFI/OEM/tool.efi").write_text("not ours")
+        # And an image that went astray: not under EFI/systemd or loader, so it stays.
+        (self.esp / "EFI/Linux").mkdir()
+        (self.esp / "EFI/Linux/stray.efi").write_text("image")
         logged = []
         with mock.patch.object(fs, "info", side_effect=logged.append):
             fs.restore_windows_esp(self.ctx)
-        self.assertEqual(self.esp_files(), ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Microsoft", "EFI/Microsoft/Boot",
-                                            "EFI/Microsoft/Boot/bootmgfw.efi", "EFI/OEM", "EFI/OEM/tool.efi"])
+        self.assertEqual(self.esp_files(), ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Linux", "EFI/Linux/stray.efi",
+                                            "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi",
+                                            "EFI/OEM", "EFI/OEM/tool.efi"])
         self.assertTrue(any("EFI/OEM/tool.efi appeared" in line for line in logged))
         record = next(line.split(" in ", 1)[1] for line in logged if "is listed in" in line)
         Path(record).unlink()
 
-    def test_a_publication_cut_short_takes_back_what_is_new_since_it_began(self):
+    def test_a_publication_cut_short_takes_back_only_the_install_s_paths(self):
         self.publish(finish=False)
-        fs.restore_windows_esp(self.ctx)
+        with mock.patch.object(fs, "info"):
+            fs.restore_windows_esp(self.ctx)
         self.assertEqual(self.esp_files(), ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Microsoft", "EFI/Microsoft/Boot",
-                                            "EFI/Microsoft/Boot/bootmgfw.efi"])
+                                            "EFI/Microsoft/Boot/bootmgfw.efi", "EFI/OEM", "EFI/OEM/tool.efi"])
         self.assertIn(["sync", "-f", str(self.esp)], self.world.commands)
-        self.assertNotIn("windows_esp_publication", self.ctx.state)
 
     def test_a_restore_that_isnt_sure_of_the_partition_touches_nothing_and_keeps_the_record(self):
         self.publish()
@@ -804,9 +806,9 @@ class BootBesideWindowsTests(unittest.TestCase):
         with mock.patch.object(fs, "info", side_effect=logged.append):
             fs.restore_windows_esp(self.ctx)
         self.assertTrue((self.esp / "loader/loader.conf").exists())
-        self.assertIn("windows_esp_publication", self.ctx.state)
+        self.assertIn("windows_esp_publishing", self.ctx.state)
         record = next(line.split(" in ", 1)[1] for line in logged if "is listed in" in line)
-        self.assertEqual(json.loads(Path(record).read_text())["before"]["partuuid"], "aaaa-1")
+        self.assertEqual(json.loads(Path(record).read_text())["partuuid"], "aaaa-1")
         Path(record).unlink()
 
 

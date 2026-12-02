@@ -38,6 +38,10 @@ on:
         type: choice
         options: [stable, rc, edge, rehearsal]
         default: edge
+      xbootldr_omarchy_ref:
+        description: "omarchy branch the boot-beside-Windows job pins its runtime to"
+        type: string
+        default: quattro
   schedule:
     - cron: "37 5,17 * * *" # the rehearsal, at 05:37 and 17:37 UTC
 
@@ -528,12 +532,20 @@ jobs:
   # synthetic Windows-style disk (an ESP and an ext4 data partition with a
   # marker file), and checks the pre-existing partitions survive. --install-only
   # still runs those checks and the LUKS-sector check before it stops.
+  # With the channel's runtime, which may predate the boot beside Windows: the
+  # install then keeps Limine on an EFI partition of its own, and the job checks
+  # Windows' ESP and firmware entry are as they were. free-space-xbootldr below
+  # requires the boot beside Windows.
   free-space:
     name: "x86_64: free-space install"
     needs: build-x86_64
     runs-on: namespace-profile-untrusted-amd64-16x32
     timeout-minutes: 120
-    steps:
+    env:
+      ISO_ARTIFACT: iso-${{ github.run_id }}-x86_64
+      HARNESS_FLAGS: ""
+      RESULTS: free-space-test
+    steps: &free-space-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
@@ -546,21 +558,21 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: iso-${{ github.run_id }}-x86_64
+          name: ${{ env.ISO_ARTIFACT }}
 
       - name: Fetch the ISO again
         if: steps.fetch-iso.outcome != 'success'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: iso-${{ github.run_id }}-x86_64
+          name: ${{ env.ISO_ARTIFACT }}
 
       # The same container and tools as the install job: Arch's current QEMU
       # and OVMF at the paths the harness expects.
       - name: Install into the free space of a Windows-style disk
         run: |
           sudo chmod 0666 /dev/kvm
-          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w -e HARNESS_FLAGS \
             ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
               # pacman 7 fails every sync on a kernel without Landlock, which
               # these runners have; builder/build-iso.sh does the same.
@@ -574,7 +586,7 @@ jobs:
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
                 pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
-                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                  imagemagick tesseract tesseract-data-eng mtools edk2-shell dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
               done
@@ -583,7 +595,8 @@ jobs:
               printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
               chmod 0755 /usr/local/bin/omarchy-pkg-add
               qemu-system-x86_64 --version | head -1
-              ./bin/omarchy-iso-test release/*.iso --free-space --install-only \
+              # shellcheck disable=SC2086 # HARNESS_FLAGS is a list of flags
+              ./bin/omarchy-iso-test release/*.iso --free-space $HARNESS_FLAGS --install-only \
                 --no-preview --memory 8192 --timeout 1800
             '
 
@@ -603,7 +616,7 @@ jobs:
           # Not install-test-*: that prefix is the comment workflow's
           # per-architecture result artifacts, and install-test-artifacts-test.sh
           # holds that contract.
-          name: free-space-test-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
+          name: ${{ env.RESULTS }}-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
           path: |
             test-runs/status
             test-runs/*/runs/*/*.png
@@ -612,6 +625,58 @@ jobs:
             test-runs/*/runs/*/*.json
           if-no-files-found: ignore
           retention-days: 14
+
+  # An ISO whose runtime is pinned to an omarchy that boots beside Windows
+  # (bin/omarchy-boot-partitions), by the rehearsal's pin engine, for the job
+  # below. A pinned runtime without it fails here rather than skipping.
+  build-xbootldr:
+    name: "x86_64: build the ISO with a runtime that boots beside Windows"
+    needs: arches
+    if: needs.arches.outputs.x86_64 == 'true'
+    runs-on: namespace-profile-untrusted-amd64-16x32
+    timeout-minutes: 75
+    env:
+      XBOOTLDR_OMARCHY_REF: ${{ inputs.xbootldr_omarchy_ref || 'quattro' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the ISO
+        run: |
+          commit=$(git ls-remote https://github.com/omacom/omarchy.git "refs/heads/$XBOOTLDR_OMARCHY_REF" | cut -f1)
+          [ -n "$commit" ] || { echo "::error::omarchy has no branch $XBOOTLDR_OMARCHY_REF"; exit 1; }
+          pinned=$(./test/rehearsal-pins x86_64 "$RUNNER_TEMP/xbootldr" "$commit")
+          echo "$pinned" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -f "$RUNNER_TEMP/xbootldr/omarchy/bin/omarchy-boot-partitions" ] ||
+            { echo "::error::omarchy $XBOOTLDR_OMARCHY_REF ($commit) has no bin/omarchy-boot-partitions, so its installs can't boot beside Windows"; exit 1; }
+          NO_BOOT_OFFER=1 ./bin/omarchy-iso-make --fast --local-source "$RUNNER_TEMP/xbootldr/omarchy" "$RUNNER_TEMP/xbootldr/omarchy-pkgs" --rehearsal
+
+      - name: Hand the ISO to the free-space job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iso-xbootldr-${{ github.run_id }}-x86_64
+          overwrite: true
+          path: release/*.iso
+          compression-level: 0
+          retention-days: 7
+
+  # The free-space install with a runtime that boots beside Windows, which it
+  # requires: systemd-boot on Windows' ESP, the images on an XBOOTLDR
+  # partition, Windows' files and firmware entry as they were.
+  free-space-xbootldr:
+    name: "x86_64: free-space install booting beside Windows"
+    needs: build-xbootldr
+    runs-on: namespace-profile-untrusted-amd64-16x32
+    timeout-minutes: 120
+    env:
+      ISO_ARTIFACT: iso-xbootldr-${{ github.run_id }}-x86_64
+      HARNESS_FLAGS: --require-boot-beside-windows
+      RESULTS: free-space-xbootldr-test
+    steps: *free-space-steps
 
   install-aarch64:
     name: "aarch64: ${{ matrix.name }}"

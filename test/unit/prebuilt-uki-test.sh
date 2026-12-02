@@ -94,7 +94,7 @@ uki_branch=$(awk '
 ' "$builder")
 [[ $uki_branch == *build_n1x_prebuilt_uki* ]] || fail "could not extract the OMARCHY_SNAPDRAGON and RTX Spark pre-built UKI branches"
 
-# run_uki_build <name> <splash: 1 or ""> <snapdragon: 1 or ""> <parallel: 1 or 0>
+# run_uki_build <name> <splash: 1 or ""> <snapdragon: 1 or ""> <parallel: 1 or 0> [cix: 1 or ""]
 # runs those steps in the builder's order on an aarch64 host with n1x.sh. Each
 # builder it starts writes its name to $work/calls-<name>.
 run_uki_build() {
@@ -103,6 +103,7 @@ run_uki_build() {
   local splash=$2
   local snapdragon=$3
   local parallel=$4
+  local cix=${5:-}
   local root="$work/root-$name" log="$work/chroot-$name.log" calls="$work/calls-$name"
   mkdir -p "$root/var/lib/omarchy-iso" "$root/etc/kernel" "$root/usr/lib/initcpio/install" \
     "$root/usr/share/omarchy/install/hardware"
@@ -129,6 +130,7 @@ LAY
   (
     image_kver="7.3.6-2-omarchy"
     OMARCHY_SNAPDRAGON=$snapdragon
+    OMARCHY_CIX=$cix
     OMARCHY_FAST_COMPRESSION=
     prebuilt_async=$parallel
     uname() { echo aarch64; }
@@ -200,6 +202,10 @@ for parallel in 0 1; do
   expect_builds "splash-ordinary-$parallel" "generic n1x"
   [[ -f "$work/root-splash-ordinary-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
     fail "splash ordinary build did not record prebuilt-uki.splash"
+  run_uki_build "splash-cix-$parallel" 1 "" "$parallel" 1
+  expect_builds "splash-cix-$parallel" generic
+  [[ -f "$work/root-splash-cix-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
+    fail "splash CIX build did not record prebuilt-uki.splash"
 done
 grep -Fq "OMARCHY_SPLASH_NO_KMS=1" "$work/chroot-splash-ordinary-0.log" ||
   fail "splash generic UKI must pass OMARCHY_SPLASH_NO_KMS=1"

@@ -79,11 +79,12 @@ The pre-disk summary lists only answers the user gave (and is skipped if only us
 ```bash
 ./bin/omarchy-iso-make --arch aarch64 --local-source ../omarchy-installer ../omarchy-pkgs
 ./bin/omarchy-iso-make --snapdragon --local-source ../omarchy-installer ../omarchy-pkgs
+./bin/omarchy-iso-make --cix --local-source ../omarchy-installer ../omarchy-pkgs
 ```
 
-The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the RTX Spark NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. Apple Silicon Macs install from macOS instead.
+The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the RTX Spark NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. The CIX image (`--cix`) boots `linux-omarchy-cix` for Radxa Orion O6 / O6N boards and keeps board-specific early display modules, CMA/clock boot flags, and Mali firmware off the plain `aarch64` image (see [docs/radxa.md](docs/radxa.md)). Apple Silicon Macs install from macOS instead.
 
-Both images default to the stable channel (`--rc` or `--edge` selects another via `configs/pacman-online-aarch64-<channel>.conf` and `arm-*mirror.omarchy.org`) and build on `linux-omarchy`; `--package-dir` can place a test kernel or pinned packages ahead of it (see [docs/n1x.md](docs/n1x.md)). At install time, `omarchy-hw-platform` detects the board, extracts any matching platform layer, installs remaining platform packages from the offline mirror, and — on Snapdragon machines with Windows — copies vendor-signed firmware off the Windows partition before touching the disk. The build refuses a runtime missing the platform detector or `install/hardware/qualcomm/`.
+All aarch64 images default to the stable channel (`--rc` or `--edge` selects another via `configs/pacman-online-aarch64-<channel>.conf` and `arm-*mirror.omarchy.org`); plain and Snapdragon images build on `linux-omarchy` while `--cix` builds on `linux-omarchy-cix`, and `--package-dir` can place a test kernel or pinned packages ahead of the channel (see [docs/n1x.md](docs/n1x.md) and [docs/radxa.md](docs/radxa.md)). At install time, `omarchy-hw-platform` detects the board, extracts any matching platform layer, installs remaining platform packages from the offline mirror, and — on Snapdragon machines with Windows — copies vendor-signed firmware off the Windows partition before touching the disk. The build refuses a runtime missing the platform detector or the selected variant's hardware setup.
 
 ## Testing the ISO
 
@@ -196,3 +197,4 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
 - [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.
+- [Radxa Orion O6 / O6N](docs/radxa.md) — CIX Sky1 `--cix` image builds on `linux-omarchy-cix`, firmware/BIOS settings, and serial debug notes.

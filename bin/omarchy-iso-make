@@ -7,6 +7,7 @@ LOCAL_OMARCHY_PATH=""
 LOCAL_PKGS_PATH=""
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
 SNAPDRAGON=""
+CIX=""
 N1X_DEV_SSH_KEY=""
 PACKAGE_DIR=""
 OEM_CONFIG=""
@@ -32,6 +33,14 @@ while [[ $# -gt 0 ]]; do
     # UKI, Qualcomm firmware and every OEM's firmware package. Only this image
     # carries them, so the plain aarch64 one stays lean for NVIDIA and Pi.
     SNAPDRAGON=1
+    OMARCHY_ARCH=aarch64
+    shift
+    ;;
+  --cix)
+    # The aarch64 image for CIX Sky1 boards (Radxa Orion O6 / O6N): boots
+    # linux-omarchy-cix with Orion early display handoff, CMA/clock boot
+    # flags, and Mali firmware kept off the plain aarch64 image.
+    CIX=1
     OMARCHY_ARCH=aarch64
     shift
     ;;
@@ -158,7 +167,7 @@ while [[ $# -gt 0 ]]; do
   *)
     echo "Unknown option: $1"
     echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
-    echo "       $0 --arch aarch64|--snapdragon [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
+    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
     exit 1
     ;;
   esac
@@ -166,6 +175,14 @@ done
 
 if [[ -n $SNAPDRAGON && $OMARCHY_ARCH != aarch64 ]]; then
   echo "Error: --snapdragon builds an aarch64 image" >&2
+  exit 1
+fi
+if [[ -n $CIX && $OMARCHY_ARCH != aarch64 ]]; then
+  echo "Error: --cix builds an aarch64 image" >&2
+  exit 1
+fi
+if [[ -n $SNAPDRAGON && -n $CIX ]]; then
+  echo "Error: --snapdragon and --cix cannot be combined" >&2
   exit 1
 fi
 
@@ -242,6 +259,9 @@ fi
 CONTAINER_IMAGE=docker.io/archlinux/archlinux@sha256:a1cd6a460b8c8d2c9e9482d7853b7acab4888f448a7914fdc676ce037ff0a5dc
 CONTAINER_PLATFORM_ARGS=()
 OMARCHY_KERNEL=linux-omarchy
+if [[ -n $CIX ]]; then
+  OMARCHY_KERNEL=linux-omarchy-cix
+fi
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   if [[ -n $PACKAGE_DIR ]]; then
     [[ -d $PACKAGE_DIR ]] || { echo "Error: package directory not found at $PACKAGE_DIR" >&2; exit 1; }
@@ -328,6 +348,7 @@ DOCKER_ARGS=(
   -e "OMARCHY_FAST_COMPRESSION=${OMARCHY_FAST_COMPRESSION:-}"
   -e "OMARCHY_ARCH=$OMARCHY_ARCH"
   -e "OMARCHY_SNAPDRAGON=$SNAPDRAGON"
+  -e "OMARCHY_CIX=$CIX"
   -e "OMARCHY_KERNEL=$OMARCHY_KERNEL"
   -e "OMARCHY_N1X_DEV_SSH=${N1X_DEV_SSH_KEY:+1}"
   # Optional overrides of the Omarchy package pair build-iso.sh installs, e.g.
@@ -377,7 +398,7 @@ fi
 if [[ -z "$NO_CACHE" ]]; then
   # The Snapdragon image's mirror holds 1 GiB the plain aarch64 one prunes, so
   # each keeps its own rather than downloading it again after the other.
-  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}/airootfs/var/cache/omarchy"
+  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}/airootfs/var/cache/omarchy"
   if [[ $OMARCHY_ARCH == x86_64 ]]; then
     # Keep the historical cache path for x86_64 builds.
     OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}/airootfs/var/cache/omarchy"
@@ -407,7 +428,7 @@ iso_name=omarchy
 [[ ${OMARCHY_OEM_INSTALL:-} == "1" ]] && iso_name=omarchy-oem
 [[ -n $PRESET ]] && iso_name=$iso_name-$PRESET
 latest_iso=$(\ls -t "$BUILD_RELEASE_PATH"/"$iso_name"-*.iso | head -n1)
-iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
+iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${CIX:+-cix}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
 mv -f "$latest_iso" "$iso_ref"
 
 if [[ -z "${NO_BOOT_OFFER:-}" ]]; then

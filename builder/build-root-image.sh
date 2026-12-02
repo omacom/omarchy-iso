@@ -1450,7 +1450,7 @@ CONF
         prebuilt_pids+=("$generic_uki_pid")
       fi
       n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
-      if [[ $(uname -m) == aarch64 && -f $n1x_script ]]; then
+      if [[ $(uname -m) == aarch64 && -z ${OMARCHY_CIX:-} && -f $n1x_script ]]; then
         n1x_overlay_direct=1 build_n1x_prebuilt_uki "$n1x_script" "$prebuilt_out" >"$n1x_uki_log" 2>&1 &
         n1x_uki_pid=$!
         prebuilt_pids+=("$n1x_uki_pid")
@@ -1508,7 +1508,7 @@ CONF
   # layer, which the installer extracts on an RTX Spark, so the driver in the UKI is
   # the one on disk.
   n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
-  if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]]; then
+  if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -z ${OMARCHY_CIX:-} && -f $n1x_script ]]; then
     build_n1x_prebuilt_uki "$n1x_script" || {
       echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
       rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.modules" \

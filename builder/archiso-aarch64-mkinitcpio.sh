@@ -2,6 +2,7 @@
 
 configure_archiso_aarch64_mkinitcpio() {
   local config=$1
+  local cix=${2:-}
   local hook hook_body hook_line modules_line replacement
   local -a filtered_hooks=() hook_lines=() hooks=() module_lines=() modules=()
   local -a early_input_modules=(
@@ -84,6 +85,11 @@ configure_archiso_aarch64_mkinitcpio() {
   # excluding memtest86+ makes mkinitcpio report an incomplete ARM64 image.
   # Plymouth stays: 26.134.222-2 aborted in the GB10 initramfs, but -3 runs
   # there.
+  # CIX builds carry Orion display drivers for GRUB's board-scoped earlymodules
+  # handoff; the plain aarch64 and Snapdragon images omit them.
+  if [[ -n $cix ]]; then
+    filtered_hooks+=(omarchy-radxa-orion-live)
+  fi
   # Last, so it runs after base, which adds the init_functions it quiets
   # (builder/qualcomm/quiet-efivars-install).
   filtered_hooks+=(omarchy_quiet_efivars)
@@ -95,7 +101,11 @@ configure_archiso_aarch64_mkinitcpio() {
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.
-  modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}")
+  if [[ -n $cix ]]; then
+    modules+=("${early_input_modules[@]}")
+  else
+    modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}")
+  fi
   printf -v modules_line 'MODULES=(%s)' "${modules[*]}"
   printf '%s\n' "$modules_line" >>"$config"
 

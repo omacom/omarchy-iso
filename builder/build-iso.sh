@@ -1514,7 +1514,20 @@ stage_snapdragon_firmware() {
       --zap-manifest "$provided_root/usr/share/omarchy-iso/qcom-live-zap.list" \
       "${qcom_tree_packages[@]}" "$offline_mirror_dir/$qcom_kernel_file" \
       "$root_image_dir/qcom-firmware" "${qcom_firmware_files[@]}"
-    stage_live_qcom_provided_lists "$provided_root" "${qcom_firmware_files[@]}"
+    # Include shipped omarchy-platform-qualcomm board-support packages as well:
+    # they can carry provided.d lists for boot-firmware-loaded blobs (e.g.
+    # Glymur SOCCP) without providing qcom-firmware-<folder>.
+    mapfile -t qcom_provided_files < <(
+      {
+        (( ${#qcom_firmware_files[@]} )) && printf '%s\n' "${qcom_firmware_files[@]}"
+        while IFS= read -r file; do
+          [[ -n $file ]] && printf '%s\n' "$offline_mirror_dir/$file"
+        done < <(comm -12 \
+          <(qcom_platform_package_files "$offline_mirror_dir/offline.db.tar.gz") \
+          <(LC_ALL=C sort -u "$shipped_list"))
+      } | LC_ALL=C sort -u
+    )
+    stage_live_qcom_provided_lists "$provided_root" "${qcom_provided_files[@]}"
   fi
 }
 

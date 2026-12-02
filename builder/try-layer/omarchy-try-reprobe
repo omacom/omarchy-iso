@@ -53,4 +53,15 @@ for device in "$sysfs"/bus/platform/devices/*; do
       ;;
   esac
 done
+
+# The live installer blacklists applesmc because linux-t2's copy oopses on
+# pre-T2 Macs. applesmc binds via DMI rather than PCI, so udev never loads it
+# after soft-reboot; load it here on T2 Macs so t2fanrd finds the fans.
+for device in "$sysfs"/bus/pci/devices/*; do
+  [[ -r $device/vendor && -r $device/device ]] || continue
+  [[ $(<"$device/vendor") == "0x106b" ]] || continue
+  case $(<"$device/device") in
+    0x1801 | 0x1802) modprobe -qb applesmc 2>/dev/null || true; break ;;
+  esac
+done
 exit 0

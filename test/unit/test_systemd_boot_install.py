@@ -422,7 +422,7 @@ class SystemdBootInstallTest(unittest.TestCase):
                                                   "files": {}, "dirs": []}
         (self.root / "etc").mkdir(parents=True, exist_ok=True)
 
-    def finalize_beside_windows(self, firmware):
+    def finalize_beside_windows(self, firmware, prebuilt=False):
         self.beside_windows()
         self.write("etc/machine-id", MACHINE_ID + "\n")
         self.write("etc/snapper/configs/root", "")
@@ -432,7 +432,8 @@ class SystemdBootInstallTest(unittest.TestCase):
         with mock.patch.object(phases.subprocess, "run", firmware.run):
             phases._install_limine_efi(self.ctx, esp_mount="/efi", disk=Path("/dev/vda"), part=1)
             with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
-                    mock.patch.object(phases, "_prebuilt_initramfs_for_systemd_boot", return_value=None):
+                    mock.patch.object(phases, "_prebuilt_initramfs_for_systemd_boot",
+                                      wraps=phases._prebuilt_initramfs_for_systemd_boot if prebuilt else (lambda _ctx: None)):
                 phases.finalize_systemd_boot(self.ctx)
 
     def test_beside_windows_the_install_names_both_partitions_to_the_boot_tooling(self):
@@ -776,6 +777,32 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(data, b"INITRD-BYTES-16b")
         # Staged temp file must be removed after omarchy-boot-switch returns.
         self.assertFalse((self.root / chroot_path.lstrip("/")).exists())
+
+    def test_beside_windows_the_prebuilt_initramfs_goes_in_inside_the_publication_window(self):
+        self._seed_prebuilt_splash_uki()
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        firmware = FakeFirmware(self)
+        roomy = types.SimpleNamespace(total=2 << 30, used=0, free=2 << 30)
+        with mock.patch.object(phases.shutil, "disk_usage", return_value=roomy):
+            self.finalize_beside_windows(firmware, prebuilt=True)
+        install = next(i for i, c in enumerate(firmware.commands) if "omarchy-boot-switch" in c)
+        self.assertIn("--initramfs", firmware.commands[install])
+        rw = next(i for i, c in enumerate(firmware.commands) if c[:3] == ["mount", "-o", "remount,rw"])
+        create = next(i for i, c in enumerate(firmware.commands) if c[:2] == ["efibootmgr", "--create"])
+        self.assertLess(rw, install)
+        self.assertLess(install, create)
+        self.assertEqual(list((self.root / "var/lib/omarchy-iso").glob(".prebuilt-initramfs-*")), [])
+
+    def test_beside_windows_the_prebuilt_space_check_is_the_xbootldr_partition_s(self):
+        self._seed_prebuilt_splash_uki()
+        self.beside_windows()
+        (self.root / "efi").mkdir(parents=True, exist_ok=True)
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        checked = []
+        roomy = types.SimpleNamespace(total=2 << 30, used=0, free=2 << 30)
+        with mock.patch.object(phases.shutil, "disk_usage", side_effect=lambda path: checked.append(Path(path)) or roomy):
+            self.assertIsNotNone(phases._prebuilt_initramfs_for_systemd_boot(self.ctx))
+        self.assertEqual(checked, [self.root / "boot"])
 
     def test_systemd_boot_rebuilds_when_prebuilt_initrd_is_ineligible(self):
         cases = (

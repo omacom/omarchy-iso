@@ -5522,8 +5522,9 @@ def _prebuilt_initramfs_for_systemd_boot(
 
     # Verify the target ESP can hold the larger generic UKI (plus omarchy-boot-sync's
     # 8 MiB headroom and profile/loader slack). On tight shared ESPs, fall back to
-    # building the smaller autodetected machine-specific UKI locally.
-    esp_root = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    # building the smaller autodetected machine-specific UKI locally. Beside
+    # Windows the images go on the XBOOTLDR partition, so that is what's checked.
+    esp_root = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
     if esp_root.is_dir():
         try:
             extra_bytes = sum(len(data) for _, data in qualcomm_fw_payload)

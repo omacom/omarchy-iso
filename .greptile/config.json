@@ -38,7 +38,7 @@
       "omacom/omarchy-pkgs"
     ]
   },
-  "instructions": "This repository builds the Omarchy installation ISOs (x86_64, aarch64, Snapdragon, NVIDIA N1x, OEM, and pre-installed VM images), the bundled offline package mirror, the live Try Omarchy environment, and the installer orchestrator. Bugs here produce unbootable media or destroy user drives. Focus on real logic, boot, storage, encryption, offline-mirror, and release-safety defects; for every finding, state the concrete input, hardware state, or command sequence that triggers it. Do not invent speculative edge cases that existing guards already reject, and do not repeat lint checks already enforced by CI.",
+  "instructions": "This repository builds the Omarchy installation ISOs (x86_64, aarch64, Snapdragon, NVIDIA RTX Spark, OEM, and pre-installed VM images), the bundled offline package mirror, the live Try Omarchy environment, and the installer orchestrator. Bugs here produce unbootable media or destroy user drives. Focus on real logic, boot, storage, encryption, offline-mirror, and release-safety defects; for every finding, state the concrete input, hardware state, or command sequence that triggers it. Do not invent speculative edge cases that existing guards already reject, and do not repeat lint checks already enforced by CI.",
   "rules": [
     {
       "id": "disk-safety-and-encryption",
@@ -55,7 +55,7 @@
     },
     {
       "id": "atomic-boot-and-uki-safety",
-      "rule": "Never modify a published discoverable boot binary (such as EFI/Linux/*.efi on a live or target ESP) in place: write to a non-discoverable staging path, finish all mutations and PE/size checks, publish with a same-filesystem atomic rename (os.replace or mv), and clean up staging files without masking the primary error. Pre-built target UKI reuse must verify an exact match (kernel, cmdline, vconsole/keymap, splash/hooks, firmware, and target UKI size ceiling) and fall back to a full rebuild whenever an overlay cannot faithfully match target state (preserving the explicit legacy Plymouth Limine-only fallback when cmdline embedding fails). Build-time size ceilings must fail the build when exceeded for mandatory live artifacts (build-iso.sh, live-uki.sh) and the generic pre-built target UKI (build-root-image.sh), while oversized optional platform pre-built UKIs (N1x, Qualcomm) are discarded so the installer rebuilds them on target.",
+      "rule": "Never modify a published discoverable boot binary (such as EFI/Linux/*.efi on a live or target ESP) in place: write to a non-discoverable staging path, finish all mutations and PE/size checks, publish with a same-filesystem atomic rename (os.replace or mv), and clean up staging files without masking the primary error. Pre-built target UKI reuse must verify an exact match (kernel, cmdline, vconsole/keymap, splash/hooks, firmware, and target UKI size ceiling) and fall back to a full rebuild whenever an overlay cannot faithfully match target state (preserving the explicit legacy Plymouth Limine-only fallback when cmdline embedding fails). Build-time size ceilings must fail the build when exceeded for mandatory live artifacts (build-iso.sh, live-uki.sh) and the generic pre-built target UKI (build-root-image.sh), while oversized optional platform pre-built UKIs (RTX Spark, Qualcomm) are discarded so the installer rebuilds them on target.",
       "scope": [
         "configs/airootfs/usr/share/omarchy-iso/orchestrator/**",
         "builder/qualcomm/**",
@@ -117,7 +117,7 @@
     },
     {
       "id": "cross-arch-and-cross-release-compat",
-      "rule": "Shared build, boot, mirror, and VM scripts run across x86_64 and aarch64 (including Snapdragon and N1x) and across both edge and stable releases. Flag x86_64-only packages, binaries, or boot flags used unconditionally on aarch64 (and vice versa), and preserve older-stable compatibility in vm-seal and upgrade tests (such as SDDM autologin fallback on pre-greetd images).",
+      "rule": "Shared build, boot, mirror, and VM scripts run across x86_64 and aarch64 (including Snapdragon and RTX Spark) and across both edge and stable releases. Flag x86_64-only packages, binaries, or boot flags used unconditionally on aarch64 (and vice versa), and preserve older-stable compatibility in vm-seal and upgrade tests (such as SDDM autologin fallback on pre-greetd images).",
       "scope": [
         "builder/**",
         "configs/airootfs/**",

@@ -41,13 +41,31 @@ def wait_for_calibration(unit, timeout=120):
         time.sleep(1)
 
 
+def check_pacman_init_disabled(report):
+    """archiso's pacman-init.service stays installed for manual recovery,
+    disabled on live boot, and never runs."""
+    result, _ = command([
+        'systemctl', 'show', 'pacman-init.service',
+        '--property=LoadState,UnitFileState,ActiveState,InactiveExitTimestampMonotonic',
+    ], text=True)
+    status = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    report['pacman_init'] = status
+    assert (
+        status.get('LoadState') == 'loaded'
+        and status.get('UnitFileState') == 'disabled'
+        and status.get('ActiveState') == 'inactive'
+        and status.get('InactiveExitTimestampMonotonic') == '0'
+    ), f'pacman-init.service must remain installed, disabled, and inactive: {status}'
+
+
 def check_ran_alone(calibration, report):
     """What we control of the benchmark: in a VM the boot's other jobs start
-    only once it has exited."""
+    only once it has exited, and archiso's unused pacman-init never runs."""
     def stamp(unit, event):
         result, _ = command(['systemctl', 'show', unit, '--value', f'--property=ExecMain{event}TimestampMonotonic'], text=True)
         return int(result.stdout)
 
+    check_pacman_init_disabled(report)
     finished = stamp(calibration.UNIT, 'Exit')
     report['others_started'] = {unit: stamp(unit, 'Start') for unit in (
         'omarchy-mirror-verify.service', 'omarchy-root-image-verify.service',

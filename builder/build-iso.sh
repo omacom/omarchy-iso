@@ -302,6 +302,14 @@ rm -rf "$build_cache_dir/airootfs/etc/xdg/reflector"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/iwd.service"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/ModemManager.service"
 
+# The live ISO's /etc/pacman.conf only enables the bundled [offline] repo with
+# SigLevel = Never, and both the installed system (omarchy-target-keyring-early)
+# and Try Omarchy build their own keyrings. Drop archiso's pacman-init.service
+# from live boot so gpg key generation and --populate never burn CPU beside
+# omarchy-luks-calibrate.service or an uncached luksFormat. Leave the unit file
+# unmasked so `systemctl start pacman-init` still works on demand.
+rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/pacman-init.service"
+
 # Bring in our archiso profile additions.
 cp -r /configs/* "$build_cache_dir/"
 install -Dm755 /usr/local/bin/omarchy-image-write "$build_cache_dir/airootfs/usr/local/bin/omarchy-image-write"
@@ -356,7 +364,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # the Qualcomm firmware staging before media discovery was proven with.
   rm -f "$build_cache_dir/airootfs/etc/initcpio/hooks/udev"
   boot_splash_kernel_options="quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0 disablehooks=plymouth plymouth.enable=0 "
-  # The N1x firmware's SPCR serial console would take the console from the
+  # The RTX Spark firmware's SPCR serial console would take the console from the
   # panel, hence console=tty0 acpi=nospcr.
   kernel_options="console=tty0 acpi=nospcr initramfs_async=0"
   if [[ -n $OMARCHY_SNAPDRAGON ]]; then
@@ -622,7 +630,7 @@ fi
 # them apart and carry each one's setup and packages. Refuse a runtime from
 # before the platform detector, the Snapdragon setup or a platform's package
 # list: a Snapdragon laptop installed from it would have no device tree to boot
-# with, and a GB10 or an N1x would get none of its own packages.
+# with, and a GB10 or an RTX Spark would get none of its own packages.
 platform_lists=()
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   required_platform_files=(bin/omarchy-hw-platform install/omarchy-aarch64-n1x.packages install/omarchy-aarch64-gb10.packages)
@@ -652,7 +660,7 @@ fi
 
 # aarch64 takes the runtime's own default sets, as omarchy-pkg-defaults composes
 # them: the base list, then the aarch64 additions (zram-generator, rtkit) and a
-# platform's own (the N1x kernel and NVIDIA stack, say), minus the base packages
+# platform's own (the RTX Spark kernel and NVIDIA stack, say), minus the base packages
 # with no aarch64 build anywhere (its x86_64-only list). The installer asks the
 # machine which platform it is on and installs that platform's set, so the image
 # carries one list per platform and the plain aarch64 one for every other
@@ -1464,7 +1472,7 @@ write_root_image_sha256() {
   # (orchestrator prepare_install_target), so a truncated copy on a badly
   # flashed USB fails the install while it is still free to fail. Next to the
   # image, so it ships on the ISO beside it. A platform layer next to the image
-  # (the N1x's, build-root-image.sh) is listed in the same file, so the same
+  # (the RTX Spark's, build-root-image.sh) is listed in the same file, so the same
   # boot-time `sha256sum --check` covers it.
   (
     cd "$root_image_dir"

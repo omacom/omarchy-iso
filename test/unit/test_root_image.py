@@ -819,6 +819,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     ):
                         stack.enter_context(mock.patch.object(phases_impl, name))
                     stack.enter_context(mock.patch.object(phases_impl, "_platform_delta_packages", return_value=[]))
+                    stack.enter_context(mock.patch.object(phases_impl, "_sync_offline_target_db", side_effect=lambda *a: events.append("sync_offline_db")))
                     stack.enter_context(mock.patch.object(phases_impl, "_configure_limine_boot", side_effect=lambda *a: events.append("limine")))
                     stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", return_value=True))
                     stack.enter_context(mock.patch.object(phases_impl, "_start_target_keyring_init", side_effect=lambda c: events.append("start_keyring")))
@@ -835,6 +836,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     phases_impl.arch_install_system(ctx)
 
                 self.assertLess(events.index("start_keyring"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("create_users"))
                 self.assertNotIn("join_keyring", events)

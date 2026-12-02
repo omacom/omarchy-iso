@@ -81,7 +81,7 @@ The pre-disk summary lists only answers the user gave (and is skipped if only us
 ./bin/omarchy-iso-make --snapdragon --local-source ../omarchy-installer ../omarchy-pkgs
 ```
 
-The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the N1x NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. Apple Silicon Macs install from macOS instead.
+The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the RTX Spark NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. Apple Silicon Macs install from macOS instead.
 
 Both images default to the stable channel (`--rc` or `--edge` selects another via `configs/pacman-online-aarch64-<channel>.conf` and `arm-*mirror.omarchy.org`) and build on `linux-omarchy`; `--package-dir` can place a test kernel or pinned packages ahead of it (see [docs/n1x.md](docs/n1x.md)). At install time, `omarchy-hw-platform` detects the board, extracts any matching platform layer, installs remaining platform packages from the offline mirror, and — on Snapdragon machines with Windows — copies vendor-signed firmware off the Windows partition before touching the disk. The build refuses a runtime missing the platform detector or `install/hardware/qualcomm/`.
 
@@ -169,7 +169,7 @@ Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.
 
 ### Nightly builds and `latest.json`
 
-`.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus N1x install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
+`.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus RTX Spark install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
 
 Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. The image's disk is encrypted like any install, and `vm-seal` turns on Passwordless Login so it boots without a prompt; its passphrase and key are public, so that encryption protects nothing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
 
@@ -195,4 +195,4 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
 - [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
-- [NVIDIA N1x laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for N1x laptops.
+- [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.

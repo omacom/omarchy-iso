@@ -231,6 +231,22 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertIn("--hookdir", self.commands[1])
         self.assertEqual(self.commands[1][-2:], ["-R", "limine"])
 
+    def test_the_stack_swap_refreshes_stale_offline_db_before_running_pacman(self):
+        self.write("var/lib/pacman/sync/offline.db", b"stale-pre-recompress-db")
+        (self.mirror / "offline.db.tar.gz").write_bytes(b"recompressed-db-bytes")
+        (self.mirror / "offline.db").symlink_to("offline.db.tar.gz")
+        db_seen_by_pacman = []
+
+        def record_db(command, **_kwargs):
+            self.commands.append(list(command))
+            db_seen_by_pacman.append((self.root / "var/lib/pacman/sync/offline.db").read_bytes())
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(phases.subprocess, "run", record_db):
+            phases._install_systemd_boot_stack(self.ctx)
+
+        self.assertEqual(db_seen_by_pacman, [b"recompressed-db-bytes"])
+
     def test_the_loader_goes_on_the_esp_with_an_omarchy_boot_entry(self):
         self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
         with mock.patch.object(phases, "_register_limine_efi_entry") as register:
@@ -415,7 +431,8 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
         with mock.patch.object(phases.subprocess, "run", firmware.run):
             phases._install_limine_efi(self.ctx, esp_mount="/efi", disk=Path("/dev/vda"), part=1)
-            with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+            with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                    mock.patch.object(phases, "_prebuilt_initramfs_for_systemd_boot", return_value=None):
                 phases.finalize_systemd_boot(self.ctx)
 
     def test_beside_windows_the_install_names_both_partitions_to_the_boot_tooling(self):
@@ -715,6 +732,97 @@ class SystemdBootInstallTest(unittest.TestCase):
                 self.validate()
 
 
+    def _seed_prebuilt_splash_uki(self):
+        import hashlib
+
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", CMDLINE + "\n")
+        self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# supports --initramfs\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        self.write("usr/lib/modules/7.3-omarchy/modules.dep", "")
+        mk_conf = b"HOOKS=(base udev omarchy-splash)\n"
+        self.write("etc/mkinitcpio.conf", mk_conf)
+        digest = hashlib.sha256(mk_conf).hexdigest()
+        self.write("var/lib/omarchy-iso/prebuilt-uki.efi", uki(CMDLINE.encode()))
+        self.write("var/lib/omarchy-iso/prebuilt-uki.kernel", "linux-omarchy\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.kver", "7.3-omarchy\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.keymap", "\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.modules", "")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.dropins", f"{digest}  mkinitcpio.conf\n")
+        self.write("var/lib/omarchy-iso/prebuilt-uki.splash", "")
+
+    def test_systemd_boot_reuses_prebuilt_splash_initrd_and_cleans_up(self):
+        self._seed_prebuilt_splash_uki()
+        seen_initramfs = []
+
+        def capture_install(command, **_kwargs):
+            self.commands.append(list(command))
+            if "--initramfs" in command:
+                arg = command[command.index("--initramfs") + 1]
+                pkg, _, chroot_path = arg.partition("=")
+                host_file = self.root / chroot_path.lstrip("/")
+                seen_initramfs.append((pkg, chroot_path, host_file.read_bytes()))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases.subprocess, "run", capture_install):
+            phases.finalize_systemd_boot(self.ctx)
+
+        self.assertEqual(len(seen_initramfs), 1)
+        pkg, chroot_path, data = seen_initramfs[0]
+        self.assertEqual(pkg, "linux-omarchy")
+        # Must live on an unshadowed target path (arch-chroot mounts tmpfs on /tmp).
+        self.assertTrue(chroot_path.startswith("/var/lib/omarchy-iso/.prebuilt-initramfs-"))
+        self.assertEqual(data, b"INITRD-BYTES-16b")
+        # Staged temp file must be removed after omarchy-boot-switch returns.
+        self.assertFalse((self.root / chroot_path.lstrip("/")).exists())
+
+    def test_systemd_boot_rebuilds_when_prebuilt_initrd_is_ineligible(self):
+        cases = (
+            ("added_early_modules", lambda: self.write("etc/mkinitcpio.conf.d/nvidia.conf", "MODULES+=(nvidia)\n")),
+            ("changed_mkinitcpio_conf", lambda: self.write("etc/mkinitcpio.conf", "HOOKS=(base udev resume)\n")),
+            ("legacy_non_splash_uki", lambda: (self.root / "var/lib/omarchy-iso/prebuilt-uki.splash").unlink()),
+            ("provisioning_key", lambda: self.write("etc/mkinitcpio.conf.d/99-key.conf", "FILES+=(/etc/omarchy/provisioning.key)\n")),
+            ("older_boot_switch", lambda: self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# old\n")),
+            ("kernel_release_changed", lambda: self.write("var/lib/omarchy-iso/prebuilt-uki.kver", "7.2-omarchy\n")),
+            ("missing_kver_record", lambda: (self.root / "var/lib/omarchy-iso/prebuilt-uki.kver").unlink()),
+            ("ambiguous_kernel_releases", lambda: (
+                self.write("usr/lib/modules/7.4-omarchy/pkgbase", "linux-omarchy\n"),
+                self.write("usr/lib/modules/7.4-omarchy/modules.dep", ""),
+            )),
+            ("non_us_keymap", lambda: self.write("etc/vconsole.conf", "KEYMAP=de\n")),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self._seed_prebuilt_splash_uki()
+                mutate()
+                with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
+                    phases.finalize_systemd_boot(self.ctx)
+                install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+                self.assertNotIn("--initramfs", install_cmd)
+                stage_dir = self.root / "var/lib/omarchy-iso"
+                self.assertEqual(list(stage_dir.glob(".prebuilt-initramfs-*")), [])
+
+    def test_systemd_boot_rebuilds_when_esp_is_tight_or_module_metadata_is_unreadable(self):
+        self._seed_prebuilt_splash_uki()
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        tight = types.SimpleNamespace(total=64 << 20, used=56 << 20, free=8 << 20)
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases.shutil, "disk_usage", return_value=tight):
+            phases.finalize_systemd_boot(self.ctx)
+        install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+        self.assertNotIn("--initramfs", install_cmd)
+
+        self.setUp()
+        self._seed_prebuilt_splash_uki()
+        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                mock.patch.object(phases, "_prebuilt_module_lines", side_effect=OSError("I/O error")):
+            phases.finalize_systemd_boot(self.ctx)
+        install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
+        self.assertNotIn("--initramfs", install_cmd)
+
+
 class FakeFirmware:
     """NVRAM as efibootmgr shows it, starting with Windows Boot Manager and a
     USB entry, plus the rest of what finalize_systemd_boot runs: the install
@@ -794,6 +902,7 @@ class FakeFirmware:
             self.test.write("efi/loader/loader.conf", "timeout 0\n")
             self.test.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi", uki(self.cmdline.encode()))
         return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
 
 if __name__ == "__main__":
     unittest.main()

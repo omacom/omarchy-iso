@@ -57,11 +57,19 @@ class ServiceCompletion(unittest.TestCase):
 
 class RanAlone(unittest.TestCase):
     CALIBRATION = types.SimpleNamespace(UNIT='calibrate', EARLY_KEYRING_UNIT='keyring', CACHE_WARM_UNIT='warm')
+    PACMAN_INIT_DISABLED = dict(
+        LoadState='loaded', UnitFileState='disabled', ActiveState='inactive',
+        InactiveExitTimestampMonotonic='0',
+    )
 
-    def check(self, started):
+    def check(self, started, pacman_init=None):
         stamps = {'calibrate': 100, **started}
-        with mock.patch.object(guest, 'command', side_effect=lambda argv, **_: (
-                types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0)):
+        pi_status = self.PACMAN_INIT_DISABLED if pacman_init is None else pacman_init
+        def command(argv, **_):
+            if argv[2] == 'pacman-init.service':
+                return shown(pi_status)
+            return types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0
+        with mock.patch.object(guest, 'command', side_effect=command):
             guest.check_ran_alone(self.CALIBRATION, {})
 
     def test_jobs_that_wait_or_have_not_started_pass(self):
@@ -71,6 +79,16 @@ class RanAlone(unittest.TestCase):
         for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service', 'keyring', 'warm'):
             with self.subTest(unit=unit), self.assertRaisesRegex(AssertionError, unit):
                 self.check({unit: 99})
+
+    def test_pacman_init_missing_enabled_or_started_fails(self):
+        for bad in (
+            {**self.PACMAN_INIT_DISABLED, 'LoadState': 'not-found'},
+            {**self.PACMAN_INIT_DISABLED, 'UnitFileState': 'enabled'},
+            {**self.PACMAN_INIT_DISABLED, 'ActiveState': 'activating'},
+            {**self.PACMAN_INIT_DISABLED, 'InactiveExitTimestampMonotonic': '99'},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, 'pacman-init.service'):
+                self.check({}, pacman_init=bad)
 
 
 class FormatCoverage(unittest.TestCase):

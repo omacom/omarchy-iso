@@ -853,6 +853,10 @@ def arch_install_system(ctx: InstallContext) -> None:
 
         _start_library_warmup(ctx)
         _mount_offline_package_cache(ctx)
+        # omarchy-root.sfs holds the pre-recompression offline.db from the build
+        # cache; refresh it from the shipped mirror before any Phase 2 pacman or
+        # pacstrap transaction (including the systemd-boot stack swap).
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         _mask_mkinitcpio_pacman_hooks(ctx)
         try:
             info("› installing per-machine packages (mkinitcpio deferred to final Limine UKI build)")
@@ -880,7 +884,7 @@ def arch_install_system(ctx: InstallContext) -> None:
                         installer.add_additional_packages(missing_headers)
 
                 # The image holds the plain default set. A board with a default set
-                # of its own (the N1x, the Snapdragon laptops) gets what that set
+                # of its own (the RTX Spark, the Snapdragon laptops) gets what that set
                 # adds, in this masked-hooks transaction like the rest of the delta.
                 platform_packages = _platform_delta_packages(installer.target)
                 if platform_packages:
@@ -1450,7 +1454,7 @@ def _install_root_image(ctx: InstallContext) -> None:
 
 def _platform_layer(directory: Path = ROOT_IMAGE_DIR) -> Path | None:
     """The layer build-root-image.sh packed for this machine's platform next to
-    the root image (the N1x's NVIDIA stack), or None. Listed in the image's
+    the root image (the RTX Spark's NVIDIA stack), or None. Listed in the image's
     sha256 file, so omarchy-root-image-verify checked it with the image."""
     detected = hw_platform()
     if not detected:
@@ -1517,7 +1521,7 @@ def _apply_platform_layer(
     database entries, and the module index, linker cache and system users their
     hooks left, all made against this same image at build time. Nothing then
     installs them again: _platform_delta_packages finds them present, and so
-    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an N1x
+    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an RTX Spark
     that pacstrap took 22.6s, most of it depmod and ldconfig reading the new
     disk cold.
 
@@ -2348,6 +2352,7 @@ def _install_systemd_boot_stack(ctx: InstallContext) -> None:
     and limine-snapper-restore.desktop has no MimeType). Older omarchy-boot-systemd
     builds that do not conflict with limine still have limine removed afterwards."""
     with _time_step("BOOT.install omarchy-boot-systemd (replaces the Limine stack)"):
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         with tempfile.TemporaryDirectory(prefix="omarchy-boot-swap-hooks-") as hookdir:
             for name in SYSTEMD_BOOT_SWAP_MASKED_HOOKS:
                 (Path(hookdir) / name).symlink_to("/dev/null")
@@ -3618,7 +3623,8 @@ def _sync_offline_target_db(source_mirror: Path, target: Path) -> None:
     omarchy-root-image is built against the un-recompressed build cache while
     stage_shipped_mirror recompresses the shipped offline mirror packages and
     rewrites offline.db.tar.gz. Refreshing the target's cached offline.db keeps
-    omarchy-pkg-add checksums aligned with the shipped packages on the medium.
+    every offline package install (Phase 2 swaps/deltas and omarchy-pkg-add)
+    checksum-aligned with the shipped packages on the medium.
     """
     offline_db = source_mirror / "offline.db"
     if not offline_db.is_file():
@@ -4390,11 +4396,11 @@ def _changed_initramfs_configs(target: Path, *, allow_n1x: bool = False) -> list
 
 
 def _n1x_prebuilt_uki(target: Path, arm_platform: str) -> Path | None:
-    """The image's N1x UKI, for an N1x whose hardware setup wrote exactly the
+    """The image's RTX Spark UKI, for an RTX Spark whose hardware setup wrote exactly the
     early-loading modules it was built with (build-root-image.sh records them):
     the image's own and n1x.sh's, the NVIDIA stack and the I2C keyboard. An
-    N1x whose firmware keeps the GPU off, or that adds anything else, builds
-    its own, as every N1x did before."""
+    RTX Spark whose firmware keeps the GPU off, or that adds anything else, builds
+    its own, as every RTX Spark did before."""
     uki = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.efi"
     recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.modules"
     if arm_platform != "n1x" or not uki.is_file() or not recorded.is_file():
@@ -5374,14 +5380,174 @@ def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     return inputs
 
 
+def _omarchy_boot_switch_supports_initramfs(target: Path) -> bool:
+    """Return False if the target's omarchy-boot-switch script is present and
+    predates --initramfs support."""
+    for rel in ("usr/bin/omarchy-boot-switch", "usr/share/omarchy/bin/omarchy-boot-switch"):
+        script = target / rel
+        if script.is_file():
+            try:
+                return "--initramfs" in script.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+    return True
+
+
+def _prebuilt_initramfs_for_systemd_boot(
+    ctx: InstallContext,
+) -> tuple[str, Path, list[tuple[str, bytes]]] | None:
+    """Return (kernel_pkgbase, prebuilt_uki_path, extra_fw_payload) when the
+    image's pre-built splash UKI initrd can be handed directly to
+    omarchy-boot-switch install --initramfs instead of running mkinitcpio."""
+    prebuilt_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+    prebuilt_uki = prebuilt_dir / "prebuilt-uki.efi"
+    n1x_uki_candidate = prebuilt_dir / "prebuilt-uki-n1x.efi"
+    qualcomm_uki_candidate = prebuilt_dir / "prebuilt-uki-qualcomm.efi"
+    if not (prebuilt_uki.is_file() or n1x_uki_candidate.is_file() or qualcomm_uki_candidate.is_file()):
+        return None
+
+    if not _omarchy_boot_switch_supports_initramfs(ctx.target):
+        info("› omarchy-boot-switch lacks --initramfs; building boot images on this machine")
+        return None
+
+    # Only splash pre-built UKIs derive their hooks from 00-omarchy-hooks.conf
+    # (including omarchy-snapshot-overlay and omarchy-restore). Legacy Plymouth
+    # UKIs lack omarchy-restore, so systemd-boot builds on the machine there.
+    splash_marker = prebuilt_dir / "prebuilt-uki.splash"
+    if not (splash_marker.exists() or splash_marker.is_symlink()):
+        return None
+    if not splash_marker.is_file():
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+    try:
+        baked_splash = splash_marker.read_bytes()
+    except OSError:
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+
+    prebuilt_kernel, prebuilt_kernel_ok = _read_prebuilt_kernel(ctx.target, "linux")
+    prebuilt_kernel_unreadable = not prebuilt_kernel_ok
+    kernel_dirs = _kernel_directories(ctx)
+    installed_kernels = list(dict.fromkeys(name for _, name in kernel_dirs))
+    kver_file = prebuilt_dir / "prebuilt-uki.kver"
+    baked_kver: str | None = None
+    if kver_file.exists() or kver_file.is_symlink():
+        if not kver_file.is_file():
+            prebuilt_kernel_unreadable = True
+        else:
+            try:
+                baked_kver = kver_file.read_text(encoding="utf-8").strip()
+                if not baked_kver:
+                    prebuilt_kernel_unreadable = True
+            except (OSError, UnicodeDecodeError):
+                prebuilt_kernel_unreadable = True
+    if prebuilt_kernel_unreadable or baked_kver is None:
+        info("› pre-built UKI kernel release record is missing or unreadable; building boot images on this machine")
+        return None
+
+    # Require an unambiguous single release match for prebuilt_kernel: if a
+    # package transaction upgraded the kernel while kernel-modules-hook kept
+    # the old modules directory around, omarchy-boot-rebuild selects the
+    # package-owned release and looks up --initramfs by pkgbase alone, which
+    # would pair the old initramfs with the new kernel.
+    matching_kvers = [d.name for d, name in kernel_dirs if name == prebuilt_kernel]
+    if matching_kvers != [baked_kver]:
+        if not matching_kvers:
+            detail = (
+                "is not installed"
+                if not installed_kernels
+                else f"was replaced ({', '.join(installed_kernels)})"
+            )
+        else:
+            detail = f"release mismatch (baked {baked_kver}, target {', '.join(matching_kvers)})"
+        info(f"› image kernel {prebuilt_kernel} {detail}; "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    try:
+        added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+    except (OSError, UnicodeDecodeError):
+        info("› pre-built module metadata is unreadable; building boot images on this machine")
+        return None
+    n1x_uki = (
+        _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
+        if n1x_uki_candidate.is_file()
+        else None
+    )
+    if n1x_uki:
+        info("› N1x: using the image's N1x initramfs, built with this machine's initramfs modules")
+        prebuilt_uki = n1x_uki
+        added_modules = []
+    qualcomm_plan = (
+        _qualcomm_prebuilt_uki(ctx.target, hw_platform())
+        if not n1x_uki and qualcomm_uki_candidate.is_file()
+        else None
+    )
+    qualcomm_uki, qualcomm_fw_payload = qualcomm_plan if qualcomm_plan else (None, [])
+    if qualcomm_uki:
+        info("› Qualcomm: using the image's Snapdragon initramfs, built with shared Snapdragon modules")
+        prebuilt_uki = qualcomm_uki
+        added_modules = []
+
+    if not prebuilt_uki.is_file():
+        return None
+    if not (n1x_uki or qualcomm_uki or not _arm_platform_boot()):
+        return None
+    if added_modules:
+        info(f"› hardware setup added initramfs modules ({'; '.join(added_modules)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
+    if changed_configs:
+        info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    baked_keymap = _baked_keymap(ctx.target)
+    if not _splash_layout_matches(ctx.target, baked_splash, baked_keymap):
+        info("› keyboard layout differs from the pre-built splash UKI; "
+             "building boot images on this machine so the LUKS prompt uses it")
+        return None
+
+    if _initramfs_carries_provisioning_key(ctx.target):
+        info("› the first boot unlocks with the provisioning key; "
+             "building boot images on this machine so the initramfs carries it")
+        return None
+
+    from .uki_cmdline import uki_sections_intact
+    if not uki_sections_intact(prebuilt_uki):
+        info("› pre-built UKI is truncated or malformed; building boot images on this machine")
+        return None
+
+    # Verify the target ESP can hold the larger generic UKI (plus omarchy-boot-sync's
+    # 8 MiB headroom and profile/loader slack). On tight shared ESPs, fall back to
+    # building the smaller autodetected machine-specific UKI locally.
+    esp_root = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    if esp_root.is_dir():
+        try:
+            extra_bytes = sum(len(data) for _, data in qualcomm_fw_payload)
+            need_bytes = prebuilt_uki.stat().st_size + extra_bytes + 16 * 1024 * 1024
+            free_bytes = shutil.disk_usage(esp_root).free
+        except OSError:
+            info("› could not check ESP free space for the pre-built initramfs; building boot images on this machine")
+            return None
+        if free_bytes <= need_bytes:
+            info(f"› ESP has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
+                 "building a smaller boot image on this machine")
+            return None
+
+    return prebuilt_kernel, prebuilt_uki, qualcomm_fw_payload
+
+
 def finalize_systemd_boot(ctx: InstallContext) -> None:
     """Build and publish the boot images once target setup has written every
     boot drop-in (hibernation, hardware quirks, the provisioning unlock).
     omarchy-boot-switch install does it in the target, the way a factory reset
-    of this install will: the boot store, mkinitcpio, a UKI per kernel with
-    snapshot profiles, loader.conf and the fallback loader. The pre-built UKI
-    is Limine's fast path and isn't used here: omarchy-boot-switch builds
-    and registers per-kernel snapshot profiles in its own boot store."""
+    of this install will: the boot store, a UKI per kernel with snapshot
+    profiles, loader.conf and the fallback loader. When the image carries a
+    matching pre-built splash UKI, its .initrd is extracted and passed via
+    --initramfs so omarchy-boot-switch skips mkinitcpio and only runs ukify."""
     _skip_unused_t2_preset(ctx)
 
     snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
@@ -5404,11 +5570,50 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     if selected:
         command += ["--prefer", selected]
         info(f"› {selected} boots first")
+
     beside_windows = bool(ctx.state.get("windows_esp"))
-    if beside_windows:
-        start_windows_esp_publication(ctx)
-    with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
-        subprocess.run(command, check=True)
+    staged_initramfs: Path | None = None
+    step_label = "BOOT.omarchy-boot-switch install (boot images built on this machine)"
+    prebuilt = _prebuilt_initramfs_for_systemd_boot(ctx)
+    try:
+        if prebuilt is not None:
+            prebuilt_kernel, prebuilt_uki, extra_fw = prebuilt
+            from .uki_cmdline import extract_initrd
+            extra_cpio = b""
+            if extra_fw:
+                from .uki_initrd_append import build_newc_cpio
+                extra_cpio = build_newc_cpio(extra_fw)
+            # Stage under /var/lib/omarchy-iso, not /tmp: arch-chroot mounts a
+            # fresh tmpfs over <target>/tmp, which would hide a file staged there.
+            stage_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            fd, staged_name = tempfile.mkstemp(
+                prefix=".prebuilt-initramfs-",
+                suffix=".img",
+                dir=stage_dir,
+            )
+            os.close(fd)
+            staged_initramfs = Path(staged_name)
+            with _time_step("BOOT.extract_prebuilt_initrd"):
+                extracted = extract_initrd(prebuilt_uki, staged_initramfs, extra_cpio=extra_cpio)
+            if extracted:
+                info(f"› using pre-built initramfs for {prebuilt_kernel} ({staged_initramfs.stat().st_size >> 20} MiB)")
+                command += ["--initramfs", f"{prebuilt_kernel}=/var/lib/omarchy-iso/{staged_initramfs.name}"]
+                step_label = "BOOT.omarchy-boot-switch install (using pre-built initramfs)"
+            else:
+                info("› pre-built UKI initrd extraction failed; building boot images on this machine")
+                staged_initramfs.unlink(missing_ok=True)
+                staged_initramfs = None
+
+        # Beside Windows, the install writes to Windows' ESP only inside the
+        # publication window.
+        if beside_windows:
+            start_windows_esp_publication(ctx)
+        with _time_step(step_label):
+            subprocess.run(command, check=True)
+    finally:
+        if staged_initramfs is not None:
+            staged_initramfs.unlink(missing_ok=True)
     if beside_windows:
         # Everything checked and on disk before the firmware is pointed at it.
         _check_boot_files_beside_windows(ctx)
@@ -5549,7 +5754,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         # builds them for everyone; the pre-built one stays the fast path for
         # every machine that adds nothing.
         added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
-        # An N1x always adds the same ones, and the image carries a UKI built with
+        # An RTX Spark always adds the same ones, and the image carries a UKI built with
         # them: it takes that one instead. Check for the artifact before running
         # the platform chroot so x86_64 and Snapdragon skip it.
         n1x_uki = (
@@ -5558,7 +5763,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             else None
         )
         if n1x_uki:
-            info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
+            info("› RTX Spark: using the image's RTX Spark UKI, built with this machine's initramfs modules")
             prebuilt_uki = n1x_uki
             added_modules = []
         # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
@@ -5667,8 +5872,8 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
 
     # A board with a platform of its own boots by its hardware scripts' rules,
     # which limine-mkinitcpio applies and a UKI built in the image cannot know.
-    # The N1x's are its modules and its cmdline (the console on the panel, which
-    # validate_boot checks), and the N1x UKI carries the one while Limine's
+    # The RTX Spark's are its modules and its cmdline (the console on the panel, which
+    # validate_boot checks), and the RTX Spark UKI carries the one while Limine's
     # entry and the embedded cmdline carry the other. Every other machine, a
     # generic aarch64 one included, takes the image's UKI.
     def _run_limine_install() -> None:
@@ -6047,14 +6252,14 @@ def configure_ssh_access(ctx: InstallContext) -> None:
         raise RuntimeError(f"ufw did not record an allow rule for port 22 in {rules}")
 
 
-# DEV ONLY (N1x bring-up): only the N1x development ISO carries this script
+# DEV ONLY (RTX Spark bring-up): only the RTX Spark development ISO carries this script
 # (builder/n1x-dev-ssh), and build_phases lists this phase only when it is
 # there. It authorizes the development key for root on the installed system.
 DEV_SSH_SCRIPT = Path("/usr/local/sbin/omarchy-n1x-dev-ssh")
 
 
 def configure_dev_ssh(ctx: InstallContext) -> None:
-    info("› DEV ONLY: authorizing the N1x development SSH key for root")
+    info("› DEV ONLY: authorizing the RTX Spark development SSH key for root")
     subprocess.run([str(DEV_SSH_SCRIPT), "--target", str(ctx.target)], check=True)
 
 
@@ -6290,7 +6495,7 @@ def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) 
     cmdlines = _systemd_boot_uki_cmdlines(ctx, images_mount)
     if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("a boot image carries no cmdline with root=")
-    # As on Limine: every N1x entry keeps the console off the SPCR serial port.
+    # As on Limine: every RTX Spark entry keeps the console off the SPCR serial port.
     if _installed_arm_platform(ctx) == "n1x":
         for cmdline in cmdlines:
             missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
@@ -6410,11 +6615,11 @@ def _validate_package_signing(ctx: InstallContext, mirror: Path = OFFLINE_MIRROR
         )
 
 
-# The N1x firmware publishes an ACPI SPCR serial console the kernel adopts
+# The RTX Spark firmware publishes an ACPI SPCR serial console the kernel adopts
 # unless told otherwise, and Limine hands each entry's cmdline to the UKI as
 # load options that replace the embedded one. So the contract has to hold in
 # the generated limine.conf itself: every entry keeps the console on the panel.
-# Losing it looks like a black screen, which is how the first N1x installs went.
+# Losing it looks like a black screen, which is how the first RTX Spark installs went.
 N1X_REQUIRED_CMDLINE = ("console=tty0", "acpi=nospcr")
 
 

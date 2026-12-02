@@ -36,7 +36,7 @@ while [[ $# -gt 0 ]]; do
     shift
     ;;
   --dev-ssh)
-    # DEV ONLY: bakes the given public key into an N1x image for key-only root
+    # DEV ONLY: bakes the given public key into an RTX Spark image for key-only root
     # SSH on the live ISO and the installed system (builder/n1x-dev-ssh/).
     N1X_DEV_SSH_KEY="${2:-}"
     if [[ -z $N1X_DEV_SSH_KEY ]]; then
@@ -111,7 +111,7 @@ while [[ $# -gt 0 ]]; do
     ;;
   --fast)
     # DEV/TEST ONLY: trade ISO size for build speed with minimal zstd
-    # compression in the root image, squashfs, and N1x layer.
+    # compression in the root image, squashfs, and RTX Spark layer.
     OMARCHY_FAST_COMPRESSION=1
     shift
     ;;

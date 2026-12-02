@@ -740,23 +740,38 @@ class BootBesideWindowsTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "EFI type would not come back"):
             self.beside()
 
-    def publish(self, finish=True):
-        """What finalize_systemd_boot does around omarchy-boot-switch install."""
+    def publish(self, finish=True, before=None, during=None):
+        """What finalize_systemd_boot does around omarchy-boot-switch install,
+        with `before` and `during` writing other things on the ESP."""
         self.beside()
         self.world.mounted[str(self.esp)] = FakeDisk.WINDOWS
+        (before or (lambda: None))()
         fs.start_windows_esp_publication(self.ctx)
-        (self.esp / "EFI/systemd").mkdir()
+        (self.esp / "EFI/systemd").mkdir(exist_ok=True)
         (self.esp / "EFI/systemd/systemd-bootx64.efi").write_text("ours")
-        # Someone else writes elsewhere on the ESP while the install does.
-        (self.esp / "EFI/OEM").mkdir()
-        (self.esp / "EFI/OEM/tool.efi").write_text("not ours")
-        (self.esp / "loader").mkdir()
+        (during or (lambda: None))()
+        (self.esp / "loader").mkdir(exist_ok=True)
         (self.esp / "loader/loader.conf").write_text("timeout 0\n")
         if finish:
             fs.finish_windows_esp_publication(self.ctx)
 
+    def write_esp(self, rel, text="not ours"):
+        (self.esp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.esp / rel).write_text(text)
+
     def esp_files(self):
-        return sorted(p.relative_to(self.esp).as_posix() for p in self.esp.rglob("*"))
+        return sorted(p.relative_to(self.esp).as_posix() for p in self.esp.rglob("*") if p.is_file())
+
+    def restore(self):
+        logged = []
+        with mock.patch.object(fs, "info", side_effect=logged.append):
+            fs.restore_windows_esp(self.ctx)
+        for line in logged:
+            if "is listed in" in line:
+                Path(line.split(" in ", 1)[1]).unlink()
+        return logged
+
+    WINDOWS_FILES = ["EFI/Boot/bootx64.efi", "EFI/Microsoft/Boot/bootmgfw.efi"]
 
     def test_publication_checks_the_partition_before_mounting_it_writable(self):
         self.beside()
@@ -766,38 +781,54 @@ class BootBesideWindowsTests(unittest.TestCase):
         self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
         self.assertNotIn("windows_esp_publishing", self.ctx.state)
 
+    def test_publication_never_writes_over_a_file_that_appeared_where_it_writes(self):
+        with self.assertRaisesRegex(RuntimeError, "won't write over it"):
+            self.publish(before=lambda: self.write_esp("loader/loader.conf", "someone else's"))
+        self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
+
     def test_a_failure_before_publication_touches_nothing(self):
         self.beside()
         self.world.mounted[str(self.esp)] = FakeDisk.WINDOWS
-        (self.esp / "EFI/OEM").mkdir()
-        (self.esp / "EFI/OEM/tool.efi").write_text("not ours")
+        self.write_esp("EFI/systemd/other.efi")
         fs.restore_windows_esp(self.ctx)
-        self.assertTrue((self.esp / "EFI/OEM/tool.efi").exists())
+        self.assertTrue((self.esp / "EFI/systemd/other.efi").exists())
         self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
 
-    def test_a_failed_install_takes_back_off_windows_esp_only_what_it_may_have_written(self):
-        self.publish()
+    def test_a_failed_install_takes_back_only_the_files_it_wrote(self):
+        self.publish(before=lambda: (self.write_esp("EFI/systemd/before.efi"), self.write_esp("loader/entries/before.conf")),
+                     during=lambda: (self.write_esp("EFI/systemd/during.efi"), self.write_esp("loader/random-seed"),
+                                     self.write_esp("EFI/OEM/tool.efi")))
+        written = self.ctx.state["windows_esp_publishing"]["written"]
+        self.assertEqual(sorted(written), ["EFI/systemd/systemd-bootx64.efi", "loader/loader.conf"])
         self.assertIn(["mount", "-o", "remount,ro", str(self.esp)], self.world.commands)
-        # And an image that went astray: not under EFI/systemd or loader, so it stays.
-        (self.esp / "EFI/Linux").mkdir()
-        (self.esp / "EFI/Linux/stray.efi").write_text("image")
-        logged = []
-        with mock.patch.object(fs, "info", side_effect=logged.append):
-            fs.restore_windows_esp(self.ctx)
-        self.assertEqual(self.esp_files(), ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Linux", "EFI/Linux/stray.efi",
-                                            "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi",
-                                            "EFI/OEM", "EFI/OEM/tool.efi"])
-        self.assertTrue(any("EFI/OEM/tool.efi appeared" in line for line in logged))
-        record = next(line.split(" in ", 1)[1] for line in logged if "is listed in" in line)
-        Path(record).unlink()
+        logged = self.restore()
+        self.assertEqual(self.esp_files(), sorted(self.WINDOWS_FILES + [
+            "EFI/OEM/tool.efi", "EFI/systemd/before.efi", "EFI/systemd/during.efi",
+            "loader/entries/before.conf", "loader/random-seed"]))
+        self.assertTrue(any("EFI/systemd/during.efi appeared" in line for line in logged), logged)
 
-    def test_a_publication_cut_short_takes_back_only_the_install_s_paths(self):
-        self.publish(finish=False)
-        with mock.patch.object(fs, "info"):
-            fs.restore_windows_esp(self.ctx)
-        self.assertEqual(self.esp_files(), ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Microsoft", "EFI/Microsoft/Boot",
-                                            "EFI/Microsoft/Boot/bootmgfw.efi", "EFI/OEM", "EFI/OEM/tool.efi"])
+    def test_a_file_the_install_wrote_that_changed_since_stays(self):
+        self.publish()
+        self.write_esp("loader/loader.conf", "timeout 3\n")
+        logged = self.restore()
+        self.assertEqual(self.esp_files(), sorted(self.WINDOWS_FILES + ["loader/loader.conf"]))
+        self.assertTrue(any("loader/loader.conf changed since the install wrote it" in line for line in logged), logged)
+        self.assertFalse((self.esp / "EFI/systemd").exists(), "the directory it made goes once empty")
+
+    def test_a_clean_rollback_leaves_windows_esp_as_it_was(self):
+        self.publish()
+        self.restore()
+        self.assertEqual(sorted(p.relative_to(self.esp).as_posix() for p in self.esp.rglob("*")),
+                         ["EFI", "EFI/Boot", "EFI/Boot/bootx64.efi", "EFI/Microsoft", "EFI/Microsoft/Boot",
+                          "EFI/Microsoft/Boot/bootmgfw.efi"])
         self.assertIn(["sync", "-f", str(self.esp)], self.world.commands)
+        self.assertNotIn("windows_esp_publishing", self.ctx.state)
+
+    def test_a_publication_cut_short_removes_nothing(self):
+        self.publish(finish=False)
+        logged = self.restore()
+        self.assertTrue((self.esp / "EFI/systemd/systemd-bootx64.efi").exists())
+        self.assertTrue(any("cut short" in line for line in logged), logged)
 
     def test_a_restore_that_isnt_sure_of_the_partition_touches_nothing_and_keeps_the_record(self):
         self.publish()
@@ -808,7 +839,7 @@ class BootBesideWindowsTests(unittest.TestCase):
         self.assertTrue((self.esp / "loader/loader.conf").exists())
         self.assertIn("windows_esp_publishing", self.ctx.state)
         record = next(line.split(" in ", 1)[1] for line in logged if "is listed in" in line)
-        self.assertEqual(json.loads(Path(record).read_text())["partuuid"], "aaaa-1")
+        self.assertEqual(json.loads(Path(record).read_text())["before"]["partuuid"], "aaaa-1")
         Path(record).unlink()
 
 

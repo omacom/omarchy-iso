@@ -5,7 +5,8 @@
 #   draws its logo (or a non-interactive boot starts), with a bounded fallback.
 # - /root/.zprofile skips /etc/zsh/zshrc (grml-zsh-config + compinit) on tty1
 #   autologin while keeping /root/.zlogin and full zsh on other VTs / SSH.
-# - build-iso.sh drops unused iwd.service and ModemManager.service from live
+# - build-iso.sh drops unused iwd.service, ModemManager.service, and
+#   pacman-init.service from live
 #   multi-user.target.wants.
 
 set -euo pipefail
@@ -153,10 +154,12 @@ grep -q 'signal_greeter_ready' "$AUTO" || fail ".automated_script.sh never signa
 grep -q '== /dev/tty1' "$ZPROFILE" || fail ".zprofile does not scope NO_GLOBAL_RCS to /dev/tty1"
 grep -q 'setopt NO_GLOBAL_RCS' "$ZPROFILE" || fail ".zprofile does not set NO_GLOBAL_RCS"
 
-# 7. build-iso.sh drops iwd.service and ModemManager.service from live boot
+# 7. build-iso.sh drops iwd.service, ModemManager.service, and pacman-init.service from live boot
 grep -q 'multi-user\.target\.wants/iwd\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove iwd.service from live multi-user.target.wants"
 grep -q 'multi-user\.target\.wants/ModemManager\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove ModemManager.service from live multi-user.target.wants"
+grep -q 'multi-user\.target\.wants/pacman-init\.service' "$BUILD_ISO" \
+  || fail "build-iso.sh does not remove pacman-init.service from live multi-user.target.wants"
 
 echo "ok - live boot-to-logo optimizations verified"

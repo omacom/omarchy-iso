@@ -302,6 +302,14 @@ rm -rf "$build_cache_dir/airootfs/etc/xdg/reflector"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/iwd.service"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/ModemManager.service"
 
+# The live ISO's /etc/pacman.conf only enables the bundled [offline] repo with
+# SigLevel = Never, and both the installed system (omarchy-target-keyring-early)
+# and Try Omarchy build their own keyrings. Drop archiso's pacman-init.service
+# from live boot so gpg key generation and --populate never burn CPU beside
+# omarchy-luks-calibrate.service or an uncached luksFormat. Leave the unit file
+# unmasked so `systemctl start pacman-init` still works on demand.
+rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/pacman-init.service"
+
 # Bring in our archiso profile additions.
 cp -r /configs/* "$build_cache_dir/"
 install -Dm755 /usr/local/bin/omarchy-image-write "$build_cache_dir/airootfs/usr/local/bin/omarchy-image-write"

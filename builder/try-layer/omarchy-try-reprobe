@@ -8,7 +8,7 @@
 # drivers and leaves systemd-udev-trigger.service active (exited) from the live
 # boot, so udev coldplug does not run again after the soft reboot. Any module
 # blacklisted only in the live installer (such as Intel SOF audio in
-# blacklist-panther-lake-audio.conf, USB Bluetooth in blacklist-bluetooth.conf,
+# blacklist-panther-lake-audio.conf, Bluetooth in blacklist-bluetooth.conf,
 # or qcom_iris in blacklist-qcom-iris.conf) is therefore never loaded by udev,
 # and writing to drivers_probe only matches drivers already loaded.
 #

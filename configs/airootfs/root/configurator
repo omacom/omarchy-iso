@@ -1015,14 +1015,21 @@ largest_free_region() {
 # with nobody there turns on Passwordless Login (Setup > Security) instead.
 # Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
 confirm_install() {
-  local heading="$1" prompt="$2" notice="${3:-}" confirm_status
+  local heading="$1" prompt="$2" notice="${3:-}" warning_heading="${4:-}" warning_detail="${5:-}" confirm_status
+  local -a confirm_args=(--affirmative "$(t install.yes)" --negative "$(t common.change)")
 
   clear_logo
   echo
   [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  if [[ -n $warning_heading ]]; then
+    say --foreground 1 "$warning_heading"
+    [[ -n $warning_detail ]] && say "$warning_detail"
+    echo
+    confirm_args+=(--default=false)
+  fi
   say "$heading"
   echo
-  gum confirm --affirmative "$(t install.yes)" --negative "$(t common.change)" "$prompt"
+  gum confirm "${confirm_args[@]}" "$prompt"
   confirm_status=$?
 
   case $confirm_status in
@@ -1334,13 +1341,30 @@ install_mode_form() {
 }
 
 confirm_disk_overwrite() {
-  local disk_details
+  local disk_details probe_script probe_out part systems warning_heading="" warning_detail=""
+
+  if ! $only_disk; then
+    probe_script="${SHARED_ESP_PROBE:-/usr/share/omarchy-iso/shared-esp.py}"
+    [[ -r $probe_script ]] ||
+      probe_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/shared-esp.py"
+
+    if probe_out=$(python3 "$probe_script" "$disk" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"); then
+      if [[ -n $probe_out ]]; then
+        IFS=$'\t' read -r part systems <<<"$probe_out"
+        warning_heading=$(t sharedEsp.found "$part" "$systems")
+        warning_detail=$(t sharedEsp.consequence)
+      fi
+    else
+      warning_heading=$(t sharedEsp.unreadable "$disk")
+      warning_detail=$(t sharedEsp.consequence)
+    fi
+  fi
 
   # The disk as the disk list describes it (size, model, partitions), which a
   # machine with one disk now reaches without seeing that list. It is what the
   # confirmation names.
   disk_details=$(get_disk_info "$disk")
-  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
 }
 
 # Decide what and how to install: sets install_target (full_disk|free_space).

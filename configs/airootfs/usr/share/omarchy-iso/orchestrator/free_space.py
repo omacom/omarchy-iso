@@ -58,6 +58,12 @@ def install_writes_on_esp() -> tuple[str, ...]:
     return (f"EFI/systemd/systemd-boot{arch}.efi", "loader/loader.conf")
 
 
+# What those writes stage beside their file and rename over it, left behind
+# only when one fails: omarchy-boot-sync's mktemp "$conf.XXXXXX" for
+# loader.conf, and install_esp_file's "$dst.new" for the signed loader.
+INSTALL_STAGING = re.compile(r"loader/loader\.conf\.[A-Za-z0-9]{6}|EFI/systemd/systemd-boot(?:x64|aa64)\.efi\.new")
+
+
 def free_space_plan(ctx) -> dict | None:
     """Return the declarative free_space_plan dict when present, else None."""
     omarchy_install = getattr(ctx, "omarchy_install", None)
@@ -659,8 +665,12 @@ def restore_windows_esp(ctx) -> None:
     directories it made once they are empty. Nothing else is ever removed: a
     publication cut short, before what it wrote was recorded, removes
     nothing, and every other change since the ESP was first looked at is
-    reported and left. Until that and a sync succeed, the record of what was
-    there stays, in a file it names."""
+    reported and left. The install's own staging leftovers, by the exact names
+    the runtime stages under, go too where they weren't there before. Nothing
+    else writes to Windows' ESP while a live ISO installs, so a file another
+    writer swapped in between the checks and the install's write isn't guarded
+    against. Until that and a sync succeed, the record of what was there
+    stays, in a file it names."""
     state = getattr(ctx, "state", None)
     saved = state.get("windows_esp_manifest") if isinstance(state, dict) else None
     publishing = state.get("windows_esp_publishing") if isinstance(state, dict) else None
@@ -669,13 +679,23 @@ def restore_windows_esp(ctx) -> None:
     esp = Path(saved["mount"])
     problems = []
     written = publishing.get("written")
-    if not _mounted_windows_esp(saved):
+    leftovers = []
+    identified = _mounted_windows_esp(saved)
+    if not identified:
         problems.append(f"{esp} isn't Windows' ESP {saved['device']} any more")
-    elif written is None:
-        problems += [f"{rel} may be the install's, cut short before it was recorded, so it stays"
-                     for rel in install_writes_on_esp() if (esp / rel).exists()]
     else:
         subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
+        leftovers = [rel for rel in _esp_manifest(esp)["files"]
+                     if INSTALL_STAGING.fullmatch(rel) and rel not in saved["files"]]
+        for rel in leftovers:
+            try:
+                (esp / rel).unlink()
+            except OSError as exc:
+                problems.append(f"could not remove {rel}: {exc}")
+    if identified and written is None:
+        problems += [f"{rel} may be the install's, cut short before it was recorded, so it stays"
+                     for rel in install_writes_on_esp() if (esp / rel).exists()]
+    elif identified:
         for rel, digest in written.items():
             path = esp / rel
             if not path.is_file():
@@ -693,13 +713,13 @@ def restore_windows_esp(ctx) -> None:
                     (esp / rel).rmdir()
             except OSError:
                 problems.append(f"{rel}/ holds something besides the install's files, so it stays")
-    if not problems or problems[0] != f"{esp} isn't Windows' ESP {saved['device']} any more":
+    if identified:
         now = _esp_manifest(esp)
         problems += [f"{rel} changed, and was never Omarchy's to write" for rel, digest in saved["files"].items()
                      if now["files"].get(rel, digest) != digest]
         problems += [f"{rel} is missing" for rel in saved["files"] if rel not in now["files"]]
         problems += [f"{rel} appeared, and isn't the install's, so it stays" for rel in sorted(now["files"])
-                     if rel not in saved["files"] and rel not in (written or {})]
+                     if rel not in saved["files"] and rel not in (written or {}) and rel not in leftovers]
         if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
             problems.append("sync failed")
     if problems:

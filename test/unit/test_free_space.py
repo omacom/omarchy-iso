@@ -807,6 +807,20 @@ class BootBesideWindowsTests(unittest.TestCase):
             "loader/entries/before.conf", "loader/random-seed"]))
         self.assertTrue(any("EFI/systemd/during.efi appeared" in line for line in logged), logged)
 
+    def test_the_install_s_own_staging_leftovers_go_and_nothing_like_them(self):
+        for finish in (True, False):
+            with self.subTest(finish=finish):
+                self.setUp()
+                self.publish(finish=finish, during=lambda: (
+                    self.write_esp("loader/loader.conf.Ab12Cd", "staged"),
+                    self.write_esp("EFI/systemd/systemd-bootx64.efi.new", "staged"),
+                    self.write_esp("loader/loader.conf.bak"), self.write_esp("loader/loader.conf.Ab12Cde"),
+                    self.write_esp("EFI/systemd/systemd-bootx64.efi.old")))
+                self.restore()
+                left = set(self.esp_files())
+                self.assertFalse({"loader/loader.conf.Ab12Cd", "EFI/systemd/systemd-bootx64.efi.new"} & left)
+                self.assertTrue({"loader/loader.conf.bak", "loader/loader.conf.Ab12Cde", "EFI/systemd/systemd-bootx64.efi.old"} <= left)
+
     def test_a_file_the_install_wrote_that_changed_since_stays(self):
         self.publish()
         self.write_esp("loader/loader.conf", "timeout 3\n")

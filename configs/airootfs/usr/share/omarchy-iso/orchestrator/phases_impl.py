@@ -2273,15 +2273,22 @@ def _boot_beside_windows(ctx: InstallContext) -> None:
     if not (ctx.target / "usr/bin/omarchy-boot-partitions").exists():
         info("› this Omarchy can't boot from Windows' ESP yet; the free-space install keeps Limine on an EFI partition of its own")
         return
-    if _systemd_boot_possible(ctx):
-        boot_beside_windows(ctx, _windows_boot_manager_guids())
+    if not _systemd_boot_possible(ctx):
+        return
+    firmware = _read_efibootmgr()
+    # A failed install puts BootNext back as it was, which can't be done for
+    # one naming an option that's gone: such a firmware keeps today's layout.
+    if firmware.get("next") and firmware["next"] not in firmware["entries"]:
+        info(f"› BootNext names Boot{firmware['next']}, which doesn't exist; Omarchy keeps an EFI partition of its own")
+        return
+    boot_beside_windows(ctx, _windows_boot_manager_guids(firmware))
 
 
-def _windows_boot_manager_guids() -> set[str]:
+def _windows_boot_manager_guids(state: dict | None = None) -> set[str]:
     """The GPT partitions active "Windows Boot Manager" entries in BootOrder
     start \\EFI\\Microsoft\\Boot\\bootmgfw.efi from: where Windows actually
     boots."""
-    state = _read_efibootmgr()
+    state = state or _read_efibootmgr()
     return {guid for num, (guid, path) in _windows_boot_entries(state).items()
             if num in state["order"] and num not in state.get("inactive", ())}
 
@@ -5272,6 +5279,8 @@ def _register_beside_windows(ctx: InstallContext) -> None:
     pre_state = _read_efibootmgr()
     if pre_state.get("unreadable"):
         raise RuntimeError(f"the firmware's boot entries can't be read ({pre_state['unreadable']})")
+    if pre_state.get("next") and pre_state["next"] not in pre_state["entries"]:
+        raise RuntimeError(f"BootNext names Boot{pre_state['next']}, which doesn't exist, and couldn't be put back")
     esp_guid = _partition_guid(Path(disk), part)
     before = {**_firmware_state(pre_state), "esp_guid": esp_guid, "loader": loader, "created": None}
     ctx.state["firmware_before"] = before
@@ -5292,10 +5301,12 @@ EFIVARS = Path("/sys/firmware/efi/efivars")
 
 
 def restore_firmware(ctx: InstallContext) -> None:
-    """After a failed install beside Windows: put BootOrder and BootNext back
-    exactly as they were, then delete the "Omarchy Boot" entry this run
-    created, and nothing else, and check all of it and Windows Boot Manager's
-    options, saying exactly what doesn't match."""
+    """After a failed install beside Windows: delete the "Omarchy Boot" entry
+    this run created, and nothing else, then put BootOrder and BootNext back
+    exactly as they were, and check all of it and Windows Boot Manager's
+    options, saying exactly what doesn't match. Deleting first, as efibootmgr
+    takes a deleted number out of BootOrder; a saved BootNext always names an
+    option that exists (_boot_beside_windows), so it can go back."""
     state = getattr(ctx, "state", None)
     before = state.pop("firmware_before", None) if isinstance(state, dict) else None
     if not before:
@@ -5305,32 +5316,30 @@ def restore_firmware(ctx: InstallContext) -> None:
         error(f"Warning: the boot entries can't be read to put them back ({now['unreadable']})")
         return
     problems = []
+    created = before.get("created")
+    if created and created not in before["entries"]:
+        if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
+            capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])
+        elif created in now["entries"]:
+            problems.append(f"Boot{created} isn't the Omarchy Boot entry this install created any more, so it stays")
     if before["order"]:
         ordered = capture(["efibootmgr", "--bootorder", ",".join(before["order"])])
     else:
         ordered = capture(["efibootmgr", "--delete-bootorder"])
     if ordered.returncode != 0:
         problems.append(f"efibootmgr refused BootOrder {','.join(before['order']) or '(none)'}: {(ordered.stderr or '').strip()}")
-    # BootNext goes back while the entry it may name still exists: efibootmgr
-    # won't clear a BootNext naming an option that's gone, so then the variable
-    # itself goes.
     if before["next"]:
         nexted = capture(["efibootmgr", "--bootnext", before["next"]])
         if nexted.returncode != 0:
             problems.append(f"efibootmgr refused BootNext {before['next']}: {(nexted.stderr or '').strip()}")
     elif _read_efibootmgr().get("next"):
+        # efibootmgr won't clear a BootNext naming an option that's gone, as
+        # the deleted entry is: then the variable itself goes.
         capture(["efibootmgr", "--delete-bootnext"])
         if _read_efibootmgr().get("next"):
             variable = EFIVARS / f"BootNext-{EFI_GLOBAL_VARIABLE}"
             capture(["chattr", "-i", str(variable)])
             capture(["rm", "-f", str(variable)])
-    created = before.get("created")
-    if created and created not in before["entries"]:
-        current = _read_efibootmgr()
-        if _is_limine_entry_for(current["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
-            capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])
-        elif created in current["entries"]:
-            problems.append(f"Boot{created} isn't the Omarchy Boot entry this install created any more, so it stays")
     after = _read_efibootmgr()
     if created and created not in before["entries"] and created in after["entries"] and not problems:
         problems.append(f"Boot{created} is still there")

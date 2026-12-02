@@ -571,6 +571,45 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases.restore_firmware(self.ctx)
         self.assertTrue(errors and "refused BootNext 0005" in errors[0] and "BootNext is" in errors[0], errors)
 
+    def test_a_rollback_deletes_its_entry_before_it_puts_bootorder_and_bootnext_back(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0001"
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        start = len(firmware.commands)
+        with mock.patch.object(phases.subprocess, "run", firmware.run):
+            phases.restore_firmware(self.ctx)
+        rollback = firmware.commands[start:]
+        index = {name: next(i for i, c in enumerate(rollback) if match(c)) for name, match in {
+            "delete": lambda c: c[:1] == ["efibootmgr"] and "--delete-bootnum" in c and created in c,
+            "order": lambda c: c[:2] == ["efibootmgr", "--bootorder"],
+            "next": lambda c: c[:2] == ["efibootmgr", "--bootnext"],
+        }.items()}
+        self.assertLess(index["delete"], index["order"])
+        self.assertLess(index["delete"], index["next"])
+        self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], "0001"))
+
+    def test_a_bootnext_naming_a_missing_option_keeps_the_limine_layout(self):
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        self.write("usr/bin/omarchy-boot-partitions", "#!/bin/bash\n")
+        efi = {"entries": {"0000": f"Windows Boot Manager\tHD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
+               "order": ["0000"], "next": "0007"}
+        with mock.patch.object(phases, "boot_beside_windows") as beside, \
+                mock.patch.object(phases, "_read_efibootmgr", return_value=efi):
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_not_called()
+            efi["next"] = "0000"
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_called_once_with(self.ctx, {WINDOWS_GUID})
+
+    def test_registration_refuses_a_bootnext_naming_a_missing_option(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0009"
+        with self.assertRaisesRegex(RuntimeError, "BootNext names Boot0009"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
         self.write("efi/EFI/Microsoft/Boot/bootmgfw.efi", "windows")

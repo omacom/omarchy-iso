@@ -589,6 +589,23 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertLess(index["delete"], index["next"])
         self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], "0001"))
 
+    def test_a_rollback_with_no_bootnext_before_clears_its_own_through_efibootmgr(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertEqual(firmware.boot_next, created)
+        start = len(firmware.commands)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        rollback = firmware.commands[start:]
+        clear = next(i for i, c in enumerate(rollback) if c[:2] == ["efibootmgr", "--delete-bootnext"])
+        delete = next(i for i, c in enumerate(rollback) if "--delete-bootnum" in c and created in c)
+        self.assertLess(clear, delete, "BootNext is cleared while the option it names still exists")
+        self.assertFalse(any(c[:1] in (["chattr"], ["rm"]) for c in rollback), "no efivarfs fallback on the usual path")
+        self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], ""))
+        self.assertEqual(errors, [])
+
     def test_a_bootnext_naming_a_missing_option_keeps_the_limine_layout(self):
         self.ctx.is_protected = True
         self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}

@@ -5305,8 +5305,10 @@ def restore_firmware(ctx: InstallContext) -> None:
     this run created, and nothing else, then put BootOrder and BootNext back
     exactly as they were, and check all of it and Windows Boot Manager's
     options, saying exactly what doesn't match. Deleting first, as efibootmgr
-    takes a deleted number out of BootOrder; a saved BootNext always names an
-    option that exists (_boot_beside_windows), so it can go back."""
+    takes a deleted number out of BootOrder, but clearing the install's own
+    BootNext before that, as efibootmgr won't clear one naming a deleted
+    option; a saved BootNext always names an option that exists
+    (_register_beside_windows refuses otherwise), so it can go back."""
     state = getattr(ctx, "state", None)
     before = state.pop("firmware_before", None) if isinstance(state, dict) else None
     if not before:
@@ -5317,6 +5319,8 @@ def restore_firmware(ctx: InstallContext) -> None:
         return
     problems = []
     created = before.get("created")
+    if created and not before["next"] and now.get("next") == created:
+        capture(["efibootmgr", "--delete-bootnext"])
     if created and created not in before["entries"]:
         if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
             capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])

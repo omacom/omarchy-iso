@@ -663,8 +663,8 @@ def restore_windows_esp(ctx) -> None:
     """After a failed install, take off Windows' ESP the files the install
     wrote there, each only while it is still what was written, and the
     directories it made once they are empty. Nothing else is ever removed: a
-    publication cut short, before what it wrote was recorded, removes
-    nothing, and every other change since the ESP was first looked at is
+    publication cut short, before what it wrote was recorded, removes only
+    the staging leftovers below, and every other change since the ESP was first looked at is
     reported and left. The install's own staging leftovers, by the exact names
     the runtime stages under, go too where they weren't there before. Nothing
     else writes to Windows' ESP while a live ISO installs, so a file another

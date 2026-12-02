@@ -960,3 +960,19 @@ REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMA
   fail "unrelated remoteproc platform device was probed: $(cat "$reprobe_mod/bus/platform/drivers_probe")"
 grep -Fq "remoteproc" "$work/reprobe-mod-calls" && fail "unrelated remoteproc platform device was modprobed"
 pass "omarchy-try-reprobe loads live-blacklisted PCI, USB, and platform audio/video drivers via modprobe -qb"
+
+# On Apple T2 Macs, the live installer blacklists applesmc because linux-t2's
+# copy oopses on pre-T2 Macs. applesmc binds via DMI rather than PCI, so
+# omarchy-try-reprobe must load it when a T2 bridge is present and leave it
+# untouched on non-T2 (including pre-T2) machines.
+grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" &&
+  fail "applesmc was modprobed without an Apple T2 bridge: $(cat "$work/reprobe-mod-calls")"
+mkdir -p "$reprobe_mod/bus/pci/devices/0000:04:00.1/driver"
+echo 0x106b >"$reprobe_mod/bus/pci/devices/0000:04:00.1/vendor"
+echo 0x1801 >"$reprobe_mod/bus/pci/devices/0000:04:00.1/device"
+: >"$work/reprobe-mod-calls"
+REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMARCHY_SYSFS=$reprobe_mod \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed on a T2 bridge"
+grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" ||
+  fail "applesmc was not modprobed on an Apple T2 Mac: $(cat "$work/reprobe-mod-calls")"
+pass "omarchy-try-reprobe loads applesmc on Apple T2 Macs only"

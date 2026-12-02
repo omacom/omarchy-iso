@@ -5475,7 +5475,7 @@ def _prebuilt_initramfs_for_systemd_boot(
         else None
     )
     if n1x_uki:
-        info("› N1x: using the image's N1x initramfs, built with this machine's initramfs modules")
+        info("› RTX Spark: using the image's RTX Spark initramfs, built with this machine's initramfs modules")
         prebuilt_uki = n1x_uki
         added_modules = []
     qualcomm_plan = (
@@ -5531,10 +5531,10 @@ def _prebuilt_initramfs_for_systemd_boot(
             need_bytes = prebuilt_uki.stat().st_size + extra_bytes + 16 * 1024 * 1024
             free_bytes = shutil.disk_usage(esp_root).free
         except OSError:
-            info("› could not check ESP free space for the pre-built initramfs; building boot images on this machine")
+            info("› could not check the boot partition's free space for the pre-built initramfs; building boot images on this machine")
             return None
         if free_bytes <= need_bytes:
-            info(f"› ESP has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
+            info(f"› the boot partition has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
                  "building a smaller boot image on this machine")
             return None
 

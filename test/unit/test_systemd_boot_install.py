@@ -734,8 +734,6 @@ class SystemdBootInstallTest(unittest.TestCase):
 
 
     def _seed_prebuilt_splash_uki(self):
-        import hashlib
-
         self.write("etc/snapper/configs/root", "")
         self.write("etc/kernel/cmdline", CMDLINE + "\n")
         self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# supports --initramfs\n")

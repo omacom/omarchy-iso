@@ -283,6 +283,19 @@ grep -Fq "mount --bind $work/t/live-modules/7.2.15-t2 $work/t/nextroot/usr/lib/m
 pass "a T2 Mac gets its layer and the live kernel's modules"
 
 setup_try
+mkdir -p "$work/t/pci/0000:00:00.0"
+echo 0x106b >"$work/t/pci/0000:00:00.0/vendor"
+echo 0x1802 >"$work/t/pci/0000:00:00.0/device"
+run_try KVER=7.2.15
+status=$?
+((status == 0)) || fail "omarchy-try failed on a T2 Mac booting the image kernel: $(cat "$work/t/err")"
+grep -Fq "$work/t/medium/omarchy-try-t2.sfs $work/t/run/driver" "$work/t/calls" ||
+  fail "the T2 layer was not mounted when booting the image kernel: $(cat "$work/t/calls")"
+grep -Fq "mount --bind $work/t/live-modules/" "$work/t/calls" &&
+  fail "live modules were bind-mounted though the image already carries them: $(cat "$work/t/calls")"
+pass "a T2 Mac booting the image kernel still gets its layer without bind-mounting live modules"
+
+setup_try
 run_try FAIL_ON=overlay
 status=$?
 ((status == 1)) || fail "a failed session mount returned $status"
@@ -831,6 +844,38 @@ run_hardware env CHANGE=1 UCM=1 SESSION_AFTER=999 AUDIO_ACTIVE=1 bash "$LAYER_SC
   fail "the session's hardware setup failed when audio was active without graphical-session.target"
 [[ $(grep "^systemctl --user -M $(id -un)@ " "$hw/calls" | tail -1) == "systemctl --user -M $(id -un)@ try-restart pipewire.service wireplumber.service" ]] ||
   fail "pipewire/wireplumber were not restarted without graphical-session.target: $(cat "$hw/calls")"
+# On T2 Macs, apple-bcm-firmware-fetcher is preinstalled in omarchy-try-t2.sfs
+# on a non-Apple builder, so its post_install never extracted firmware. Run it
+# once here (before reprobe), skip it once installed-files exists, and continue
+# if macOS is absent.
+mkdir -p "$hw/root/usr/bin"
+cat >"$hw/root/usr/bin/apple-bcm-firmware-fetcher" <<'EOF'
+#!/bin/bash
+echo "apple-bcm-firmware-fetcher" >>"$HW/calls"
+if [[ -n ${T2_FW_FAIL:-} ]]; then
+  exit 1
+fi
+mkdir -p "$HW/root/var/lib/apple-bcm-firmware-fetcher"
+echo "brcmfmac4377b3-pcie.apple,hawaii.bin" >"$HW/root/var/lib/apple-bcm-firmware-fetcher/installed-files"
+EOF
+chmod +x "$hw/root/usr/bin/apple-bcm-firmware-fetcher"
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed fetching T2 Broadcom firmware"
+[[ $(grep -E "^(omarchy-apply-hardware|apple-bcm-firmware-fetcher|omarchy-try-reprobe)" "$hw/calls" | paste -sd"|") == "omarchy-apply-hardware --install-user $(id -un)|apple-bcm-firmware-fetcher|omarchy-try-reprobe" ]] ||
+  fail "apple-bcm-firmware-fetcher did not run between hardware setup and reprobe: $(cat "$hw/calls")"
+# Second run skips extraction because installed-files is already non-empty.
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed when T2 firmware was already extracted"
+grep -qx "apple-bcm-firmware-fetcher" "$hw/calls" &&
+  fail "apple-bcm-firmware-fetcher ran again though installed-files was already present: $(cat "$hw/calls")"
+# Missing macOS volume (fetcher exits 1) warns and does not fail hardware setup.
+rm -f "$hw/root/var/lib/apple-bcm-firmware-fetcher/installed-files"
+: >"$hw/err"
+run_hardware env T2_FW_FAIL=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed when T2 firmware could not be fetched"
+grep -q "Broadcom firmware" "$hw/err" ||
+  fail "failed T2 firmware fetch printed no warning: $(cat "$hw/err")"
+rm -rf "$hw/root/usr/bin/apple-bcm-firmware-fetcher" "$hw/root/var/lib/apple-bcm-firmware-fetcher"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --user || fail "the session's user hardware setup failed"
 [[ $(<"$hw/calls") == "runuser $hw/omarchy/install/user/hardware/asus/fix-mic.sh
 runuser $hw/omarchy/install/user/hardware/dell/xps13-text-scaling.sh" ]] ||

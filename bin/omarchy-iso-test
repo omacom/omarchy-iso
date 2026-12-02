@@ -1594,9 +1594,16 @@ windows=$(awk '/^Boot[0-9A-F]{4}\*? Windows Boot Manager(\t|$)/ { print substr($
 [[ -n $windows ]] || problem "Windows Boot Manager's firmware entry is gone"
 [[ -z $windows ]] || grep -q "^BootOrder:.*$windows" /tmp/efibootmgr.txt || problem "Windows Boot Manager left BootOrder"
 [[ $1 == present ]] || umount "$esp"
+# Only a check that got this far counts: a dropped connection stops short of it.
+echo "BOOT-BESIDE-WINDOWS-CHECKED"
 GUEST
-  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh $helper" >"$report" 2>&1 || true
+  local status=0
+  # || keeps the report of a check that failed or was cut short; its status
+  # and the closing line say whether it ran to the end.
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh $helper" >"$report" 2>&1 || status=$?
   problems=$(grep '^PROBLEM: ' "$report" || true)
+  ((status == 0)) || problems+=$'\n'"the check in the installed system exited $status"
+  grep -qx 'BOOT-BESIDE-WINDOWS-CHECKED' "$report" || problems+=$'\n'"the check in the installed system didn't run to the end"
   if [[ $helper == present ]]; then
     [[ $loader == systemd-boot ]] || problems+=$'\n'"the install boots $loader, though its runtime boots systemd-boot from Windows' ESP"
     grep -qx auto-windows "$report" || problems+=$'\n'"systemd-boot did not offer the existing Windows in its menu"

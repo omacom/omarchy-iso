@@ -62,6 +62,7 @@ from .free_space import (
     execute_free_space_plan,
     free_space_plan,
     restore_windows_esp,
+    set_windows_esp_writable,
     rollback_free_space_parts,
     validate_free_space_plan,
 )
@@ -2271,7 +2272,20 @@ def _boot_beside_windows(ctx: InstallContext) -> None:
         info("› this Omarchy can't boot from Windows' ESP yet; the free-space install keeps Limine on an EFI partition of its own")
         return
     if _systemd_boot_possible(ctx):
-        boot_beside_windows(ctx)
+        boot_beside_windows(ctx, _windows_boot_manager_guids())
+
+
+def _windows_boot_manager_guids() -> set[str]:
+    """The GPT partitions "Windows Boot Manager" boot entries start
+    \\EFI\\Microsoft\\Boot\\bootmgfw.efi from: where Windows actually boots."""
+    state = _read_efibootmgr()
+    guids = set()
+    for text in state["entries"].values():
+        label, _, path = text.lower().partition("\t")
+        if label.strip() == "windows boot manager" and re.search(r"(\)/|file\()\\efi\\microsoft\\boot\\bootmgfw\.efi(?![\w.-])", path):
+            guids.add(_entry_partition_guid(text))
+    guids.discard("")
+    return guids
 
 
 def _target_has_installed_package(target: Path, name: str) -> bool:
@@ -2562,10 +2576,12 @@ def _install_systemd_boot_efi(
     if removable:
         _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "BOOT" / f"BOOT{_efi_arch_suffix()}.EFI")
         return
-    # On Windows' ESP, omarchy-boot-switch install writes it, after keeping
-    # another system's systemd-boot found there.
-    if not ctx.state.get("windows_esp"):
-        _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "systemd" / f"systemd-boot{arch_name}.efi")
+    # On Windows' ESP the firmware changes only once omarchy-boot-switch install
+    # has written and verified the boot files (finalize_systemd_boot).
+    if ctx.state.get("windows_esp"):
+        ctx.state["systemd_boot_register"] = (str(disk), part)
+        return
+    _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "systemd" / f"systemd-boot{arch_name}.efi")
     loader = _systemd_boot_loader()
     _run_efi_boot_register(
         ctx,
@@ -3252,7 +3268,8 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
         f"UUID={btrfs_uuid}  /home                  btrfs  {btrfs_opts}@home   0 0",
         f"UUID={btrfs_uuid}  /var/log               btrfs  {btrfs_opts}@log    0 0",
         f"UUID={btrfs_uuid}  /var/cache/pacman/pkg  btrfs  {btrfs_opts}@pkg    0 0",
-        f"UUID={esp_uuid}  {esp_mount}                   vfat   umask=0077              0 2",
+        # Windows' ESP is never repaired by Linux's fsck at boot: pass 0.
+        f"UUID={esp_uuid}  {esp_mount}                   vfat   umask=0077              0 {0 if ctx.state.get('windows_esp') else 2}",
     ]
     # Beside Windows' ESP, the XBOOTLDR partition holding the boot images.
     if xbootldr := _storage_intent(ctx).get("xbootldr_device"):
@@ -3307,13 +3324,19 @@ def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
 
 _BOOT_ENTRY_RE = re.compile(r"^Boot([0-9A-Fa-f]{4})(\*?)\s+(.*)$")
 _BOOT_ORDER_RE = re.compile(r"^BootOrder:\s*(.*)$")
+_BOOT_NEXT_RE = re.compile(r"^BootNext:\s*([0-9A-Fa-f]{4})\s*$")
 
 
 def _parse_efibootmgr(raw: str) -> dict:
     entries: dict[str, str] = {}
     inactive: set[str] = set()
     order: list[str] = []
+    boot_next = ""
     for line in raw.splitlines():
+        m = _BOOT_NEXT_RE.match(line)
+        if m:
+            boot_next = m.group(1).upper()
+            continue
         m = _BOOT_ENTRY_RE.match(line)
         if m:
             num = m.group(1).upper()
@@ -3324,7 +3347,7 @@ def _parse_efibootmgr(raw: str) -> dict:
         m = _BOOT_ORDER_RE.match(line)
         if m:
             order = [n.strip().upper() for n in m.group(1).split(",") if n.strip()]
-    return {"entries": entries, "inactive": inactive, "order": order, "raw": raw}
+    return {"entries": entries, "inactive": inactive, "order": order, "next": boot_next, "raw": raw}
 
 
 def _read_efibootmgr() -> dict:
@@ -5118,6 +5141,78 @@ def _systemd_boot_partitions_env(ctx: InstallContext) -> list[str]:
     return env
 
 
+def _check_boot_files_beside_windows(ctx: InstallContext) -> None:
+    """What the firmware will start is on disk before it is pointed at:
+    systemd-boot and loader.conf on Windows' ESP, the images beside it."""
+    esp = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    loader = esp / "EFI" / "systemd" / f"systemd-boot{_efi_arch_suffix().lower()}.efi"
+    if not (loader.is_file() and loader.stat().st_size and (esp / "loader" / "loader.conf").is_file()):
+        raise RuntimeError(f"omarchy-boot-switch install left no systemd-boot and loader.conf on {esp}")
+    if not _systemd_boot_ukis(ctx, ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")):
+        raise RuntimeError("omarchy-boot-switch install left no boot image on the XBOOTLDR partition")
+
+
+def _register_beside_windows(ctx: InstallContext) -> None:
+    """The "Omarchy Boot" entry for systemd-boot on Windows' ESP, first in
+    BootOrder beside Windows Boot Manager, with what the firmware held before
+    recorded for restore_firmware."""
+    pending = ctx.state.pop("systemd_boot_register", None)
+    if pending is None:
+        raise RuntimeError("no Omarchy Boot entry was prepared for Windows' ESP")
+    disk, part = pending
+    loader = _systemd_boot_loader()
+    pre_state = _read_efibootmgr()
+    ctx.state["firmware_before"] = {
+        "order": list(pre_state["order"]), "next": pre_state.get("next", ""),
+        "entries": dict(pre_state["entries"]), "esp_guid": _partition_guid(Path(disk), part), "loader": loader,
+    }
+    _register_limine_efi_entry(Path(disk), part, loader, pre_state=pre_state, label=SYSTEMD_BOOT_LABEL)
+    post_state = _read_efibootmgr()
+    windows_before = _find_label_entries(pre_state["entries"], "Windows Boot Manager")
+    if not (pre_state.get("unreadable") or post_state.get("unreadable")) and \
+            any(num not in post_state["entries"] for num in windows_before):
+        raise RuntimeError("Windows Boot Manager's boot entry disappeared while registering Omarchy Boot")
+
+
+def restore_firmware(ctx: InstallContext) -> None:
+    """After a failed install beside Windows: delete only the "Omarchy Boot"
+    entries this run created (by label, Windows' ESP's GUID and the loader
+    path), and put BootOrder and BootNext back as they were, checking each."""
+    state = getattr(ctx, "state", None)
+    before = state.pop("firmware_before", None) if isinstance(state, dict) else None
+    if not before:
+        return
+    now = _read_efibootmgr()
+    if now.get("unreadable"):
+        error(f"Warning: the boot entries can't be read to put them back ({now['unreadable']})")
+        return
+    created = [num for num, text in now["entries"].items()
+               if num not in before["entries"]
+               and _is_limine_entry_for(text, before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL)]
+    for num in created:
+        capture(["efibootmgr", "--bootnum", num, "--delete-bootnum"])
+    remaining = _read_efibootmgr()
+    order = [num for num in before["order"] if num in remaining["entries"]]
+    if order and remaining["order"] != order:
+        capture(["efibootmgr", "--bootorder", ",".join(order)])
+    if before["next"]:
+        capture(["efibootmgr", "--bootnext", before["next"]])
+    elif remaining.get("next"):
+        capture(["efibootmgr", "--delete-bootnext"])
+    after = _read_efibootmgr()
+    problems = [f"Boot{num} is still there" for num in created if num in after["entries"]]
+    if after["order"] != order:
+        problems.append(f"BootOrder is {','.join(after['order'])}, not {','.join(order)}")
+    if after.get("next", "") != before["next"]:
+        problems.append(f"BootNext is {after.get('next') or 'unset'}, not {before['next'] or 'unset'}")
+    problems += [f"Windows Boot Manager's Boot{num} is gone" for num in _find_label_entries(before["entries"], "Windows Boot Manager")
+                 if num not in after["entries"]]
+    if problems:
+        error("Warning: the firmware's boot entries didn't all go back: " + "; ".join(problems))
+    else:
+        info("› the firmware's boot entries are as they were")
+
+
 def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     """A pre-built image's inputs as build-root-image.sh records them
     (prebuilt-uki-qualcomm.inputs): "sha256  path" lines, or None if unreadable."""
@@ -5163,8 +5258,15 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     if selected:
         command += ["--prefer", selected]
         info(f"› {selected} boots first")
+    beside_windows = bool(ctx.state.get("windows_esp"))
+    if beside_windows:
+        set_windows_esp_writable(ctx, True)
     with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
         subprocess.run(command, check=True)
+    if beside_windows:
+        _check_boot_files_beside_windows(ctx)
+        _register_beside_windows(ctx)
+        set_windows_esp_writable(ctx, False)
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],
@@ -6032,6 +6134,14 @@ def _validate_systemd_boot(
                 raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
     if not all("cryptdevice=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
+    # Where the install knows its LUKS volume, every image unlocks that one and
+    # mounts its mapping, not merely some root.
+    if luks_uuid := storage.get("luks_uuid"):
+        root = storage.get("root_mapper") or "/dev/mapper/omarchy_root"
+        for cmdline in cmdlines:
+            tokens = cmdline.split()
+            if not any(t.startswith(f"cryptdevice=UUID={luks_uuid}:") for t in tokens) or f"root={root}" not in tokens:
+                raise RuntimeError(f"a boot image doesn't unlock LUKS {luks_uuid} and mount {root}: {cmdline}")
 
     fstab = ctx.target / "etc" / "fstab"
     if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
@@ -6467,18 +6577,34 @@ def _installed_kernels(ctx: InstallContext) -> list[str]:
 
 def _validate_pre_mounted_filesystems(ctx: InstallContext) -> None:
     storage = _storage_intent(ctx)
+    boot = _boot_intent(ctx)
     fstab = ctx.target / "etc" / "fstab"
     if not fstab.exists():
         raise RuntimeError(f"{fstab} missing")
-    fstab_text = fstab.read_text()
-    btrfs_uuid = _blkid_uuid(_btrfs_root_device(ctx))
-    esp_uuid = _blkid_uuid(_esp_device(ctx))
-    if btrfs_uuid not in fstab_text:
-        raise RuntimeError(f"{fstab} missing btrfs UUID {btrfs_uuid}")
-    if esp_uuid not in fstab_text:
-        raise RuntimeError(f"{fstab} missing ESP UUID {esp_uuid}")
-    if (xbootldr := storage.get("xbootldr_device")) and (xbootldr_uuid := _blkid_uuid(xbootldr)) not in fstab_text:
-        raise RuntimeError(f"{fstab} missing XBOOTLDR UUID {xbootldr_uuid}")
+    rows = [line.split() for line in fstab.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+    def row(mountpoint: str, device: str, fstype: str, passno: str | None = None) -> None:
+        """Exactly one fstab row for `mountpoint`, naming `device` by UUID."""
+        found = [r for r in rows if len(r) >= 6 and r[1] == mountpoint]
+        if len(found) != 1:
+            raise RuntimeError(f"{fstab} has {len(found)} rows for {mountpoint}")
+        uuid = _blkid_uuid(device)
+        if found[0][0] != f"UUID={uuid}" or found[0][2] != fstype or (passno is not None and found[0][5] != passno):
+            raise RuntimeError(f"{fstab} mounts {' '.join(found[0])} at {mountpoint}, not UUID={uuid} ({device}, {fstype})")
+
+    row("/", _btrfs_root_device(ctx), "btrfs")
+    beside_windows = bool(storage.get("xbootldr_device"))
+    row(boot["esp_mount"], _esp_device(ctx), "vfat", "0" if beside_windows else None)
+    if beside_windows:
+        row(boot["xbootldr_mount"], storage["xbootldr_device"], "vfat")
+        # FAT serial numbers can repeat; GPT partition GUIDs say which partition
+        # is really mounted where the boot tooling writes.
+        for mountpoint, device in ((boot["esp_mount"], _esp_device(ctx)), (boot["xbootldr_mount"], storage["xbootldr_device"])):
+            source = capture(["findmnt", "-no", "SOURCE", str(ctx.target / mountpoint.lstrip("/"))]).stdout.strip()
+            mounted = capture(["lsblk", "-dno", "PARTUUID", source]).stdout.strip().lower() if source else ""
+            wanted = capture(["lsblk", "-dno", "PARTUUID", device]).stdout.strip().lower()
+            if not wanted or mounted != wanted:
+                raise RuntimeError(f"{mountpoint} is mounted from {source or 'nothing'}, not {device}")
 
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     if not crypttab.exists():
@@ -6728,8 +6854,13 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
     if not ctx.is_protected:
         return
 
-    # Before the release unmounts it: Windows' ESP gets back what it had.
-    restore_windows_esp(ctx)
+    # Before the release unmounts it: the firmware and Windows' ESP get back what
+    # they had, each whether or not the other could.
+    for restore in (restore_firmware, restore_windows_esp):
+        try:
+            restore(ctx)
+        except Exception as exc:  # noqa: BLE001 - the rest of the cleanup still runs
+            error(f"Warning: {restore.__name__} failed: {exc}")
 
     btrfs_root = ctx.target / "btrfs-root"
     if os.path.ismount(btrfs_root):

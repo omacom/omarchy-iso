@@ -1423,8 +1423,9 @@ establish_session() {
 # an ext4 data partition carrying a marker file, followed by ~76GiB of
 # unallocated space. Built without root: parted partitions the raw file, the
 # filesystems are made straight into it at their offsets. Its ESP holds a
-# stand-in Windows Boot Manager, written with mtools, so systemd-boot has a
-# Windows to keep in its menu.
+# stand-in Windows Boot Manager and fallback loader, written with mtools, so
+# systemd-boot has a Windows to list; their hashes are kept to show the install
+# left them alone.
 create_free_space_disk() {
   local disk="$1" raw="$1.raw" populate="$RUN_DIR/.preserve"
   local esp_start_mib=1 esp_size_mib=512 data_end_mib=$((20 * 1024))
@@ -1439,9 +1440,14 @@ create_free_space_disk() {
 
   mkfs.fat -F32 -n WINDOWS_ESP -C "$RUN_DIR/.esp.img" $((esp_size_mib * 1024)) >/dev/null
   echo "Windows Boot Manager stand-in" >"$RUN_DIR/.bootmgfw.efi"
-  mmd -i "$RUN_DIR/.esp.img" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
+  echo "Windows fallback loader stand-in" >"$RUN_DIR/.bootx64.efi"
+  mmd -i "$RUN_DIR/.esp.img" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot ::/EFI/BOOT
   mcopy -i "$RUN_DIR/.esp.img" "$RUN_DIR/.bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
-  rm -f "$RUN_DIR/.bootmgfw.efi"
+  mcopy -i "$RUN_DIR/.esp.img" "$RUN_DIR/.bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+  printf '%s  /efi/EFI/Microsoft/Boot/bootmgfw.efi\n%s  /efi/EFI/BOOT/BOOTX64.EFI\n' \
+    "$(sha256sum <"$RUN_DIR/.bootmgfw.efi" | cut -d' ' -f1)" "$(sha256sum <"$RUN_DIR/.bootx64.efi" | cut -d' ' -f1)" \
+    >"$RUN_DIR/windows-esp.sha256"
+  rm -f "$RUN_DIR/.bootmgfw.efi" "$RUN_DIR/.bootx64.efi"
   dd if="$RUN_DIR/.esp.img" of="$raw" bs=1M seek="$esp_start_mib" conv=notrunc,sparse status=none
   rm -f "$RUN_DIR/.esp.img"
 
@@ -1475,36 +1481,69 @@ verify_preserved_partitions() {
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
 }
 
-# A runtime with omarchy-boot-windows installs beside Windows with systemd-boot,
-# and the stand-in Windows on the existing ESP is in its menu from the first
-# boot: systemd-boot lists what it offered in LoaderEntries. An older runtime
-# keeps Limine there, and has nothing to check.
-verify_windows_in_menu() {
-  local report="$RUN_DIR/windows-in-menu.txt" loader helper
+# A runtime that knows the XBOOTLDR layout (omarchy-boot-partitions) installs
+# beside Windows with systemd-boot on Windows' own ESP at /efi and its boot
+# images on an XBOOTLDR partition at /boot. Windows' files there are unchanged,
+# nothing but systemd-boot and loader.conf was added (systemd-boot keeps its
+# random seed beside them), and the stand-in Windows is in systemd-boot's menu
+# from the first boot: systemd-boot lists what it offered in LoaderEntries. An
+# older runtime keeps Limine on an ESP of its own, and has nothing to check.
+verify_boot_beside_windows() {
+  local report="$RUN_DIR/boot-beside-windows.txt" loader helper problems
   # Asked so that only the guest saying no skips, never a dropped connection.
-  helper=$(ssh_guest "if command -v omarchy-boot-windows >/dev/null; then echo present; else echo absent; fi" | tr -d '\r\n')
+  helper=$(ssh_guest "if command -v omarchy-boot-partitions >/dev/null; then echo present; else echo absent; fi" | tr -d '\r\n')
   if [[ $helper == absent ]]; then
-    log "This runtime has no omarchy-boot-windows, so the free-space install keeps Limine; skipping Windows in systemd-boot's menu"
+    log "This runtime has no omarchy-boot-partitions, so the free-space install keeps Limine; skipping the boot beside Windows"
     return 0
   elif [[ $helper != present ]]; then
-    echo "Couldn't ask the installed system whether it has omarchy-boot-windows" >&2
+    echo "Couldn't ask the installed system whether it has omarchy-boot-partitions" >&2
     return 1
   fi
   loader=$(ssh_guest "omarchy-boot-backend" | tr -d '\r\n')
   if [[ $loader != systemd-boot ]]; then
     capture_console "failure-free-space-not-systemd-boot"
-    echo "The free-space install boots $loader, though its runtime keeps Windows in systemd-boot's menu" >&2
+    echo "The free-space install boots $loader, though its runtime boots systemd-boot from Windows' ESP" >&2
     return 1
   fi
-  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
-      tail -c +5 /sys/firmware/efi/efivars/LoaderEntries-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | iconv -f UTF-16LE -t UTF-8 | tr \"\\0\" \"\\n\"
-      echo; omarchy-boot-windows status; grep -E \"^(timeout|reboot-for-bitlocker)\" /boot/loader/loader.conf'" >"$report" 2>&1 || true
+  ssh_guest "cat >/tmp/omarchy-boot-beside-windows.sh" <<'GUEST'
+problem() { echo "PROBLEM: $*"; }
+echo "partitions: $(omarchy-boot-partitions | tr '\t' ' ')"
+[[ $(omarchy-boot-partitions) == $'/efi\t/boot' ]] || problem "omarchy-boot-partitions doesn't name /efi and /boot"
+[[ $(lsblk -no LABEL "$(findmnt -no SOURCE /efi)") == WINDOWS_ESP ]] || problem "/efi isn't Windows' ESP"
+[[ $(lsblk -no PARTTYPE "$(findmnt -no SOURCE /boot)") == bc13c2ff-59e6-4262-a352-b275fd6f7172 ]] || problem "/boot isn't an XBOOTLDR partition"
+grep -E '[[:space:]]/(efi|boot)[[:space:]]' /etc/fstab
+[[ -s /efi/EFI/systemd/systemd-bootx64.efi ]] || problem "systemd-boot isn't on Windows' ESP"
+[[ -f /efi/loader/loader.conf ]] || problem "loader.conf isn't on Windows' ESP"
+compgen -G "/boot/EFI/Linux/omarchy-*.efi" >/dev/null || problem "no boot image on the XBOOTLDR partition"
+! compgen -G "/efi/EFI/Linux/*" >/dev/null || problem "boot images went onto Windows' ESP"
+echo "Windows' ESP holds:"
+(cd /efi && find . -type f | sed 's|^\./||' | sort) | while read -r file; do
+  echo "  $file"
+  case $file in
+  EFI/Microsoft/* | EFI/BOOT/BOOTX64.EFI | EFI/systemd/systemd-bootx64.efi | loader/loader.conf | loader/random-seed) ;;
+  *) problem "the install wrote $file on Windows' ESP" ;;
+  esac
+done
+sha256sum /efi/EFI/Microsoft/Boot/bootmgfw.efi /efi/EFI/BOOT/BOOTX64.EFI
+echo "LoaderEntries:"
+tail -c +5 /sys/firmware/efi/efivars/LoaderEntries-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | iconv -f UTF-16LE -t UTF-8 | tr '\0' '\n'
+echo
+grep -E '^(timeout|reboot-for-bitlocker)' /efi/loader/loader.conf
+GUEST
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh" >"$report" 2>&1 || true
+  problems=$(grep '^PROBLEM: ' "$report" || true)
   if ! grep -qx auto-windows "$report"; then
-    capture_console "failure-free-space-windows-missing"
-    echo "systemd-boot did not offer the existing Windows in its menu; see $report" >&2
+    problems+=$'\n'"systemd-boot did not offer the existing Windows in its menu"
+  fi
+  if (($(grep -cxFf "$RUN_DIR/windows-esp.sha256" "$report" || true) != 2)); then
+    problems+=$'\n'"Windows' boot manager or fallback loader changed"
+  fi
+  if [[ -n ${problems//$'\n'/} ]]; then
+    capture_console "failure-free-space-boot-beside-windows"
+    echo "The boot beside Windows is wrong; see $report:${problems//PROBLEM: /}" >&2
     return 1
   fi
-  log "systemd-boot offered Windows Boot Manager from the existing ESP: $(grep -E '^Windows:' "$report")"
+  log "systemd-boot boots from Windows' ESP with its images on the XBOOTLDR partition, Windows' files unchanged, and offered Windows Boot Manager"
 }
 
 # The installer enables Arch's built-in fstrim.timer with an overdue stamp file
@@ -1579,7 +1618,7 @@ install_phase() {
   fi
   bootstrap_ssh
   $FREE_SPACE && verify_preserved_partitions
-  $FREE_SPACE && verify_windows_in_menu
+  $FREE_SPACE && verify_boot_beside_windows
   $FREE_SPACE && verify_root_trimmed
   verify_luks_sector_size
 

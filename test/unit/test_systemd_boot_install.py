@@ -479,6 +479,59 @@ class SystemdBootInstallTest(unittest.TestCase):
             self.finalize_beside_windows(firmware)
         self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
 
+    def test_beside_windows_a_boot_image_for_another_root_stops_the_install_before_the_firmware(self):
+        firmware = FakeFirmware(self)
+        firmware.cmdline = SPLIT_CMDLINE.replace(LUKS, "00000000-dead-beef-0000-000000000000")
+        with self.assertRaisesRegex(RuntimeError, "doesn't unlock LUKS"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+
+    def test_beside_windows_no_boot_option_that_was_there_is_deleted(self):
+        firmware = FakeFirmware(self)
+        # A stale and a duplicate Omarchy Boot, as earlier installs leave them.
+        omarchy = f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\systemd\\systemd-bootx64.efi"
+        firmware.entries.update({"0007": ("Omarchy Boot", omarchy), "0008": ("Omarchy Boot", omarchy),
+                                 "0009": ("Omarchy Boot", "HD(9,GPT,99999999-0000-0000-0000-000000000009,0x800,0x32000)/\\EFI\\systemd\\systemd-bootx64.efi")})
+        self.finalize_beside_windows(firmware)
+        self.assertTrue({"0000", "0001", "0007", "0008", "0009"} <= set(firmware.entries))
+        self.assertFalse(any("--delete-bootnum" in c for c in firmware.commands))
+
+    def test_beside_windows_a_switched_off_windows_option_that_changes_stops_the_install(self):
+        firmware = FakeFirmware(self)
+        firmware.entries["0002"] = ("Windows Boot Manager", "HD(2,GPT,22222222-0000-0000-0000-000000000002,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+        firmware.inactive.add("0002")
+        firmware.on_create = lambda: firmware.inactive.discard("0002")
+        with self.assertRaisesRegex(RuntimeError, "Boot0002 isn't the Windows Boot Manager option it was"):
+            self.finalize_beside_windows(firmware)
+
+    def test_a_rollback_deletes_only_the_entry_it_created_and_restores_bootorder_exactly(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0001"
+        before = {"entries": dict(firmware.entries), "order": list(firmware.order)}
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertIn(created, firmware.entries)
+        # Another Omarchy Boot appears that this install didn't create.
+        firmware.entries["000F"] = firmware.entries[created]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertNotIn(created, firmware.entries)
+        self.assertIn("000F", firmware.entries)
+        self.assertEqual(firmware.order, before["order"])
+        self.assertEqual(firmware.boot_next, "0001")
+        self.assertEqual(errors, [])
+
+    def test_a_rollback_reports_a_boot_option_that_went_missing_instead_of_hiding_it(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        del firmware.entries["0001"]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.order, ["0000", "0001"], "BootOrder goes back exactly, unfiltered")
+        self.assertTrue(errors and "Boot0001 is gone" in errors[0], errors)
+
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
         self.write("efi/EFI/Microsoft/Boot/bootmgfw.efi", "windows")
@@ -499,7 +552,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(sorted(p.relative_to(self.root / "efi").as_posix() for p in (self.root / "efi").rglob("*")),
                          ["EFI", "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi"])
         self.assertNotIn("firmware_before", self.ctx.state)
-        self.assertNotIn("windows_esp_publication", self.ctx.state)
+        self.assertNotIn("windows_esp_publishing", self.ctx.state)
 
     def test_beside_windows_fstab_never_lets_fsck_repair_windows_esp(self):
         self.beside_windows()
@@ -583,13 +636,15 @@ class FakeFirmware:
         self.commands = []
         self.order_on_create = True
         self.refuse_bootorder = False
+        self.inactive = set()
+        self.cmdline = SPLIT_CMDLINE
         self.on_create = lambda: None
         self.boot_source = "/dev/vda5"
 
     def listing(self):
         lines = [f"BootCurrent: 0000"] + ([f"BootNext: {self.boot_next}"] if self.boot_next else [])
         lines.append("BootOrder: " + ",".join(self.order))
-        lines += [f"Boot{num}* {label}\t{path}" for num, (label, path) in sorted(self.entries.items())]
+        lines += [f"Boot{num}{' ' if num in self.inactive else '*'} {label}\t{path}" for num, (label, path) in sorted(self.entries.items())]
         return "\n".join(lines) + "\n"
 
     def run(self, command, **_kwargs):
@@ -614,6 +669,8 @@ class FakeFirmware:
                 self.boot_next = args[1]
             elif args[:1] == ["--delete-bootnext"]:
                 self.boot_next = ""
+            elif args[:1] == ["--delete-bootorder"]:
+                self.order = []
             elif "--delete-bootnum" in args:
                 num = args[args.index("--bootnum") + 1]
                 self.entries.pop(num, None)
@@ -629,7 +686,7 @@ class FakeFirmware:
         elif "omarchy-boot-switch" in command and self.writes:
             self.test.write("efi/EFI/systemd/systemd-bootx64.efi", "systemd-boot")
             self.test.write("efi/loader/loader.conf", "timeout 0\n")
-            self.test.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi", uki(SPLIT_CMDLINE.encode()))
+            self.test.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi", uki(self.cmdline.encode()))
         return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
 
 if __name__ == "__main__":

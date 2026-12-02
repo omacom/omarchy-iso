@@ -2643,7 +2643,12 @@ def _register_limine_efi_entry(
     pre_state: dict | None = None,
     label: str = "Limine",
     replaced_guids: set[str] | None = None,
+    keep_existing: bool = False,
+    record: dict | None = None,
 ) -> None:
+    """`keep_existing` deletes no boot option that was there before, not even
+    a stale or duplicate one; `record` gets "created", the entry this created,
+    as soon as it is known."""
     pre_state = pre_state or _read_efibootmgr()
     if pre_state.get("unreadable"):
         # Every write below would be refused the same way.
@@ -2677,7 +2682,7 @@ def _register_limine_efi_entry(
         if _is_limine_entry_for(text, esp, loader, label) and num not in pre_state.get("inactive", ())
     ]
     deleted: list[str] = []
-    if stale:
+    if stale and not keep_existing:
         # Remove dead "Limine" entries pointing to wiped/non-existent GPT
         # partitions before creating a new one: avoids duplicate-label warnings
         # and frees NVRAM slots without touching any live install's entry.
@@ -2744,12 +2749,14 @@ def _register_limine_efi_entry(
             )
             return
         limine_num = new_limine[0]
+        if record is not None and limine_num not in pre_state["entries"]:
+            record["created"] = limine_num
 
     # Duplicates of the reused entry go, never the reused one. One whose
     # delete fails is still a working copy, and stays in BootOrder.
     deleted.extend(
         num
-        for num in identical[1:]
+        for num in ([] if keep_existing else identical[1:])
         if subprocess.run(
             ["efibootmgr", "--bootnum", num, "--delete-bootnum"],
             check=False, capture_output=True,
@@ -5211,23 +5218,46 @@ def _check_boot_files_beside_windows(ctx: InstallContext) -> None:
         raise RuntimeError(f"omarchy-boot-switch install left no systemd-boot and loader.conf on {esp}")
     if not _systemd_boot_ukis(ctx, images):
         raise RuntimeError("omarchy-boot-switch install left no boot image on the XBOOTLDR partition")
+    _check_uki_cmdlines(ctx, _storage_intent(ctx), images)
     if subprocess.run(["sync", "-f", str(images)], capture_output=True, check=False).returncode != 0:
         raise RuntimeError("syncing the XBOOTLDR partition failed")
 
 
-def _windows_in_order(state: dict) -> dict[str, tuple[str, str]]:
-    """Windows Boot Manager's entries that boot: active, in BootOrder, with
-    their GPT GUID and path."""
-    return {num: target for num, target in _windows_boot_entries(state).items()
-            if num in state["order"] and num not in state.get("inactive", ())}
+def _firmware_state(state: dict) -> dict:
+    """Every boot option as efibootmgr shows it, with its device path and
+    whether it is active, and BootOrder and BootNext: what a failed install
+    puts back, and what registering must not change."""
+    return {
+        "entries": {num: {"text": text, "dp": state.get("device_paths", {}).get(num, ""),
+                          "active": num not in state.get("inactive", ())}
+                    for num, text in state["entries"].items()},
+        "order": list(state["order"]), "next": state.get("next", ""),
+    }
+
+
+def _windows_entries_changed(before: dict, state: dict) -> list[str]:
+    """Every Windows Boot Manager option there before, switched off or out of
+    BootOrder included, has the same device path, active state and place in or
+    out of BootOrder."""
+    now = _firmware_state(state)
+    problems = []
+    for num, entry in before["entries"].items():
+        if entry["text"].partition("\t")[0].strip().lower() != "windows boot manager":
+            continue
+        if now["entries"].get(num) != entry:
+            problems.append(f"Boot{num} isn't the Windows Boot Manager option it was")
+        elif (num in before["order"]) != (num in now["order"]):
+            problems.append(f"Boot{num} {'left' if num in before['order'] else 'joined'} BootOrder")
+    return problems
 
 
 def _register_beside_windows(ctx: InstallContext) -> None:
     """The "Omarchy Boot" entry for systemd-boot on Windows' ESP, first in
-    BootOrder beside Windows Boot Manager, with what the firmware held before
-    recorded for restore_firmware. The entry has to be active and in BootOrder
-    when read back, as there is no fallback loader to stand in for it, and
-    Windows' entries have to be as they were."""
+    BootOrder beside Windows Boot Manager. The firmware's whole state is
+    recorded first for restore_firmware, no option that was there is deleted,
+    and the entry this creates is recorded as it is created. It has to read
+    back active and in BootOrder, as there is no fallback loader to stand in
+    for it, and every Windows Boot Manager option has to be as it was."""
     pending = ctx.state.pop("systemd_boot_register", None)
     if pending is None:
         raise RuntimeError("no Omarchy Boot entry was prepared for Windows' ESP")
@@ -5237,33 +5267,24 @@ def _register_beside_windows(ctx: InstallContext) -> None:
     if pre_state.get("unreadable"):
         raise RuntimeError(f"the firmware's boot entries can't be read ({pre_state['unreadable']})")
     esp_guid = _partition_guid(Path(disk), part)
-    ctx.state["firmware_before"] = {
-        "order": list(pre_state["order"]), "next": pre_state.get("next", ""),
-        "entries": dict(pre_state["entries"]), "windows": _windows_in_order(pre_state),
-        "esp_guid": esp_guid, "loader": loader,
-    }
-    _register_limine_efi_entry(Path(disk), part, loader, pre_state=pre_state, label=SYSTEMD_BOOT_LABEL)
+    before = {**_firmware_state(pre_state), "esp_guid": esp_guid, "loader": loader, "created": None}
+    ctx.state["firmware_before"] = before
+    _register_limine_efi_entry(Path(disk), part, loader, pre_state=pre_state, label=SYSTEMD_BOOT_LABEL,
+                               keep_existing=True, record=before)
     post_state = _read_efibootmgr()
     ours = [num for num in post_state["order"]
             if num not in post_state.get("inactive", ())
             and _is_limine_entry_for(post_state["entries"].get(num, ""), esp_guid, loader, SYSTEMD_BOOT_LABEL)]
     if not ours:
         raise RuntimeError("the firmware has no active Omarchy Boot entry in BootOrder, and nothing else starts this install")
-    if problems := _windows_entries_changed(ctx.state["firmware_before"]["windows"], post_state):
+    if problems := _windows_entries_changed(before, post_state):
         raise RuntimeError("registering Omarchy Boot changed Windows Boot Manager's entries: " + "; ".join(problems))
 
 
-def _windows_entries_changed(before: dict, state: dict) -> list[str]:
-    now = _windows_in_order(state)
-    return [f"Boot{num} ({guid}) isn't an active Windows Boot Manager entry in BootOrder any more"
-            for num, (guid, path) in before.items() if now.get(num) != (guid, path)]
-
-
 def restore_firmware(ctx: InstallContext) -> None:
-    """After a failed install beside Windows: delete only the "Omarchy Boot"
-    entries this run created (by label, Windows' ESP's GUID and the loader
-    path), and put BootOrder and BootNext back as they were, checking each,
-    and Windows Boot Manager's entries."""
+    """After a failed install beside Windows: delete the "Omarchy Boot" entry
+    this run created, and nothing else, and put BootOrder and BootNext back
+    exactly as they were, checking each, and Windows Boot Manager's options."""
     state = getattr(ctx, "state", None)
     before = state.pop("firmware_before", None) if isinstance(state, dict) else None
     if not before:
@@ -5272,26 +5293,30 @@ def restore_firmware(ctx: InstallContext) -> None:
     if now.get("unreadable"):
         error(f"Warning: the boot entries can't be read to put them back ({now['unreadable']})")
         return
-    created = [num for num, text in now["entries"].items()
-               if num not in before["entries"]
-               and _is_limine_entry_for(text, before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL)]
-    for num in created:
-        capture(["efibootmgr", "--bootnum", num, "--delete-bootnum"])
-    remaining = _read_efibootmgr()
-    order = [num for num in before["order"] if num in remaining["entries"]]
-    if order and remaining["order"] != order:
-        capture(["efibootmgr", "--bootorder", ",".join(order)])
+    problems = []
+    created = before.get("created")
+    if created and created not in before["entries"]:
+        if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
+            capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])
+        elif created in now["entries"]:
+            problems.append(f"Boot{created} isn't the Omarchy Boot entry this install created any more, so it stays")
+    if before["order"]:
+        capture(["efibootmgr", "--bootorder", ",".join(before["order"])])
+    else:
+        capture(["efibootmgr", "--delete-bootorder"])
     if before["next"]:
         capture(["efibootmgr", "--bootnext", before["next"]])
-    elif remaining.get("next"):
+    else:
         capture(["efibootmgr", "--delete-bootnext"])
     after = _read_efibootmgr()
-    problems = [f"Boot{num} is still there" for num in created if num in after["entries"]]
-    if after["order"] != order:
-        problems.append(f"BootOrder is {','.join(after['order'])}, not {','.join(order)}")
+    if created and created not in before["entries"] and created in after["entries"] and not problems:
+        problems.append(f"Boot{created} is still there")
+    if after["order"] != before["order"]:
+        problems.append(f"BootOrder is {','.join(after['order']) or 'empty'}, not {','.join(before['order']) or 'empty'}")
     if after.get("next", "") != before["next"]:
         problems.append(f"BootNext is {after.get('next') or 'unset'}, not {before['next'] or 'unset'}")
-    problems += _windows_entries_changed(before.get("windows", {}), after)
+    problems += [f"Boot{num} is gone" for num in before["entries"] if num not in after["entries"]]
+    problems += _windows_entries_changed(before, after)
     if problems:
         error("Warning: the firmware's boot entries didn't all go back: " + "; ".join(problems))
     else:
@@ -6209,6 +6234,23 @@ def _validate_systemd_boot(
     if images_mount != esp_mount and (strays := _systemd_boot_ukis(ctx, esp_mount)):
         raise RuntimeError(f"{strays[0]} went onto Windows' ESP instead of {images_mount}")
 
+    _check_uki_cmdlines(ctx, storage, images_mount)
+
+    fstab = ctx.target / "etc" / "fstab"
+    if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
+        raise RuntimeError(f"{fstab} does not mount the boot store at /var/lib/omarchy/boot")
+
+    _validate_uefi_boot_routes(
+        esp_mount,
+        loader=_systemd_boot_loader(),
+        fallback_is_ours=not ctx.is_protected or bool(boot.get("enable_fallback")),
+        label=SYSTEMD_BOOT_LABEL,
+        in_boot_order=bool(ctx.state.get("windows_esp")),
+    )
+
+
+def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) -> None:
+    """Every boot image carries a cmdline that mounts this install's root."""
     cmdlines = _systemd_boot_uki_cmdlines(ctx, images_mount)
     if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("a boot image carries no cmdline with root=")
@@ -6229,18 +6271,6 @@ def _validate_systemd_boot(
             tokens = cmdline.split()
             if not any(t == unlock or t.startswith(unlock + ":") for t in tokens) or f"root={root}" not in tokens:
                 raise RuntimeError(f"a boot image doesn't unlock LUKS {luks_uuid} as {Path(root).name} and mount {root}: {cmdline}")
-
-    fstab = ctx.target / "etc" / "fstab"
-    if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
-        raise RuntimeError(f"{fstab} does not mount the boot store at /var/lib/omarchy/boot")
-
-    _validate_uefi_boot_routes(
-        esp_mount,
-        loader=_systemd_boot_loader(),
-        fallback_is_ours=not ctx.is_protected or bool(boot.get("enable_fallback")),
-        label=SYSTEMD_BOOT_LABEL,
-        in_boot_order=bool(ctx.state.get("windows_esp")),
-    )
 
 
 def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path) -> None:

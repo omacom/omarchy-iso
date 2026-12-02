@@ -532,6 +532,45 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(firmware.order, ["0000", "0001"], "BootOrder goes back exactly, unfiltered")
         self.assertTrue(errors and "Boot0001 is gone" in errors[0], errors)
 
+    def test_an_entry_created_but_left_out_of_bootorder_is_known_and_taken_back(self):
+        firmware = FakeFirmware(self)
+        firmware.create_fails_after_write = True
+        with self.assertRaisesRegex(RuntimeError, "no active Omarchy Boot entry in BootOrder"):
+            self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertEqual(created, "0002", "the first free number, chosen before efibootmgr ran")
+        self.assertIn(created, firmware.entries)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertNotIn(created, firmware.entries)
+        self.assertEqual(firmware.order, ["0000", "0001"])
+        self.assertEqual(errors, [])
+
+    def test_bootnext_goes_back_even_after_the_created_entry_is_gone(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertEqual(firmware.boot_next, created)
+        del firmware.entries[created]
+        firmware.order.remove(created)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.boot_next, "", "the BootNext there wasn't goes, with the variable itself if need be")
+        self.assertEqual(errors, [])
+
+    def test_a_bootnext_that_cant_go_back_is_reported_exactly(self):
+        firmware = FakeFirmware(self)
+        firmware.entries["0005"] = ("USB stick", "PciRoot(0x0)/Pci(0x14,0x0)/USB(2,0)")
+        firmware.boot_next = "0005"
+        self.finalize_beside_windows(firmware)
+        del firmware.entries["0005"]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertTrue(errors and "refused BootNext 0005" in errors[0] and "BootNext is" in errors[0], errors)
+
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
         self.write("efi/EFI/Microsoft/Boot/bootmgfw.efi", "windows")
@@ -635,6 +674,7 @@ class FakeFirmware:
         self.boot_next = ""
         self.commands = []
         self.order_on_create = True
+        self.create_fails_after_write = False
         self.refuse_bootorder = False
         self.inactive = set()
         self.cmdline = SPLIT_CMDLINE
@@ -655,8 +695,11 @@ class FakeFirmware:
             args = command[1:]
             if args[:1] == ["--create"]:
                 opts = dict(zip(args[1::2], args[2::2]))
-                num = f"{max(int(n, 16) for n in self.entries) + 1:04X}"
+                num = opts.get("--bootnum") or f"{max(int(n, 16) for n in self.entries) + 1:04X}"
                 self.entries[num] = (opts["--label"], f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/{opts['--loader']}")
+                if self.create_fails_after_write:
+                    # efibootmgr 18 writes Boot#### before BootOrder, and can fail between.
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Could not prepare boot order")
                 if self.order_on_create:
                     self.order.insert(0, num)
                 self.on_create()
@@ -666,8 +709,13 @@ class FakeFirmware:
                     return types.SimpleNamespace(returncode=1, stdout="", stderr="refused")
                 self.order = args[1].split(",")
             elif args[:1] == ["--bootnext"]:
+                if args[1] not in self.entries:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr=f"Boot{args[1]} does not exist")
                 self.boot_next = args[1]
             elif args[:1] == ["--delete-bootnext"]:
+                # As efibootmgr 18 does, with BootNext naming an option that's gone.
+                if self.boot_next not in self.entries:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Could not delete BootNext")
                 self.boot_next = ""
             elif args[:1] == ["--delete-bootorder"]:
                 self.order = []
@@ -677,6 +725,8 @@ class FakeFirmware:
                 self.order = [n for n in self.order if n != num]
             else:
                 out = self.listing()
+        elif command[0] == "rm" and command[-1].endswith(f"BootNext-{phases.EFI_GLOBAL_VARIABLE}"):
+            self.boot_next = ""
         elif command[:2] == ["lsblk", "-nlo"]:
             out = f"1 {WINDOWS_GUID}\n5 55555555-0000-0000-0000-000000000005\n"
         elif command[:2] == ["findmnt", "-no"]:

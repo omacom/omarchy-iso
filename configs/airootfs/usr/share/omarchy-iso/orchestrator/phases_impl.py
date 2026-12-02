@@ -2647,8 +2647,9 @@ def _register_limine_efi_entry(
     record: dict | None = None,
 ) -> None:
     """`keep_existing` deletes no boot option that was there before, not even
-    a stale or duplicate one; `record` gets "created", the entry this created,
-    as soon as it is known."""
+    a stale or duplicate one; with `record`, the new entry's number is chosen
+    first, the first free one, and kept in record["created"] before efibootmgr
+    runs, so one it writes and then fails to order is still known."""
     pre_state = pre_state or _read_efibootmgr()
     if pre_state.get("unreadable"):
         # Every write below would be refused the same way.
@@ -2696,7 +2697,11 @@ def _register_limine_efi_entry(
         limine_num = identical[0]
         _efi_emit("info", f"› Reusing the '{label}' boot entry Boot{limine_num}, which already starts this loader")
     else:
-        created = _create_limine_efi_entry(disk, part, loader, label)
+        bootnum = None
+        if record is not None:
+            bootnum = next(f"{n:04X}" for n in range(0x10000) if f"{n:04X}" not in pre_state["entries"])
+            record["created"] = bootnum
+        created = _create_limine_efi_entry(disk, part, loader, label, bootnum=bootnum)
         detail = (created.stderr or "").strip()
         if created.returncode != 0:
             # Attach the reason to the failure. efibootmgr's stderr did reach
@@ -2748,9 +2753,7 @@ def _register_limine_efi_entry(
                 label,
             )
             return
-        limine_num = new_limine[0]
-        if record is not None and limine_num not in pre_state["entries"]:
-            record["created"] = limine_num
+        limine_num = bootnum if bootnum in new_limine else new_limine[0]
 
     # Duplicates of the reused entry go, never the reused one. One whose
     # delete fails is still a working copy, and stays in BootOrder.
@@ -2812,10 +2815,13 @@ def _register_limine_efi_entry(
         )
 
 
-def _create_limine_efi_entry(disk: Path, part: int, loader: str, label: str = "Limine") -> subprocess.CompletedProcess:
+def _create_limine_efi_entry(
+    disk: Path, part: int, loader: str, label: str = "Limine", bootnum: str | None = None,
+) -> subprocess.CompletedProcess:
     return capture([
         "efibootmgr",
         "--create",
+        *(["--bootnum", bootnum] if bootnum else []),
         "--disk", str(disk),
         "--part", str(part),
         "--label", label,
@@ -5281,10 +5287,15 @@ def _register_beside_windows(ctx: InstallContext) -> None:
         raise RuntimeError("registering Omarchy Boot changed Windows Boot Manager's entries: " + "; ".join(problems))
 
 
+EFI_GLOBAL_VARIABLE = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFIVARS = Path("/sys/firmware/efi/efivars")
+
+
 def restore_firmware(ctx: InstallContext) -> None:
-    """After a failed install beside Windows: delete the "Omarchy Boot" entry
-    this run created, and nothing else, and put BootOrder and BootNext back
-    exactly as they were, checking each, and Windows Boot Manager's options."""
+    """After a failed install beside Windows: put BootOrder and BootNext back
+    exactly as they were, then delete the "Omarchy Boot" entry this run
+    created, and nothing else, and check all of it and Windows Boot Manager's
+    options, saying exactly what doesn't match."""
     state = getattr(ctx, "state", None)
     before = state.pop("firmware_before", None) if isinstance(state, dict) else None
     if not before:
@@ -5294,20 +5305,32 @@ def restore_firmware(ctx: InstallContext) -> None:
         error(f"Warning: the boot entries can't be read to put them back ({now['unreadable']})")
         return
     problems = []
+    if before["order"]:
+        ordered = capture(["efibootmgr", "--bootorder", ",".join(before["order"])])
+    else:
+        ordered = capture(["efibootmgr", "--delete-bootorder"])
+    if ordered.returncode != 0:
+        problems.append(f"efibootmgr refused BootOrder {','.join(before['order']) or '(none)'}: {(ordered.stderr or '').strip()}")
+    # BootNext goes back while the entry it may name still exists: efibootmgr
+    # won't clear a BootNext naming an option that's gone, so then the variable
+    # itself goes.
+    if before["next"]:
+        nexted = capture(["efibootmgr", "--bootnext", before["next"]])
+        if nexted.returncode != 0:
+            problems.append(f"efibootmgr refused BootNext {before['next']}: {(nexted.stderr or '').strip()}")
+    elif _read_efibootmgr().get("next"):
+        capture(["efibootmgr", "--delete-bootnext"])
+        if _read_efibootmgr().get("next"):
+            variable = EFIVARS / f"BootNext-{EFI_GLOBAL_VARIABLE}"
+            capture(["chattr", "-i", str(variable)])
+            capture(["rm", "-f", str(variable)])
     created = before.get("created")
     if created and created not in before["entries"]:
-        if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
+        current = _read_efibootmgr()
+        if _is_limine_entry_for(current["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
             capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])
-        elif created in now["entries"]:
+        elif created in current["entries"]:
             problems.append(f"Boot{created} isn't the Omarchy Boot entry this install created any more, so it stays")
-    if before["order"]:
-        capture(["efibootmgr", "--bootorder", ",".join(before["order"])])
-    else:
-        capture(["efibootmgr", "--delete-bootorder"])
-    if before["next"]:
-        capture(["efibootmgr", "--bootnext", before["next"]])
-    else:
-        capture(["efibootmgr", "--delete-bootnext"])
     after = _read_efibootmgr()
     if created and created not in before["entries"] and created in after["entries"] and not problems:
         problems.append(f"Boot{created} is still there")

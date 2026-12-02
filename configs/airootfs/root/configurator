@@ -1051,12 +1051,13 @@ run_partition_decide() {
     return 1
   fi
 
-  # Omarchy always creates its own dedicated ESP in free space and never
-  # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
-  # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, which an
-  # encrypted install boots from. A separate Linux ESP keeps Windows and
-  # Omarchy fully isolated.
+  # Omarchy always creates a boot partition of its own in free space: the
+  # typical 100-260MiB Windows ESP is far too small for our Unified Kernel
+  # Images, which an encrypted install boots from. Where the runtime boots
+  # that way, the orchestrator turns it into an XBOOTLDR partition and puts
+  # only systemd-boot and loader.conf on Windows' ESP, which systemd-boot then
+  # lists Windows from (free_space.boot_beside_windows); otherwise it stays an
+  # ESP of its own that Limine boots from.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)

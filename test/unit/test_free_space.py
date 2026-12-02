@@ -507,6 +507,7 @@ class PhasesIntegrationTests(unittest.TestCase):
             efi_dev = f"{fake_disk.resolve()}p3"
             root_dev = f"{fake_disk.resolve()}p4"
             self.assertEqual(ctx.state["free_space_created_parts"], {"disk": str(fake_disk.resolve()), "parts": [3, 4]})
+            self.assertEqual(ctx.state["free_space_efi_part"], 3)
             self.assertEqual(ctx.state["luks_deferred_keyslots"], [fake_deferred])
             self.assertEqual(ctx.omarchy_install["storage"]["esp_device"], efi_dev)
             self.assertEqual(ctx.omarchy_install["storage"]["root_device"], root_dev)
@@ -551,6 +552,105 @@ class DiskCmdErrorAndKeyCleanupTest(unittest.TestCase):
                     luks.format_and_open_luks("/dev/nvme0n1p4", "omarchy_root", b"secret")
             self.assertFalse(vk.exists())
             self.assertFalse(tk.exists())
+
+
+class BootBesideWindowsTests(unittest.TestCase):
+    """A free-space install beside Windows boots systemd-boot from Windows'
+    ESP: the partition it made becomes an XBOOTLDR partition for the boot
+    images, Windows' ESP is mounted at /efi, and a failed install puts back
+    what that ESP held."""
+
+    WINDOWS = "/dev/nvme0n1p1"
+    OWN = "/dev/nvme0n1p5"
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        disk = self.tmp / "nvme0n1"
+        disk.write_bytes(b"")
+        self.disk = str(disk.resolve())
+        self.ctx = make_ctx(self.tmp, {"disk": str(disk)})
+        self.ctx.omarchy_install["storage"]["esp_device"] = self.OWN
+        self.ctx.state["free_space_efi_part"] = 5
+        self.esp = self.ctx.target / "efi"
+        self.commands = []
+        self.label = "gpt"
+        self.free = 300 * MIB
+        self.sfdisk_fails = False
+        listing = (f"{self.WINDOWS} c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat\n"
+                   "/dev/nvme0n1p2 e3c9e316-0b5c-4db8-817d-f92df00215ae\n"
+                   "/dev/nvme0n1p3 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 ntfs\n"
+                   f"{self.OWN} c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat\n")
+        self.enterContext(mock.patch.object(fs, "capture", return_value=subprocess.CompletedProcess([], 0, stdout=listing, stderr="")))
+        self.enterContext(mock.patch.object(fs.subprocess, "run", side_effect=self.fake_run))
+        self.enterContext(mock.patch.object(fs, "_read_partition_table", side_effect=lambda _: (self.label, [])))
+        self.enterContext(mock.patch.object(fs, "settle_disk_devices"))
+        self.enterContext(mock.patch.object(fs.os, "statvfs", side_effect=lambda _: types.SimpleNamespace(f_bavail=self.free, f_frsize=1)))
+
+    def fake_run(self, cmd, **_kwargs):
+        cmd = list(cmd)
+        self.commands.append(cmd)
+        # Looking read-only: only Windows' ESP holds Windows Boot Manager.
+        if cmd[:5] == ["mount", "-t", "vfat", "-o", "ro"] and cmd[5] == self.WINDOWS:
+            manager = Path(cmd[6]) / fs.WINDOWS_BOOT_MANAGER
+            manager.parent.mkdir(parents=True)
+            manager.write_text("windows")
+        if cmd[0] == "sfdisk" and self.sfdisk_fails:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def test_the_new_partition_becomes_xbootldr_beside_windows_esp(self):
+        self.assertEqual(fs.boot_beside_windows(self.ctx), self.WINDOWS)
+        self.assertIn(["mount", "-t", "vfat", self.WINDOWS, str(self.esp)], self.commands)
+        self.assertIn(["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", self.disk, "5",
+                       "bc13c2ff-59e6-4262-a352-b275fd6f7172"], self.commands)
+        self.assertIn(["udevadm", "trigger", "--action=change", self.OWN], self.commands)
+        self.assertFalse(any(c[:2] == ["mkfs.fat", "-F32"] or c[0] == "wipefs" for c in self.commands))
+        boot, storage = self.ctx.omarchy_install["boot"], self.ctx.omarchy_install["storage"]
+        self.assertEqual((boot["esp_mount"], boot["xbootldr_mount"], boot["enable_fallback"]), ("/efi", "/boot", False))
+        self.assertEqual((storage["esp_device"], storage["xbootldr_device"]), (self.WINDOWS, self.OWN))
+        self.assertEqual(self.ctx.state["windows_esp"], self.WINDOWS)
+
+    def test_no_windows_boot_manager_or_no_gpt_keeps_an_esp_of_its_own(self):
+        for setup in (lambda: setattr(self, "WINDOWS", "/dev/sdz1"), lambda: setattr(self, "label", "dos")):
+            with self.subTest(setup=setup):
+                self.commands.clear()
+                setup()
+                self.assertIsNone(fs.boot_beside_windows(self.ctx))
+                self.assertFalse(any(c[0] == "sfdisk" for c in self.commands))
+                self.assertEqual(self.ctx.omarchy_install["boot"]["esp_mount"], "/boot")
+                self.assertNotIn("windows_esp", self.ctx.state)
+
+    def test_a_windows_esp_too_full_for_systemd_boot_is_left_alone(self):
+        self.free = 512 * 1024
+        self.assertIsNone(fs.boot_beside_windows(self.ctx))
+        self.assertIn(["umount", str(self.esp)], self.commands)
+        self.assertFalse(any(c[0] == "sfdisk" for c in self.commands))
+        self.assertEqual(self.ctx.omarchy_install["storage"]["esp_device"], self.OWN)
+        self.assertNotIn("windows_esp_saved", self.ctx.state)
+
+    def test_a_partition_that_cannot_be_retyped_keeps_the_esp_layout(self):
+        self.sfdisk_fails = True
+        self.assertIsNone(fs.boot_beside_windows(self.ctx))
+        self.assertIn(["umount", str(self.esp)], self.commands)
+        self.assertEqual(self.ctx.omarchy_install["boot"]["esp_mount"], "/boot")
+        self.assertNotIn("windows_esp_saved", self.ctx.state)
+
+    def test_a_failed_install_puts_windows_esp_back_as_it_was(self):
+        (self.esp / "EFI/Microsoft/Boot").mkdir(parents=True)
+        (self.esp / "EFI/Microsoft/Boot/bootmgfw.efi").write_text("windows")
+        (self.esp / "loader").mkdir()
+        (self.esp / "loader/loader.conf").write_text("default theirs\n")
+        fs.boot_beside_windows(self.ctx)
+        # What omarchy-boot-switch install would write.
+        (self.esp / "EFI/systemd").mkdir()
+        (self.esp / "EFI/systemd/systemd-bootx64.efi").write_text("ours")
+        (self.esp / "loader/loader.conf").write_text("timeout 0\n")
+        with mock.patch.object(fs.os.path, "ismount", return_value=True):
+            fs.restore_windows_esp(self.ctx)
+            fs.restore_windows_esp(self.ctx)
+        self.assertFalse((self.esp / "EFI/systemd").exists())
+        self.assertEqual((self.esp / "loader/loader.conf").read_text(), "default theirs\n")
+        self.assertEqual((self.esp / "EFI/Microsoft/Boot/bootmgfw.efi").read_text(), "windows")
 
 if __name__ == "__main__":
     unittest.main()

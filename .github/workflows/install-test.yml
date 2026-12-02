@@ -271,9 +271,10 @@ jobs:
           - variant: bios
             scenarios: boot
             options: --bios
-          # Limine on UEFI, with its pre-built UKI: free-space dual boots and
-          # Intel Macs keep Limine while every other UEFI install moves to
-          # systemd-boot, so its UEFI path keeps a job of its own.
+          # Limine on UEFI, with its pre-built UKI: free-space installs beside
+          # anything but Windows, or with a runtime that can't boot from
+          # Windows' ESP, and Intel Macs keep Limine while every other UEFI
+          # install moves to systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
             scenarios: boot
             env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine

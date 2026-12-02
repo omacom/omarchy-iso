@@ -9,6 +9,7 @@ synthesised target and ESP, with pacman, arch-chroot and efibootmgr recorded
 instead of run.
 """
 
+import shutil
 import sys
 import tempfile
 import types
@@ -104,11 +105,29 @@ class SystemdBootInstallTest(unittest.TestCase):
                 setup()
                 self.assertEqual(phases._boot_loader(self.ctx), "limine")
 
-    def test_free_space_installs_get_systemd_boot_where_windows_can_join_its_menu(self):
+    def test_free_space_installs_get_systemd_boot_from_windows_esp(self):
         self.ctx.is_protected = True
         self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
-        self.write("usr/bin/omarchy-boot-windows", "#!/bin/bash\n")
+        self.ctx.state["windows_esp"] = "/dev/vda1"
         self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
+    def test_only_a_runtime_that_knows_the_xbootldr_layout_boots_from_windows_esp(self):
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        with mock.patch.object(phases, "boot_beside_windows") as beside:
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_not_called()
+            self.write("usr/bin/omarchy-boot-partitions", "#!/bin/bash\n")
+            phases.os.environ["OMARCHY_ISO_BOOT_LOADER"] = "limine"
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_not_called()
+            del phases.os.environ["OMARCHY_ISO_BOOT_LOADER"]
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_called_once_with(self.ctx)
+            # Once the loader is decided, nothing moves under it.
+            self.ctx.state["boot_loader"] = "limine"
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_called_once()
 
     def test_installs_into_existing_partitions_keep_limine(self):
         # A free-space install beside another system is one of them.
@@ -345,29 +364,71 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertIn("--prefer", install_cmd)
         self.assertEqual(install_cmd[install_cmd.index("--prefer") + 1], "linux-t2")
 
-    def test_a_free_space_install_brings_windows_in_with_the_boot_store_mounted(self):
-        self.write("etc/snapper/configs/root", "")
-        self.write("etc/kernel/cmdline", CMDLINE + "\n")
-        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+    def beside_windows(self):
+        """What _boot_beside_windows leaves for the rest of the install."""
+        self.ctx.is_protected = True
         self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
-        with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
-            phases.finalize_systemd_boot(self.ctx)
-        sync_cmd = next(c for c in self.commands if "omarchy-boot-windows" in c)
-        self.assertEqual(sync_cmd[:5], ["unshare", "-m", "--propagation", "private", "arch-chroot"])
-        self.assertIn("mount /var/lib/omarchy/boot", " ".join(sync_cmd))
-        self.assertEqual(sync_cmd[-2:], ["omarchy-boot-windows", "sync"])
-        self.assertLess(
-            next(i for i, c in enumerate(self.commands) if "omarchy-boot-switch" in c),
-            self.commands.index(sync_cmd),
-        )
+        self.ctx.omarchy_install["boot"] = {"esp_mount": "/efi", "xbootldr_mount": "/boot", "enable_fallback": False}
+        self.ctx.omarchy_install["storage"].update(esp_device="/dev/vda1", xbootldr_device="/dev/vda5", luks_uuid="L")
+        self.ctx.state["windows_esp"] = "/dev/vda1"
+        (self.root / "etc").mkdir(parents=True, exist_ok=True)
 
-    def test_a_full_disk_install_has_no_windows_to_bring_in(self):
+    def test_beside_windows_the_install_names_both_partitions_to_the_boot_tooling(self):
+        self.beside_windows()
         self.write("etc/snapper/configs/root", "")
         self.write("etc/kernel/cmdline", CMDLINE + "\n")
         self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        luks_tuning = types.ModuleType("orchestrator.luks_tuning")
+        luks_tuning.with_cmdline_options = lambda cmdline: f"{cmdline} rd.luks.name=p=root"
+        with mock.patch.dict(sys.modules, {"orchestrator.luks_tuning": luks_tuning}):
+            phases._write_pre_mounted_limine_defaults(self.ctx)
         with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"):
             phases.finalize_systemd_boot(self.ctx)
-        self.assertFalse(any("omarchy-boot-windows" in c for c in self.commands))
+        self.assertIn(
+            ["arch-chroot", str(self.root), "env", "OMARCHY_BOOT_ESP=/efi", "OMARCHY_BOOT_XBOOTLDR=/boot",
+             "omarchy-boot-switch", "install", "--no-efi-register", "--no-fallback"],
+            self.commands,
+        )
+        self.assertEqual(phases._with_boot_store(self.ctx, ["true"])[:3],
+                         ["env", "OMARCHY_BOOT_ESP=/efi", "OMARCHY_BOOT_XBOOTLDR=/boot"])
+
+    def test_beside_windows_systemd_boot_is_registered_on_windows_esp_but_written_by_the_install(self):
+        self.beside_windows()
+        self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
+        with mock.patch.object(phases, "_register_limine_efi_entry") as register:
+            phases._install_limine_efi(self.ctx, esp_mount="/efi", disk=Path("/dev/vda"), part=1)
+        self.assertFalse((self.root / "efi").exists())
+        self.assertEqual(register.call_args.args[:3], (Path("/dev/vda"), 1, "\\EFI\\systemd\\systemd-bootx64.efi"))
+
+    def test_beside_windows_fstab_mounts_windows_esp_at_efi_and_the_xbootldr_partition_at_boot(self):
+        self.beside_windows()
+        self.ctx.omarchy_install["storage"]["root_mapper"] = "/dev/mapper/omarchy_root"
+        uuids = {"/dev/mapper/omarchy_root": "ROOT", "/dev/vda1": "WINESP", "/dev/vda5": "XBOOT"}
+        with mock.patch.object(phases, "_blkid_uuid", side_effect=uuids.__getitem__):
+            phases._write_pre_mounted_fstab(self.ctx)
+        lines = [line.split() for line in (self.root / "etc/fstab").read_text().splitlines() if line.startswith("UUID=")]
+        self.assertIn(["UUID=WINESP", "/efi", "vfat", "umask=0077", "0", "2"], lines)
+        self.assertIn(["UUID=XBOOT", "/boot", "vfat", "umask=0077", "0", "2"], lines)
+
+    def test_beside_windows_validation_finds_the_loader_on_windows_esp_and_the_images_on_xbootldr(self):
+        self.installed()
+        self.beside_windows()
+        (self.root / "boot/EFI/BOOT/BOOTX64.EFI").unlink()
+        (self.root / "efi/EFI").mkdir(parents=True)
+        (self.root / "boot/EFI/systemd").rename(self.root / "efi/EFI/systemd")
+        (self.root / "boot/loader").rename(self.root / "efi/loader")
+        self.write("efi/EFI/BOOT/BOOTX64.EFI", "windows")
+        with mock.patch.object(phases, "_validate_pre_mounted_filesystems"):
+            self.validate()
+            image = self.root / f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi"
+            stray = self.root / "efi/EFI/Linux" / image.name
+            stray.parent.mkdir()
+            image.rename(stray)
+            with self.assertRaisesRegex(RuntimeError, "no boot image"):
+                self.validate()
+            shutil.copy(stray, image)
+            with self.assertRaisesRegex(RuntimeError, "went onto Windows' ESP"):
+                self.validate()
 
 
 if __name__ == "__main__":

@@ -58,8 +58,10 @@ from . import archinstall_adapter as arch
 from .command import capture, capture_identifier, require_text
 from .context import InstallContext, hw_platform, iso_kernel
 from .free_space import (
+    boot_beside_windows,
     execute_free_space_plan,
     free_space_plan,
+    restore_windows_esp,
     rollback_free_space_parts,
     validate_free_space_plan,
 )
@@ -745,6 +747,8 @@ def arch_install_system(ctx: InstallContext) -> None:
             _start_luks_keyslot_enroll(ctx)
         with _time_step("STEP.install_root_image"), time_substep(ctx, "Write root image"):
             _install_root_image(ctx)
+        with _time_step("STEP.boot_beside_windows"):
+            _boot_beside_windows(ctx)
         _start_luks_keyslot_enroll(ctx)
         if config.auth_config and config.auth_config.users:
             _start_skel_warmup(ctx)
@@ -2214,11 +2218,13 @@ def _boot_loader(ctx: InstallContext) -> str:
     with systemd-boot first. An install into partitions someone else made
     (protected mode) keeps Limine too: a pre-mounted ESP may sit where the
     boot tooling doesn't look or be shared with another systemd-boot. A
-    free-space install beside another system makes its own ESP, and gets
-    systemd-boot where the runtime has omarchy-boot-windows, which keeps
-    Windows from its ESP in systemd-boot's menu; without it Windows would drop
-    out of the menu, so it keeps Limine. omarchy_install.boot.loader =
-    "systemd-boot" asks for it anyway.
+    free-space install beside Windows gets systemd-boot once
+    _boot_beside_windows has put it on Windows' ESP, where systemd-boot lists
+    Windows by itself, with the boot images on an XBOOTLDR partition; one
+    beside anything else, or whose runtime can't boot that way, keeps Limine
+    on an ESP of its own, since systemd-boot lists only what is on the ESP it
+    starts from. omarchy_install.boot.loader = "systemd-boot" asks for it
+    anyway.
     omarchy_install.boot.loader = "limine" or OMARCHY_ISO_BOOT_LOADER=limine
     keeps a UEFI install on Limine, and an ISO whose mirror has no
     omarchy-boot-systemd has no other choice. Decided once per install."""
@@ -2226,25 +2232,46 @@ def _boot_loader(ctx: InstallContext) -> str:
     loader = state.get("boot_loader") if isinstance(state, dict) else None
     if loader is None:
         loader = "limine"
-        kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
         boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
-        if (
-            boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
-            and (
-                boot.get("loader") == "systemd-boot"
-                or not getattr(ctx, "is_protected", False)
-                or (free_space_plan(ctx) is not None and (ctx.target / "usr/bin/omarchy-boot-windows").exists())
-            )
-            and platform.machine() in ("x86_64", "aarch64")
-            and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
-            and arch.has_uefi()
-            and "linux-t2" not in kernels
-            and not _is_apple_t2_hardware()
+        if _systemd_boot_possible(ctx) and (
+            boot.get("loader") == "systemd-boot"
+            or not getattr(ctx, "is_protected", False)
+            or (isinstance(state, dict) and state.get("windows_esp"))
         ):
             loader = "systemd-boot"
         if isinstance(state, dict):
             state["boot_loader"] = loader
     return loader
+
+
+def _systemd_boot_possible(ctx: InstallContext) -> bool:
+    """Everything systemd-boot needs that doesn't depend on whose partitions
+    these are (see _boot_loader)."""
+    kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
+    boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
+    return (
+        boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+        and platform.machine() in ("x86_64", "aarch64")
+        and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
+        and arch.has_uefi()
+        and "linux-t2" not in kernels
+        and not _is_apple_t2_hardware()
+    )
+
+
+def _boot_beside_windows(ctx: InstallContext) -> None:
+    """A free-space install beside Windows boots systemd-boot from Windows' ESP
+    with its boot images on an XBOOTLDR partition (free_space.boot_beside_windows),
+    where the root image's Omarchy knows that layout (omarchy-boot-partitions)
+    and nothing else keeps it on Limine. Runs once the root image is in place
+    and before anything asks _boot_loader."""
+    if free_space_plan(ctx) is None or ctx.state.get("boot_loader") is not None:
+        return
+    if not (ctx.target / "usr/bin/omarchy-boot-partitions").exists():
+        info("› this Omarchy can't boot from Windows' ESP yet; the free-space install keeps Limine on an EFI partition of its own")
+        return
+    if _systemd_boot_possible(ctx):
+        boot_beside_windows(ctx)
 
 
 def _target_has_installed_package(target: Path, name: str) -> bool:
@@ -2535,7 +2562,10 @@ def _install_systemd_boot_efi(
     if removable:
         _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "BOOT" / f"BOOT{_efi_arch_suffix()}.EFI")
         return
-    _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "systemd" / f"systemd-boot{arch_name}.efi")
+    # On Windows' ESP, omarchy-boot-switch install writes it, after keeping
+    # another system's systemd-boot found there.
+    if not ctx.state.get("windows_esp"):
+        _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "systemd" / f"systemd-boot{arch_name}.efi")
     loader = _systemd_boot_loader()
     _run_efi_boot_register(
         ctx,
@@ -3223,8 +3253,11 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
         f"UUID={btrfs_uuid}  /var/log               btrfs  {btrfs_opts}@log    0 0",
         f"UUID={btrfs_uuid}  /var/cache/pacman/pkg  btrfs  {btrfs_opts}@pkg    0 0",
         f"UUID={esp_uuid}  {esp_mount}                   vfat   umask=0077              0 2",
-        "",
     ]
+    # Beside Windows' ESP, the XBOOTLDR partition holding the boot images.
+    if xbootldr := _storage_intent(ctx).get("xbootldr_device"):
+        lines.append(f"UUID={_blkid_uuid(xbootldr)}  {boot['xbootldr_mount']}                   vfat   umask=0077              0 2")
+    lines.append("")
     (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
 
 
@@ -3907,7 +3940,7 @@ def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
     omarchy-boot-switch install unmounted the store again. Run with
     private_mounts, so the mount goes with the command's mount namespace."""
     return [
-        "env", f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}", "/bin/bash", "-c",
+        "env", *_systemd_boot_partitions_env(ctx), "/bin/bash", "-c",
         'mount /var/lib/omarchy/boot || { echo "the boot store at /var/lib/omarchy/boot would not mount" >&2; exit 1; }; exec "$@"',
         "with-boot-store", *command,
     ]
@@ -5069,6 +5102,22 @@ def _systemd_boot_esp_mount(ctx: InstallContext) -> str:
     return ctx.state.get("boot_esp_mount") or _boot_intent(ctx)["esp_mount"]
 
 
+def _systemd_boot_images_mount(ctx: InstallContext) -> str:
+    """Where the boot images go: the XBOOTLDR partition beside Windows' ESP, or
+    the ESP itself."""
+    return _boot_intent(ctx).get("xbootldr_mount") or _systemd_boot_esp_mount(ctx)
+
+
+def _systemd_boot_partitions_env(ctx: InstallContext) -> list[str]:
+    """The partitions named to the runtime's boot tooling in the target, which
+    can't find them there itself: the ESP, and the XBOOTLDR partition beside
+    it, without which the images would go onto Windows' ESP."""
+    env = [f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}"]
+    if xbootldr := _boot_intent(ctx).get("xbootldr_mount"):
+        env.append(f"OMARCHY_BOOT_XBOOTLDR={xbootldr}")
+    return env
+
+
 def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     """A pre-built image's inputs as build-root-image.sh records them
     (prebuilt-uki-qualcomm.inputs): "sha256  path" lines, or None if unreadable."""
@@ -5103,7 +5152,7 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
 
     _drop_initramfs_modules_the_kernel_lacks(ctx)
 
-    command = ["arch-chroot", str(ctx.target), "env", f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}",
+    command = ["arch-chroot", str(ctx.target), "env", *_systemd_boot_partitions_env(ctx),
                "omarchy-boot-switch", "install", "--no-efi-register"]
     if not ctx.state.get("boot_fallback", True):
         command.append("--no-fallback")
@@ -5116,22 +5165,6 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
         info(f"› {selected} boots first")
     with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
         subprocess.run(command, check=True)
-
-    # Beside another system, Windows joins systemd-boot's menu from its own ESP
-    # now; failing that, omarchy-boot-confirm.service does it at first boot. The
-    # sync reads the switch's phase from the boot store, which the install
-    # above unmounted again.
-    if free_space_plan(ctx) is not None:
-        with _time_step("BOOT.omarchy-boot-windows sync (Windows into the boot menu)"):
-            result = subprocess.run(
-                ["unshare", "-m", "--propagation", "private", "arch-chroot", str(ctx.target),
-                 *_with_boot_store(ctx, ["omarchy-boot-windows", "sync"])],
-                check=False, capture_output=True, text=True,
-            )
-        for line in (result.stdout or "").splitlines():
-            info(f"› {line.removeprefix('omarchy-boot-windows: ')}")
-        if result.returncode != 0:
-            info("› Windows joins the boot menu at first boot instead")
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],
@@ -5918,7 +5951,11 @@ def validate_boot(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
     storage = _storage_intent(ctx)
     if _boot_loader(ctx) == "systemd-boot":
-        _validate_systemd_boot(ctx, boot, storage, ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/"))
+        _validate_systemd_boot(
+            ctx, boot, storage,
+            ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/"),
+            ctx.target / _systemd_boot_images_mount(ctx).lstrip("/"),
+        )
     else:
         _validate_limine_boot(ctx, boot, storage, ctx.target / boot["esp_mount"].lstrip("/"))
 
@@ -5952,11 +5989,16 @@ def _systemd_boot_uki_cmdlines(ctx: InstallContext, esp_mount: Path) -> list[str
     return cmdlines
 
 
-def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path) -> None:
+def _validate_systemd_boot(
+    ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path, images_mount: Path | None = None,
+) -> None:
     """omarchy-boot-switch install verified the boot images against the
     installed kernels; this checks what the firmware will find: systemd-boot,
     its config, a boot image for the kernel this install boots carrying the
-    install's cmdline, the boot store's fstab line, and a route to the loader."""
+    install's cmdline (on `images_mount`, the XBOOTLDR partition beside
+    Windows' ESP, or the ESP), the boot store's fstab line, and a route to the
+    loader."""
+    images_mount = images_mount or esp_mount
     if not arch.has_uefi():
         raise RuntimeError("systemd-boot install on BIOS firmware")
     # omarchy-boot-switch install always puts it there, and the "Omarchy Boot"
@@ -5973,11 +6015,13 @@ def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_m
     candidates = [kernel] if kernel in installed_kernels else installed_kernels or [kernel]
     machine_id = (ctx.target / "etc" / "machine-id").read_text().strip()
     names = tuple(f"omarchy-{machine_id[:8]}-{name}-" for name in candidates)
-    ukis = [uki for uki in _systemd_boot_ukis(ctx, esp_mount) if uki.stat().st_size]
+    ukis = [uki for uki in _systemd_boot_ukis(ctx, images_mount) if uki.stat().st_size]
     if not any(uki.name.startswith(names) for uki in ukis):
-        raise RuntimeError(f"no boot image for {' / '.join(candidates)} in {esp_mount / 'EFI' / 'Linux'}")
+        raise RuntimeError(f"no boot image for {' / '.join(candidates)} in {images_mount / 'EFI' / 'Linux'}")
+    if images_mount != esp_mount and (strays := _systemd_boot_ukis(ctx, esp_mount)):
+        raise RuntimeError(f"{strays[0]} went onto Windows' ESP instead of {images_mount}")
 
-    cmdlines = _systemd_boot_uki_cmdlines(ctx, esp_mount)
+    cmdlines = _systemd_boot_uki_cmdlines(ctx, images_mount)
     if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("a boot image carries no cmdline with root=")
     # As on Limine: every N1x entry keeps the console off the SPCR serial port.
@@ -6344,8 +6388,8 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
         if not required.exists():
             raise RuntimeError(f"encrypted deferred-provisioning install but {required} is missing")
     if _boot_loader(ctx) == "systemd-boot":
-        esp_mount = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
-        if not any("cryptkey=rootfs:" in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, esp_mount)):
+        images_mount = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
+        if not any("cryptkey=rootfs:" in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, images_mount)):
             raise RuntimeError("encrypted deferred-provisioning install but no boot image has cryptkey= for auto-unlock")
     else:
         limine_conf_text = (
@@ -6433,6 +6477,8 @@ def _validate_pre_mounted_filesystems(ctx: InstallContext) -> None:
         raise RuntimeError(f"{fstab} missing btrfs UUID {btrfs_uuid}")
     if esp_uuid not in fstab_text:
         raise RuntimeError(f"{fstab} missing ESP UUID {esp_uuid}")
+    if (xbootldr := storage.get("xbootldr_device")) and (xbootldr_uuid := _blkid_uuid(xbootldr)) not in fstab_text:
+        raise RuntimeError(f"{fstab} missing XBOOTLDR UUID {xbootldr_uuid}")
 
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     if not crypttab.exists():
@@ -6681,6 +6727,9 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
     """
     if not ctx.is_protected:
         return
+
+    # Before the release unmounts it: Windows' ESP gets back what it had.
+    restore_windows_esp(ctx)
 
     btrfs_root = ctx.target / "btrfs-root"
     if os.path.ismount(btrfs_root):

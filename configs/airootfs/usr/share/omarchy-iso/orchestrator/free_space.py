@@ -13,8 +13,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 
 from . import disk_udev
@@ -29,6 +31,20 @@ WAIT_DEVICE_TIMEOUT = 10.0
 WAIT_DEVICE_INTERVAL = 0.2
 
 _SFDISK_PART_RE = re.compile(r"^(\S+)\s*:\s*start=\s*(\d+),\s*size=\s*(\d+)\b")
+
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+XBOOTLDR_TYPE = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
+# Beside Windows, systemd-boot starts from Windows' ESP, mounted here, and the
+# partition the install made holds the boot images at /boot as an XBOOTLDR
+# partition (omarchy-boot-partitions in the runtime).
+WINDOWS_ESP_MOUNT = "/efi"
+WINDOWS_BOOT_MANAGER = "EFI/Microsoft/Boot/bootmgfw.efi"
+# systemd-boot (about 150 KB) and loader.conf, with room for FAT's clusters and
+# the random seed systemd-boot keeps beside them.
+WINDOWS_ESP_MIN_FREE = 1024 * 1024
+# All omarchy-boot-switch install writes on Windows' ESP, saved first so a
+# failed install can put back what was there.
+WINDOWS_ESP_OURS = ("EFI/systemd", "loader")
 
 
 def free_space_plan(ctx) -> dict | None:
@@ -363,6 +379,7 @@ def execute_free_space_plan(ctx) -> None:
             ["parted", "--script", disk, "set", str(efi_num), "esp", "on"],
             f"flagging partition {efi_num} as ESP on {disk}",
         )
+        ctx.state["free_space_efi_part"] = efi_num
         efi_dev = partition_path(disk, efi_num)
         root_dev = partition_path(disk, root_num)
         if not (_is_block_device(efi_dev) and _is_block_device(root_dev)):
@@ -444,6 +461,120 @@ def execute_free_space_plan(ctx) -> None:
         verify_pre_mounted_root_empty(ctx, root_mapper)
 
     info(f"› free-space layout ready: esp={efi_dev} root={root_dev} mapper={root_mapper}")
+
+
+def find_windows_esp(disk: str, exclude: str | None = None) -> str | None:
+    """The ESP on `disk` holding Windows Boot Manager, the file systemd-boot
+    lists Windows by, or None. Each candidate is mounted read-only to look."""
+    listing = capture(["lsblk", "-lnpo", "NAME,PARTTYPE,FSTYPE", disk])
+    for line in listing.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        device, parttype, fstype = fields
+        if device == exclude or parttype.lower() != ESP_TYPE or fstype != "vfat":
+            continue
+        with tempfile.TemporaryDirectory(prefix="omarchy-windows-esp-") as mountpoint:
+            if subprocess.run(["mount", "-t", "vfat", "-o", "ro", device, mountpoint],
+                              capture_output=True, check=False).returncode != 0:
+                continue
+            try:
+                found = (Path(mountpoint) / WINDOWS_BOOT_MANAGER).is_file()
+            finally:
+                subprocess.run(["umount", mountpoint], capture_output=True, check=False)
+        if found:
+            return device
+    return None
+
+
+def boot_beside_windows(ctx) -> str | None:
+    """Turn the free-space install's new EFI partition into an XBOOTLDR
+    partition beside Windows' ESP on the same disk, and mount Windows' ESP at
+    WINDOWS_ESP_MOUNT, where systemd-boot and loader.conf go and nothing else.
+    Windows keeps booting from its own ESP, so nothing of Windows' is copied or
+    changed. Returns Windows' ESP, or None where the layout doesn't apply (no
+    GPT, no Windows Boot Manager on this disk, too little room on its ESP) and
+    the install keeps an ESP of its own."""
+    plan = free_space_plan(ctx)
+    storage = ctx.omarchy_install.setdefault("storage", {})
+    boot = ctx.omarchy_install.setdefault("boot", {})
+    own, part = storage.get("esp_device"), ctx.state.get("free_space_efi_part")
+    if plan is None or not own or part is None:
+        return None
+    disk = str(Path(plan["disk"]).resolve())
+    if _read_partition_table(disk)[0] != "gpt":
+        return None
+    windows_esp = find_windows_esp(disk, exclude=own)
+    if windows_esp is None:
+        return None
+
+    mountpoint = ctx.target / WINDOWS_ESP_MOUNT.lstrip("/")
+    mountpoint.mkdir(parents=True, exist_ok=True)
+    _run_disk_cmd(["mount", "-t", "vfat", windows_esp, str(mountpoint)], f"mounting Windows' ESP {windows_esp}")
+    fs_stat = os.statvfs(mountpoint)
+    free = fs_stat.f_bavail * fs_stat.f_frsize
+    if free < WINDOWS_ESP_MIN_FREE:
+        subprocess.run(["umount", str(mountpoint)], capture_output=True, check=False)
+        info(f"› Windows' ESP {windows_esp} has {free // 1024} KB free, too little for systemd-boot; "
+             "Omarchy keeps an EFI partition of its own")
+        return None
+    _save_windows_esp(ctx, mountpoint)
+
+    # Only the type changes, which the kernel doesn't track, so nothing that
+    # is mounted is re-read; udev picks up the new type for lsblk.
+    retyped = subprocess.run(
+        ["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", disk, str(part), XBOOTLDR_TYPE],
+        capture_output=True, text=True, check=False,
+    )
+    if retyped.returncode != 0:
+        detail = (retyped.stderr or retyped.stdout or f"exit {retyped.returncode}").strip()
+        subprocess.run(["umount", str(mountpoint)], capture_output=True, check=False)
+        ctx.state.pop("windows_esp_saved", None)
+        info(f"› could not make {own} an XBOOTLDR partition ({detail}); Omarchy keeps an EFI partition of its own")
+        return None
+    subprocess.run(["udevadm", "trigger", "--action=change", own], capture_output=True, check=False)
+    settle_disk_devices(disk)
+
+    boot["xbootldr_mount"] = boot.get("esp_mount") or "/boot"
+    boot["esp_mount"] = WINDOWS_ESP_MOUNT
+    # Windows' fallback loader stays Windows'.
+    boot["enable_fallback"] = False
+    storage["xbootldr_device"] = own
+    storage["esp_device"] = windows_esp
+    ctx.state["windows_esp"] = windows_esp
+    info(f"› beside Windows: systemd-boot on Windows' ESP {windows_esp} at {WINDOWS_ESP_MOUNT}, "
+         f"boot images on {own} (XBOOTLDR) at {boot['xbootldr_mount']}")
+    return windows_esp
+
+
+def _save_windows_esp(ctx, esp: Path) -> None:
+    saved = Path(tempfile.mkdtemp(prefix="omarchy-windows-esp-saved-"))
+    present = []
+    for rel in WINDOWS_ESP_OURS:
+        if (esp / rel).exists():
+            shutil.copytree(esp / rel, saved / rel)
+            present.append(rel)
+    ctx.state["windows_esp_saved"] = {"esp": str(esp), "dir": str(saved), "present": present}
+
+
+def restore_windows_esp(ctx) -> None:
+    """After a failed install, put back on Windows' ESP what was there before
+    systemd-boot was written to it: the saved files, or nothing. Idempotent."""
+    state = getattr(ctx, "state", None)
+    saved = state.pop("windows_esp_saved", None) if isinstance(state, dict) else None
+    if not saved:
+        return
+    esp, backup = Path(saved["esp"]), Path(saved["dir"])
+    if not os.path.ismount(esp):
+        info(f"› Windows' ESP is no longer mounted at {esp}; what it held before is kept in {backup}")
+        return
+    for rel in WINDOWS_ESP_OURS:
+        shutil.rmtree(esp / rel, ignore_errors=True)
+        if rel in saved["present"]:
+            shutil.copytree(backup / rel, esp / rel)
+    subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False)
+    shutil.rmtree(backup, ignore_errors=True)
+    info("› put Windows' ESP back as it was")
 
 
 def rollback_free_space_parts(ctx) -> None:

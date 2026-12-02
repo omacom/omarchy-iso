@@ -38,8 +38,6 @@
   "bitlocker.abort": "Перервано: на цьому диску ввімкнено BitLocker.",
   "bitlocker.quit": "Вийти з інсталятора",
   "esp.checking": "Перевірка наявних розділів EFI на %1",
-  "esp.found": "Знайдено ESP Windows на %1 — його не буде змінено.",
-  "esp.own": "Omarchy створить власний розділ EFI у вільному місці.",
   "esp.new": "У вільному місці буде створено новий розділ EFI.",
   "space.analyzing": "Аналіз вільного місця на %1",
   "freeSpace.title": "Встановити Omarchy у вільні %1.",

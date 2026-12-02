@@ -38,8 +38,6 @@
   "bitlocker.abort": "Přerušeno: na tomto disku je zapnutý BitLocker.",
   "bitlocker.quit": "Ukončit instalátor",
   "esp.checking": "Kontrola existujících oddílů EFI na %1",
-  "esp.found": "Nalezen oddíl ESP Windows na %1 — zůstane nedotčen.",
-  "esp.own": "Omarchy si ve volném místě vytvoří vlastní oddíl EFI.",
   "esp.new": "Ve volném místě bude vytvořen nový oddíl EFI.",
   "space.analyzing": "Analýza volného místa na %1",
   "freeSpace.title": "Nainstalovat Omarchy do %1 volného místa.",

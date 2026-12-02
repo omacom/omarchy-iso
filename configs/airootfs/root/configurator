@@ -1062,8 +1062,9 @@ run_partition_decide() {
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
   if [[ -n "$detected_win_esp" ]]; then
-    say "$(t esp.found "$detected_win_esp")"
-    say "$(t esp.own)"
+    say "$(t esp.windows "$detected_win_esp")"
+    say "$(t esp.shared)"
+    say "$(t esp.otherwise)"
   else
     say "$(t esp.new)"
   fi

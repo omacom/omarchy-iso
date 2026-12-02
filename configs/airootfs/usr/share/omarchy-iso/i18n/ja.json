@@ -38,8 +38,6 @@
   "bitlocker.abort": "中止しました：このディスクでは BitLocker が有効です。",
   "bitlocker.quit": "インストーラーを終了",
   "esp.checking": "%1 の既存の EFI パーティションを確認しています",
-  "esp.found": "%1 に Windows の ESP が見つかりました。これには手を加えません。",
-  "esp.own": "Omarchy は空き領域に専用の EFI パーティションを作成します。",
   "esp.new": "空き領域に新しい EFI パーティションを作成します。",
   "space.analyzing": "%1 の空き領域を分析しています",
   "freeSpace.title": "%1 の空き領域に Omarchy をインストールします。",

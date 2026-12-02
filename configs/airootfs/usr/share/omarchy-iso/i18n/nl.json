@@ -38,8 +38,6 @@
   "bitlocker.abort": "Afgebroken: BitLocker staat aan op deze schijf.",
   "bitlocker.quit": "Installatieprogramma afsluiten",
   "esp.checking": "Bestaande EFI-partities op %1 controleren",
-  "esp.found": "Windows-ESP gevonden op %1 — die blijft onaangeroerd.",
-  "esp.own": "Omarchy maakt een eigen EFI-partitie aan in de vrije ruimte.",
   "esp.new": "Er wordt een nieuwe EFI-partitie aangemaakt in de vrije ruimte.",
   "space.analyzing": "Vrije ruimte op %1 analyseren",
   "freeSpace.title": "Omarchy installeren in %1 vrije ruimte.",

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Nutraukta: šiame diske įjungtas BitLocker.",
   "bitlocker.quit": "Išeiti iš diegimo programos",
   "esp.checking": "Tikrinami esami EFI skaidiniai diske %1",
-  "esp.found": "Rastas Windows ESP: %1 — jis nebus liečiamas.",
-  "esp.own": "Omarchy laisvoje vietoje sukurs atskirą EFI skaidinį.",
   "esp.new": "Laisvoje vietoje bus sukurtas naujas EFI skaidinys.",
   "space.analyzing": "Analizuojama laisva vieta diske %1",
   "freeSpace.title": "Įdiegti Omarchy į %1 laisvos vietos.",

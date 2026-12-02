@@ -39,8 +39,6 @@
   "bitlocker.abort": "已中止：此磁盘启用了 BitLocker。",
   "bitlocker.quit": "退出安装程序",
   "esp.checking": "正在检查 %1 上已有的 EFI 分区",
-  "esp.found": "在 %1 找到 Windows ESP——保持不动。",
-  "esp.own": "Omarchy 将在空闲空间中创建自己的 EFI 分区。",
   "esp.new": "将在空闲空间中创建新的 EFI 分区。",
   "space.analyzing": "正在分析 %1 上的空闲空间",
   "freeSpace.title": "将 Omarchy 安装到 %1 的空闲空间中。",

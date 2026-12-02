@@ -38,8 +38,6 @@
   "bitlocker.abort": "Przerwano: na tym dysku włączony jest BitLocker.",
   "bitlocker.quit": "Zakończ instalator",
   "esp.checking": "Sprawdzanie istniejących partycji EFI na %1",
-  "esp.found": "Znaleziono partycję ESP Windows na %1 — pozostanie nietknięta.",
-  "esp.own": "Omarchy utworzy własną partycję EFI w wolnym miejscu.",
   "esp.new": "Nowa partycja EFI zostanie utworzona w wolnym miejscu.",
   "space.analyzing": "Analizowanie wolnego miejsca na %1",
   "freeSpace.title": "Zainstaluj Omarchy na %1 wolnego miejsca.",

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Dibatalkan: BitLocker aktif di disk ini.",
   "bitlocker.quit": "Keluar dari penginstal",
   "esp.checking": "Memeriksa partisi EFI yang ada di %1",
-  "esp.found": "ESP Windows ditemukan di %1 — tidak akan diubah.",
-  "esp.own": "Omarchy akan membuat partisi EFI sendiri di ruang kosong.",
   "esp.new": "Partisi EFI baru akan dibuat di ruang kosong.",
   "space.analyzing": "Menganalisis ruang kosong di %1",
   "freeSpace.title": "Pasang Omarchy di ruang kosong %1.",

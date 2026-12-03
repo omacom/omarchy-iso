@@ -216,13 +216,15 @@ jobs:
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard
+            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot
           # Heavy default-install scenarios in isolated jobs so default stays
           # fast and its timing numbers have no concurrent VM contention.
           - variant: default-factory-reset
             scenarios: factory-reset
           - variant: default-hibernate
             scenarios: hibernate
+          - variant: default-snapshot
+            scenarios: snapshot
           # Reinstalls over a disk the base install has used, and over
           # firmware with a full NVRAM. live-lowmem boots the live ISO with
           # the UEFI variables the shared install leaves, so it runs after
@@ -269,13 +271,13 @@ jobs:
             scenarios: boot
             memory: 2048
           - variant: bios
-            scenarios: boot
+            scenarios: boot snapshot
             options: --bios
           # Limine on UEFI, with its pre-built UKI: free-space dual boots and
           # Intel Macs keep Limine while every other UEFI install moves to
           # systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
-            scenarios: boot
+            scenarios: boot snapshot
             env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
           # A 30 MiB/s medium, a USB 2 stick: the install is read-bound and
           # the image does not stay cached between the verify and the write.

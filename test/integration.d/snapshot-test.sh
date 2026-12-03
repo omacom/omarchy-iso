@@ -99,7 +99,7 @@ else
   check "backend is limine (got: $backend)" test "$backend" = "limine"
   log "Creating snapshot on Limine ($FIRMWARE)"
   ssh_sudo "OMARCHY_PATH=/usr/share/omarchy omarchy-snapshot create"
-  ssh_sudo "limine-snapper-sync" || true
+  ssh_sudo "limine-snapper-sync"
   list_out=$(ssh_sudo "limine-snapper-list" 2>&1)
   snap_num=$(ssh_sudo "snapper --csvout -c root list | awk -F, 'NR>1 && \$3 ~ /^[0-9]+$/ && \$3 != 0 {n=\$3} END{print n}'" | tr -d "\r\n")
   snap_id=$(awk '/^[[:space:]]*[0-9]+[[:space:]]*\|/ { gsub(/[^0-9]/, "", $1); id=$1 } END { print id }' <<<"$list_out" | tr -d "\r\n")

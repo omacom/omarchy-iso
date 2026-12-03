@@ -216,7 +216,7 @@ jobs:
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot
+            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot boot-switch
           # Heavy default-install scenarios in isolated jobs so default stays
           # fast and its timing numbers have no concurrent VM contention.
           - variant: default-factory-reset
@@ -278,6 +278,9 @@ jobs:
           # systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
             scenarios: boot snapshot
+            env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
+          - variant: uki-boot-switch
+            scenarios: boot-switch
             env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
           # A 30 MiB/s medium, a USB 2 stick: the install is read-bound and
           # the image does not stay cached between the verify and the write.
@@ -384,7 +387,7 @@ jobs:
               # try again.
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
-                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
+                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios swtpm socat \
                   imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15

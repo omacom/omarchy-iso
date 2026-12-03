@@ -400,6 +400,19 @@ cp "$cdn/built/a.iso" "$cdn/served/a.iso"
 
 refused "cdn: nothing to check" env PATH="$cdn/bin:$PATH" CDN="$cdn" "$checker" "$tmp/no-such-dir" https://cdn.test/1
 
+# publish runs on the amd64 Namespace runner: GitHub hosted runners crawl
+# fetching multi-gigabyte files back from Cloudflare's CDN.
+publish_runner=$(awk '
+  /^jobs:$/ { jobs = 1; next }
+  /^[^ #]/ { jobs = 0; in_publish = 0 }
+  jobs && /^  [A-Za-z0-9_-]+: *(#.*)?$/ { job = $1; sub(/:.*/, "", job); in_publish = (job == "publish") }
+  in_publish && /^    runs-on:/ {
+    sub(/^    runs-on: */, ""); sub(/ +#.*$/, ""); gsub(/["\047]/, "")
+    print; exit
+  }
+' "$ROOT/.github/workflows/nightly-build.yml")
+equal "publish runs on the amd64 Namespace runner" "$publish_runner" "namespace-profile-linux-amd64-16x32"
+
 # ------------------------------------------------------------ the install test
 # The harness is a script that starts a VM when it is read; take the two
 # functions out of it.

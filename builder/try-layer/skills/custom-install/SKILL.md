@@ -223,12 +223,24 @@ when using `free_space_plan` (the orchestrator creates, encrypts, formats, and
 mounts it).
 
 ### Option B — Sharing an existing large ESP or custom multi-disk layout
-Create the Omarchy root partition (`OMARCHY_ROOT`), LUKS2-encrypt and open it as
-`/dev/mapper/omarchy_root`, format btrfs with subvolumes `@`, `@home`, `@log`,
-`@pkg`, mount them under `/mnt`, mount the existing ESP at `/mnt/boot`, omit
-`free_space_plan`, set `"enable_fallback": false` (so the existing OS's
-`EFI/BOOT/BOOTX64.EFI` is never overwritten), and populate
-`omarchy_install.storage.{esp_device,root_device,root_mapper,luks_uuid,kernel}`.
+Before using Option B, inspect the shared ESP read-only for an existing
+`limine.conf` or `/EFI/limine/` directory: `omarchy-iso-install` replaces
+`limine.conf` with Omarchy's template and overwrites `/EFI/limine/limine_*.efi`
+even when `enable_fallback` is `false`.
+- If the existing ESP **already contains Limine**, prefer **Option A**
+  (dedicated 2 GiB Omarchy ESP) so the other OS's Limine binary and menu are
+  never touched. If the user explicitly wants to share a Limine ESP anyway,
+  back up `<esp>/limine.conf` and `<esp>/EFI/limine/` first, choose a distinct
+  `esp_path` (e.g. `/EFI/omarchy-limine`) if keeping the other distro's Limine
+  binary, and merge the backed-up OS entries back into `limine.conf` after
+  `omarchy-iso-install` finishes and before unmounting `/mnt`.
+- Otherwise (no existing Limine on the shared ESP), create the Omarchy root
+  partition (`OMARCHY_ROOT`), LUKS2-encrypt and open it as
+  `/dev/mapper/omarchy_root`, format btrfs with subvolumes `@`, `@home`, `@log`,
+  `@pkg`, mount them under `/mnt`, mount the existing ESP at `/mnt/boot`, omit
+  `free_space_plan`, set `"enable_fallback": false` (so the existing OS's
+  `EFI/BOOT/BOOTX64.EFI` is never overwritten), and populate
+  `omarchy_install.storage.{esp_device,root_device,root_mapper,luks_uuid,kernel}`.
 
 ### Running the official installer
 ```bash

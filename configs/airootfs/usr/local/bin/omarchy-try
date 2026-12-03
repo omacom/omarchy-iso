@@ -174,6 +174,7 @@ if [[ -d $live_share ]]; then
   fi
   mkdir -p "$nextroot/usr/local/bin" "$nextroot/root"
   for live_bin in omarchy-iso-install omarchy-image-write \
+    omarchy-iso-cleanup-disk omarchy-install-diagnose-media \
     omarchy-installer-cpus omarchy-release-install-target \
     omarchy-wait-root-image-verify omarchy-install-dashboard; do
     if [[ -x $live_bin_dir/$live_bin ]]; then

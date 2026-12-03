@@ -47,7 +47,7 @@ _try_cleanup() {
   done
 }
 if [[ -d /usr/local/lib/omarchy-live/usr ]]; then
-  export PATH="$PATH:/usr/local/lib/omarchy-live/usr/bin"
+  export PATH="$PATH:/usr/local/lib/omarchy-live/usr/local/bin:/usr/local/lib/omarchy-live/usr/bin"
   export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/omarchy-live/usr/lib"
   for _pydir in /usr/local/lib/omarchy-live/usr/lib/python*/site-packages; do
     [[ -d $_pydir ]] && export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$_pydir"

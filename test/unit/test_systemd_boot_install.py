@@ -34,13 +34,16 @@ WINDOWS_GUID = "0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e"
 XBOOTLDR_GUID = "55555555-0000-0000-0000-00000000000b"
 
 
-def device_path(guid, path):
+def device_path(guid, *paths):
     """A device path as efibootmgr 18 --verbose prints its bytes under an entry."""
     import struct
     import uuid as uuid_module
     hd = struct.pack("<BBHIQQ", 4, 1, 42, 1, 2048, 204800) + uuid_module.UUID(guid).bytes_le + bytes([2, 2])
-    name = (path + "\0").encode("utf-16-le")
-    nodes = [hd, struct.pack("<BBH", 4, 4, 4 + len(name)) + name, bytes([0x7F, 0xFF, 4, 0])]
+    nodes = [hd]
+    for path in paths:
+        name = (path + "\0").encode("utf-16-le")
+        nodes.append(struct.pack("<BBH", 4, 4, 4 + len(name)) + name)
+    nodes.append(bytes([0x7F, 0xFF, 4, 0]))
     return " / ".join(" ".join(f"{b:02x}" for b in node) for node in nodes)
 
 
@@ -566,17 +569,36 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(firmware.order, ["0000", "0001"])
         self.assertEqual(errors, [])
 
-    def test_bootnext_goes_back_even_after_the_created_entry_is_gone(self):
+    def test_load_option_target_handles_malformed_dp_and_split_or_unprefixed_paths(self):
+        state = {
+            "entries": {
+                "0001": f"Windows Boot Manager\tHD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+                "0002": "Windows Boot Manager\tHD(2,GPT,22222222-0000-0000-0000-000000000002,0x800,0x32000)/File(EFI\\Microsoft\\Boot\\bootmgfw.efi)",
+                "0003": "Windows Boot Manager\tHD(3,GPT,33333333-0000-0000-0000-000000000003,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            },
+            "order": ["0001", "0002", "0003"],
+            "device_paths": {
+                "0001": "04 01 ZZZ",  # malformed hex falls back to text parsing
+                "0002": device_path("22222222-0000-0000-0000-000000000002", "EFI\\Microsoft", "Boot\\bootmgfw.efi"),
+                "0003": device_path("33333333-0000-0000-0000-000000000003", "EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+            },
+        }
+        self.assertEqual(
+            phases._windows_boot_manager_guids(state),
+            {WINDOWS_GUID, "22222222-0000-0000-0000-000000000002", "33333333-0000-0000-0000-000000000003"},
+        )
+
+    def test_a_firmware_reassigned_bootnum_is_tracked_and_removed_on_rollback(self):
         firmware = FakeFirmware(self)
+        firmware.force_bootnum = "000A"
         self.finalize_beside_windows(firmware)
-        created = self.ctx.state["firmware_before"]["created"]
-        self.assertEqual(firmware.boot_next, created)
-        del firmware.entries[created]
-        firmware.order.remove(created)
+        self.assertEqual(self.ctx.state["firmware_before"]["created"], "000A")
+        self.assertIn("000A", firmware.entries)
         errors = []
         with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
             phases.restore_firmware(self.ctx)
-        self.assertEqual(firmware.boot_next, "", "the BootNext there wasn't goes, with the variable itself if need be")
+        self.assertNotIn("000A", firmware.entries)
+        self.assertEqual(firmware.order, ["0000", "0001"])
         self.assertEqual(errors, [])
 
     def test_a_bootnext_that_cant_go_back_is_reported_exactly(self):
@@ -590,7 +612,7 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases.restore_firmware(self.ctx)
         self.assertTrue(errors and "refused BootNext 0005" in errors[0] and "BootNext is" in errors[0], errors)
 
-    def test_a_rollback_deletes_its_entry_before_it_puts_bootorder_and_bootnext_back(self):
+    def test_a_rollback_restores_bootnext_before_deleting_its_entry_and_restoring_bootorder(self):
         firmware = FakeFirmware(self)
         firmware.boot_next = "0001"
         self.finalize_beside_windows(firmware)
@@ -600,12 +622,12 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases.restore_firmware(self.ctx)
         rollback = firmware.commands[start:]
         index = {name: next(i for i, c in enumerate(rollback) if match(c)) for name, match in {
+            "next": lambda c: c[:2] == ["efibootmgr", "--bootnext"],
             "delete": lambda c: c[:1] == ["efibootmgr"] and "--delete-bootnum" in c and created in c,
             "order": lambda c: c[:2] == ["efibootmgr", "--bootorder"],
-            "next": lambda c: c[:2] == ["efibootmgr", "--bootnext"],
         }.items()}
+        self.assertLess(index["next"], index["delete"])
         self.assertLess(index["delete"], index["order"])
-        self.assertLess(index["delete"], index["next"])
         self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], "0001"))
 
     def test_a_rollback_with_no_bootnext_before_clears_its_own_through_efibootmgr(self):
@@ -621,30 +643,19 @@ class SystemdBootInstallTest(unittest.TestCase):
         clear = next(i for i, c in enumerate(rollback) if c[:2] == ["efibootmgr", "--delete-bootnext"])
         delete = next(i for i, c in enumerate(rollback) if "--delete-bootnum" in c and created in c)
         self.assertLess(clear, delete, "BootNext is cleared while the option it names still exists")
-        self.assertFalse(any(c[:1] in (["chattr"], ["rm"]) for c in rollback), "no efivarfs fallback on the usual path")
         self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], ""))
         self.assertEqual(errors, [])
 
-    def test_a_bootnext_naming_a_missing_option_keeps_the_limine_layout(self):
-        self.ctx.is_protected = True
-        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
-        self.write("usr/bin/omarchy-boot-partitions", "#!/bin/bash\n")
-        efi = {"entries": {"0000": f"Windows Boot Manager\tHD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
-               "order": ["0000"], "next": "0007"}
-        with mock.patch.object(phases, "boot_beside_windows") as beside, \
-                mock.patch.object(phases, "_read_efibootmgr", return_value=efi):
-            phases._boot_beside_windows(self.ctx)
-            beside.assert_not_called()
-            efi["next"] = "0000"
-            phases._boot_beside_windows(self.ctx)
-            beside.assert_called_once_with(self.ctx, {WINDOWS_GUID})
-
-    def test_registration_refuses_a_bootnext_naming_a_missing_option(self):
+    def test_a_dangling_bootnext_does_not_block_beside_windows_or_rollback(self):
         firmware = FakeFirmware(self)
         firmware.boot_next = "0009"
-        with self.assertRaisesRegex(RuntimeError, "BootNext names Boot0009"):
-            self.finalize_beside_windows(firmware)
-        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+        self.finalize_beside_windows(firmware)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.order, ["0000", "0001"])
+        self.assertEqual(firmware.boot_next, "")
+        self.assertEqual(errors, [])
 
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
@@ -668,7 +679,8 @@ class SystemdBootInstallTest(unittest.TestCase):
 
     def test_beside_windows_fstab_never_lets_fsck_repair_windows_esp(self):
         self.beside_windows()
-        uuids = {"/dev/mapper/omarchy_root": "ROOT", "/dev/vda1": "SAME", "/dev/vda5": "SAME"}
+        # Split layout uses PARTUUID for /efi and /boot; Windows' ESP does not need a FAT UUID.
+        uuids = {"/dev/mapper/omarchy_root": "ROOT"}
         partuuids = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": XBOOTLDR_GUID}
         with mock.patch.object(phases, "_blkid_uuid", side_effect=uuids.__getitem__), \
                 mock.patch.object(phases, "_partuuid", side_effect=lambda d: partuuids[d]):
@@ -868,6 +880,7 @@ class FakeFirmware:
         self.cmdline = SPLIT_CMDLINE
         self.on_create = lambda: None
         self.boot_source = "/dev/vda5"
+        self.force_bootnum = None
 
     def listing(self):
         lines = [f"BootCurrent: 0000"] + ([f"BootNext: {self.boot_next}"] if self.boot_next else [])
@@ -883,7 +896,7 @@ class FakeFirmware:
             args = command[1:]
             if args[:1] == ["--create"]:
                 opts = dict(zip(args[1::2], args[2::2]))
-                num = opts.get("--bootnum") or f"{max(int(n, 16) for n in self.entries) + 1:04X}"
+                num = self.force_bootnum or opts.get("--bootnum") or f"{max(int(n, 16) for n in self.entries) + 1:04X}"
                 self.entries[num] = (opts["--label"], f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/{opts['--loader']}")
                 if self.create_fails_after_write:
                     # efibootmgr 18 writes Boot#### before BootOrder, and can fail between.
@@ -913,8 +926,6 @@ class FakeFirmware:
                 self.order = [n for n in self.order if n != num]
             else:
                 out = self.listing()
-        elif command[0] == "rm" and command[-1].endswith(f"BootNext-{phases.EFI_GLOBAL_VARIABLE}"):
-            self.boot_next = ""
         elif command[:2] == ["lsblk", "-nlo"]:
             out = f"1 {WINDOWS_GUID}\n5 55555555-0000-0000-0000-000000000005\n"
         elif command[:2] == ["findmnt", "-no"]:

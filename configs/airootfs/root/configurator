@@ -311,9 +311,20 @@ step() {
   echo
 }
 
-# Padded body text to line up with the logo and gum widgets.
+# Padded body text to line up with the logo and gum widgets, wrapped inside the
+# logo column (or terminal width on narrow consoles) so long lines never spill
+# back to column 0.
 say() {
-  gum style --padding "0 0 0 $PADDING_LEFT" "$@"
+  local pad=${PADDING_LEFT:-0} term=${TERM_WIDTH:-0}
+  local width=$((pad + ${LOGO_WIDTH:-0}))
+  if (( term > 0 && (width <= pad || width > term) )); then
+    width=$term
+  fi
+  if (( width > pad )); then
+    gum style --padding "0 0 0 $pad" --width "$width" "$@"
+  else
+    gum style --padding "0 0 0 $pad" "$@"
+  fi
 }
 
 notice() {

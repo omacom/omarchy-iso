@@ -64,6 +64,8 @@ if PATH="$work/stubs:$PATH" "$ROOT/bin/omarchy-iso-sign" \
 fi
 [[ ! -e $work/op.calls ]] || fail "op should not run when an ISO path is missing" "$(cat "$work/op.calls")"
 [[ ! -e $work/isos/omarchy-a.iso.sig ]] || fail "no signature should be written on missing batch input"
+grep -Fxq "ISO not found: $work/isos/does-not-exist.iso" "$work/out" \
+  || fail "missing-file error should identify the rejected ISO" "$(cat "$work/out")"
 pass "omarchy-iso-sign validates every ISO path before calling op"
 
 # 3. Single-file invocation stays backward compatible and verifies cleanly.

@@ -1542,32 +1542,31 @@ verify_preserved_partitions() {
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
 }
 
-# A runtime that knows the XBOOTLDR layout (omarchy-boot-partitions) installs
-# beside Windows with systemd-boot on Windows' own ESP at /efi and its boot
-# images on an XBOOTLDR partition at /boot. Windows' files there are unchanged,
-# nothing but systemd-boot and loader.conf was added (systemd-boot keeps its
-# random seed beside them), the stand-in Windows is in systemd-boot's menu from
-# the first boot (LoaderEntries), and Windows Boot Manager's firmware entry is
-# still in BootOrder. An older runtime keeps Limine on an ESP of its own, and
-# then Windows' ESP must hold exactly what it did; --require-boot-beside-windows
-# fails that case instead.
+# A systemd-boot install beside Windows puts systemd-boot on Windows' own ESP
+# at /efi and its boot images on an XBOOTLDR partition at /boot. Windows' files
+# there are unchanged, nothing but systemd-boot and loader.conf was added
+# (systemd-boot keeps its random seed beside them), the stand-in Windows is in
+# systemd-boot's menu from the first boot (LoaderEntries), and Windows Boot
+# Manager's firmware entry is still in BootOrder. A Limine install (an older
+# runtime without omarchy-boot-partitions, or OMARCHY_ISO_BOOT_LOADER=limine)
+# keeps Limine on an ESP of its own, and Windows' ESP must hold only what it
+# did; --require-boot-beside-windows fails that case instead.
 verify_boot_beside_windows() {
-  local report="$RUN_DIR/boot-beside-windows.txt" loader helper problems=""
-  # Asked so that only the guest saying no counts as absent, never a dropped connection.
-  helper=$(ssh_guest "if command -v omarchy-boot-partitions >/dev/null; then echo present; else echo absent; fi" | tr -d '\r\n')
-  if [[ $helper != present && $helper != absent ]]; then
-    echo "Couldn't ask the installed system whether it has omarchy-boot-partitions" >&2
-    return 1
-  fi
-  if [[ $helper == absent ]] && $REQUIRE_BESIDE_WINDOWS; then
-    echo "The installed runtime has no omarchy-boot-partitions, though this run requires the boot beside Windows" >&2
-    return 1
-  fi
+  local report="$RUN_DIR/boot-beside-windows.txt" loader problems=""
+  # Asked so that only the guest saying limine/systemd-boot counts, never a dropped connection.
   loader=$(ssh_guest "if command -v omarchy-boot-backend >/dev/null; then omarchy-boot-backend; else echo limine; fi" | tr -d '\r\n')
+  if [[ $loader != systemd-boot && $loader != limine ]]; then
+    echo "Couldn't read the installed boot loader (got '${loader:-empty}')" >&2
+    return 1
+  fi
+  if [[ $loader != systemd-boot ]] && $REQUIRE_BESIDE_WINDOWS; then
+    echo "The installed system boots $loader, though this run requires systemd-boot beside Windows" >&2
+    return 1
+  fi
   ssh_guest "cat >/tmp/omarchy-boot-beside-windows.sh" <<'GUEST'
 problem() { echo "PROBLEM: $*"; }
 esp=/efi
-if [[ $1 == absent ]]; then
+if [[ $1 == limine ]]; then
   # Limine's layout: Windows' ESP isn't mounted, and stays as it was.
   esp=/run/windows-esp
   mkdir -p "$esp" && mount -o ro LABEL=WINDOWS_ESP "$esp" || problem "Windows' ESP won't mount"
@@ -1594,7 +1593,7 @@ echo "Windows' ESP holds:"
   # On a 2-ESP Limine disk, systemd-stub/bootctl random-seed refreshes
   # loader/random-seed on the first ESP (systemd/systemd#43818).
   ./loader/random-seed) ;;
-  ./EFI/systemd/systemd-bootx64.efi | ./loader/loader.conf) [[ $1 == present ]] || problem "Limine's install wrote $file on Windows' ESP" ;;
+  ./EFI/systemd/systemd-bootx64.efi | ./loader/loader.conf) [[ $1 == systemd-boot ]] || problem "Limine's install wrote $file on Windows' ESP" ;;
   *) problem "the install wrote $file on Windows' ESP" ;;
   esac
 done
@@ -1603,22 +1602,19 @@ efibootmgr | tee /tmp/efibootmgr.txt
 windows=$(awk '/^Boot[0-9A-F]{4}\*? Windows Boot Manager(\t|$)/ { print substr($1, 5, 4); exit }' /tmp/efibootmgr.txt)
 [[ -n $windows ]] || problem "Windows Boot Manager's firmware entry is gone"
 [[ -z $windows ]] || grep -q "^BootOrder:.*$windows" /tmp/efibootmgr.txt || problem "Windows Boot Manager left BootOrder"
-[[ $1 == present ]] || umount "$esp"
+[[ $1 == systemd-boot ]] || umount "$esp"
 # Only a check that got this far counts: a dropped connection stops short of it.
 echo "BOOT-BESIDE-WINDOWS-CHECKED"
 GUEST
   local status=0
   # || keeps the report of a check that failed or was cut short; its status
   # and the closing line say whether it ran to the end.
-  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh $helper" >"$report" 2>&1 || status=$?
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh $loader" >"$report" 2>&1 || status=$?
   problems=$(grep '^PROBLEM: ' "$report" || true)
   ((status == 0)) || problems+=$'\n'"the check in the installed system exited $status"
   grep -qx 'BOOT-BESIDE-WINDOWS-CHECKED' "$report" || problems+=$'\n'"the check in the installed system didn't run to the end"
-  if [[ $helper == present ]]; then
-    [[ $loader == systemd-boot ]] || problems+=$'\n'"the install boots $loader, though its runtime boots systemd-boot from Windows' ESP"
+  if [[ $loader == systemd-boot ]]; then
     grep -qx auto-windows "$report" || problems+=$'\n'"systemd-boot did not offer the existing Windows in its menu"
-  else
-    [[ $loader == limine ]] || problems+=$'\n'"a runtime without omarchy-boot-partitions boots $loader, not Limine"
   fi
   if (($(grep -cxFf "$RUN_DIR/windows-esp.sha256" "$report" || true) != $(wc -l <"$RUN_DIR/windows-esp.sha256"))); then
     problems+=$'\n'"Windows' boot manager or fallback loader changed"
@@ -1628,10 +1624,10 @@ GUEST
     echo "The boot beside Windows is wrong; see $report:${problems//PROBLEM: /}" >&2
     return 1
   fi
-  if [[ $helper == present ]]; then
+  if [[ $loader == systemd-boot ]]; then
     log "systemd-boot boots from Windows' ESP with its images on the XBOOTLDR partition, Windows' files unchanged and its firmware entry kept, and offered Windows Boot Manager"
   else
-    log "This runtime keeps Limine on an EFI partition of its own, and Windows' ESP and firmware entry are as they were"
+    log "This install keeps Limine on an EFI partition of its own, and Windows' ESP and firmware entry are as they were"
   fi
 }
 

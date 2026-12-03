@@ -62,7 +62,6 @@ from .free_space import (
     boot_beside_windows,
     execute_free_space_plan,
     free_space_plan,
-    finish_windows_esp_publication,
     restore_windows_esp,
     start_windows_esp_publication,
     rollback_free_space_parts,
@@ -5238,8 +5237,9 @@ def _check_boot_files_beside_windows(ctx: InstallContext) -> None:
     if not _systemd_boot_ukis(ctx, images):
         raise RuntimeError("omarchy-boot-switch install left no boot image on the XBOOTLDR partition")
     _check_uki_cmdlines(ctx, _storage_intent(ctx), images)
-    if subprocess.run(["sync", "-f", str(images)], capture_output=True, check=False).returncode != 0:
-        raise RuntimeError("syncing the XBOOTLDR partition failed")
+    for mountpoint, label in ((esp, "Windows' ESP"), (images, "the XBOOTLDR partition")):
+        if subprocess.run(["sync", "-f", str(mountpoint)], capture_output=True, check=False).returncode != 0:
+            raise RuntimeError(f"syncing {label} failed")
 
 
 def _firmware_state(state: dict) -> dict:
@@ -5606,8 +5606,8 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
                 staged_initramfs.unlink(missing_ok=True)
                 staged_initramfs = None
 
-        # Beside Windows, the install writes to Windows' ESP only inside the
-        # publication window.
+        # Beside Windows, keep Windows' ESP read-only until omarchy-boot-switch
+        # install is ready to write to it.
         if beside_windows:
             start_windows_esp_publication(ctx)
         with _time_step(step_label):
@@ -5616,9 +5616,8 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
         if staged_initramfs is not None:
             staged_initramfs.unlink(missing_ok=True)
     if beside_windows:
-        # Everything checked and on disk before the firmware is pointed at it.
+        # Everything checked and synced on disk before the firmware is pointed at it.
         _check_boot_files_beside_windows(ctx)
-        finish_windows_esp_publication(ctx)
         _register_beside_windows(ctx)
 
     subprocess.run(

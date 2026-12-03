@@ -418,8 +418,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.ctx.omarchy_install["storage"].update(esp_device="/dev/vda1", xbootldr_device="/dev/vda5", luks_uuid=LUKS,
                                                    root_mapper="/dev/mapper/omarchy_root")
         self.ctx.state["windows_esp"] = "/dev/vda1"
-        self.ctx.state["windows_esp_manifest"] = {"device": "/dev/vda1", "partuuid": WINDOWS_GUID, "mount": str(self.root / "efi"),
-                                                  "files": {}, "dirs": []}
+        self.ctx.state["windows_esp_mount"] = {"device": "/dev/vda1", "partuuid": WINDOWS_GUID, "mount": str(self.root / "efi")}
         (self.root / "etc").mkdir(parents=True, exist_ok=True)
 
     def finalize_beside_windows(self, firmware, prebuilt=False):
@@ -454,14 +453,16 @@ class SystemdBootInstallTest(unittest.TestCase):
                  for name, match in {
                      "rw": lambda c: c[:3] == ["mount", "-o", "remount,rw"],
                      "install": lambda c: "omarchy-boot-switch" in c,
-                     "sync": lambda c: c[:2] == ["sync", "-f"],
-                     "ro": lambda c: c[:3] == ["mount", "-o", "remount,ro"],
+                     "sync_esp": lambda c: c == ["sync", "-f", str(self.root / "efi")],
+                     "sync_boot": lambda c: c == ["sync", "-f", str(self.root / "boot")],
                      "create": lambda c: c[:2] == ["efibootmgr", "--create"],
                  }.items()}
         self.assertLess(index["rw"], index["install"])
-        self.assertLess(index["install"], index["sync"])
-        self.assertLess(index["sync"], index["ro"])
-        self.assertLess(index["ro"], index["create"])
+        self.assertLess(index["install"], index["sync_esp"])
+        self.assertLess(index["sync_esp"], index["create"])
+        self.assertLess(index["sync_boot"], index["create"])
+        # Windows' ESP stays writable after publication so OEM setup hooks can update loader.conf.
+        self.assertFalse(any(c[:3] == ["mount", "-o", "remount,ro"] for c in firmware.commands))
         self.assertFalse((self.root / "efi/EFI/BOOT").exists(), "no fallback loader on Windows' ESP")
         omarchy = next(n for n, (label, _) in firmware.entries.items() if label == "Omarchy Boot")
         self.assertEqual(firmware.order, [omarchy, "0000", "0001"], "Omarchy Boot first, Windows Boot Manager kept")
@@ -652,8 +653,6 @@ class SystemdBootInstallTest(unittest.TestCase):
         firmware.boot_next = "0001"
         before = {"entries": dict(firmware.entries), "order": list(firmware.order)}
         self.finalize_beside_windows(firmware)
-        self.ctx.state["windows_esp_manifest"].update(files={"EFI/Microsoft/Boot/bootmgfw.efi": hashlib.sha256(b"windows").hexdigest()},
-                                                      dirs=["EFI", "EFI/Microsoft", "EFI/Microsoft/Boot"])
         self.assertNotEqual(firmware.order, before["order"])
         # Then something fails, after the firmware was pointed at the install.
         with mock.patch.object(phases.subprocess, "run", firmware.run), \
@@ -665,7 +664,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(sorted(p.relative_to(self.root / "efi").as_posix() for p in (self.root / "efi").rglob("*")),
                          ["EFI", "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi"])
         self.assertNotIn("firmware_before", self.ctx.state)
-        self.assertNotIn("windows_esp_publishing", self.ctx.state)
+        self.assertNotIn("windows_esp_written", self.ctx.state)
 
     def test_beside_windows_fstab_never_lets_fsck_repair_windows_esp(self):
         self.beside_windows()

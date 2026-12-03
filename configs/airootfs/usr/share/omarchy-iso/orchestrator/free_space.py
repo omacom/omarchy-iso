@@ -10,16 +10,13 @@ created if anything fails.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import platform
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import subprocess
-import tempfile
 import time
 
 from . import disk_udev
@@ -48,20 +45,6 @@ WINDOWS_ESP_MIN_FREE = 1024 * 1024
 # Where omarchy-boot-switch install writes on Windows' ESP. An ESP that has
 # either already belongs to another systemd-boot, and is declined.
 WINDOWS_ESP_OURS = ("EFI/systemd", "loader")
-
-
-def install_writes_on_esp() -> tuple[str, ...]:
-    """Every file omarchy-boot-switch install leaves on the ESP beside an
-    XBOOTLDR partition (install_loader, then omarchy-boot-sync's loader.conf
-    edits, which stage beside it and rename): systemd-boot and loader.conf."""
-    arch = "aa64" if platform.machine() == "aarch64" else "x64"
-    return (f"EFI/systemd/systemd-boot{arch}.efi", "loader/loader.conf")
-
-
-# What those writes stage beside their file and rename over it, left behind
-# only when one fails: omarchy-boot-sync's mktemp "$conf.XXXXXX" for
-# loader.conf, and install_esp_file's "$dst.new" for the signed loader.
-INSTALL_STAGING = re.compile(r"loader/loader\.conf\.[A-Za-z0-9]{6}|EFI/systemd/systemd-boot(?:x64|aa64)\.efi\.new")
 
 
 def free_space_plan(ctx) -> dict | None:
@@ -513,18 +496,6 @@ def select_windows_esp(disk: str, windows_guids: set[str], exclude: str | None =
     return matches[0], ""
 
 
-def _esp_manifest(esp: Path) -> dict:
-    """Every file on `esp` with its SHA-256, and every directory, relative."""
-    files, dirs = {}, []
-    for path in sorted(esp.rglob("*")):
-        rel = path.relative_to(esp).as_posix()
-        if path.is_dir():
-            dirs.append(rel)
-        elif path.is_file():
-            files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {"files": files, "dirs": dirs}
-
-
 def _partition_row(disk: str, part: int) -> tuple[int, int] | None:
     _, rows = _read_partition_table(disk)
     return next(((start, size) for num, start, size in rows if num == part), None)
@@ -600,7 +571,6 @@ def boot_beside_windows(ctx, windows_guids: set[str]) -> str | None:
         declined = f"Windows' ESP {windows_esp} already has another systemd-boot on it"
     elif free < WINDOWS_ESP_MIN_FREE:
         declined = f"Windows' ESP {windows_esp} has {free // 1024} KB free, too little for systemd-boot"
-    manifest = None if declined else _esp_manifest(mountpoint)
     boot_mount = ctx.target / (boot.get("esp_mount") or "/boot").lstrip("/")
     if declined or not _retype_boot_partition(disk, part, own, boot_mount):
         subprocess.run(["umount", str(mountpoint)], capture_output=True, check=False)
@@ -616,7 +586,7 @@ def boot_beside_windows(ctx, windows_guids: set[str]) -> str | None:
     storage["esp_device"] = windows_esp
     ctx.state["windows_esp"] = windows_esp
     partuuid = capture(["lsblk", "-dno", "PARTUUID", windows_esp]).stdout.strip().lower()
-    ctx.state["windows_esp_manifest"] = {"device": windows_esp, "partuuid": partuuid, "mount": str(mountpoint), **manifest}
+    ctx.state["windows_esp_mount"] = {"device": windows_esp, "partuuid": partuuid, "mount": str(mountpoint)}
     info(f"› beside Windows: systemd-boot on Windows' ESP {windows_esp} at {WINDOWS_ESP_MOUNT}, "
          f"boot images on {own} (XBOOTLDR) at {boot['xbootldr_mount']}")
     return windows_esp
@@ -632,104 +602,52 @@ def _mounted_windows_esp(saved: dict) -> bool:
 
 def start_windows_esp_publication(ctx) -> None:
     """Before omarchy-boot-switch install writes to Windows' ESP: check it is
-    still that ESP and that nothing has appeared since where the install
-    writes, which it would overwrite, arm the rollback, and only then mount it
-    read-write."""
-    saved = ctx.state["windows_esp_manifest"]
+    still that ESP and that neither EFI/systemd nor loader appeared since, arm
+    the rollback, and remount it read-write (leaving it writable for later
+    steps such as OEM setup hooks)."""
+    saved = ctx.state["windows_esp_mount"]
     if not _mounted_windows_esp(saved):
         raise RuntimeError(f"{saved['mount']} isn't Windows' ESP {saved['device']} any more")
     esp = Path(saved["mount"])
-    if taken := [rel for rel in install_writes_on_esp() if (esp / rel).exists()]:
+    if taken := [rel for rel in WINDOWS_ESP_OURS if (esp / rel).exists()]:
         raise RuntimeError(f"{', '.join(taken)} appeared on Windows' ESP, and the install won't write over it")
-    ctx.state["windows_esp_publishing"] = {"written": None}
+    ctx.state["windows_esp_written"] = True
     _run_disk_cmd(["mount", "-o", "remount,rw", saved["mount"]], "remounting Windows' ESP read-write")
 
 
-def finish_windows_esp_publication(ctx) -> None:
-    """Once the install has written: record each file it wrote on Windows' ESP
-    with its digest, and the directories it made, which are all a rollback may
-    remove; sync, and mount it read-only again."""
-    saved, publishing = ctx.state["windows_esp_manifest"], ctx.state["windows_esp_publishing"]
-    esp = Path(saved["mount"])
-    publishing["written"] = {rel: hashlib.sha256((esp / rel).read_bytes()).hexdigest()
-                             for rel in install_writes_on_esp() if (esp / rel).is_file()}
-    publishing["made"] = [rel for rel in WINDOWS_ESP_OURS if rel not in saved["dirs"] and (esp / rel).is_dir()]
-    if subprocess.run(["sync", "-f", saved["mount"]], capture_output=True, check=False).returncode != 0:
-        raise RuntimeError("syncing Windows' ESP failed")
-    _run_disk_cmd(["mount", "-o", "remount,ro", saved["mount"]], "remounting Windows' ESP read-only")
-
-
 def restore_windows_esp(ctx) -> None:
-    """After a failed install, take off Windows' ESP the files the install
-    wrote there, each only while it is still what was written, and the
-    directories it made once they are empty. Nothing else is ever removed: a
-    publication cut short, before what it wrote was recorded, removes only
-    the staging leftovers below, and every other change since the ESP was first looked at is
-    reported and left. The install's own staging leftovers, by the exact names
-    the runtime stages under, go too where they weren't there before. Nothing
-    else writes to Windows' ESP while a live ISO installs, so a file another
-    writer swapped in between the checks and the install's write isn't guarded
-    against. Until that and a sync succeed, the record of what was there
-    stays, in a file it names."""
+    """After a failed install, remove the two directories this run created on
+    Windows' ESP (`EFI/systemd` and `loader`), leaving everything else alone.
+    `boot_beside_windows` declined any ESP that already held either path, and
+    vfat resolves both case-insensitively."""
     state = getattr(ctx, "state", None)
-    saved = state.get("windows_esp_manifest") if isinstance(state, dict) else None
-    publishing = state.get("windows_esp_publishing") if isinstance(state, dict) else None
-    if not saved or not publishing:
+    saved = state.get("windows_esp_mount") if isinstance(state, dict) else None
+    if not saved or not state.get("windows_esp_written"):
         return
     esp = Path(saved["mount"])
+    if not _mounted_windows_esp(saved):
+        info(f"› Windows' ESP: {esp} isn't Windows' ESP {saved['device']} any more; leaving it alone")
+        return
+    subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
     problems = []
-    written = publishing.get("written")
-    leftovers = []
-    identified = _mounted_windows_esp(saved)
-    if not identified:
-        problems.append(f"{esp} isn't Windows' ESP {saved['device']} any more")
-    else:
-        subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
-        leftovers = [rel for rel in _esp_manifest(esp)["files"]
-                     if INSTALL_STAGING.fullmatch(rel) and rel not in saved["files"]]
-        for rel in leftovers:
-            try:
-                (esp / rel).unlink()
-            except OSError as exc:
-                problems.append(f"could not remove {rel}: {exc}")
-    if identified and written is None:
-        problems += [f"{rel} may be the install's, cut short before it was recorded, so it stays"
-                     for rel in install_writes_on_esp() if (esp / rel).exists()]
-    elif identified:
-        for rel, digest in written.items():
-            path = esp / rel
-            if not path.is_file():
-                continue
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                problems.append(f"{rel} changed since the install wrote it, so it stays")
-                continue
-            try:
+    for rel in WINDOWS_ESP_OURS:
+        path = esp / rel
+        if not path.exists():
+            continue
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
                 path.unlink()
-            except OSError as exc:
-                problems.append(f"could not remove {rel}: {exc}")
-        for rel in publishing.get("made", []):
-            try:
-                if (esp / rel).is_dir():
-                    (esp / rel).rmdir()
-            except OSError:
-                problems.append(f"{rel}/ holds something besides the install's files, so it stays")
-    if identified:
-        now = _esp_manifest(esp)
-        problems += [f"{rel} changed, and was never Omarchy's to write" for rel, digest in saved["files"].items()
-                     if now["files"].get(rel, digest) != digest]
-        problems += [f"{rel} is missing" for rel in saved["files"] if rel not in now["files"]]
-        problems += [f"{rel} appeared, and isn't the install's, so it stays" for rel in sorted(now["files"])
-                     if rel not in saved["files"] and rel not in (written or {}) and rel not in leftovers]
-        if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
-            problems.append("sync failed")
+        except OSError as exc:
+            problems.append(f"could not remove {rel}: {exc}")
+    if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
+        problems.append("sync failed")
     if problems:
-        record = Path(tempfile.mkstemp(prefix="omarchy-windows-esp-", suffix=".json")[1])
-        record.write_text(json.dumps({"before": saved, "publishing": publishing}, indent=1))
         for problem in problems:
             info(f"› Windows' ESP: {problem}")
-        info(f"› what Windows' ESP held before the install is listed in {record}")
         return
-    state.pop("windows_esp_publishing", None)
+    state.pop("windows_esp_written", None)
     info("› Windows' ESP is as it was")
 
 

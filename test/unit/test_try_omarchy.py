@@ -184,6 +184,12 @@ class BuildTryLayerTest(unittest.TestCase):
         self.assertIn('printf \'#!/bin/sh\\nexit 0\\n\' >"$stubs/systemctl"', self.text)
         self.assertIn('rm -f "$stubs/systemctl"', self.text)
 
+    def test_driver_layer_isolates_overlay_in_private_mount_and_pid_namespaces(self):
+        driver_section = self.text.split("driver_layer_populate()", 1)[1].split("driver_pids=()", 1)[0]
+        self.assertIn("unshare --mount --propagation private --fork --pid --mount-proc --kill-child", driver_section)
+        self.assertIn('trap "exit 143" TERM INT', driver_section)
+        self.assertNotIn('umount -R "$root"', driver_section)
+
     def test_the_bar_does_not_read_trys_sudo_as_a_warning(self):
         # omarchy-sudo-passwordless --active asks sudo for its own __status;
         # the last matching rule needs a password, every other command none.

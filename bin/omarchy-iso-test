@@ -1503,13 +1503,20 @@ NSH
   mcopy -i "$seed" "$shell" ::/EFI/BOOT/BOOTX64.EFI
   mcopy -i "$seed" "$RUN_DIR/.startup.nsh" ::/startup.nsh
   mcopy -i "$seed" "$RUN_DIR/.startup.nsh" ::/EFI/BOOT/startup.nsh
-  timeout 300 qemu-system-x86_64 "${kvm[@]}" -machine q35 -m 512 -no-reboot -display none -monitor none \
+  local qemu_rc=0
+  if ! timeout 300 qemu-system-x86_64 "${kvm[@]}" -machine q35 -m 512 -no-reboot -display none -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$BASE_OVMF" \
     -drive file="$seed",format=raw,if=none,id=seed -device virtio-blk-pci,drive=seed,bootindex=0 \
     -drive file="$BASE_DISK",format=qcow2,if=none,id=windows -device "virtio-blk-pci,drive=windows,bootindex=1,addr=$DISK_ADDR" \
-    -serial "file:$RUN_DIR/seed-windows-entry.log" || true
+    -serial "file:$RUN_DIR/seed-windows-entry.log"; then
+    qemu_rc=$?
+  fi
   rm -f "$seed" "$RUN_DIR/.startup.nsh"
+  if (( qemu_rc != 0 )); then
+    echo "Seeding the Windows Boot Manager entry failed (exit $qemu_rc); see $RUN_DIR/seed-windows-entry.log" >&2
+    return 1
+  fi
   if ! grep -q 'Windows Boot Manager' "$RUN_DIR/seed-windows-entry.log" || grep -q 'no Windows Boot Manager to add' "$RUN_DIR/seed-windows-entry.log"; then
     echo "Couldn't give the firmware a Windows Boot Manager entry; see $RUN_DIR/seed-windows-entry.log" >&2
     return 1

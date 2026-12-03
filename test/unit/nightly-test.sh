@@ -357,6 +357,7 @@ head -c 300000 /dev/urandom >"$cdn/built/unpacked/vmlinuz"
 cp -r "$cdn/built" "$cdn/served"
 cat >"$cdn/bin/curl" <<'STUB'
 #!/bin/bash
+printf '%s\n' "$@" >"$CDN/args"
 file=${*: -1}
 file=${file#https://cdn.test/1/}
 count=$CDN/count/${file//\//_}
@@ -369,12 +370,18 @@ fi
 cat "$CDN/served/$file"
 STUB
 chmod +x "$cdn/bin/curl"
-checked() { rm -f "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
+checked() { rm -f "$cdn/args" "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
 fetches() { cat "$cdn/count/${1//\//_}"; }
+
+curl_opt() { awk -v opt="$1" '$0 == opt { if (getline > 0) print; exit }' "$cdn/args"; }
 
 out=$(checked)
 [[ $out == *"2 files published and checked"* ]] || fail "cdn: a clean publish did not pass: $out"
 [[ $out != *::warning::* ]] || fail "cdn: a clean publish was reported as a retry"
+equal "cdn: curl bounds connect time" "$(curl_opt --connect-timeout)" "30"
+equal "cdn: curl bounds total transfer time" "$(curl_opt --max-time)" "600"
+equal "cdn: curl keeps stall speed limit" "$(curl_opt --speed-limit)" "1024"
+equal "cdn: curl keeps stall speed time" "$(curl_opt --speed-time)" "60"
 
 out=$(checked CDN_BROKEN=unpacked/vmlinuz) || fail "cdn: a transfer that broke once failed the check"
 [[ $out == *"::warning::the CDN check needed a retry for 1 file(s): unpacked/vmlinuz"* ]] ||

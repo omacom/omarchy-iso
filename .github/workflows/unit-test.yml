@@ -21,7 +21,7 @@ jobs:
       # The archiso submodule too: the aarch64 build test checks that the
       # arm64 patches still apply to the pinned archiso, and fails in CI
       # without it rather than skipping.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
 
@@ -65,3 +65,13 @@ jobs:
             cd /home/tester/omarchy-iso
             setpriv --reuid=tester --regid=tester --init-groups ./test/all
           '
+
+  verify-lockfile:
+    name: verify-lockfile
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

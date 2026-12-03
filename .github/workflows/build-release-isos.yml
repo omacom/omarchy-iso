@@ -57,7 +57,7 @@ jobs:
             platform: --snapdragon
             preset: cn
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
@@ -68,7 +68,7 @@ jobs:
           avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
           [ "$avail_gb" -ge 40 ] || { echo "::error::only ${avail_gb} GB free, the ISO build needs ~40 GB"; exit 1; }
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-buildx-action@v4.4.1
         if: matrix.arch == 'x86_64'
 
       - name: Build the ISO
@@ -95,7 +95,7 @@ jobs:
           (cd release && sha256sum "${isos[0]##*/}") | tee "${isos[0]}.sha256"
 
       - name: Upload ISO to private Namespace storage
-        uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3
+        uses: namespace-actions/upload-artifact@v1.0.3
         with:
           name: release-iso-${{ github.run_id }}-${{ matrix.name }}
           overwrite: true

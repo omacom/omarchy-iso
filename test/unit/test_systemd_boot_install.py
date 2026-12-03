@@ -479,13 +479,20 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
         self.assertEqual(firmware.order, ["0000", "0001"])
 
-    def test_beside_windows_an_omarchy_entry_left_out_of_bootorder_stops_the_install(self):
-        firmware = FakeFirmware(self)
-        firmware.order_on_create = False
-        firmware.refuse_bootorder = True
-        with self.assertRaisesRegex(RuntimeError, "no active Omarchy Boot entry in BootOrder"):
-            self.finalize_beside_windows(firmware)
-        self.assertIn("firmware_before", self.ctx.state, "the rollback knows what to put back")
+    def test_beside_windows_an_omarchy_entry_not_first_in_bootorder_stops_the_install(self):
+        for label, order_on_create, initial_order in (
+            ("left out of BootOrder", False, ["0000", "0001"]),
+            ("stuck behind Windows", False, ["0000", "0002", "0001"]),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                firmware = FakeFirmware(self)
+                firmware.order = list(initial_order)
+                firmware.order_on_create = order_on_create
+                firmware.refuse_bootorder = True
+                with self.assertRaisesRegex(RuntimeError, "active Omarchy Boot entry first in BootOrder"):
+                    self.finalize_beside_windows(firmware)
+                self.assertIn("firmware_before", self.ctx.state, "the rollback knows what to put back")
 
     def test_beside_windows_a_windows_entry_that_changes_stops_the_install(self):
         firmware = FakeFirmware(self)
@@ -557,7 +564,7 @@ class SystemdBootInstallTest(unittest.TestCase):
     def test_an_entry_created_but_left_out_of_bootorder_is_known_and_taken_back(self):
         firmware = FakeFirmware(self)
         firmware.create_fails_after_write = True
-        with self.assertRaisesRegex(RuntimeError, "no active Omarchy Boot entry in BootOrder"):
+        with self.assertRaisesRegex(RuntimeError, "active Omarchy Boot entry first in BootOrder"):
             self.finalize_beside_windows(firmware)
         created = self.ctx.state["firmware_before"]["created"]
         self.assertEqual(created, "0002", "the first free number, chosen before efibootmgr ran")

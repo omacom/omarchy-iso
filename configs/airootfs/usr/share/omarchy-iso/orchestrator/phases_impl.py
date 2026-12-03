@@ -5300,11 +5300,13 @@ def _register_beside_windows(ctx: InstallContext) -> None:
     _register_limine_efi_entry(Path(disk), part, loader, pre_state=pre_state, label=SYSTEMD_BOOT_LABEL,
                                keep_existing=True, record=before)
     post_state = _read_efibootmgr()
-    ours = [num for num in post_state["order"]
-            if num not in post_state.get("inactive", ())
-            and _is_limine_entry_for(post_state["entries"].get(num, ""), esp_guid, loader, SYSTEMD_BOOT_LABEL)]
-    if not ours:
-        raise RuntimeError("the firmware has no active Omarchy Boot entry in BootOrder, and nothing else starts this install")
+    first = post_state["order"][0] if post_state["order"] else ""
+    if not first or first in post_state.get("inactive", ()) or not _is_limine_entry_for(
+        post_state["entries"].get(first, ""), esp_guid, loader, SYSTEMD_BOOT_LABEL,
+    ):
+        raise RuntimeError(
+            "the firmware does not have an active Omarchy Boot entry first in BootOrder, and nothing else starts this install"
+        )
     if problems := _windows_entries_changed(before, post_state):
         raise RuntimeError("registering Omarchy Boot changed Windows Boot Manager's entries: " + "; ".join(problems))
 

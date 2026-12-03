@@ -283,6 +283,19 @@ grep -Fq "mount --bind $work/t/live-modules/7.2.15-t2 $work/t/nextroot/usr/lib/m
 pass "a T2 Mac gets its layer and the live kernel's modules"
 
 setup_try
+mkdir -p "$work/t/pci/0000:00:00.0"
+echo 0x106b >"$work/t/pci/0000:00:00.0/vendor"
+echo 0x1802 >"$work/t/pci/0000:00:00.0/device"
+run_try KVER=7.2.15
+status=$?
+((status == 0)) || fail "omarchy-try failed on a T2 Mac booting the image kernel: $(cat "$work/t/err")"
+grep -Fq "$work/t/medium/omarchy-try-t2.sfs $work/t/run/driver" "$work/t/calls" ||
+  fail "the T2 layer was not mounted when booting the image kernel: $(cat "$work/t/calls")"
+grep -Fq "mount --bind $work/t/live-modules/" "$work/t/calls" &&
+  fail "live modules were bind-mounted though the image already carries them: $(cat "$work/t/calls")"
+pass "a T2 Mac booting the image kernel still gets its layer without bind-mounting live modules"
+
+setup_try
 run_try FAIL_ON=overlay
 status=$?
 ((status == 1)) || fail "a failed session mount returned $status"
@@ -509,41 +522,37 @@ grep -q '\$nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode' "$TRY" || fail
 grep -q '"$merged/usr/local/lib/omarchy-try/omarchy-try-kdmode"' "$layer" || fail "the layer does not install omarchy-try-kdmode where omarchy-try runs it"
 pass "the layer carries the helper omarchy-try runs"
 
-# The welcome goes on top: after Omarchy's first-run has marked itself done
-# and its prompts that wait for the network have gone, and never later than
-# its wait.
+# The welcome goes as soon as the shell takes notifications, without waiting
+# on a first-run that is still running.
 wl="$work/welcome"
-mkdir -p "$wl/bin" "$wl/home/.local/state/omarchy/done" "$wl/install/user/first-run"
+mkdir -p "$wl/bin" "$wl/home/.local/state/omarchy" "$wl/install/user/first-run"
 printf '#!/bin/bash\nexit 0\n' >"$wl/bin/omarchy-notification-wait"
 # The session's sudo needs no password; here it runs the command as is.
 printf '#!/bin/bash\n[[ $1 == -n ]] && shift\nexec "$@"\n' >"$wl/bin/sudo"
 printf '#!/bin/bash\necho "send $*" >>"$WL/calls"\n' >"$wl/bin/omarchy-notification-send"
 chmod +x "$wl/bin/"*
-printf 'sleep 3\n' >"$wl/install/user/first-run/wifi.sh"
+printf 'sleep 5\n' >"$wl/install/user/first-run/wifi.sh"
 run_welcome() {
-  rm -f "$wl/home/.local/state/omarchy/try-welcomed"
   : >"$wl/calls"
   local status
   : >"$wl/adopt"
-  env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" OMARCHY_TRY_WELCOME_WAIT="${1:-10}" \
+  env WL="$wl" HOME="$wl/home" XDG_STATE_HOME= PATH="$wl/bin:$PATH" \
     OMARCHY_TRY_ADOPT="$wl/adopt" bash "$LAYER_SCRIPTS/omarchy-try-welcome"
   status=$?
   [[ ! -e $wl/adopt ]] || fail "the session left the starting screen's adopt flag for a later compositor"
   return "$status"
 }
-: >"$wl/home/.local/state/omarchy/done/first-run-user"
 bash "$wl/install/user/first-run/wifi.sh" &
 first_run=$!
 started=$SECONDS
 run_welcome || fail "the welcome failed"
-((SECONDS - started >= 2)) || fail "the welcome came before first-run's network prompts were done"
-wait "$first_run"
+((SECONDS - started <= 2)) || fail "the welcome waited for first-run"
 grep -q 'send .* Try Omarchy!' "$wl/calls" || fail "the welcome was not sent: $(cat "$wl/calls")"
-rm "$wl/home/.local/state/omarchy/done/first-run-user"
-started=$SECONDS
-run_welcome 2 || fail "the welcome failed with no first-run"
-{ ((SECONDS - started <= 5)) && grep -q 'Try Omarchy!' "$wl/calls"; } || fail "the welcome waited past its wait for a first-run that never ends"
-pass "the welcome comes after Omarchy's first-run notifications, and never later than its wait"
+run_welcome || fail "the welcome failed once already said"
+[[ ! -s $wl/calls ]] || fail "the welcome was said twice in one session"
+kill "$first_run" 2>/dev/null
+wait "$first_run" 2>/dev/null
+pass "the welcome comes once, as soon as the shell takes notifications"
 
 # pacman for the session's hardware setup: a kernel, its headers and a DKMS
 # module, told by their files, are recorded without them; the rest installs.
@@ -831,6 +840,38 @@ run_hardware env CHANGE=1 UCM=1 SESSION_AFTER=999 AUDIO_ACTIVE=1 bash "$LAYER_SC
   fail "the session's hardware setup failed when audio was active without graphical-session.target"
 [[ $(grep "^systemctl --user -M $(id -un)@ " "$hw/calls" | tail -1) == "systemctl --user -M $(id -un)@ try-restart pipewire.service wireplumber.service" ]] ||
   fail "pipewire/wireplumber were not restarted without graphical-session.target: $(cat "$hw/calls")"
+# On T2 Macs, apple-bcm-firmware-fetcher is preinstalled in omarchy-try-t2.sfs
+# on a non-Apple builder, so its post_install never extracted firmware. Run it
+# once here (before reprobe), skip it once installed-files exists, and continue
+# if macOS is absent.
+mkdir -p "$hw/root/usr/bin"
+cat >"$hw/root/usr/bin/apple-bcm-firmware-fetcher" <<'EOF'
+#!/bin/bash
+echo "apple-bcm-firmware-fetcher" >>"$HW/calls"
+if [[ -n ${T2_FW_FAIL:-} ]]; then
+  exit 1
+fi
+mkdir -p "$HW/root/var/lib/apple-bcm-firmware-fetcher"
+echo "brcmfmac4377b3-pcie.apple,hawaii.bin" >"$HW/root/var/lib/apple-bcm-firmware-fetcher/installed-files"
+EOF
+chmod +x "$hw/root/usr/bin/apple-bcm-firmware-fetcher"
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed fetching T2 Broadcom firmware"
+[[ $(grep -E "^(omarchy-apply-hardware|apple-bcm-firmware-fetcher|omarchy-try-reprobe)" "$hw/calls" | paste -sd"|") == "omarchy-apply-hardware --install-user $(id -un)|apple-bcm-firmware-fetcher|omarchy-try-reprobe" ]] ||
+  fail "apple-bcm-firmware-fetcher did not run between hardware setup and reprobe: $(cat "$hw/calls")"
+# Second run skips extraction because installed-files is already non-empty.
+run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed when T2 firmware was already extracted"
+grep -qx "apple-bcm-firmware-fetcher" "$hw/calls" &&
+  fail "apple-bcm-firmware-fetcher ran again though installed-files was already present: $(cat "$hw/calls")"
+# Missing macOS volume (fetcher exits 1) warns and does not fail hardware setup.
+rm -f "$hw/root/var/lib/apple-bcm-firmware-fetcher/installed-files"
+: >"$hw/err"
+run_hardware env T2_FW_FAIL=1 bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
+  fail "the session's hardware setup failed when T2 firmware could not be fetched"
+grep -q "Broadcom firmware" "$hw/err" ||
+  fail "failed T2 firmware fetch printed no warning: $(cat "$hw/err")"
+rm -rf "$hw/root/usr/bin/apple-bcm-firmware-fetcher" "$hw/root/var/lib/apple-bcm-firmware-fetcher"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --user || fail "the session's user hardware setup failed"
 [[ $(<"$hw/calls") == "runuser $hw/omarchy/install/user/hardware/asus/fix-mic.sh
 runuser $hw/omarchy/install/user/hardware/dell/xps13-text-scaling.sh" ]] ||
@@ -915,3 +956,19 @@ REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMA
   fail "unrelated remoteproc platform device was probed: $(cat "$reprobe_mod/bus/platform/drivers_probe")"
 grep -Fq "remoteproc" "$work/reprobe-mod-calls" && fail "unrelated remoteproc platform device was modprobed"
 pass "omarchy-try-reprobe loads live-blacklisted PCI, USB, and platform audio/video drivers via modprobe -qb"
+
+# On Apple T2 Macs, the live installer blacklists applesmc because linux-t2's
+# copy oopses on pre-T2 Macs. applesmc binds via DMI rather than PCI, so
+# omarchy-try-reprobe must load it when a T2 bridge is present and leave it
+# untouched on non-T2 (including pre-T2) machines.
+grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" &&
+  fail "applesmc was modprobed without an Apple T2 bridge: $(cat "$work/reprobe-mod-calls")"
+mkdir -p "$reprobe_mod/bus/pci/devices/0000:04:00.1/driver"
+echo 0x106b >"$reprobe_mod/bus/pci/devices/0000:04:00.1/vendor"
+echo 0x1801 >"$reprobe_mod/bus/pci/devices/0000:04:00.1/device"
+: >"$work/reprobe-mod-calls"
+REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMARCHY_SYSFS=$reprobe_mod \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe failed on a T2 bridge"
+grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" ||
+  fail "applesmc was not modprobed on an Apple T2 Mac: $(cat "$work/reprobe-mod-calls")"
+pass "omarchy-try-reprobe loads applesmc on Apple T2 Macs only"

@@ -55,7 +55,7 @@
     },
     {
       "id": "atomic-boot-and-uki-safety",
-      "rule": "Never modify a published discoverable boot binary (such as EFI/Linux/*.efi on a live or target ESP) in place: write to a non-discoverable staging path, finish all mutations and PE/size checks, publish with a same-filesystem atomic rename (os.replace or mv), and clean up staging files without masking the primary error. Pre-built target UKI reuse must verify an exact match (kernel, cmdline, vconsole/keymap, splash/hooks, firmware, and target UKI size ceiling) and fall back to a full rebuild whenever an overlay cannot faithfully match target state (preserving the explicit legacy Plymouth Limine-only fallback when cmdline embedding fails). Build-time size ceilings must fail the build when exceeded for mandatory live artifacts (build-iso.sh, live-uki.sh) and the generic pre-built target UKI (build-root-image.sh), while oversized optional platform pre-built UKIs (RTX Spark, Qualcomm) are discarded so the installer rebuilds them on target.",
+      "rule": "Never modify a published discoverable boot binary (such as EFI/Linux/*.efi on a live or target ESP) in place: write to a non-discoverable staging path, finish all mutations and PE/size checks, publish with a same-filesystem atomic rename (os.replace or mv), and clean up staging files without masking the primary error. Pre-built target UKI reuse must verify an exact match (kernel, cmdline, vconsole/keymap, splash/hooks, firmware, and target UKI size ceiling) and fall back to a full rebuild whenever an overlay cannot faithfully match target state (preserving the explicit legacy Plymouth Limine-only fallback when cmdline embedding fails). Build-time size ceilings must fail the build when exceeded for mandatory live artifacts (build-iso.sh, live-uki.sh) and the generic pre-built target UKI (build-root-image.sh), while oversized optional platform pre-built UKIs (RTX Spark, Qualcomm) are discarded so the installer rebuilds them on target. Preserve UEFI Secure Boot signature verification and Limine-to-systemd-boot transition safety: never leave an ESP unbootable or strip the fallback boot path before the target boot entry is verified.",
       "scope": [
         "configs/airootfs/usr/share/omarchy-iso/orchestrator/**",
         "builder/qualcomm/**",
@@ -128,7 +128,7 @@
     },
     {
       "id": "fail-closed-scripts-and-tests",
-      "rule": "Flag required commands whose failures are masked with || true or swallowed exceptions, unbounded or unexplained sleep waits on blocking paths, silently skipped CI tests, or new non-trivial Python heredocs embedded inside shell scripts where a standalone .py module with unittest coverage belongs. Best-effort cleanup in traps, expected no-match grep checks, bounded readiness polls for hardware or VMs, and documented non-blocking background retries (such as first-boot Tailscale join) are fine.",
+      "rule": "Flag required commands whose failures are masked with || true or swallowed exceptions, unbounded or unexplained sleep waits on blocking paths, silently skipped CI tests, or new non-trivial Python heredocs embedded inside shell scripts where a standalone .py module with unittest coverage belongs. Best-effort cleanup in traps, expected no-match grep checks, bounded readiness polls for hardware or VMs, and documented non-blocking background retries (such as first-boot Tailscale join) are fine. Refusal, restore, and boot tests under test/** must assert the real failure reason or post-restore state and fail without the fix, not only check a non-zero exit code or marker absence.",
       "scope": [
         "bin/**",
         "builder/**",
@@ -139,7 +139,7 @@
     },
     {
       "id": "workflow-hardening",
-      "rule": "Workflows set explicit least-privilege permissions, use persist-credentials: false on actions/checkout when not pushing, never interpolate untrusted PR/issue/branch ${{ }} expressions directly into run: scripts (pass through env instead), pin third-party actions (including actions/*) to full commit SHAs with version comments, and never expose signing or upload secrets to untrusted pull requests.",
+      "rule": "Workflows set explicit least-privilege permissions, use persist-credentials: false on actions/checkout when not pushing, never use pull_request_target, grant id-token: write only to jobs that exchange it, never interpolate untrusted PR/issue/branch ${{ }} expressions directly into run: scripts (pass through env instead), pin third-party actions (including actions/*) to full commit SHAs with version comments, and never expose signing or upload secrets to untrusted pull requests.",
       "scope": [
         ".github/workflows/**"
       ],
@@ -148,6 +148,16 @@
     {
       "id": "docs-match-code",
       "rule": "When a PR changes user-visible or operator-visible behavior documented in README.md, docs/**/*.md, builder/qualcomm/README.md, or test/fake-pci.md, update the doc in the same PR. When README.md or a file under docs/**/*.md is added, moved, or removed, update .greptile/files.json in the same PR.",
+      "severity": "medium"
+    },
+    {
+      "id": "pinned-builder-inputs",
+      "rule": "Builder container images and release-time external downloads stay pinned by digest or verified checksum.",
+      "scope": [
+        "bin/omarchy-iso-make",
+        "builder/**",
+        ".github/workflows/build-release-isos.yml"
+      ],
       "severity": "medium"
     }
   ]

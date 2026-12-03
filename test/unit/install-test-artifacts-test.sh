@@ -24,7 +24,7 @@ steps_of() {
     match($0, /^ *- /) { flush(); indent = RLENGTH - 2; block = ""; open = 1 }
     open && $0 !~ /^ *$/ && !match($0, /^ *- /) { match($0, /^ */); if (RLENGTH <= indent) { flush(); open = 0 } }
     open { block = block $0 "\n" }
-    open && index($0, "name: " name) { keep = 1 }
+    open && (index($0, "name: " name) || index($0, "\"" name "\"")) { keep = 1 }
     END { flush() }
   ' "$WORKFLOW"
 }
@@ -45,18 +45,18 @@ untrusted_if="github.event_name == 'pull_request' && github.event.pull_request.h
 
 uploads=$(steps_of "$upload")
 [[ $(grep -c '^--$' <<<"$uploads") == 2 ]] || fail "expected 2 ISO upload steps (Namespace + GitHub), found $(grep -c '^--$' <<<"$uploads")"
-[[ $(grep -cE '^ *overwrite: true$' <<<"$uploads") == 2 ]] \
-  || fail "an ISO upload step cannot replace its ISO when a build runs again"
-grep -Fq "if: $trusted_if" <<<"$uploads" && grep -Fq "uses: namespace-actions/upload-artifact@" <<<"$uploads" \
+[[ $(grep -cE '^ *overwrite: true$' <<<"$uploads") == 1 ]] \
+  || fail "GitHub ISO upload step cannot replace its ISO when a build runs again"
+grep -Fq "if: $trusted_if" <<<"$uploads" && grep -Fq "./test/nsc-iso-artifact upload " <<<"$uploads" \
   || fail "missing trusted Namespace ISO upload step"
 grep -Fq "if: $untrusted_if" <<<"$uploads" && grep -Fq "uses: actions/upload-artifact@" <<<"$uploads" \
   || fail "missing untrusted GitHub ISO upload step"
 
-# Trusted runs fetch from Namespace artifact storage (which has built-in idle
-# timeouts and retries); fork PRs fetch from GitHub with a timeout and retry.
+# Trusted runs fetch raw ISOs via Namespace ResolveArtifact + tuned aria2c;
+# fork PRs fetch from GitHub with a timeout and retry.
 for arch in x86_64 aarch64; do
   fetches=$(steps_of "iso-\${{ github.run_id }}-$arch")
-  ns_fetches=$(grep -Fc "uses: namespace-actions/download-artifact@" <<<"$fetches" || true)
+  ns_fetches=$(grep -Fc "./test/nsc-iso-artifact fetch " <<<"$fetches" || true)
   gh_firsts=$(grep -c '^ *id: fetch-iso$' <<<"$fetches" || true)
   gh_first_ifs=$(grep -Fxc "        if: $untrusted_if" <<<"$fetches" || true)
   gh_retries=$(grep -Fc "if: $untrusted_if && steps.fetch-iso.outcome != 'success'" <<<"$fetches" || true)
@@ -93,7 +93,7 @@ awk -v trusted="$trusted_if" -v want_x86="$want_x86" -v want_arm="$want_arm" '
   jobs && /^    runs-on:/ { runs = $0; sub(/^    runs-on: */, "", runs); sub(/ +#.*$/, "", runs) }
   jobs && /^      - / { check_step() }
   jobs && /^        if:/ { step_if = $0; sub(/^        if: */, "", step_if) }
-  jobs && /^ *(- )?uses: *["\047]?namespace-actions\// { step_ns = 1 }
+  jobs && (/^ *(- )?uses: *["\047]?namespace-actions\// || /test\/nsc-iso-artifact/) { step_ns = 1 }
   END { if (jobs) { check_step(); check_job() }; exit bad }
 ' "$WORKFLOW" || fail "a job runs off its trusted/Restricted Namespace profile pair, or a namespace-actions step lacks an exact trusted gate (above)"
 

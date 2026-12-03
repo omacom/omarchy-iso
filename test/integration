@@ -82,7 +82,7 @@ fi
 
 extra_pkgs=()
 for scenario in "${SCENARIOS[@]}"; do
-  if [[ $(basename "$scenario") == "boot-switch-test.sh" ]]; then
+  if [[ $(basename "$scenario") == "boot-switch-test.sh" || $(basename "$scenario") == "secure-boot-test.sh" ]]; then
     extra_pkgs+=(swtpm)
     break
   fi

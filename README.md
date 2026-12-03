@@ -97,11 +97,12 @@ Both images default to the stable channel (`--rc` or `--edge` selects another vi
 
 ```bash
 ./bin/omarchy-iso-test release/omarchy.iso --install-only                              # build reusable base
+./bin/omarchy-iso-test release/omarchy.iso --provision --install-only                  # deferred first-boot owner setup (also runs in CI)
 ./bin/omarchy-iso-test release/omarchy.iso --reuse-base --sync-omarchy ../omarchy      # iterate on tests
 ./bin/omarchy-iso-test release/omarchy-oem-*.iso --oem --oem-config acme/oem.json --install-only
 ```
 
-With `--oem`, the harness waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
+With `--provision` (run in CI as `x86_64: deferred provisioning`), the harness installs without creating an owner account, drives first-boot setup on reboot, and checks the applied LUKS sector size and hostname. With `--oem`, it waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
 
 ### Integration testing
 
@@ -123,8 +124,12 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 ```bash
 ./test/integration release/omarchy.iso boot                                # pass --release-iso for shipped ISOs
 ./test/upgrade-test test-runs/omarchy-integration-luks edge upgrade-evidence    # edge or rc
+./test/upgrade-test --secure-boot test-runs/omarchy-integration-luks rc upgrade-evidence
 gh workflow run upgrade-test.yml -f to=edge                                # add -f from=<version> for older releases
+gh workflow run upgrade-test.yml -f to=rc -f from=4.5.0 -f secure_boot=true
 ```
+
+Pass `--secure-boot` (or `-f secure_boot=true` in `upgrade-test.yml`) to verify the post-upgrade Secure Boot path. That mode requires `swtpm` and `OVMF_CODE.secboot.4m.fd`, adds two boots to switch from Limine to `systemd-boot` when needed, boots SMM OVMF with TPM 2.0 and Intel IOMMU in Setup Mode to run `omarchy-boot-secure enable --yes`, and reboots once more under enforcing Secure Boot to assert all 14 `omarchy-boot-secure status` checks and zero failed units.
 
 Pass `--release-iso` to `test/integration` when starting from a shipped release (such as `4.0.6`) so legacy first-boot `ConditionNeedsUpdate=` units are noted rather than failed. The workflow posts and updates a PR comment when run on a PR branch.
 

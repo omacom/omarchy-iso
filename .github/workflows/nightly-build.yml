@@ -286,7 +286,9 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.channels) }}
-    runs-on: ubuntu-26.04
+    # Namespace instead of GitHub's hosted runner: hosted runners crawl
+    # fetching multi-gigabyte files back from Cloudflare's CDN.
+    runs-on: namespace-profile-linux-amd64-16x32
     timeout-minutes: 45
     environment: nightly
     # actions: read is for finding and fetching the build job's artifact.
@@ -315,8 +317,7 @@ jobs:
       - name: Fetch the release from the build job
         env:
           GH_TOKEN: ${{ github.token }}
-          # Not /tmp: on Ubuntu 26.04 it is held in memory, and the zip is
-          # gigabytes.
+          # Not /tmp: tmpfs can hold it in memory, and the zip is gigabytes.
           TMPDIR: ${{ runner.temp }}
         run: |
           df -h "$TMPDIR" .

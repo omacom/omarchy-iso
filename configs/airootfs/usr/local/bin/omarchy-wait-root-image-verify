@@ -98,7 +98,23 @@ await_verdict() {
   local where last_where="" last_move=$SECONDS last_check=-1 starting=""
   load_state=$(unit_prop LoadState)
   [[ -n $load_state ]] || fail "systemd is not answering about $UNIT; cannot verify $what"
-  [[ $load_state == loaded ]] || fail "$UNIT is not on this live system; cannot verify $what"
+  if [[ $load_state != loaded ]]; then
+    # Inside a Try desktop session soft-rebooted from the live ISO, the live
+    # ISO's boot-time verify units do not exist in systemd. Verify directly
+    # with sha256sum before touching any disk.
+    if [[ -d /usr/local/lib/omarchy-live/usr ]]; then
+      if [[ $UNIT == "$MIRROR_UNIT" && -f $MIRROR_SUMS ]]; then
+        (cd "$MIRROR_DIR" && sha256sum -c --quiet "$MIRROR_SUMS") ||
+          fail "the offline package mirror failed verification — re-flash the install medium"
+        return 0
+      elif [[ $UNIT == "omarchy-root-image-verify.service" && -f $CHECKSUM ]]; then
+        (cd "${IMAGE%/*}" && sha256sum -c --quiet "$CHECKSUM") ||
+          fail "the install image failed verification — re-flash the install medium"
+        return 0
+      fi
+    fi
+    fail "$UNIT is not on this live system; cannot verify $what"
+  fi
 
   # inactive -> never started. `systemctl start` blocks until the oneshot
   # exits, so it runs in the background: the wait below must watch the hash

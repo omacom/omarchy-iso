@@ -234,6 +234,29 @@ class BuildTryLayerTest(unittest.TestCase):
         self.assertIn('"Install apps, change themes, anything. When you\'re sold, reboot and pick install instead."', welcome)
         self.assertIn("in_try systemctl --global enable omarchy-try-welcome.service", self.text)
 
+    def test_installs_and_links_custom_install_skill_for_agents(self):
+        skill = ROOT / "builder/try-layer/skills/custom-install/SKILL.md"
+        self.assertTrue(skill.is_file())
+        skill_text = skill.read_text()
+        for expected in ("Windows", "Linux", "macOS", "GRUB", "systemd-boot", "Limine", "omarchy-iso-install"):
+            self.assertIn(expected, skill_text)
+        for skill_dir in (".agents/skills", ".claude/skills", ".codex/skills", ".hermes/skills", ".pi/agent/skills", ".gemini/config/skills"):
+            self.assertIn(skill_dir, self.text)
+
+    def test_omarchy_try_exposes_live_installer_into_try(self):
+        omarchy_try = (ROOT / "configs/airootfs/usr/local/bin/omarchy-try").read_text()
+        iso_install = (ROOT / "configs/airootfs/usr/local/bin/omarchy-iso-install").read_text()
+        verify = (ROOT / "configs/airootfs/usr/local/bin/omarchy-wait-root-image-verify").read_text()
+        self.assertIn("/usr/local/lib/omarchy-live/usr", omarchy_try)
+        self.assertIn("/usr/local/lib/omarchy-live/bootmnt", omarchy_try)
+        self.assertIn("live-pacman.conf", omarchy_try)
+        self.assertIn("omarchy-iso-install", omarchy_try)
+        self.assertIn("/usr/local/lib/omarchy-live/usr", iso_install)
+        self.assertIn("/usr/local/lib/omarchy-live/bootmnt", iso_install)
+        self.assertIn("/run/omarchy-try/live-pacman.conf", iso_install)
+        self.assertIn("/usr/local/lib/omarchy-live/usr", verify)
+        self.assertIn("sha256sum -c --quiet", verify)
+
     def test_sets_utf8_locale_and_browser_policies(self):
         self.assertIn("LANG=en_US.UTF-8", self.text)
         self.assertIn("browser-policy.sh", self.text)

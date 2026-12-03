@@ -146,6 +146,31 @@ if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
     fail "could not give the session the offline repository"
   sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
+  cp "$live_pacman_conf" "$run/live-pacman.conf" 2>/dev/null || true
+fi
+
+# Expose the live ISO's installer tooling and boot medium read-only inside the
+# Try session (outside /run so systemd soft-reboot preserves the mounts) so
+# users (or their coding agent) can perform custom or dual-boot installs
+# directly from Try Omarchy without rebooting out of the live desktop.
+if [[ -d /usr/share/omarchy-iso ]]; then
+  mount_at --bind -o ro /usr "$nextroot/usr/local/lib/omarchy-live/usr" 2>/dev/null || true
+  if mountpoint -q /run/archiso/bootmnt; then
+    mount_at --bind -o ro /run/archiso/bootmnt "$nextroot/usr/local/lib/omarchy-live/bootmnt" 2>/dev/null || true
+  fi
+  mount_at --bind -o ro /usr/share/omarchy-iso "$nextroot/usr/share/omarchy-iso" 2>/dev/null || true
+  mkdir -p "$nextroot/usr/local/bin" "$nextroot/root"
+  for live_bin in omarchy-iso-install omarchy-image-write \
+    omarchy-installer-cpus omarchy-release-install-target \
+    omarchy-wait-root-image-verify omarchy-install-dashboard; do
+    if [[ -x /usr/local/bin/$live_bin ]]; then
+      : >"$nextroot/usr/local/bin/$live_bin"
+      mount_at --bind -o ro "/usr/local/bin/$live_bin" "$nextroot/usr/local/bin/$live_bin" 2>/dev/null || true
+    fi
+  done
+  for meta in omarchy_mirror omarchy_iso_ref omarchy_arch omarchy_kernel; do
+    [[ -f /root/$meta ]] && cp "/root/$meta" "$nextroot/root/$meta" 2>/dev/null || true
+  done
 fi
 
 # From here to the request, no signal: each step below is undone only on the

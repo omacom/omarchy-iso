@@ -396,6 +396,22 @@ WantedBy=graphical-session.target
 EOF
 in_try systemctl --global enable omarchy-try-welcome.service >/dev/null
 
+# Ship the Try-only custom-install skill for coding agents (Antigravity, Claude,
+# Codex, OpenCode, Pi, etc.) using Omarchy's own skill symlink layout.
+install -Dm644 "$scripts/skills/custom-install/SKILL.md" \
+  "$merged/usr/local/share/omarchy-try/skills/custom-install/SKILL.md"
+for skill_dir in \
+  ".agents/skills" \
+  ".claude/skills" \
+  ".codex/skills" \
+  ".hermes/skills" \
+  ".pi/agent/skills" \
+  ".gemini/config/skills"; do
+  in_try install -d -o "$TRY_USER" -g "$TRY_USER" "/home/$TRY_USER/$skill_dir"
+  ln -sfn /usr/local/share/omarchy-try/skills/custom-install \
+    "$merged/home/$TRY_USER/$skill_dir/custom-install"
+done
+
 # No hardware watchdog for a reboot from Try. systemd arms it for the reboot
 # (RebootWatchdogSec, 10 minutes by default) and systemd-shutdown closes it
 # without stopping it, on purpose, so the kernel prints "watchdog did not

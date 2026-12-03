@@ -24,6 +24,7 @@ none="x86_64=false aarch64=false"
 
 expect "documentation and unit tests build no ISO" "$none" README.md builder/qualcomm/README.md plans/x.md test/unit/foo-test.sh
 expect "Greptile config builds no ISO" "$none" .greptile/config.json .greptile/files.json
+expect "Dependabot config builds no ISO" "$none" .github/dependabot.yml
 expect "no paths at all" "$none"
 expect "the nightly's own files" "$none" .github/workflows/nightly-build.yml test/vm-image/nightly-plan
 expect "the manual release ISO build workflow" "$none" .github/workflows/build-release-isos.yml

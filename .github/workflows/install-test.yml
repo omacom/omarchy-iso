@@ -52,19 +52,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Every build and install job runs on the same two Restricted Namespace
-  # profiles, whoever wrote the pull request, and so do merges to quattro
-  # whose numbers PRs are compared against. A pull request on another machine
-  # than its baseline has no comparison to make.
-  #
-  # Both profiles are Restricted: a job cannot call Namespace's API, so the
-  # code a pull request brings gets no token for the workspace. They keep no
-  # cache, so one run leaves nothing the next one would trust. GitHub runs a
-  # pull request's own copy of this file, and once its run is approved, it
-  # gets whatever runner that copy asks for. The repository holds every
-  # outside contributor's run until a maintainer approves it (Settings,
-  # Actions, "Approval for running fork pull request workflows"), so a change
-  # to runs-on here is a thing to read before approving.
+  # Trusted runs (pushes to quattro, rehearsals, manual dispatches, and
+  # same-repo PRs) run on our standard Namespace profiles so the ~7 GiB ISO
+  # stays in Namespace artifact storage instead of timing out on GitHub's
+  # Azure blob store. Fork PRs run on the matching Restricted profiles (same
+  # vCPU/RAM/OS shape so timings still compare; no Namespace API token or
+  # cache) and fall back to GitHub's artifact actions. GitHub holds outside
+  # contributors' workflow runs until a maintainer approves them, so any edit
+  # to runs-on here is reviewed before approval.
   arches:
     name: "Which architectures need testing"
     runs-on: ubuntu-26.04
@@ -108,7 +103,7 @@ jobs:
     name: "x86_64: build the ISO"
     needs: arches
     if: needs.arches.outputs.x86_64 == 'true'
-    runs-on: namespace-profile-untrusted-amd64-16x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 60
     env:
       ARCH: x86_64
@@ -169,10 +164,11 @@ jobs:
       # the attempt: "Re-run failed jobs" does not run a passed build again,
       # and the install jobs it does rerun fetch the ISO the earlier attempt
       # uploaded. A build that runs again replaces its ISO, as a name is
-      # unique within a run. GitHub's artifact storage, as a Restricted
-      # runner cannot reach Namespace's.
-      - name: Hand the ISO to the install jobs
-        uses: actions/upload-artifact@v7.0.2
+      # unique within a run. Trusted runs stay in Namespace's artifact storage;
+      # fork PRs on Restricted runners use GitHub's.
+      - name: Hand the ISO to the install jobs (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: namespace-actions/upload-artifact@v1.0.3
         with:
           name: iso-${{ github.run_id }}-${{ env.ARCH }}
           overwrite: true
@@ -185,12 +181,25 @@ jobs:
           # left.
           retention-days: 7
 
+      - name: Hand the ISO to the install jobs (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: iso-${{ github.run_id }}-${{ env.ARCH }}
+          overwrite: true
+          path: |
+            release/*.iso
+            test-runs/build-seconds
+            test-runs/iso-bytes
+          compression-level: 0
+          retention-days: 7
+
   # aarch64 on Linux on Apple Silicon: the ARM runners that have KVM.
   build-aarch64:
     name: "aarch64: build the ISO"
     needs: arches
     if: needs.arches.outputs.aarch64 == 'true'
-    runs-on: namespace-profile-untrusted-arm64-apple-12x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-untrusted-arm64-apple-12x32' }}
     timeout-minutes: 60
     env:
       ARCH: aarch64
@@ -199,7 +208,7 @@ jobs:
   install:
     name: "x86_64: ${{ matrix.variant }}"
     needs: build-x86_64
-    runs-on: namespace-profile-untrusted-amd64-16x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -301,16 +310,24 @@ jobs:
       # end (actions/toolkit#2575), and pulling a ~7 GiB ISO can push slow
       # Azure shards past 5 minutes. A fetch gets 10 minutes, and a failed
       # one a second try.
-      - name: Fetch the ISO
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        uses: namespace-actions/download-artifact@v2.0.1
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Fetch the ISO (GitHub)
         id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         continue-on-error: true
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
-      - name: Fetch the ISO again
-        if: steps.fetch-iso.outcome != 'success'
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
@@ -541,7 +558,7 @@ jobs:
   free-space:
     name: "x86_64: free-space install"
     needs: build-x86_64
-    runs-on: namespace-profile-untrusted-amd64-16x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -550,16 +567,24 @@ jobs:
           persist-credentials: false
 
       # A fetch gets 10 minutes, and a failed one a second try (see install).
-      - name: Fetch the ISO
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        uses: namespace-actions/download-artifact@v2.0.1
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Fetch the ISO (GitHub)
         id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         continue-on-error: true
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
-      - name: Fetch the ISO again
-        if: steps.fetch-iso.outcome != 'success'
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
@@ -633,7 +658,7 @@ jobs:
   provision:
     name: "x86_64: deferred provisioning"
     needs: build-x86_64
-    runs-on: namespace-profile-untrusted-amd64-16x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
@@ -642,16 +667,24 @@ jobs:
           persist-credentials: false
 
       # A fetch gets 10 minutes, and a failed one a second try (see install).
-      - name: Fetch the ISO
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        uses: namespace-actions/download-artifact@v2.0.1
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Fetch the ISO (GitHub)
         id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         continue-on-error: true
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
-      - name: Fetch the ISO again
-        if: steps.fetch-iso.outcome != 'success'
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
@@ -704,7 +737,7 @@ jobs:
   install-aarch64:
     name: "aarch64: ${{ matrix.name }}"
     needs: build-aarch64
-    runs-on: namespace-profile-untrusted-arm64-apple-12x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-untrusted-arm64-apple-12x32' }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -734,16 +767,24 @@ jobs:
           persist-credentials: false
 
       # A fetch gets 10 minutes, and a failed one a second try (see install).
-      - name: Fetch the ISO
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        uses: namespace-actions/download-artifact@v2.0.1
+        with:
+          name: iso-${{ github.run_id }}-aarch64
+
+      - name: Fetch the ISO (GitHub)
         id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         continue-on-error: true
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-aarch64
 
-      - name: Fetch the ISO again
-        if: steps.fetch-iso.outcome != 'success'
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
         timeout-minutes: 10
         uses: actions/download-artifact@v8.0.2
         with:

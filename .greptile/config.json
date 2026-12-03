@@ -139,7 +139,7 @@
     },
     {
       "id": "workflow-hardening",
-      "rule": "Workflows set explicit least-privilege permissions, use persist-credentials: false on actions/checkout when not pushing, never use pull_request_target, grant id-token: write only to jobs that exchange it, never interpolate untrusted PR/issue/branch ${{ }} expressions directly into run: scripts (pass through env instead), pin third-party actions (including actions/*) to full commit SHAs with version comments, and never expose signing or upload secrets to untrusted pull requests.",
+      "rule": "Workflows set explicit least-privilege permissions, use persist-credentials: false on actions/checkout when not pushing, never use pull_request_target, grant id-token: write only to jobs that exchange it, never interpolate untrusted PR/issue/branch ${{ }} expressions directly into run: scripts (pass through env instead), reference every external action (including actions/*) by an exact version tag pinned by commit in .github/workflows/actions.lock updated in the same commit (and pin external reusable workflow calls to full commit SHAs), and never expose signing or upload secrets to untrusted pull requests.",
       "scope": [
         ".github/workflows/**"
       ],

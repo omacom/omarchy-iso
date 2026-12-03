@@ -1,6 +1,6 @@
-# Every action is pinned to a commit, so nothing updates by itself. Once a
-# week Dependabot proposes the newer releases in one pull request, moving each
-# commit and the version in its comment together.
+# Every action is pinned by commit in .github/workflows/actions.lock, so
+# nothing updates by itself. Once a week Dependabot proposes newer releases
+# in one pull request, updating each tag and its lockfile entry together.
 #
 # Each release waits 7 days before Dependabot proposes it, so a compromised
 # release has time to be caught and pulled first (cooldowns.dev). Security

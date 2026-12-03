@@ -38,8 +38,6 @@
   "bitlocker.abort": "Tobscortha: tá BitLocker ar siúl ar an diosca seo.",
   "bitlocker.quit": "Scoir den suiteálaí",
   "esp.checking": "Ag seiceáil na ndeighiltí EFI ar %1",
-  "esp.found": "Aimsíodh ESP Windows ag %1 — fágfar mar atá sé.",
-  "esp.own": "Cruthóidh Omarchy a dheighilt EFI féin sa spás saor.",
   "esp.new": "Cruthófar deighilt EFI nua sa spás saor.",
   "space.analyzing": "Ag anailísiú an spáis saor ar %1",
   "freeSpace.title": "Suiteáil Omarchy sa %1 de spás saor.",

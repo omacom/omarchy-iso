@@ -275,9 +275,10 @@ jobs:
           - variant: bios
             scenarios: boot snapshot
             options: --bios
-          # Limine on UEFI, with its pre-built UKI: free-space dual boots and
-          # Intel Macs keep Limine while every other UEFI install moves to
-          # systemd-boot, so its UEFI path keeps a job of its own.
+          # Limine on UEFI, with its pre-built UKI: free-space installs beside
+          # anything but Windows, or with a runtime that can't boot from
+          # Windows' ESP, and Intel Macs keep Limine while every other UEFI
+          # install moves to systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
             scenarios: boot snapshot
             env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
@@ -534,6 +535,9 @@ jobs:
   # synthetic Windows-style disk (an ESP and an ext4 data partition with a
   # marker file), and checks the pre-existing partitions survive. --install-only
   # still runs those checks and the LUKS-sector check before it stops.
+  # On edge and rehearsal the runtime always ships omarchy-boot-partitions, so
+  # systemd-boot on Windows' ESP with an XBOOTLDR partition is required; stable
+  # and rc may predate it and then keep Limine on an EFI partition of its own.
   free-space:
     name: "x86_64: free-space install"
     needs: build-x86_64
@@ -566,7 +570,7 @@ jobs:
       - name: Install into the free space of a Windows-style disk
         run: |
           sudo chmod 0666 /dev/kvm
-          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w -e CHANNEL \
             ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
               # pacman 7 fails every sync on a kernel without Landlock, which
               # these runners have; builder/build-iso.sh does the same.
@@ -580,7 +584,7 @@ jobs:
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
                 pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
-                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                  imagemagick tesseract tesseract-data-eng mtools edk2-shell dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
               done
@@ -589,7 +593,11 @@ jobs:
               printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
               chmod 0755 /usr/local/bin/omarchy-pkg-add
               qemu-system-x86_64 --version | head -1
-              ./bin/omarchy-iso-test release/*.iso --free-space --install-only \
+              flags=()
+              if [[ $CHANNEL == edge || $CHANNEL == rehearsal ]]; then
+                flags+=(--require-boot-beside-windows)
+              fi
+              ./bin/omarchy-iso-test release/*.iso --free-space "${flags[@]}" --install-only \
                 --no-preview --memory 8192 --timeout 1800
             '
 

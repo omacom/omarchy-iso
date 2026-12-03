@@ -38,8 +38,6 @@
   "bitlocker.abort": "İptal edildi: bu diskte BitLocker açık.",
   "bitlocker.quit": "Yükleyiciden çık",
   "esp.checking": "%1 üzerindeki EFI bölümleri denetleniyor",
-  "esp.found": "%1 konumunda Windows ESP bulundu — dokunulmayacak.",
-  "esp.own": "Omarchy boş alanda kendine ait bir EFI bölümü oluşturacak.",
   "esp.new": "Boş alanda yeni bir EFI bölümü oluşturulacak.",
   "space.analyzing": "%1 üzerindeki boş alan inceleniyor",
   "freeSpace.title": "Omarchy %1 boş alana kurulsun.",

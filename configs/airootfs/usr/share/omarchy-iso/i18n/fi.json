@@ -38,8 +38,6 @@
   "bitlocker.abort": "Keskeytetty: BitLocker on käytössä tällä levyllä.",
   "bitlocker.quit": "Lopeta asennusohjelma",
   "esp.checking": "Tarkistetaan EFI-osiot levyllä %1",
-  "esp.found": "Windowsin ESP löytyi osiolta %1 — siihen ei kosketa.",
-  "esp.own": "Omarchy luo vapaaseen tilaan oman EFI-osion.",
   "esp.new": "Vapaaseen tilaan luodaan uusi EFI-osio.",
   "space.analyzing": "Analysoidaan vapaata tilaa levyllä %1",
   "freeSpace.title": "Asenna Omarchy vapaaseen tilaan (%1).",

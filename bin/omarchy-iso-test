@@ -1584,7 +1584,10 @@ echo "Windows' ESP holds:"
 (cd "$esp" && find . -type f | sort) | while read -r file; do
   case $file in
   ./EFI/Microsoft/* | ./EFI/BOOT/BOOTX64.EFI) ;;
-  ./EFI/systemd/systemd-bootx64.efi | ./loader/loader.conf | ./loader/random-seed) [[ $1 == present ]] || problem "Limine's install wrote $file on Windows' ESP" ;;
+  # On a 2-ESP Limine disk, systemd-stub/bootctl random-seed refreshes
+  # loader/random-seed on the first ESP (systemd/systemd#43818).
+  ./loader/random-seed) ;;
+  ./EFI/systemd/systemd-bootx64.efi | ./loader/loader.conf) [[ $1 == present ]] || problem "Limine's install wrote $file on Windows' ESP" ;;
   *) problem "the install wrote $file on Windows' ESP" ;;
   esac
 done

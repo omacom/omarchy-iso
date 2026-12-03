@@ -645,19 +645,19 @@ try_bg_pids+=("$try_sfs_pid")
 # The 32-bit libraries stay out (omarchy-hw-x86 answers no): a session that
 # forgets everything has no Steam to run. So do kernels and headers: on a Mac
 # omarchy-try gives the session the live system's own linux-t2 modules.
-driver_layer() { # name, script, lspci line, PCI vendor, device, class
-  local name=$1 script=$2 line=$3 dir="$work/$1"
+driver_layer_populate() { # name, script, line, vendor, device, class, dir, upper, image_root, pacman_conf
+  local name=$1 script=$2 line=$3 vendor=$4 device=$5 class=$6 dir=$7
+  local upper=$8 image_root=$9 pacman_conf=${10}
   local root="$dir/merged" stubs="$dir/merged/omarchy-try-stubs" packages=()
 
-  mkdir -p "$dir/upper" "$dir/work" "$root"
   mount -t overlay "try-$name" \
     -o "lowerdir=$upper:$image_root,upperdir=$dir/upper,workdir=$dir/work,index=off,metacopy=off,redirect_dir=off" \
     "$root"
 
   mkdir -p "$stubs/pci/0000:01:00.0"
-  printf '%s\n' "$4" >"$stubs/pci/0000:01:00.0/vendor"
-  printf '%s\n' "$5" >"$stubs/pci/0000:01:00.0/device"
-  printf '%s\n' "$6" >"$stubs/pci/0000:01:00.0/class"
+  printf '%s\n' "$vendor" >"$stubs/pci/0000:01:00.0/vendor"
+  printf '%s\n' "$device" >"$stubs/pci/0000:01:00.0/device"
+  printf '%s\n' "$class" >"$stubs/pci/0000:01:00.0/class"
   printf '#!/bin/sh\necho "%s"\n' "$line" >"$stubs/lspci"
   printf '#!/bin/sh\nprintf "%%s\\n" "$@" >>/omarchy-try-stubs/packages\n' >"$stubs/omarchy-pkg-add"
   printf '#!/bin/sh\nexit 1\n' >"$stubs/omarchy-hw-x86"
@@ -678,13 +678,28 @@ driver_layer() { # name, script, lspci line, PCI vendor, device, class
       rm -f "$stubs/systemctl"
       mapfile -t packages < <(grep -Ev '^(linux-t2|lib32-.*|.*-headers)$' "$stubs/packages")
       ((${#packages[@]})) || { echo "build-try-layer.sh: $script asked for nothing" >&2; exit 1; }
+      printf '%s\n' "${packages[@]}" >"$dir/packages"
       pacstrap -C "$pacman_conf" -c -G -M "$root" "${packages[@]}" >/dev/null
     fi
   done
 
   rm -rf "$stubs"
   mark_updated "$root"
-  umount -R "$root"
+}
+
+driver_layer() { # name, script, lspci line, PCI vendor, device, class
+  local name=$1 script=$2 line=$3 vendor=$4 device=$5 class=$6 dir="$work/$1" packages=()
+
+  trap 'exit 143' TERM INT
+  mkdir -p "$dir/upper" "$dir/work" "$dir/merged"
+  # Isolate the overlay mount and chroot work in private mount and PID
+  # namespaces: on exit the kernel synchronously reaps any lingering child and
+  # tears down the overlay without ever hitting EBUSY in the shared namespace.
+  export -f driver_layer_populate mark_updated
+  unshare --mount --propagation private --fork --pid --mount-proc --kill-child \
+    bash -euo pipefail -c 'trap "exit 143" TERM INT; driver_layer_populate "$@"' _ \
+    "$name" "$script" "$line" "$vendor" "$device" "$class" "$dir" "$upper" "$image_root" "$pacman_conf"
+  mapfile -t packages <"$dir/packages"
   mksquashfs "$dir/upper" "$(dirname "$output")/omarchy-try-$name.sfs" \
     -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet
   echo "Try $name layer: $(du -h "$(dirname "$output")/omarchy-try-$name.sfs" | cut -f1) (${packages[*]})"

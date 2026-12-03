@@ -117,6 +117,7 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 - `factory-reset` fixtures Windows and foreign Linux boot entries on the ESP (and Limine entries on BIOS), runs `omarchy-system-factory-reset`, and asserts foreign entries survive while the old Omarchy identity is retired.
 - `snapshot` creates a snapshot, mutates the root, boots into the read-only snapshot overlay on `systemd-boot` (or restores via `limine-snapper-restore` on Limine), restores, and verifies zero failed units.
 - `boot-switch` tests reverting and completing the two-boot Limine to `systemd-boot` migration (`omarchy-boot-switch`) on UEFI, then enables Secure Boot on the migrated machine.
+- `secure-boot` boots under SMM-enforced OVMF (`OVMF_CODE.secboot.4m.fd`), `swtpm` TPM 2.0, and Intel IOMMU to test `omarchy-boot-secure` Setup Mode, User Mode append, unsigned-kernel rejection, `sbctl` untracking, snapshots under Secure Boot, Windows ESP preservation, and teardown.
 - `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and checks that a failed `omarchy-root-image-verify.service` halts pre-flight with "re-flash" and leaves a disk containing an existing filesystem byte-for-byte unchanged (runs standalone with `OMARCHY_INTEGRATION_ISO`).
 
 ### Upgrade testing

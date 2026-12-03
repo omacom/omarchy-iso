@@ -144,7 +144,7 @@ fi
 if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
   mount_at --bind -o ro "$offline_mirror" "$nextroot$offline_mirror" ||
     fail "could not give the session the offline repository"
-  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
+  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nCacheDir = /var/cache/pacman/pkg/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
 fi
 

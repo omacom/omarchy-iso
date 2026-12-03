@@ -150,7 +150,8 @@ log "Reboot 1 (trial boot via BootNext into systemd-boot)"
 stop_vm
 start_vm "$RUN_DIR/run.qcow2" "$RUN_DIR/serial.log"
 wait_for_ssh 300 failure-switch-b-trial
-ssh_guest "timeout 120 systemctl is-system-running --wait" >/dev/null 2>&1 || true
+state1=$(ssh_guest "timeout 120 systemctl is-system-running --wait" 2>/dev/null | tr -d "\r\n" || true)
+check "systemd reports running after trial boot (got: $state1)" test "$state1" = "running"
 phase1=$(ssh_sudo "sed -n 's/^phase=//p' /var/lib/omarchy/boot/state | tail -1" | tr -d "\r\n")
 check "phase moved to promoted after trial boot (got: $phase1)" test "$phase1" = "promoted"
 ssh_sudo "sync"
@@ -159,7 +160,8 @@ log "Reboot 2 (promoted boot via BootOrder -> active and Limine removed)"
 stop_vm
 start_vm "$RUN_DIR/run.qcow2" "$RUN_DIR/serial.log"
 wait_for_ssh 300 failure-switch-b-active
-ssh_guest "timeout 120 systemctl is-system-running --wait" >/dev/null 2>&1 || true
+state2=$(ssh_guest "timeout 120 systemctl is-system-running --wait" 2>/dev/null | tr -d "\r\n" || true)
+check "systemd reports running after active boot (got: $state2)" test "$state2" = "running"
 phase2=$(ssh_sudo "sed -n 's/^phase=//p' /var/lib/omarchy/boot/state | tail -1" | tr -d "\r\n")
 backend2=$(installed_boot_loader)
 check "backend is now systemd-boot (got: $backend2)" test "$backend2" = "systemd-boot"
@@ -187,7 +189,8 @@ ssh_sudo "sync"
 
 start_sb_vm "$RUN_DIR/run.qcow2" "$RUN_DIR/sb-vars.fd"
 wait_for_ssh 300 failure-switch-sb-enforcing
-ssh_guest "timeout 120 systemctl is-system-running --wait" >/dev/null 2>&1 || true
+sb_state=$(ssh_guest "timeout 120 systemctl is-system-running --wait" 2>/dev/null | tr -d "\r\n" || true)
+check "systemd reports running on enforcing Secure Boot (got: $sb_state)" test "$sb_state" = "running"
 sb_out=""
 sb_rc=0
 sb_out=$(ssh_sudo "omarchy-boot-secure status" 2>&1) || sb_rc=$?

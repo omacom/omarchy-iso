@@ -612,6 +612,79 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Deferred owner provisioning: installs without creating an owner account,
+  # reboots into first-boot setup (omarchy-provision-owner), drives that setup,
+  # and verifies the LUKS sector size and hostname take effect.
+  provision:
+    name: "x86_64: deferred provisioning"
+    needs: build-x86_64
+    runs-on: namespace-profile-untrusted-amd64-16x32
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Fetch the ISO
+        id: fetch-iso
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Fetch the ISO again
+        if: steps.fetch-iso.outcome != 'success'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Install with deferred provisioning and complete first-boot setup
+        run: |
+          sudo chmod 0666 /dev/kvm
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+            ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+              if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                chmod 0755 /usr/local/bin/pacman
+              fi
+              sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+              for attempt in 1 2 3; do
+                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
+                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
+                echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
+              done
+              printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
+              chmod 0755 /usr/local/bin/omarchy-pkg-add
+              qemu-system-x86_64 --version | head -1
+              ./bin/omarchy-iso-test release/*.iso --provision --install-only \
+                --no-preview --memory 8192 --timeout 1800
+            '
+
+      - name: Hand the results to the runner's user
+        if: always()
+        run: |
+          mkdir -p test-runs
+          sudo chown -R "$(id -u):$(id -g)" test-runs
+          echo "${{ job.status }}" >test-runs/status
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provision-test-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
+          path: |
+            test-runs/status
+            test-runs/*/runs/*/*.png
+            test-runs/*/runs/*/*.txt
+            test-runs/*/runs/*/*.log
+            test-runs/*/runs/*/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   install-aarch64:
     name: "aarch64: ${{ matrix.name }}"
     needs: build-aarch64

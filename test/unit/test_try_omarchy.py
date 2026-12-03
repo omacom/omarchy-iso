@@ -328,6 +328,18 @@ class LiveSystemLeavesTheMachineTest(unittest.TestCase):
         # Before anything that can end the script early.
         self.assertLess(text.index("LOCAL"), text.index("fw=/usr/lib/firmware"))
 
+    def test_live_blacklists_bluetooth_drivers_whose_firmware_is_stripped(self):
+        customize = (ROOT / "configs/airootfs/root/customize_airootfs.sh").read_text()
+        self.assertIn('"$fw"/intel/ibt-*', customize)
+        conf = (ROOT / "configs/airootfs/etc/modprobe.d/blacklist-bluetooth.conf").read_text()
+        directives = {
+            " ".join(line.split())
+            for line in conf.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertIn("blacklist btusb", directives)
+        self.assertIn("blacklist btintel_pcie", directives)
+
 
 class DedupAndBuildIsoTest(unittest.TestCase):
     def test_dedup_keeps_firmware_dbus_polkit_and_creates_missing_keep_dirs(self):

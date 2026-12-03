@@ -1556,7 +1556,7 @@ verify_boot_beside_windows() {
     echo "The installed runtime has no omarchy-boot-partitions, though this run requires the boot beside Windows" >&2
     return 1
   fi
-  loader=$(ssh_guest "omarchy-boot-backend" | tr -d '\r\n')
+  loader=$(ssh_guest "if command -v omarchy-boot-backend >/dev/null; then omarchy-boot-backend; else echo limine; fi" | tr -d '\r\n')
   ssh_guest "cat >/tmp/omarchy-boot-beside-windows.sh" <<'GUEST'
 problem() { echo "PROBLEM: $*"; }
 esp=/efi

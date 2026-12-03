@@ -4,7 +4,6 @@ udev settling, and scoped partition rollback."""
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 from pathlib import Path
 import shutil
@@ -694,7 +693,7 @@ class BootBesideWindowsTests(unittest.TestCase):
                 self.world.parts[3].__setitem__("PARTTYPE", fs.XBOOTLDR_TYPE), self.beside())[1],
             "an MBR disk": lambda: (setattr(self.world, "label", "dos"), self.beside())[1],
             "another systemd-boot on Windows' ESP": lambda: ((self.esp / "EFI/systemd").mkdir(), self.beside())[1],
-            "a loader directory on Windows' ESP": lambda: ((self.esp / "loader").mkdir(), self.beside())[1],
+            "a loader.conf on Windows' ESP": lambda: (self.write_esp("loader/loader.conf", "timeout 0\n"), self.beside())[1],
             "Windows' ESP too full": lambda: (setattr(self, "free", 512 * 1024), self.beside())[1],
             "no boot manager on that ESP": lambda: ((self.esp / "EFI/Microsoft/Boot/bootmgfw.efi").unlink(), self.beside())[1],
         }
@@ -816,6 +815,14 @@ class BootBesideWindowsTests(unittest.TestCase):
         self.assertFalse((self.esp / "EFI/systemd").exists())
         self.assertFalse((self.esp / "loader").exists())
         self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_a_lone_random_seed_in_loader_is_accepted_and_preserved_on_rollback(self):
+        self.write_esp("loader/random-seed", "seed")
+        self.publish()
+        self.restore()
+        self.assertEqual(self.esp_files(), sorted(self.WINDOWS_FILES + ["loader/random-seed"]))
+        self.assertFalse((self.esp / "EFI/systemd").exists())
+        self.assertFalse((self.esp / "loader/loader.conf").exists())
 
     def test_a_restore_that_isnt_sure_of_the_partition_touches_nothing(self):
         self.publish()

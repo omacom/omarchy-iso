@@ -5309,6 +5309,10 @@ def _register_beside_windows(ctx: InstallContext) -> None:
         raise RuntimeError("registering Omarchy Boot changed Windows Boot Manager's entries: " + "; ".join(problems))
 
 
+EFI_GLOBAL_VARIABLE = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFIVARS = Path("/sys/firmware/efi/efivars")
+
+
 def restore_firmware(ctx: InstallContext) -> None:
     """After a failed install beside Windows: restore or clear BootNext while
     every entry still exists, delete only the "Omarchy Boot" entry this run
@@ -5330,9 +5334,13 @@ def restore_firmware(ctx: InstallContext) -> None:
         if nexted.returncode != 0:
             problems.append(f"efibootmgr refused BootNext {restorable_next}: {(nexted.stderr or '').strip()}")
     elif now.get("next"):
-        cleared = capture(["efibootmgr", "--delete-bootnext"])
-        if cleared.returncode != 0:
-            problems.append(f"efibootmgr refused clearing BootNext: {(cleared.stderr or '').strip()}")
+        # Unpatched efibootmgr 18 fails --delete-bootnext when Boot0001 is
+        # absent (rhboot/efibootmgr@0ca99d44); fall back to removing the
+        # BootNext efivar directly only if efibootmgr leaves it set.
+        if capture(["efibootmgr", "--delete-bootnext"]).returncode != 0 and _read_efibootmgr().get("next"):
+            variable = EFIVARS / f"BootNext-{EFI_GLOBAL_VARIABLE}"
+            capture(["chattr", "-i", str(variable)])
+            capture(["rm", "-f", str(variable)])
     if created and created not in before["entries"]:
         if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
             capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])

@@ -657,6 +657,18 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual(firmware.boot_next, "")
         self.assertEqual(errors, [])
 
+    def test_bootnext_falls_back_to_efivars_when_efibootmgr_cannot_clear_it(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        del firmware.entries[created]
+        firmware.order.remove(created)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.boot_next, "")
+        self.assertEqual(errors, [])
+
     def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
         # Windows' ESP as it was before the install.
         self.write("efi/EFI/Microsoft/Boot/bootmgfw.efi", "windows")
@@ -926,6 +938,8 @@ class FakeFirmware:
                 self.order = [n for n in self.order if n != num]
             else:
                 out = self.listing()
+        elif command[0] == "rm" and command[-1].endswith(f"BootNext-{phases.EFI_GLOBAL_VARIABLE}"):
+            self.boot_next = ""
         elif command[:2] == ["lsblk", "-nlo"]:
             out = f"1 {WINDOWS_GUID}\n5 55555555-0000-0000-0000-000000000005\n"
         elif command[:2] == ["findmnt", "-no"]:

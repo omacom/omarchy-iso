@@ -43,8 +43,20 @@ WINDOWS_BOOT_MANAGER = "EFI/Microsoft/Boot/bootmgfw.efi"
 # the random seed systemd-boot keeps beside them.
 WINDOWS_ESP_MIN_FREE = 1024 * 1024
 # Where omarchy-boot-switch install writes on Windows' ESP. An ESP that has
-# either already belongs to another systemd-boot, and is declined.
-WINDOWS_ESP_OURS = ("EFI/systemd", "loader")
+# EFI/systemd or anything under loader/ other than random-seed already belongs
+# to another systemd-boot and is declined.
+def _existing_systemd_boot(esp: Path) -> list[str]:
+    """Paths on `esp` showing another systemd-boot owns it; a lone
+    loader/random-seed left by a 2-ESP UKI boot (systemd/systemd#43818)
+    does not."""
+    found = []
+    if (esp / "EFI/systemd").exists():
+        found.append("EFI/systemd")
+    loader = esp / "loader"
+    if loader.exists():
+        if not loader.is_dir() or any(p.name.lower() != "random-seed" for p in loader.iterdir()):
+            found.append("loader")
+    return found
 
 
 def free_space_plan(ctx) -> dict | None:
@@ -567,7 +579,7 @@ def boot_beside_windows(ctx, windows_guids: set[str]) -> str | None:
     declined = ""
     if not (mountpoint / WINDOWS_BOOT_MANAGER).is_file():
         declined = f"Windows' ESP {windows_esp} has no {WINDOWS_BOOT_MANAGER}"
-    elif any((mountpoint / rel).exists() for rel in WINDOWS_ESP_OURS):
+    elif _existing_systemd_boot(mountpoint):
         declined = f"Windows' ESP {windows_esp} already has another systemd-boot on it"
     elif free < WINDOWS_ESP_MIN_FREE:
         declined = f"Windows' ESP {windows_esp} has {free // 1024} KB free, too little for systemd-boot"
@@ -609,17 +621,16 @@ def start_windows_esp_publication(ctx) -> None:
     if not _mounted_windows_esp(saved):
         raise RuntimeError(f"{saved['mount']} isn't Windows' ESP {saved['device']} any more")
     esp = Path(saved["mount"])
-    if taken := [rel for rel in WINDOWS_ESP_OURS if (esp / rel).exists()]:
+    if taken := _existing_systemd_boot(esp):
         raise RuntimeError(f"{', '.join(taken)} appeared on Windows' ESP, and the install won't write over it")
     ctx.state["windows_esp_written"] = True
     _run_disk_cmd(["mount", "-o", "remount,rw", saved["mount"]], "remounting Windows' ESP read-write")
 
 
 def restore_windows_esp(ctx) -> None:
-    """After a failed install, remove the two directories this run created on
-    Windows' ESP (`EFI/systemd` and `loader`), leaving everything else alone.
-    `boot_beside_windows` declined any ESP that already held either path, and
-    vfat resolves both case-insensitively."""
+    """After a failed install, remove what this run wrote on Windows' ESP
+    (`EFI/systemd` and everything under `loader` except any pre-existing
+    `random-seed`), leaving everything else alone."""
     state = getattr(ctx, "state", None)
     saved = state.get("windows_esp_mount") if isinstance(state, dict) else None
     if not saved or not state.get("windows_esp_written"):
@@ -630,17 +641,32 @@ def restore_windows_esp(ctx) -> None:
         return
     subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
     problems = []
-    for rel in WINDOWS_ESP_OURS:
-        path = esp / rel
-        if not path.exists():
-            continue
+    systemd_dir = esp / "EFI/systemd"
+    if systemd_dir.exists():
         try:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
+            if systemd_dir.is_dir() and not systemd_dir.is_symlink():
+                shutil.rmtree(systemd_dir)
             else:
-                path.unlink()
+                systemd_dir.unlink()
         except OSError as exc:
-            problems.append(f"could not remove {rel}: {exc}")
+            problems.append(f"could not remove EFI/systemd: {exc}")
+    loader_dir = esp / "loader"
+    if loader_dir.is_dir() and not loader_dir.is_symlink():
+        for entry in list(loader_dir.iterdir()):
+            if entry.name.lower() == "random-seed":
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError as exc:
+                problems.append(f"could not remove loader/{entry.name}: {exc}")
+        try:
+            if not any(loader_dir.iterdir()):
+                loader_dir.rmdir()
+        except OSError as exc:
+            problems.append(f"could not remove loader: {exc}")
     if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
         problems.append("sync failed")
     if problems:

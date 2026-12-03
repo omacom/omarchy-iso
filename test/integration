@@ -80,7 +80,14 @@ else
   done
 fi
 
-omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn
+extra_pkgs=()
+for scenario in "${SCENARIOS[@]}"; do
+  if [[ $(basename "$scenario") == "boot-switch-test.sh" ]]; then
+    extra_pkgs+=(swtpm)
+    break
+  fi
+done
+omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
 
 export OMARCHY_INTEGRATION_ISO
 OMARCHY_INTEGRATION_ISO=$(realpath "$ISO")

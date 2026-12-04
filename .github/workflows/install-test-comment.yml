@@ -34,7 +34,7 @@ jobs:
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -54,8 +54,7 @@ jobs:
             for a in $(seq 1 "$max_att"); do
               for name in \
                 "install-test-$run_id-$a-x86_64" \
-                "install-test-$run_id-$a-aarch64" \
-                "install-test-encrypted-$run_id-$a-x86_64"; do
+                "install-test-$run_id-$a-aarch64"; do
                 gh run download "$run_id" -R "$REPO" -n "$name" -D "$dest/$name" 2>/dev/null \
                   || rm -rf "$dest/$name"
               done

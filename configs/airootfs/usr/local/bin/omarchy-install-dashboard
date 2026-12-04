@@ -80,22 +80,32 @@ tips=(
   progress.tip.menu
   progress.tip.keybindings
   progress.tip.superKey
-  progress.tip.signPdfs
+  progress.tip.agents
   progress.tip.localSend
   progress.tip.webApps
   progress.tip.terminal
-  progress.tip.media
+  progress.tip.files
+  progress.tip.presentations
+  progress.tip.webcam
   progress.tip.ocr
   progress.tip.screenshots
   progress.tip.reminders
   progress.tip.themes
-  progress.tip.transparentBar
-  progress.tip.windows
+  progress.tip.barBackground
+  progress.tip.desktop
+  progress.tip.games
   progress.tip.clipboard
   progress.tip.workspaces
   progress.tip.colorPicker
   progress.tip.update
 )
+
+# Omarchy offers Install > Windows on x86 only.
+if [[ $(uname -m) == "x86_64" ]]; then
+  tips+=(
+    progress.tip.windows
+  )
+fi
 
 cleanup() {
   [[ -n ${sanitizer_dir:-} ]] && rm -rf "$sanitizer_dir" 2>/dev/null || true
@@ -381,7 +391,7 @@ install_progress() {
     "Finalizing boot and user")   lo=925 hi=980  tau=3   ;;
     "Configuring login")          lo=980 hi=985  tau=5   ;;
     "Configuring SSH access")     lo=985 hi=988  tau=2   ;;
-    "DEV ONLY: N1x debug SSH")    lo=988 hi=990  tau=2   ;;
+    "DEV ONLY: RTX Spark debug SSH")    lo=988 hi=990  tau=2   ;;
     "Configuring Tailscale")      lo=990 hi=992  tau=2   ;;
     "Configuring DNS resolver")   lo=992 hi=994  tau=2   ;;
     "Running OEM setup")          lo=994 hi=996  tau=60  ;;

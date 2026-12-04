@@ -10,7 +10,7 @@ section() {
 }
 
 {
-  echo "Omarchy N1x live recovery probe"
+  echo "Omarchy RTX Spark live recovery probe"
   date --iso-8601=seconds
 
   section kernel

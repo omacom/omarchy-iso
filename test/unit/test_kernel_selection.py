@@ -213,7 +213,7 @@ class KernelSelectionTest(unittest.TestCase):
                     f"usr/lib/modules/7.2-test/pkgbase": expected + "\n",
                     "usr/lib/modules/7.2-test/build/include/config/kernel.release": "7.2-test\n",
                     "boot/limine.conf": "/Omarchy\n",
-                    "etc/kernel/cmdline": "root=UUID=test\n",
+                    "etc/kernel/cmdline": "cryptdevice=UUID=test:root root=UUID=test\n",
                     "etc/default/limine": "CUSTOM_UKI_NAME=omarchy\n",
                     "boot/EFI/limine/limine_x64.efi": "bootloader",
                     # A full-disk install deploys the fallback loader too;
@@ -227,7 +227,7 @@ class KernelSelectionTest(unittest.TestCase):
                     path.write_text(content)
                 ctx = types.SimpleNamespace(
                     target=target, omarchy_install={"storage": storage},
-                    user_configuration=configuration, encrypt=False,
+                    user_configuration=configuration,
                     is_protected=False, defer_provisioning=False,
                 )
                 with mock.patch.object(phases_impl, "_assert_boot_hooks_restored"), \
@@ -252,7 +252,7 @@ class KernelSelectionTest(unittest.TestCase):
                 "usr/lib/modules/7.2-t2/pkgbase": "linux-t2\n",
                 "usr/lib/modules/7.2-t2/build/include/config/kernel.release": "7.2-t2\n",
                 "boot/limine.conf": "/Omarchy\n",
-                "etc/kernel/cmdline": "root=UUID=test\n",
+                "etc/kernel/cmdline": "cryptdevice=UUID=test:root root=UUID=test\n",
                 "etc/default/limine": "CUSTOM_UKI_NAME=omarchy\n",
                 "boot/EFI/limine/limine_x64.efi": "bootloader",
                 "boot/EFI/BOOT/BOOTX64.EFI": "bootloader",
@@ -264,7 +264,7 @@ class KernelSelectionTest(unittest.TestCase):
                 path.write_text(content)
             ctx = types.SimpleNamespace(
                 target=target, omarchy_install={"storage": {"kernel": "linux-t2"}},
-                user_configuration={}, encrypt=False,
+                user_configuration={},
                 is_protected=False, defer_provisioning=False,
             )
             with mock.patch.object(phases_impl, "_assert_boot_hooks_restored"), \

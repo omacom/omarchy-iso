@@ -40,7 +40,9 @@ check "systemd reports the system running (got: ${state:-nothing})" test "$state
 check "no failed units" test ! -s "$RUN_DIR/failed-units.txt"
 # The installer encrypts in 4096-byte sectors, btrfs's own block size
 # (orchestrator/luks_calibration.py); a volume formatted with 512 keeps them.
-if [[ $ENCRYPT == true ]]; then
+# A released ISO may predate how this tree's installer formats LUKS, so its
+# install is not held to it.
+if [[ $RELEASE_ISO != true ]]; then
   ssh_sudo 'cryptsetup luksDump "$(blkid -t TYPE=crypto_LUKS -o device | head -n 1)"' \
     >"$RUN_DIR/luks-dump.txt" 2>/dev/null || true
   sector=$(awk '$1 == "sector:" { print $2; exit }' "$RUN_DIR/luks-dump.txt")
@@ -85,6 +87,58 @@ if [[ $ENCRYPT == true ]]; then
   check "the root advertises a discard granularity (got: ${granularity:-nothing})" test -n "$granularity" -a "$granularity" != 0B
   check "btrfs discards freed space on the root (discard=async)" grep -q '^options .*discard=async' "$RUN_DIR/trim.txt"
 fi
+
+# Every command in test/required-commands.txt exists on the installed system.
+required_commands="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/required-commands.txt"
+missing=$(grep -v '^#\|^$' "$required_commands" | ssh_guest 'while read -r c; do command -v "$c" >/dev/null 2>&1 || echo "$c"; done' 2>/dev/null)
+check "every command in test/required-commands.txt exists on the installed system${missing:+ (missing: ${missing//$'\n'/ })}" \
+  test -z "$missing"
+
+# Verify the machine booted through the bootloader matching its firmware
+# (Limine BIOS/MBR under --bios; systemd-boot or Limine EFI under UEFI) in the
+# same boot, after systemd-analyze and failed units are already recorded.
+check_firmware_boot() {
+  check "installed system is reachable (it booted, not the install medium)" \
+    ssh_guest "test ! -e /run/archiso"
+
+  ssh_sudo "find /boot -maxdepth 3 -print" >"$RUN_DIR/boot-tree.txt" 2>/dev/null || true
+
+  # /boot is a root-only FAT mount, so its contents are checked with sudo.
+  if [[ $FIRMWARE == bios ]]; then
+    check "booted in legacy BIOS mode (no EFI runtime)" \
+      ssh_guest "test ! -d /sys/firmware/efi"
+    check "Limine BIOS stage is installed under /boot" \
+      ssh_sudo "test -f /boot/limine/limine-bios.sys"
+    check "Limine's boot code is in the disk's MBR" \
+      ssh_sudo "dd if=/dev/vda bs=512 count=2048 2>/dev/null | grep -qa -i limine"
+  else
+    check "booted in UEFI mode (EFI runtime present)" \
+      ssh_guest "test -d /sys/firmware/efi"
+    local loader
+    loader=$(installed_boot_loader)
+    if [[ -n $EXPECTED_LOADER ]]; then
+      check "the install boots $EXPECTED_LOADER, the loader it was meant to (it boots $loader)" \
+        test "$loader" == "$EXPECTED_LOADER"
+    fi
+    if [[ $loader == "limine" ]]; then
+      check "a Limine EFI binary is on the ESP" \
+        ssh_sudo "test -e /boot/EFI/limine/limine_${EFI_ARCH}.efi -o -e /boot/EFI/BOOT/BOOT${EFI_ARCH_UPPER}.EFI"
+      check "efibootmgr has a Limine entry" \
+        ssh_sudo "efibootmgr | grep -qi limine"
+    else
+      check "systemd-boot is on the ESP" \
+        ssh_sudo "test -s /boot/EFI/systemd/systemd-boot${EFI_ARCH}.efi -a -s /boot/EFI/BOOT/BOOT${EFI_ARCH_UPPER}.EFI"
+      check "efibootmgr has an Omarchy Boot entry, first in the boot order" \
+        ssh_sudo "efibootmgr | awk '/^BootOrder:/ { split(\$2, order, \",\") } /Omarchy Boot/ { sub(/^Boot/, \"\", \$1); sub(/\\*\$/, \"\", \$1); entry = \$1 } END { exit !(entry != \"\" && order[1] == entry) }'"
+      check "systemd-boot started this boot" \
+        ssh_sudo "bootctl status 2>/dev/null | grep -q 'Product: systemd-boot'"
+      check "the boot store is mounted and the switch state is active" \
+        ssh_sudo "findmnt -n /var/lib/omarchy/boot >/dev/null && grep -qx phase=active /var/lib/omarchy/boot/state"
+    fi
+  fi
+}
+
+check_firmware_boot
 capture_console "success-boot"
 
 stop_vm

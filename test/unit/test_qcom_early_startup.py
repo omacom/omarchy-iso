@@ -17,7 +17,8 @@ class EarlyStartup(unittest.TestCase):
                  timeout='3', disabled=False, kernel_blacklist='',
                  firmware_names=('qcom/vendor/adsp.mbn', 'qcom/vendor/adsp_dtb.mbn'),
                  firmware_files=None, driver_loaded=False, medium=None, medium_sums=None,
-                 uuid='', modules='', pmic_glink=False):
+                 uuid='', modules='', pmic_glink=False, usb_interfaces=(),
+                 ventoy=False, rdinit=''):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def write(name, text):
@@ -72,10 +73,16 @@ class EarlyStartup(unittest.TestCase):
                 gdev = root/'sys/bus/platform/devices/pmic-glink'
                 gdev.mkdir(parents=True)
                 (gdev/'of_node').symlink_to(root/'dt/pmic-glink')
+            for intf, iclass, auth in usb_interfaces:
+                write(f'sys/bus/usb/devices/{intf}/bInterfaceClass', f'{iclass}\n')
+                if auth is not None:
+                    write(f'sys/bus/usb/devices/{intf}/authorized', f'{auth}\n')
             # Relocate all filesystem access in the production hook. There is
             # no production environment override for reading a different sysfs.
+            if ventoy:
+                (root/'ventoy').mkdir()
             paths = ('/proc/device-tree/', '/proc/sys/kernel/', '/usr/lib/firmware', '/sys/', '/dev/kmsg',
-                     '/dev/disk/', '/run/qcom-firmware-medium')
+                     '/dev/disk/', '/run/qcom-firmware-medium', '/run/omarchy-iso', '/ventoy')
             code = re.sub('|'.join(map(re.escape, paths)),
                           lambda m: str(root)+('/kmsg' if m[0]=='/dev/kmsg' else m[0]), HOOK.read_text())
             (root/'hook').write_text(code)
@@ -87,6 +94,7 @@ getarg() {
  modprobe.blacklist) printf '%s' "$BLACKLIST";;
  archisosearchuuid) printf '%s' "$UUID";;
  module_blacklist) printf '%s' "$KERNEL_BLACKLIST";;
+ rdinit) printf '%s' "$RDINIT";;
  *) printf '%s' "${2:-}";;
  esac
 }
@@ -99,6 +107,9 @@ modprobe() {
    return 0
  fi
  printf 'module %s\n' "$1" >>"$ROOT/events"
+ if [ "$MODE:$1" = drop-on-modprobe:qrtr ]; then
+   rm -rf "$ROOT/sys/bus/usb/devices/4-1.3:1.3" "$ROOT/sys/bus/usb/devices/4-1.3:1.4"
+ fi
  [ "$MODE:$1" != fail:qcom_q6v5_pas ] && [ "$MODE" != "fail-module:$1" ]
 }
 uname() { printf 'aarch64\n'; }
@@ -136,6 +147,14 @@ sleep() {
  if [ "$MODE" = delay ] && [ "$n" -eq 2 ]; then
    printf 'running\n' >"$ROOT/sys/class/remoteproc/remoteproc7/state"
  fi
+ if [ "$MODE" = delay-usb-drop ] && [ "$n" -eq 1 ]; then
+   mkdir -p "$ROOT/sys/bus/usb/devices/4-1.3:1.3"
+   printf '08\n' >"$ROOT/sys/bus/usb/devices/4-1.3:1.3/bInterfaceClass"
+ fi
+ if [ "$MODE" = delay-usb-drop ] && [ "$n" -eq 2 ]; then
+   rm -rf "$ROOT/sys/bus/usb/devices/4-1.3:1.3"
+   printf 'running\n' >"$ROOT/sys/class/remoteproc/remoteproc7/state"
+ fi
  if [ "$MODE" = typec-delay ] && [ "$n" -eq 2 ]; then
    mkdir -p "$ROOT/sys/class/typec/port0"
    printf 'typec-ready\n' >>"$ROOT/events"
@@ -152,7 +171,7 @@ run_hook || :
 '''
             harness += before_mount + '\n"$mount_handler" /sysroot\n'
             env = os.environ | {'ROOT': tmp, 'MODE': mode, 'ENABLED': enabled, 'PATH':str(root/'bin'),
-                                'BLACKLIST': blacklist, 'KERNEL_BLACKLIST': kernel_blacklist,
+                                'BLACKLIST': blacklist, 'KERNEL_BLACKLIST': kernel_blacklist, 'RDINIT': rdinit,
                                 'TIMEOUT': timeout, 'UUID': uuid, 'MODULES': modules}
             shell = os.environ.get('QCOM_TEST_SHELL', '/bin/sh')
             command = [shell]
@@ -164,6 +183,8 @@ run_hook || :
             self.firmware = sorted(str(f.relative_to(root/'usr/lib/firmware'))
                                    for f in (root/'usr/lib/firmware').rglob('*') if f.is_file()) \
                 if (root/'usr/lib/firmware').exists() else []
+            marker = root/'run/omarchy-iso/qcom-expected-usb-storage'
+            self.expected_usb_storage = marker.read_text().strip() if marker.exists() else None
             return result, (root/'events').read_text()
 
     def test_waits_for_asynchronous_firmware(self):
@@ -410,6 +431,50 @@ run_hook || :
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn('Type-C ports did not appear within 5 s; continuing', self.kmsg)
         self.assertIn('module dwc3-qcom', events)
+        self.assertTrue(events.endswith('mounted /sysroot\n'), events)
+
+
+    def test_fetch_records_peak_usb_storage_device_count(self):
+        # 4-1.3 has two storage interfaces on one parent and drops on first modprobe.
+        result, events = self.run_case(
+            mode='drop-on-modprobe', firmware_files=(), medium=self.MEDIUM, uuid='u',
+            usb_interfaces=(
+                ('7-1:1.0', '08', '1'),
+                ('4-1.3:1.3', '08', None),
+                ('4-1.3:1.4', '08', '1'),
+                ('4-1.4:1.0', '08', '0'),
+                ('4-1.3:1.0', '03', '1'),
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.expected_usb_storage, '2')
+        self.assertTrue(events.endswith('mounted /sysroot\n'), events)
+
+    def test_wait_loop_records_usb_storage_seen_before_adsp_running(self):
+        result, events = self.run_case(
+            state='offline', mode='delay-usb-drop',
+            firmware_files=(), medium=self.MEDIUM, uuid='u',
+            usb_interfaces=(('7-1:1.0', '08', '1'),),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.expected_usb_storage, '2')
+        self.assertTrue(events.endswith('mounted /sysroot\n'), events)
+
+    def test_uki_embedded_firmware_writes_no_usb_storage_marker(self):
+        result, events = self.run_case(usb_interfaces=(('7-1:1.0', '08', '1'),))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIsNone(self.expected_usb_storage)
+        self.assertTrue(events.endswith('mounted /sysroot\n'), events)
+
+
+    def test_ventoy_normal_mode_skips_medium_fetch_and_keeps_legacy_startup(self):
+        result, events = self.run_case(
+            firmware_files=(), medium=self.MEDIUM, uuid='u', ventoy=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn('udev trigger', events)
+        self.assertNotIn('module qcom_q6v5_pas', events)
+        self.assertIn('keeping legacy startup: missing', self.kmsg)
         self.assertTrue(events.endswith('mounted /sysroot\n'), events)
 
 

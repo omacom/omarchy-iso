@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# The N1x recovery entry boots the hardware probe that only an aarch64 image
+# The RTX Spark recovery entry boots the hardware probe that only an aarch64 image
 # can run, so it stays in that image's menu and leaves the x86_64 one.
 #
 # Only an x86_64 image picks its live kernel at boot: linux-t2 on a Mac,
@@ -17,6 +17,8 @@ configure_grub_platform() {
   case "$arch" in
     aarch64)
       sed -i \
+        -e '/^%AARCH64_ONLY_BEGIN%$/d' \
+        -e '/^%AARCH64_ONLY_END%$/d' \
         -e '/^%N1X_ONLY_BEGIN%$/d' \
         -e '/^%N1X_ONLY_END%$/d' \
         -e '/^%X86_ONLY_BEGIN%$/,/^%X86_ONLY_END%$/d' \
@@ -26,6 +28,7 @@ configure_grub_platform() {
       ;;
     *)
       sed -i \
+        -e '/^%AARCH64_ONLY_BEGIN%$/,/^%AARCH64_ONLY_END%$/d' \
         -e '/^%N1X_ONLY_BEGIN%$/,/^%N1X_ONLY_END%$/d' \
         -e '/^%X86_ONLY_BEGIN%$/d' \
         -e '/^%X86_ONLY_END%$/d' \
@@ -35,7 +38,7 @@ configure_grub_platform() {
       ;;
   esac
 
-  if grep -Eq '^%(N1X|X86)_ONLY_(BEGIN|END)%$|%LIVE_(KERNEL|INITRD)%' "$config"; then
+  if grep -Eq '^%(AARCH64|N1X|X86)_ONLY_(BEGIN|END)%$|%LIVE_(KERNEL|INITRD)%' "$config"; then
     echo "ERROR: GRUB template markers remain in $config" >&2
     return 1
   fi

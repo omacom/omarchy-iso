@@ -3,14 +3,19 @@
 # Takes an installed Omarchy, as a user's machine holds it, moves it to another
 # channel the way a user would, reboots it, and checks what came back.
 #
-#   test/upgrade-test <installed_dir> <channel> <evidence_dir>
+#   test/upgrade-test [--secure-boot] <installed_dir> <channel> <evidence_dir>
 #
 # installed_dir is what test/integration leaves once its install has passed,
-# test-runs/<iso>-integration: base.qcow2, OVMF_VARS.4m.fd and id_ed25519. It is
-# not written to; the machine runs on an overlay. channel is edge or rc.
+# test-runs/<iso>-integration-luks: base.qcow2, OVMF_VARS.4m.fd and
+# id_ed25519. It is not written to; the machine runs on an overlay. channel is
+# edge or rc.
 #
 # The machine boots through the firmware and the boot loader, so the reboot
-# after the update starts whatever kernel the update installed. Commands run
+# after the update starts whatever kernel the update installed. Its disk is
+# encrypted, as every install is, with GUEST_PASSWORD as the passphrase: the
+# first boot has it typed, as its owner would, and then Passwordless Login is
+# turned on (before the update, or after it where only the update brings it),
+# so the reboot after the update has to come back by itself. Commands run
 # in a login shell, as a user's terminal does: Omarchy's commands need its
 # environment.
 #
@@ -19,13 +24,23 @@
 # the reboot did not come back by itself. The exit status is 0 only if every
 # check passed.
 #
-# Needs qemu-system-x86_64, qemu-img, ssh, python3 and a usable /dev/kvm.
+# Needs qemu-system-x86_64, qemu-img, ssh, python3, a usable /dev/kvm (and swtpm for --secure-boot).
 # Env: SMP (4), MEM (8G), SSH_PORT (2422), GUEST_PASSWORD (omarchy),
 #      UPDATE_TIMEOUT (seconds, 1800), EXTRA_MIGRATIONS (migration files to put
 #      in place before the update, to try a fix that is not released yet).
 set -uo pipefail
-[[ $# -eq 3 ]] || { sed -n '3,24p' "$0" >&2; exit 2; }
-in=$(realpath "$1") channel=$2 out=$(realpath -m "$3")
+secure_boot=false
+pos=()
+while (($#)); do
+  case "$1" in
+    --secure-boot) secure_boot=true ;;
+    -*) echo "upgrade-test: unknown option: $1" >&2; exit 2 ;;
+    *) pos+=("$1") ;;
+  esac
+  shift
+done
+[[ ${#pos[@]} -eq 3 ]] || { sed -n '3,30p' "$0" >&2; exit 2; }
+in=$(realpath "${pos[0]}") channel=${pos[1]} out=$(realpath -m "${pos[2]}")
 pw=${GUEST_PASSWORD:-omarchy} port=${SSH_PORT:-2422}
 [[ $channel == edge || $channel == rc ]] || { echo "upgrade-test: channel is edge or rc" >&2; exit 2; }
 for f in base.qcow2 OVMF_VARS.4m.fd id_ed25519; do
@@ -36,16 +51,42 @@ for fw in /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd; d
   [[ -f $fw ]] && { fw_code=$fw; break; }
 done
 : "${fw_code:?no UEFI firmware found}"
+fw_secboot=""
+fresh_vars=""
+if [[ $secure_boot == "true" ]]; then
+  for fw in /usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd /usr/share/OVMF/OVMF_CODE_4M.secboot.fd; do
+    [[ -f $fw ]] && { fw_secboot=$fw; break; }
+  done
+  for fv in /usr/share/edk2/x64/OVMF_VARS.4m.fd /usr/share/OVMF/OVMF_VARS_4M.fd; do
+    [[ -f $fv ]] && { fresh_vars=$fv; break; }
+  done
+  : "${fw_secboot:?no Secure Boot OVMF firmware found}"
+  : "${fresh_vars:?no fresh OVMF_VARS template found}"
+  command -v swtpm >/dev/null || { echo "upgrade-test: --secure-boot requires swtpm" >&2; exit 1; }
+fi
 
 mkdir -p "$out"
 state=$(mktemp -d "${VM_STATE_DIR:-/var/tmp}/upgrade-test.XXXXXX")
-cleanup() {
-  local status=$? pid
+stop_qemu() {
+  local pid i
   if [[ -f $state/qemu.pid ]]; then
     pid=$(cat "$state/qemu.pid")
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    for ((i = 0; i < 50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$state/qemu.pid" "$state/qmp.sock"
   fi
+  if [[ -f $state/swtpm.pid ]]; then
+    pid=$(cat "$state/swtpm.pid")
+    kill "$pid" 2>/dev/null || true
+    for ((i = 0; i < 40; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$state/swtpm.pid" "$state/swtpm.sock"
+  fi
+}
+cleanup() {
+  local status=$?
+  stop_qemu
   rm -rf "$state"
   exit "$status"
 }
@@ -57,11 +98,18 @@ install -m600 "$in/id_ed25519" "$state/key"
 ssh_opts=(-i "$state/key" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=3)
 guest() { ssh "${ssh_opts[@]}" omarchy@127.0.0.1 "bash -lc $(printf %q "$1")" </dev/null; }
-wait_ssh() { # seconds
-  local start=$SECONDS
+# With unlock, types the passphrase every 15 s while it waits: the splash
+# before the LUKS prompt drops what it is sent, and a boot past the prompt
+# takes it as the password at a locked session, or as keys nobody reads.
+wait_ssh() { # seconds [unlock]
+  local start=$SECONDS next_unlock=15
   until ssh "${ssh_opts[@]}" omarchy@127.0.0.1 true </dev/null 2>/dev/null; do
     kill -0 "$(cat "$state/qemu.pid")" 2>/dev/null || { echo "upgrade-test: qemu exited" >&2; return 1; }
     (( SECONDS - start < $1 )) || return 1
+    if [[ ${2:-} == unlock ]] && (( SECONDS - start >= next_unlock )); then
+      type_password || true
+      (( next_unlock += 15 ))
+    fi
     sleep 1
   done
 }
@@ -81,12 +129,16 @@ else:
         run({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": key}]}})
 PY
 }
-# The session starts locked. Type the password, as its owner would, and wait
-# for the desktop to draw.
-desktop_shot() { # file
+# The password and Enter, typed as its owner would.
+type_password() {
   local key keys=()
   for (( key = 0; key < ${#pw}; key++ )); do keys+=("${pw:key:1}"); done
-  qmp key "${keys[@]}" ret || true
+  qmp key "${keys[@]}" ret
+}
+# A session that starts locked waits for the password. Type it, and wait for
+# the desktop to draw.
+desktop_shot() { # file
+  type_password || true
   sleep 8
   qmp shot "$1" || echo "upgrade-test: no screenshot" >&2
 }
@@ -150,18 +202,40 @@ shell_facts() { # file
 }
 fact() { sed -n "s/^$2=//p" "$1" | head -n 1; }
 
+start_qemu() {
+  local mode=${1:-standard}
+  stop_qemu
+  local code=$fw_code mach="q35,accel=kvm" extra=()
+  if [[ $mode == "secboot" ]]; then
+    code=$fw_secboot
+    mach="q35,accel=kvm,smm=on,kernel-irqchip=split"
+    extra=(-global "driver=cfi.pflash01,property=secure,value=on" -device "intel-iommu,intremap=on,caching-mode=on")
+    mkdir -p "$state/tpm"
+    rm -f "$state/swtpm.sock" "$state/swtpm.pid"
+    swtpm socket --tpmstate "dir=$state/tpm" --ctrl "type=unixio,path=$state/swtpm.sock" \
+      --tpm2 --daemon --pid "file=$state/swtpm.pid" || return 1
+    local i
+    for ((i = 0; i < 50; i++)); do [[ -S $state/swtpm.sock ]] && break; sleep 0.1; done
+    [[ -S $state/swtpm.sock ]] || return 1
+    extra+=(-chardev "socket,id=chrtpm,path=$state/swtpm.sock" -tpmdev "emulator,id=tpm0,chardev=chrtpm" -device "tpm-tis,tpmdev=tpm0")
+  fi
+  qemu-system-x86_64 -cpu host -enable-kvm -machine "$mach" -smp "${SMP:-4}" -m "${MEM:-8G}" \
+    -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$state/vars.fd" \
+    "${extra[@]}" \
+    -drive "file=$state/run.qcow2,format=qcow2,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
+    -device virtio-vga -device virtio-rng-pci -display none -usb -device usb-kbd \
+    -chardev "file,id=ser0,path=$out/serial.log,append=on" -serial chardev:ser0 \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0 \
+    -qmp "unix:$state/qmp.sock,server,nowait" -pidfile "$state/qemu.pid" -daemonize
+}
+
 qemu-img create -qf qcow2 -b "$in/base.qcow2" -F qcow2 "$state/run.qcow2"
 cp "$in/OVMF_VARS.4m.fd" "$state/vars.fd"
 : >"$out/serial.log"
-qemu-system-x86_64 -cpu host -enable-kvm -machine q35,accel=kvm -smp "${SMP:-4}" -m "${MEM:-8G}" \
-  -drive "if=pflash,format=raw,readonly=on,file=$fw_code" -drive "if=pflash,format=raw,file=$state/vars.fd" \
-  -drive "file=$state/run.qcow2,format=qcow2,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
-  -device virtio-vga -device virtio-rng-pci -display none -usb -device usb-kbd -serial "file:$out/serial.log" \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0 \
-  -qmp "unix:$state/qmp.sock,server,nowait" -pidfile "$state/qemu.pid" -daemonize
+start_qemu standard
 
 log "Booting the installed system"
-wait_ssh 300 || { echo "upgrade-test: the installed system did not come up" >&2; exit 1; }
+wait_ssh 300 unlock || { echo "upgrade-test: the installed system did not come up" >&2; exit 1; }
 # The overlay is thrown away: let sudo through without asking, so a long
 # update does not stop at a password prompt nobody is there to answer.
 # sudo takes the last rule that matches, and reads this folder in name order:
@@ -171,6 +245,21 @@ ssh "${ssh_opts[@]}" omarchy@127.0.0.1 "echo $(printf %q "$pw") | sudo -S -p '' 
 # through, which is why the rule alone is not enough.
 ssh "${ssh_opts[@]}" omarchy@127.0.0.1 'sudo -k; sudo -n true && sudo -n -v' </dev/null ||
   { echo "upgrade-test: sudo still asks for a password in the guest" >&2; exit 1; }
+# Passwordless Login, as Setup > Security turns it on, with the passphrase on
+# stdin. A release from before it has no such command: then the update to a
+# channel that has it gets another try, just before the reboot.
+passwordless=no
+enable_passwordless() {
+  [[ $passwordless == no ]] || return 0
+  guest 'command -v omarchy-setup-security-passwordless-login' >/dev/null 2>&1 || return 0
+  if printf '%s' "$pw" | ssh "${ssh_opts[@]}" omarchy@127.0.0.1 \
+    'sudo omarchy-setup-security-passwordless-login __enable always' >>"$out/passwordless.log" 2>&1; then
+    passwordless=yes
+  else
+    passwordless="failed (see passwordless.log)"
+  fi
+}
+enable_passwordless
 guest 'timeout 180 systemctl is-system-running --wait >/dev/null 2>&1 || true'
 facts "$out/before.txt"
 desktop_shot "$out/before.png"
@@ -227,6 +316,9 @@ sed -i 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r/\n/g' "$out/update.log"
 migrations_in_update=$(grep -c '^Running migration' "$out/update.log" || true)
 log "The update exited $update_status after $update_seconds s, $migrations_in_update migrations"
 
+enable_passwordless
+log "Passwordless Login: $passwordless"
+
 log "Rebooting"
 guest 'sudo systemctl reboot' >/dev/null 2>&1 || true
 # Wait for the old boot to go away first: its sshd answers for a moment yet.
@@ -235,7 +327,11 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 rebooted=no
-if wait_ssh 150; then
+if [[ $passwordless != yes ]]; then
+  # Without a key in the initramfs the boot asks for the passphrase: type it
+  # to have a system to collect from, though it did not come back by itself.
+  if wait_ssh 300 unlock; then rebooted="only after its passphrase was typed"; fi
+elif wait_ssh 150; then
   rebooted=yes
 else
   # A boot that sits there until a key is pressed is a failure, and a known
@@ -264,6 +360,7 @@ check() { # description, command...
 }
 b() { fact "$out/before.txt" "$1"; }
 a() { fact "$out/after.txt" "$1"; }
+check "Passwordless Login was turned on, so the disk can unlock by itself (got: $passwordless)" test "$passwordless" = yes
 check "The update finished without an error (exit $update_status)" test "$update_status" = 0
 check "No migration was skipped ($(a migrations_skipped) skipped)" test "$(a migrations_skipped)" = 0
 check "The system came back from the reboot by itself (came back: $rebooted)" test "$rebooted" = yes
@@ -291,6 +388,64 @@ if [[ $(a boot_loader) == systemd-boot ]]; then
   check "systemd-boot's default boot image is on the ESP ($(a boot_default))" test "$(a boot_default_on_esp)" = yes
 else
   check "The boot menu has one Omarchy group ($(a boot_entry_groups))" test "$(a boot_entry_groups)" = 1
+fi
+
+if [[ $secure_boot == "true" && $rebooted != "no" ]]; then
+  log "Secure Boot check: switching bootloader if needed, enabling, and verifying 14/14 status"
+  sb_reboot() {
+    local mode=$1 reset_vars=${2:-no} i pid=""
+    guest 'sudo sync' >/dev/null 2>&1 || true
+    guest 'sudo poweroff' >/dev/null 2>&1 || true
+    if [[ -f $state/qemu.pid ]]; then
+      pid=$(cat "$state/qemu.pid")
+      for ((i = 0; i < 30; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    fi
+    stop_qemu
+    if [[ $reset_vars == "yes" ]]; then
+      cp "$fresh_vars" "$state/vars.fd" || return 1
+    fi
+    start_qemu "$mode" || return 1
+    wait_ssh 300 unlock || return 1
+    guest 'timeout 180 systemctl is-system-running --wait >/dev/null 2>&1 || true'
+  }
+
+  sb_switched=yes
+  if [[ $(a boot_loader) != "systemd-boot" ]]; then
+    if guest 'sudo omarchy-boot-switch --check && sudo omarchy-boot-switch --yes' >>"$out/secure-boot.log" 2>&1 &&
+      sb_reboot standard &&
+      [[ $(guest 'sed -n "s/^phase=//p" /var/lib/omarchy/boot/state | tail -1' | tr -d '\r\n') == "promoted" ]] &&
+      sb_reboot standard &&
+      [[ $(guest 'sed -n "s/^phase=//p" /var/lib/omarchy/boot/state | tail -1' | tr -d '\r\n') == "active" ]]; then
+      sb_switched=yes
+    else
+      sb_switched=no
+    fi
+  fi
+  check "Bootloader is active systemd-boot for Secure Boot (switched: $sb_switched)" test "$sb_switched" = yes
+
+  sb_enabled=no
+  sb_status=no
+  sb_failed=unknown
+  if [[ $sb_switched == "yes" ]]; then
+    if guest 'for attempt in 1 2 3; do sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Sy --noconfirm --needed omarchy-boot-secure sbctl sbsigntools systemd-boot-omarchy-signed && break; [ "$attempt" -lt 3 ] || exit 1; sleep 10; done' >>"$out/secure-boot.log" 2>&1 &&
+      sb_reboot secboot yes &&
+      guest 'sudo omarchy-boot-secure --check && sudo omarchy-boot-secure enable --yes' >>"$out/secure-boot.log" 2>&1; then
+      sb_enabled=yes
+      if sb_reboot secboot; then
+        if guest 'sudo omarchy-boot-secure status' >"$out/secure-boot-status.txt" 2>&1; then
+          sb_status=yes
+        fi
+        if sb_failed_out=$(guest 'systemctl --failed --no-legend --plain' 2>/dev/null); then
+          sb_failed=$(printf "%s" "$sb_failed_out" | xargs)
+        else
+          sb_failed="ssh-failed"
+        fi
+      fi
+    fi
+  fi
+  check "omarchy-boot-secure enabled in Setup Mode (got: $sb_enabled)" test "$sb_enabled" = yes
+  check "omarchy-boot-secure status passed all 14 checks under enforcing OVMF (got: $sb_status)" test "$sb_status" = yes
+  check "No failed units under enforcing Secure Boot (${sb_failed:-none})" test -z "$sb_failed"
 fi
 
 row() { printf '| %s | %s | %s |\n' "$1" "$(b "$2")" "$(a "$2")"; }

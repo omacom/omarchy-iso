@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import time
@@ -29,6 +31,32 @@ WAIT_DEVICE_TIMEOUT = 10.0
 WAIT_DEVICE_INTERVAL = 0.2
 
 _SFDISK_PART_RE = re.compile(r"^(\S+)\s*:\s*start=\s*(\d+),\s*size=\s*(\d+)\b")
+
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+XBOOTLDR_TYPE = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
+# Beside Windows, systemd-boot starts from Windows' ESP, mounted here, and the
+# partition the install made holds the boot images at /boot as an XBOOTLDR
+# partition (omarchy-boot-partitions in the runtime).
+WINDOWS_ESP_MOUNT = "/efi"
+WINDOWS_BOOT_MANAGER = "EFI/Microsoft/Boot/bootmgfw.efi"
+# systemd-boot (about 150 KB) and loader.conf, with room for FAT's clusters and
+# the random seed systemd-boot keeps beside them.
+WINDOWS_ESP_MIN_FREE = 1024 * 1024
+# Where omarchy-boot-switch install writes on Windows' ESP. An ESP that has
+# EFI/systemd or anything under loader/ other than random-seed already belongs
+# to another systemd-boot and is declined.
+def _existing_systemd_boot(esp: Path) -> list[str]:
+    """Paths on `esp` showing another systemd-boot owns it; a lone
+    loader/random-seed left by a 2-ESP UKI boot (systemd/systemd#43818)
+    does not."""
+    found = []
+    if (esp / "EFI/systemd").exists():
+        found.append("EFI/systemd")
+    loader = esp / "loader"
+    if loader.exists():
+        if not loader.is_dir() or any(p.name.lower() != "random-seed" for p in loader.iterdir()):
+            found.append("loader")
+    return found
 
 
 def free_space_plan(ctx) -> dict | None:
@@ -163,7 +191,6 @@ def validate_free_space_plan(ctx) -> Path:
         raise RuntimeError(f"free_space_plan targets the boot medium disk: {resolved}")
 
     needs_mklabel = _require_strict_bool(plan, "needs_mklabel")
-    encrypt = _require_strict_bool(plan, "encrypt")
     efi_start = _require_strict_int(plan, "efi_start_b")
     efi_end = _require_strict_int(plan, "efi_end_b")
     root_start = _require_strict_int(plan, "root_start_b")
@@ -210,23 +237,23 @@ def validate_free_space_plan(ctx) -> Path:
                     f"but {len(existing)} partition(s) already exist"
                 )
 
-    if encrypt:
-        password = (getattr(ctx, "user_credentials", None) or {}).get("encryption_password") or ""
-        if not password:
-            raise RuntimeError("free_space_plan has encrypt=True but encryption_password is missing")
+    # Every install is encrypted, a free-space one too.
+    password = (getattr(ctx, "user_credentials", None) or {}).get("encryption_password") or ""
+    if not password:
+        raise RuntimeError("free-space install needs encryption_password in user_credentials.json")
 
     return resolved
 
 
-def settle_disk_devices(disk: str, timeout: float = 30.0) -> None:
+def settle_disk_devices(disk: str, timeout: float = 30.0):
     """Settle udev for `disk` without stranding on systemd-udevd's EVENT_LOCKED
     200 ms + 1 s retry timer.
 
     Delegates to the shared `disk_udev.settle_disk` watchdog, which probes with
     non-blocking O_RDONLY `flock(LOCK_EX | LOCK_NB)` and nudges via sysfs
-    `uevent` `"change\\n"` when the disk is unlocked.
+    `uevent` `"change\\n"` when the disk is unlocked. Returns udevadm's result.
     """
-    disk_udev.settle_disk(
+    return disk_udev.settle_disk(
         disk,
         lambda: subprocess.run(
             ["udevadm", "settle", f"--timeout={int(timeout)}"],
@@ -330,7 +357,7 @@ def _run_disk_cmd(cmd: list[str], desc: str) -> None:
 
 def execute_free_space_plan(ctx) -> None:
     """Execute `omarchy_install.free_space_plan`: partition, settle, wipefs,
-    optional in-process deferred LUKS2, mkfs.btrfs -K + subvolumes + mounts,
+    in-process deferred LUKS2, mkfs.btrfs -K + subvolumes + mounts,
     mkfs.fat + typed mount -t vfat, populate storage intent, and verify."""
     from .phases_impl import (
         _boot_intent,
@@ -345,7 +372,6 @@ def execute_free_space_plan(ctx) -> None:
     assert plan is not None
 
     needs_mklabel = plan["needs_mklabel"]
-    encrypt = plan["encrypt"]
     efi_start = plan["efi_start_b"]
     efi_end = plan["efi_end_b"]
     root_start = plan["root_start_b"]
@@ -365,6 +391,7 @@ def execute_free_space_plan(ctx) -> None:
             ["parted", "--script", disk, "set", str(efi_num), "esp", "on"],
             f"flagging partition {efi_num} as ESP on {disk}",
         )
+        ctx.state["free_space_efi_part"] = efi_num
         efi_dev = partition_path(disk, efi_num)
         root_dev = partition_path(disk, root_num)
         if not (_is_block_device(efi_dev) and _is_block_device(root_dev)):
@@ -379,19 +406,20 @@ def execute_free_space_plan(ctx) -> None:
         _run_disk_cmd(["wipefs", "-af", efi_dev], f"clearing stale signatures on {efi_dev}")
         _run_disk_cmd(["wipefs", "-af", root_dev], f"clearing stale signatures on {root_dev}")
 
-    luks_uuid: str | None = None
-    if encrypt:
-        with _time_step("FS.free_space_luks"):
-            passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
-            deferred = format_and_open_luks(root_dev, "omarchy_root", passphrase)
-            if deferred is not None:
-                ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
-            root_mapper = "/dev/mapper/omarchy_root"
-            luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
-            if not luks_uuid:
-                raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
-    else:
-        root_mapper = root_dev
+    with _time_step("FS.free_space_luks"):
+        passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
+        deferred = format_and_open_luks(
+            root_dev,
+            "omarchy_root",
+            passphrase,
+            staged_keyslot=bool(getattr(ctx, "defer_provisioning", False)),
+        )
+        if deferred is not None:
+            ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
+        root_mapper = "/dev/mapper/omarchy_root"
+        luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
+        if not luks_uuid:
+            raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
 
     with _time_step("FS.free_space_mkfs_and_mount"):
         # -K skips whole-device TRIM on this throwaway btrfs (the root image overwrites
@@ -416,7 +444,7 @@ def execute_free_space_plan(ctx) -> None:
                 pass
 
         _run_disk_cmd(
-            ["mount", "-o", "noatime,compress=zstd,subvol=@", root_mapper, str(ctx.target)],
+            ["mount", "-o", "noatime,compress=zstd:1,subvol=@", root_mapper, str(ctx.target)],
             f"mounting target root {ctx.target}",
         )
         esp_target = ctx.target / esp_mount.lstrip("/")
@@ -426,7 +454,7 @@ def execute_free_space_plan(ctx) -> None:
 
         for subvol, rel in (("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")):
             _run_disk_cmd(
-                ["mount", "-o", f"noatime,compress=zstd,subvol={subvol}", root_mapper, str(ctx.target / rel)],
+                ["mount", "-o", f"noatime,compress=zstd:1,subvol={subvol}", root_mapper, str(ctx.target / rel)],
                 f"mounting /{rel}",
             )
 
@@ -445,6 +473,208 @@ def execute_free_space_plan(ctx) -> None:
         verify_pre_mounted_root_empty(ctx, root_mapper)
 
     info(f"› free-space layout ready: esp={efi_dev} root={root_dev} mapper={root_mapper}")
+
+
+def _disk_partitions(disk: str) -> list[dict]:
+    """Every partition on `disk` as lsblk -P lists it: NAME, PARTTYPE, FSTYPE,
+    PARTUUID (lower case), with "" for what it can't read."""
+    listing = capture(["lsblk", "-npP", "-o", "NAME,TYPE,PARTTYPE,FSTYPE,PARTUUID", disk])
+    parts = []
+    for line in listing.stdout.splitlines():
+        fields = dict(field.split("=", 1) for field in shlex.split(line) if "=" in field)
+        if fields.get("TYPE") == "part":
+            parts.append({key: fields.get(key, "").lower() if key != "NAME" else fields.get(key, "")
+                          for key in ("NAME", "PARTTYPE", "FSTYPE", "PARTUUID")})
+    return parts
+
+
+def select_windows_esp(disk: str, windows_guids: set[str], exclude: str | None = None) -> tuple[str | None, str]:
+    """The ESP on `disk` that a "Windows Boot Manager" boot entry starts
+    \\EFI\\Microsoft\\Boot\\bootmgfw.efi from, by its GPT partition GUID, and
+    why not where there is none to choose for certain: no such entry, none or
+    several matching ESPs, or an XBOOTLDR partition already on the disk, which
+    systemd-boot would read instead of Omarchy's."""
+    parts = _disk_partitions(disk)
+    if any(p["PARTTYPE"] == XBOOTLDR_TYPE for p in parts):
+        return None, "the disk already has an XBOOTLDR partition, which systemd-boot would read instead"
+    if not windows_guids:
+        return None, "no Windows Boot Manager boot entry starts \\EFI\\Microsoft\\Boot\\bootmgfw.efi from a GPT partition"
+    matches = [p["NAME"] for p in parts
+               if p["NAME"] != exclude and p["PARTTYPE"] == ESP_TYPE and p["FSTYPE"] == "vfat"
+               and p["PARTUUID"] in windows_guids]
+    if len(matches) != 1:
+        return None, ("no ESP on this disk is the one Windows Boot Manager starts from" if not matches
+                      else f"Windows Boot Manager's entries name {len(matches)} ESPs on this disk")
+    return matches[0], ""
+
+
+def _partition_row(disk: str, part: int) -> tuple[int, int] | None:
+    _, rows = _read_partition_table(disk)
+    return next(((start, size) for num, start, size in rows if num == part), None)
+
+
+def _set_partition_type(disk: str, part: int, device: str, parttype: str) -> bool:
+    """Set partition `part`'s GPT type and check it took: read back from the
+    disk, and as udev now reports it for lsblk and the boot tooling."""
+    if subprocess.run(["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", disk, str(part), parttype],
+                      capture_output=True, text=True, check=False).returncode != 0:
+        return False
+    written = capture(["sfdisk", "--part-type", disk, str(part)]).stdout.strip().lower()
+    triggered = subprocess.run(["udevadm", "trigger", "--action=change", device],
+                               capture_output=True, check=False).returncode == 0
+    settled = getattr(settle_disk_devices(disk), "returncode", 1) == 0
+    seen = capture(["lsblk", "-dno", "PARTTYPE", device]).stdout.strip().lower()
+    return written == parttype and triggered and settled and seen == parttype
+
+
+def _retype_boot_partition(disk: str, part: int, device: str, mountpoint: Path) -> bool:
+    """Make the install's new EFI partition an XBOOTLDR partition, unmounted
+    while it changes, its geometry and type checked after. Where that doesn't
+    hold, it gets the EFI type back, checked the same way, and False says the
+    install keeps it as its ESP; an EFI type that won't come back stops the
+    install."""
+    before = _partition_row(disk, part)
+    if before is None or subprocess.run(["umount", str(mountpoint)], capture_output=True, check=False).returncode != 0:
+        return False
+    retyped = _set_partition_type(disk, part, device, XBOOTLDR_TYPE) and _partition_row(disk, part) == before
+    if not retyped:
+        if not (_set_partition_type(disk, part, device, ESP_TYPE) and _partition_row(disk, part) == before):
+            raise RuntimeError(f"{device} could not be made an XBOOTLDR partition, and its EFI type would not come back")
+        info(f"› could not make {device} an XBOOTLDR partition; Omarchy keeps an EFI partition of its own")
+    _run_disk_cmd(["mount", "-t", "vfat", device, str(mountpoint)], f"mounting {device} at {mountpoint}")
+    return retyped
+
+
+def boot_beside_windows(ctx, windows_guids: set[str]) -> str | None:
+    """Turn the free-space install's new EFI partition into an XBOOTLDR
+    partition beside the ESP Windows Boot Manager's boot entry names on the
+    same disk, and mount that ESP read-only at WINDOWS_ESP_MOUNT, where
+    systemd-boot and loader.conf go and nothing else. Windows keeps booting
+    from its own ESP. Everything is checked before anything changes; where any
+    of it doesn't hold, this declines, returning None, and the install keeps
+    the EFI partition it made, as before. Returns Windows' ESP."""
+    plan = free_space_plan(ctx)
+    storage = ctx.omarchy_install.setdefault("storage", {})
+    boot = ctx.omarchy_install.setdefault("boot", {})
+    own, part = storage.get("esp_device"), ctx.state.get("free_space_efi_part")
+    if plan is None or not own or part is None:
+        return None
+    disk = str(Path(plan["disk"]).resolve())
+    if _read_partition_table(disk)[0] != "gpt":
+        return None
+    windows_esp, reason = select_windows_esp(disk, windows_guids, exclude=own)
+    if windows_esp is None:
+        info(f"› Omarchy keeps an EFI partition of its own: {reason}")
+        return None
+
+    # Read-only until the install writes: what is there, and whether it fits.
+    mountpoint = ctx.target / WINDOWS_ESP_MOUNT.lstrip("/")
+    mountpoint.mkdir(parents=True, exist_ok=True)
+    if subprocess.run(["mount", "-t", "vfat", "-o", "ro", windows_esp, str(mountpoint)],
+                      capture_output=True, check=False).returncode != 0:
+        info(f"› Windows' ESP {windows_esp} would not mount; Omarchy keeps an EFI partition of its own")
+        return None
+    fs_stat = os.statvfs(mountpoint)
+    free = fs_stat.f_bavail * fs_stat.f_frsize
+    declined = ""
+    if not (mountpoint / WINDOWS_BOOT_MANAGER).is_file():
+        declined = f"Windows' ESP {windows_esp} has no {WINDOWS_BOOT_MANAGER}"
+    elif _existing_systemd_boot(mountpoint):
+        declined = f"Windows' ESP {windows_esp} already has another systemd-boot on it"
+    elif free < WINDOWS_ESP_MIN_FREE:
+        declined = f"Windows' ESP {windows_esp} has {free // 1024} KB free, too little for systemd-boot"
+    boot_mount = ctx.target / (boot.get("esp_mount") or "/boot").lstrip("/")
+    if declined or not _retype_boot_partition(disk, part, own, boot_mount):
+        subprocess.run(["umount", str(mountpoint)], capture_output=True, check=False)
+        if declined:
+            info(f"› Omarchy keeps an EFI partition of its own: {declined}")
+        return None
+
+    boot["xbootldr_mount"] = boot.get("esp_mount") or "/boot"
+    boot["esp_mount"] = WINDOWS_ESP_MOUNT
+    # Windows' fallback loader stays Windows'.
+    boot["enable_fallback"] = False
+    storage["xbootldr_device"] = own
+    storage["esp_device"] = windows_esp
+    ctx.state["windows_esp"] = windows_esp
+    partuuid = capture(["lsblk", "-dno", "PARTUUID", windows_esp]).stdout.strip().lower()
+    ctx.state["windows_esp_mount"] = {"device": windows_esp, "partuuid": partuuid, "mount": str(mountpoint)}
+    info(f"› beside Windows: systemd-boot on Windows' ESP {windows_esp} at {WINDOWS_ESP_MOUNT}, "
+         f"boot images on {own} (XBOOTLDR) at {boot['xbootldr_mount']}")
+    return windows_esp
+
+
+def _mounted_windows_esp(saved: dict) -> bool:
+    """Whether what is mounted at Windows' ESP's mountpoint is still that ESP,
+    by GPT partition GUID."""
+    source = capture(["findmnt", "-no", "SOURCE", saved["mount"]]).stdout.strip()
+    mounted = capture(["lsblk", "-dno", "PARTUUID", source]).stdout.strip().lower() if source else ""
+    return bool(mounted) and mounted == saved["partuuid"]
+
+
+def start_windows_esp_publication(ctx) -> None:
+    """Before omarchy-boot-switch install writes to Windows' ESP: check it is
+    still that ESP and that neither EFI/systemd nor loader appeared since, arm
+    the rollback, and remount it read-write (leaving it writable for later
+    steps such as OEM setup hooks)."""
+    saved = ctx.state["windows_esp_mount"]
+    if not _mounted_windows_esp(saved):
+        raise RuntimeError(f"{saved['mount']} isn't Windows' ESP {saved['device']} any more")
+    esp = Path(saved["mount"])
+    if taken := _existing_systemd_boot(esp):
+        raise RuntimeError(f"{', '.join(taken)} appeared on Windows' ESP, and the install won't write over it")
+    ctx.state["windows_esp_written"] = True
+    _run_disk_cmd(["mount", "-o", "remount,rw", saved["mount"]], "remounting Windows' ESP read-write")
+
+
+def restore_windows_esp(ctx) -> None:
+    """After a failed install, remove what this run wrote on Windows' ESP
+    (`EFI/systemd` and everything under `loader` except any pre-existing
+    `random-seed`), leaving everything else alone."""
+    state = getattr(ctx, "state", None)
+    saved = state.get("windows_esp_mount") if isinstance(state, dict) else None
+    if not saved or not state.get("windows_esp_written"):
+        return
+    esp = Path(saved["mount"])
+    if not _mounted_windows_esp(saved):
+        info(f"› Windows' ESP: {esp} isn't Windows' ESP {saved['device']} any more; leaving it alone")
+        return
+    subprocess.run(["mount", "-o", "remount,rw", str(esp)], capture_output=True, check=False)
+    problems = []
+    systemd_dir = esp / "EFI/systemd"
+    if systemd_dir.exists():
+        try:
+            if systemd_dir.is_dir() and not systemd_dir.is_symlink():
+                shutil.rmtree(systemd_dir)
+            else:
+                systemd_dir.unlink()
+        except OSError as exc:
+            problems.append(f"could not remove EFI/systemd: {exc}")
+    loader_dir = esp / "loader"
+    if loader_dir.is_dir() and not loader_dir.is_symlink():
+        for entry in list(loader_dir.iterdir()):
+            if entry.name.lower() == "random-seed":
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError as exc:
+                problems.append(f"could not remove loader/{entry.name}: {exc}")
+        try:
+            if not any(loader_dir.iterdir()):
+                loader_dir.rmdir()
+        except OSError as exc:
+            problems.append(f"could not remove loader: {exc}")
+    if subprocess.run(["sync", "-f", str(esp)], capture_output=True, check=False).returncode != 0:
+        problems.append("sync failed")
+    if problems:
+        for problem in problems:
+            info(f"› Windows' ESP: {problem}")
+        return
+    state.pop("windows_esp_written", None)
+    info("› Windows' ESP is as it was")
 
 
 def rollback_free_space_parts(ctx) -> None:

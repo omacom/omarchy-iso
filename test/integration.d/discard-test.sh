@@ -16,7 +16,9 @@
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
-base_image_ready || { echo "No base image; run this through ./test/integration" >&2; exit 1; }
+[[ -f $SSH_KEY ]] || ssh-keygen -t ed25519 -N "" -q -C "omarchy-integration" -f "$SSH_KEY"
+detect_packages
+build_cidata
 
 DISCARD_DISK="$RUN_DIR/discard.qcow2"
 qemu-img create -f qcow2 "$DISCARD_DISK" "${DISK_GB}G" >/dev/null
@@ -38,12 +40,12 @@ gib=$((1024 * 1024 * 1024))
 log "Boot 1: leaving ${fill_gib} GiB of old data at the end of the disk"
 start_vm "$DISCARD_DISK" "$RUN_DIR/fill-serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
-  -device ide-cd,drive=cdrom0,bootindex=2
+  "${CDROM_DEVICE_ARGS[@]}"
 bootstrap_live_root_ssh
 # 64 MiB blocks: seek and count are in blocks, 16 to the GiB. Detached, so the
 # wait below bounds it (a host disk that fills pauses the guest, and an SSH
 # session would wait on it forever); it powers the VM off when done.
-printf '%s\n' "exec >/dev/ttyS0 2>&1" \
+printf '%s\n' "exec >$SERIAL_DEV 2>&1" \
   "dd if=/dev/urandom of=/dev/vda bs=64M seek=$((fill_start_gib * 16)) count=$((fill_gib * 16)) status=none" \
   sync poweroff >"$RUN_DIR/fill"
 ssh_live_root 'cat >/tmp/fill' <"$RUN_DIR/fill"

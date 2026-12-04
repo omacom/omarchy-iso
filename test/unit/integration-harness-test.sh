@@ -144,11 +144,9 @@ echo "ok - the guest's script waits for the owner, installs the key once and ope
 
 # --------------------------------------- the install wait keeps to its budget
 #
-# An encrypted BIOS install whose unlock prompt is typed into blind, sample
-# after sample, still times out after INSTALL_TIMEOUT, not later.
+# A BIOS install whose unlock prompt is typed into blind, sample after sample, still times out after INSTALL_TIMEOUT, not later.
 
 take wait_for_unattended_install answer_luks_prompt
-ENCRYPT=true
 INSTALL_TIMEOUT=600
 ssh_guest() { false; }
 ocr_screen() { echo "OMARCHY"; } # the logo and nothing else, for ever
@@ -158,10 +156,10 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the logo"
-((status == 1)) || fail "a boot stuck at the logo did not time out (status $status): $(tail -n3 "$work/out")"
-grep -q "Timed out after ${INSTALL_TIMEOUT}s" "$work/out" || fail "no timeout message: $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s"
-echo "ok - typing the passphrase blind counts against the install timeout"
+((status == 1)) || fail "a boot stuck at the logo did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a stuck logo prompt did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a boot stuck at the logo fails fast after repeated unlock attempts"
 
 # The same for a passphrase prompt OCR can read, typed into again and again
 # (a passphrase the guest keeps refusing).
@@ -172,9 +170,10 @@ echo 0 >"$work/slept"
 run wait_for_unattended_install install
 slept=$(<"$work/slept")
 grep -qx ret "$work/pressed" || fail "the passphrase was never typed at the prompt"
-((status == 1)) || fail "a refused passphrase did not time out (status $status): $(tail -n3 "$work/out")"
-((slept <= INSTALL_TIMEOUT + 10)) || fail "a ${INSTALL_TIMEOUT}s budget took ${slept}s at the passphrase prompt"
-echo "ok - typing at the passphrase prompt counts against the install timeout"
+((status == 1)) || fail "a refused passphrase did not fail (status $status): $(tail -n3 "$work/out")"
+grep -q "LUKS prompt did not unlock after 5 attempts" "$work/out" || fail "no fail-fast unlock message: $(tail -n3 "$work/out")"
+((slept < INSTALL_TIMEOUT)) || fail "a refused passphrase did not fail fast (${slept}s >= ${INSTALL_TIMEOUT}s)"
+echo "ok - a refused passphrase fails fast without burning the install timeout"
 
 # Wall-clock budget: each poll's SSH/OCR time counts against INSTALL_TIMEOUT,
 # not only the loop's sleep 10. (ssh_guest runs directly in the loop rather
@@ -326,6 +325,18 @@ run wait_for_unattended_install install "$serial_rebooted"
 [[ ! -s $bootstrap_log && ! -s $ssh_live_cmds ]] ||
   fail "post-reboot timeout tried to collect from the live ISO: $(cat "$bootstrap_log" "$ssh_live_cmds")"
 echo "ok - post-reboot timeout skips live failure artifact collection"
+
+# 5) Fallback UEFI reboot (full-nvram, no named Limine/Omarchy Boot entry) still
+# sets first_boot_at via the second BdsDxe boot line and unlocks the disk.
+serial_fallback="$work/serial-fallback.log"
+printf '%s\n'   'BdsDxe: starting Boot0002 "UEFI QEMU QEMU CD-ROM "'   'BdsDxe: starting Boot0001 "UEFI Misc Device"' >"$serial_fallback"
+installed_system_started "$serial_fallback" || fail "fallback UEFI reboot was not detected by installed_system_started"
+echo "ok - fallback UEFI reboot (full-nvram) is detected as installed system start"
+: >"$work/serial-empty.log"
+err=$(installed_system_started "$work/serial-empty.log" 2>&1) && fail "empty serial log matched installed_system_started"
+[[ -z $err ]] || fail "empty serial log printed error: $err"
+err=$(installed_system_started "$work/serial-missing.log" 2>&1) && fail "missing serial log matched installed_system_started"
+[[ -z $err ]] || fail "missing serial log printed error: $err" 
 
 unset -f collect_live_failure_artifacts installed_system_started ssh_live_root bootstrap_live_root_ssh
 unset RUN_DIR
@@ -586,7 +597,7 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 
 # ------------------------------------------- the boot wait unlocks the disk
 #
-# Every boot of an encrypted install stops at the LUKS prompt, scenario
+# Every boot of an install stops at the LUKS prompt, scenario
 # overlays included. A busybox initramfs (systemd-boot's, omarchy-splash
 # Limine installs, and legacy BIOS or rebuilt Limine installs) asks
 # with the splash's field or Plymouth's lock field, which OCR reads as the logo
@@ -594,46 +605,53 @@ echo "ok - the factory first boot is typed into as us after its keyboard step"
 # not into a booted console.
 
 take wait_for_ssh answer_luks_prompt type_text
-ENCRYPT=true KB_LAYOUT=uk TYPE_LAYOUT=uk
+KB_LAYOUT=uk TYPE_LAYOUT=uk
 ssh_guest() { [[ $(paste -sd' ' "$work/pressed") == *"o m a r c h y ret"* ]]; }
-for screen in "OMARCHY" "A password is required to access the root volume:"; do
-  ocr_screen() { echo "$screen"; }
+for screen in "OMARCHY" "nmaeryy" "nmAgray" "$(printf 'nmAgray\nDE')" "" "A password is required to access the root volume:"; do
+  ocr_screen() { printf '%s' "$screen"; }
+  echo 0 >"$work/slept"
   : >"$work/pressed"
   run wait_for_ssh 300
+  slept=$(<"$work/slept")
   ((status == 0)) || fail "a boot at the prompt reading \"$screen\" was not unlocked: $(tail -n3 "$work/out")"
+  limit=6; [[ -n $screen ]] || limit=10
+  ((slept <= limit)) || fail "wait_for_ssh took ${slept}s to unlock \"$screen\" (expected <= ${limit}s)"
 done
-echo "ok - wait_for_ssh types the passphrase at a logo-only prompt and a readable one"
+echo "ok - wait_for_ssh unlocks shaded/garbled logo prompts fast (<= 6s)"
 
-ocr_screen() { echo "omarchy-test login:"; }
-: >"$work/pressed"
-run wait_for_ssh 60
-((status == 1)) || fail "a booted console without SSH did not time out (status $status): $(tail -n3 "$work/out")"
-[[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into a booted console: $(paste -sd' ' "$work/pressed")"
-echo "ok - wait_for_ssh types nothing into a booted console"
+for non_luks in "omarchy-test login:" "login:" "Reboot Now" "Booting"; do
+  ocr_screen() { echo "$non_luks"; }
+  : >"$work/pressed"
+  run wait_for_ssh 20
+  ((status == 1)) || fail "non-LUKS screen \"$non_luks\" did not time out (status $status): $(tail -n3 "$work/out")"
+  [[ ! -s $work/pressed ]] || fail "wait_for_ssh typed into \"$non_luks\": $(paste -sd' ' "$work/pressed")"
+done
+echo "ok - wait_for_ssh never types into login, reboot, or boot screens"
 
 # ------------------------------------------ --reuse-base and the settings
 #
 # --reuse-base boots the base image a saved install left in BASE_DIR, so
 # every setting that changes what was installed must give it its own folder:
-# the firmware, the variant, the keyboard, encryption, the UKI, the disk size
-# and the kernel. The default settings keep the folder they always had, so the bases
-# already saved are still found.
+# the firmware, the variant, the keyboard, the UKI, the disk size and the
+# kernel. The default settings keep the folder encrypted installs always had,
+# so the bases already saved are still found, and an unencrypted one from
+# before is not.
 
 # The naming is the top-level block from BASE_DIR= to RUN_DIR=.
 naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    ENCRYPT=false UKI=false DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false BOOT_LOADER="" DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
 }
 
-[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration ]] ||
+[[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk ENCRYPT=true UKI=true DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting
@@ -705,3 +723,78 @@ run check_first_boot_update_units "$units"
 ((status == 0)) || fail "a release ISO that ran the update units failed the install: $(cat "$work/out")"
 grep -q "First boot ran the ConditionNeedsUpdate= units" "$work/out" || fail "the release's first boot was not noted: $(cat "$work/out")"
 echo "ok - only an install from this tree fails for running the first boot's update units"
+
+# ------------------------------------------ aarch64 host support in base-test.sh
+#
+# When run on an aarch64 host, base-test.sh must configure AAVMF firmware,
+# aa64 EFI names, the ARM mirror, virtio-scsi CD-ROM, and ttyAMA0 serial
+# without breaking x86_64 defaults.
+
+take cidata_cloud_init
+eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$harness"; echo '}')"
+HOST_ARCH=aarch64
+DISK_GB=40 UKI=false BOOT_LOADER="" INSTALL_KERNEL=linux-omarchy KB_LAYOUT=us
+GUEST_HOSTNAME=omarchy-test SETTINGS_PACKAGE=omarchy-settings RUNTIME_PACKAGE=omarchy
+CIDATA_IMG="$work/cidata-arm64.img"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mkfs.vfat"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mcopy"
+chmod +x "$work/bin/mkfs.vfat" "$work/bin/mcopy"
+build_cidata
+arm_cfg="$BASE_DIR/cidata/user_configuration.json"
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_aa64.efi ]] \
+  || fail "aarch64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *"arm-mirror.omarchy.org"* ]] \
+  || fail "aarch64 build_cidata did not use arm-mirror.omarchy.org"
+echo "ok - build_cidata uses aa64 EFI binary and arm-mirror on aarch64"
+
+HOST_ARCH=x86_64
+build_cidata
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_x64.efi ]] \
+  || fail "x86_64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *'mirror.omarchy.org/$repo/os/$arch'* ]] \
+  || fail "x86_64 build_cidata lost x86 mirror URL"
+echo "ok - build_cidata keeps x64 EFI binary and x86 mirror on x86_64"
+
+take start_vm
+for bin in qemu-system-aarch64 qemu-system-x86_64; do
+  printf '#!/bin/sh\nprintf "%%s\\n" "$0" "$@" >"%s/%s.args"\n' "$work" "$bin" >"$work/bin/$bin"
+  chmod +x "$work/bin/$bin"
+done
+FIRMWARE=uefi OVMF_CODE="$work/code.fd" ACTIVE_OVMF="$work/vars.fd"
+MEMORY=8192 DISK_CACHE="" OMARCHY_DISK_DRIVE_OPTS="" CPU_FLAGS=""
+SSH_PORT=2322 NETDEV_EXTRA="" NIC_EXTRA="" QMP_SOCK="$work/qmp.sock" PIDFILE="$work/qemu.pid"
+
+HOST_ARCH=aarch64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-aarch64" "$work/qemu-system-aarch64.args" || fail "start_vm did not invoke qemu-system-aarch64"
+grep -qxF "virtio-gpu-pci" "$work/qemu-system-aarch64.args" || fail "start_vm missing virtio-gpu-pci on aarch64"
+grep -qxF "qemu-xhci" "$work/qemu-system-aarch64.args" || fail "start_vm missing qemu-xhci on aarch64"
+grep -qxF "usb-kbd" "$work/qemu-system-aarch64.args" || fail "start_vm missing usb-kbd on aarch64"
+echo "ok - start_vm launches qemu-system-aarch64 with virt/xhci/virtio-gpu on aarch64"
+
+HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail "start_vm did not invoke qemu-system-x86_64"
+grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
+echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
+
+# ------------------------------------------ parallel Secure Boot wave runner
+#
+# secure-boot-test.sh runs independent SB overlays in parallel waves; verify
+# the wave runner aggregates pass/fail counts, catches silent non-zero exits,
+# and replays worker logs cleanly.
+
+sb_script="$ROOT/test/integration.d/secure-boot-test.sh"
+bash -n "$sb_script"
+take_from "$sb_script" sb_worker_limit run_sb_wave
+stop_sb_vm() { :; }
+SB_RUN_DIR="$work/sb-wave"
+mkdir -p "$SB_RUN_DIR"
+SB_BASE_PORT=2400 MEMORY=8192 FAILURES=0 KNOWN_FAILURES=0 WAVE_PIDS=()
+sb_ok() { echo "ok - worker ran on port $SSH_PORT"; }
+sb_fail_count() { echo "not ok - counted failure"; FAILURES=2; KNOWN_FAILURES=1; }
+sb_fail_exit() { echo "boom"; exit 7; }
+run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>&1
+((FAILURES == 3)) || fail "run_sb_wave expected FAILURES=3 (2 counted + 1 exit), got $FAILURES"
+((KNOWN_FAILURES == 1)) || fail "run_sb_wave expected KNOWN_FAILURES=1, got $KNOWN_FAILURES"
+grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
+grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
+echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"

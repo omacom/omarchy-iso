@@ -63,8 +63,8 @@ def build_phases(ctx: InstallContext):
         ("Finalizing boot and user",   finalize_boot_and_user),
         ("Configuring login",          configure_login),
         *([("Configuring SSH access", configure_ssh_access)] if ctx.authorized_keys_path is not None else []),
-        # DEV ONLY (N1x bring-up): listed only on images that carry the script.
-        *([("DEV ONLY: N1x debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
+        # DEV ONLY (RTX Spark bring-up): listed only on images that carry the script.
+        *([("DEV ONLY: RTX Spark debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
         *([("Configuring Tailscale", configure_tailscale)] if ctx.tailscale_authkey_path is not None else []),
         ("Configuring DNS resolver",   configure_dns_resolver),
         # Listed only where an OEM ISO's build was given scripts. Last before

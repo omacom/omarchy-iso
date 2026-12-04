@@ -14,6 +14,28 @@ OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}"
 # profiledef.sh reads these in the mkarchiso environment.
 export OMARCHY_ARCH OMARCHY_KERNEL OMARCHY_OEM_INSTALL OMARCHY_PRESET OMARCHY_FAST_COMPRESSION
 
+# A step that fails must fail the build wherever it runs: errexit misses it in
+# an `if`, behind `||`, and in a hardware layer the build can do without. What
+# is noted here fails the build at the end. Bash runs the function for every
+# command it cannot find, in every bash script under this one; inside a chroot
+# there is no such file, and builder/pacstrap-shim judges what runs there.
+export OMARCHY_SWALLOWED_ERRORS=/tmp/omarchy-swallowed-errors
+: >"$OMARCHY_SWALLOWED_ERRORS"
+chmod 666 "$OMARCHY_SWALLOWED_ERRORS" # --local-source runs makepkg as a user
+command_not_found_handle() {
+  echo "${BASH_SOURCE[1]:-bash}: line ${BASH_LINENO[0]:-0}: $1: command not found" >&2
+  [[ ! -f $OMARCHY_SWALLOWED_ERRORS ]] || echo "${BASH_SOURCE[1]:-bash}: $1: command not found" >>"$OMARCHY_SWALLOWED_ERRORS"
+  return 127
+}
+export -f command_not_found_handle
+fail_on_swallowed_errors() {
+  [[ ! -s $OMARCHY_SWALLOWED_ERRORS ]] && return 0
+  echo "ERROR: the build went on after these failures:" >&2
+  sort "$OMARCHY_SWALLOWED_ERRORS" | uniq -c >&2
+  return 1
+}
+export PATH="/builder/pacstrap-shim:$PATH"
+
 # shellcheck source=SCRIPTDIR/node-release.sh
 source /builder/node-release.sh
 # shellcheck source=SCRIPTDIR/arm64-kernel-image.sh
@@ -191,7 +213,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # avoids reinstalling already-current packages like e2fsprogs.
   pacman --noconfirm -Su --needed \
     arch-install-scripts dosfstools e2fsprogs libarchive libisoburn \
-    mtools squashfs-tools gcc patch jq grub btrfs-progs python \
+    mtools squashfs-tools gcc xxhash diffutils patch jq grub btrfs-progs python \
     "${local_build_packages[@]}"
   mkarchiso_command=/tmp/mkarchiso-aarch64
   cp /archiso/archiso/mkarchiso "$mkarchiso_command"
@@ -211,7 +233,7 @@ else
   # Full upgrade, not just -Sy: the pinned container can fall behind the mirror
   # it installs from. A plain -Sy install is then a partial upgrade — new packages
   # can link against a glibc the container doesn't have yet.
-  pacman --noconfirm -Syu archiso gcc jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
+  pacman --noconfirm -Syu archiso gcc xxhash diffutils jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
   # The x86_64 ISO gets a valid GPT, as the aarch64 one has
   # (builder/archiso-valid-gpt.patch says why).
   mkarchiso_command=/tmp/mkarchiso-x86_64
@@ -221,10 +243,10 @@ else
 fi
 
 # The root image writer (builder/omarchy-image-write.c): build-root-image.sh
-# packs the image with it below, and the live root ships it to write the image
-# at install time. The container's libzstd is the one the live root gets.
-# Built with Arch's own package flags (FORTIFY_SOURCE=3, stack clash
-# protection, CET, full RELRO), like every other binary in the live root.
+# seals the image with it below, and the live root ships it to write the image
+# at install time. The container's libzstd is the one the
+# live root gets. Built with Arch's own package flags (FORTIFY_SOURCE=3, stack
+# clash protection, CET, full RELRO), like every other binary in the live root.
 # Speed flags would not matter: the time is in libzstd and libc, which pick
 # their code for the CPU at run time (-O2, Arch's flags and -O3 -march=native
 # -flto all measure 0.78 s on the root image).
@@ -280,6 +302,14 @@ rm -rf "$build_cache_dir/airootfs/etc/xdg/reflector"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/iwd.service"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/ModemManager.service"
 
+# The live ISO's /etc/pacman.conf only enables the bundled [offline] repo with
+# SigLevel = Never, and both the installed system (omarchy-target-keyring-early)
+# and Try Omarchy build their own keyrings. Drop archiso's pacman-init.service
+# from live boot so gpg key generation and --populate never burn CPU beside
+# omarchy-luks-calibrate.service or an uncached luksFormat. Leave the unit file
+# unmasked so `systemctl start pacman-init` still works on demand.
+rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/pacman-init.service"
+
 # Bring in our archiso profile additions.
 cp -r /configs/* "$build_cache_dir/"
 install -Dm755 /usr/local/bin/omarchy-image-write "$build_cache_dir/airootfs/usr/local/bin/omarchy-image-write"
@@ -334,14 +364,14 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # the Qualcomm firmware staging before media discovery was proven with.
   rm -f "$build_cache_dir/airootfs/etc/initcpio/hooks/udev"
   boot_splash_kernel_options="quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0 disablehooks=plymouth plymouth.enable=0 "
-  # The N1x firmware's SPCR serial console would take the console from the
+  # The RTX Spark firmware's SPCR serial console would take the console from the
   # panel, hence console=tty0 acpi=nospcr.
   kernel_options="console=tty0 acpi=nospcr initramfs_async=0"
   if [[ -n $OMARCHY_SNAPDRAGON ]]; then
     # Snapdragon firmware hands the kernel no device tree. Once the live kernel
-    # and initramfs exist, wrap them in a UKI that carries the device trees the
-    # kernel package ships; GRUB chainloads it where there is one
-    # (configs/grub/grub.cfg).
+    # and initramfs exist, build omarchy-live.efi (systemd-stub, kernel, .hwids
+    # and DTBs) alongside a separate Qualcomm initramfs; GRUB boots them with
+    # linux + initrd so Ventoy can hook the initramfs (configs/grub/grub.cfg).
     install -Dm0644 /builder/qualcomm/live-uki.sh "$build_cache_dir/airootfs/root/qualcomm-live-uki.sh"
     # Into the live root's customize_airootfs.sh, ahead of its pruning of the
     # mirror, which can end the script early.
@@ -515,6 +545,40 @@ if (( ! offlinedb_seeded )); then
   pacman --config "$online_pacman_conf" --noconfirm -Sy --dbpath /tmp/offlinedb >/dev/null
 fi
 
+# Extract required and optional runtime metadata in a single bsdtar pass.
+# bsdtar exits 1 with "<pattern>: Not found in archive" for every --include
+# pattern that matches nothing, even after extracting all present members.
+# Tolerate that condition alone so optional files absent from older runtimes
+# do not abort the build (and missing required files reach the actionable
+# errors below), while still surfacing any real archive or I/O failure.
+extract_runtime_metadata() {
+  local pkg=$1 dest=$2 err_file rc=0 unexpected
+  err_file=$(mktemp)
+  LC_ALL=C bsdtar -xf "$pkg" -C "$dest" \
+    --include='usr/share/omarchy/install/omarchy-base.packages' \
+    --include='usr/share/omarchy/install/omarchy-other.packages' \
+    --include='usr/share/omarchy/install/provisioning/setup-form.sh' \
+    --include='usr/share/omarchy/install/provisioning/progress-icon.sh' \
+    --include='usr/share/omarchy/install/provisioning/kmscon.sh' \
+    --include='usr/share/omarchy/install/provisioning/console-font.sh' \
+    --include='usr/share/omarchy/install/provisioning/console-font.py' \
+    --include='usr/share/omarchy/install/user/mise-work.sh' \
+    --include='usr/share/omarchy/install/omarchy-aarch64*.packages' \
+    --include='usr/share/omarchy/install/omarchy-other-aarch64.packages' \
+    --include='usr/share/omarchy/install/omarchy-x86_64-only.packages' \
+    --include='usr/bin/omarchy-hw-platform' \
+    2>"$err_file" || rc=$?
+  if (( rc != 0 )); then
+    unexpected=$(grep -Ev '^bsdtar: (.+: Not found in archive|Error exit delayed from previous errors)$' "$err_file" || true)
+    if [[ -n $unexpected ]] || ! grep -Eq '^bsdtar: .+: Not found in archive$' "$err_file"; then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      return "$rc"
+    fi
+  fi
+  rm -f "$err_file"
+}
+
 # Build the offline mirror: everything pacstrap might want during the target
 # install. With --local-source, the omarchy* packages we just built are
 # already in the mirror and we filter them out below. Without it, pacman -Sw
@@ -547,21 +611,7 @@ else
     exit 1
   fi
   mkdir -p /tmp/omarchy-pkglists
-  # Extract required and optional runtime metadata in a single archive pass
-  # (--include tolerates optional members absent from older runtimes).
-  bsdtar -xf "$omarchy_pkg" -C /tmp/omarchy-pkglists \
-    --include='usr/share/omarchy/install/omarchy-base.packages' \
-    --include='usr/share/omarchy/install/omarchy-other.packages' \
-    --include='usr/share/omarchy/install/provisioning/setup-form.sh' \
-    --include='usr/share/omarchy/install/provisioning/progress-icon.sh' \
-    --include='usr/share/omarchy/install/provisioning/kmscon.sh' \
-    --include='usr/share/omarchy/install/provisioning/console-font.sh' \
-    --include='usr/share/omarchy/install/provisioning/console-font.py' \
-    --include='usr/share/omarchy/install/user/mise-work.sh' \
-    --include='usr/share/omarchy/install/omarchy-aarch64*.packages' \
-    --include='usr/share/omarchy/install/omarchy-other-aarch64.packages' \
-    --include='usr/share/omarchy/install/omarchy-x86_64-only.packages' \
-    --include='usr/bin/omarchy-hw-platform'
+  extract_runtime_metadata "$omarchy_pkg" /tmp/omarchy-pkglists
   base_pkg_lists=(/tmp/omarchy-pkglists/usr/share/omarchy/install/omarchy-base.packages /tmp/omarchy-pkglists/usr/share/omarchy/install/omarchy-other.packages)
   for required_list in "${base_pkg_lists[@]}"; do
     if [[ ! -f $required_list ]]; then
@@ -580,7 +630,7 @@ fi
 # them apart and carry each one's setup and packages. Refuse a runtime from
 # before the platform detector, the Snapdragon setup or a platform's package
 # list: a Snapdragon laptop installed from it would have no device tree to boot
-# with, and a GB10 or an N1x would get none of its own packages.
+# with, and a GB10 or an RTX Spark would get none of its own packages.
 platform_lists=()
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   required_platform_files=(bin/omarchy-hw-platform install/omarchy-aarch64-n1x.packages install/omarchy-aarch64-gb10.packages)
@@ -610,7 +660,7 @@ fi
 
 # aarch64 takes the runtime's own default sets, as omarchy-pkg-defaults composes
 # them: the base list, then the aarch64 additions (zram-generator, rtkit) and a
-# platform's own (the N1x kernel and NVIDIA stack, say), minus the base packages
+# platform's own (the RTX Spark kernel and NVIDIA stack, say), minus the base packages
 # with no aarch64 build anywhere (its x86_64-only list). The installer asks the
 # machine which platform it is on and installs that platform's set, so the image
 # carries one list per platform and the plain aarch64 one for every other
@@ -860,14 +910,20 @@ fi
 # omarchy-security-functions): asked for by name, pacman would fetch the
 # published provider on top of the local build.
 if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
-  local_pkginfo=$(
-    for pkg in "${local_packages[@]}"; do
+  pkginfo_of() {
+    local pkg archive
+    for pkg; do
       for archive in "$offline_mirror_dir/$pkg"-[0-9]*.pkg.tar.*; do
         [[ $archive == *.sig ]] || bsdtar -xOf "$archive" .PKGINFO
       done
     done
-  )
-  mapfile -t local_provides < <(sed -n 's/^\(pkgname\|provides\) = //p' <<<"$local_pkginfo" | sed 's/[<>=].*//')
+  }
+  local_pkginfo=$(pkginfo_of "${local_packages[@]}")
+  # The boot swap package never goes into the image, so what it provides
+  # (omarchy-boot) still comes from the channel; the image would otherwise
+  # take it as omarchy's boot stack, and it conflicts with limine.
+  mapfile -t image_local_packages < <(printf '%s\n' "${local_packages[@]}" | grep -vx omarchy-boot-systemd || true)
+  mapfile -t local_provides < <(pkginfo_of "${image_local_packages[@]}" | sed -n 's/^\(pkgname\|provides\) = //p' | sed 's/[<>=].*//')
   mapfile -t local_depends < <(
     sed -n 's/^depend = //p' <<<"$local_pkginfo" | sed 's/[<>=].*//' |
       grep -Fxv -f <(printf '%s\n' "${local_provides[@]}") || true
@@ -1016,17 +1072,31 @@ if ! resolved_package_files="$(
 fi
 mapfile -t required_package_files <<< "$resolved_package_files"
 
-# UEFI installs swap the image's Limine stack for omarchy-boot-systemd, which
-# conflicts with it, so it is resolved in a transaction of its own and kept in
-# the mirror next to it. Built locally, it is kept with the other local builds
-# below and its dependencies came in with theirs. The installer finishes the
-# swap with the runtime's omarchy-boot-switch, so a runtime built from an
-# Omarchy checkout without it keeps Limine whatever the channel offers.
+# Fresh UEFI installs boot systemd-boot: the offline mirror ships
+# omarchy-boot-systemd, and the installer swaps Limine's stack for it (BIOS,
+# Intel Macs and installs into existing partitions keep Limine; see _boot_loader).
+# OMARCHY_ISO_BOOT_LOADER=limine keeps every install on Limine. Because
+# omarchy-boot-systemd conflicts with omarchy-boot, it is resolved in a
+# transaction of its own and kept in the mirror next to it. Built locally, it
+# is kept with the other local builds below and its dependencies came in with
+# theirs. The installer finishes the swap with the runtime's
+# omarchy-boot-switch. Asked for by name, systemd-boot that can't be had stops
+# the build; by default, a channel or checkout without it (stable before 4.6)
+# builds Limine and says so.
 boot_swap_package=""
-if [[ " ${local_packages[*]} " == *" omarchy-boot-systemd "* && -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
-  boot_swap_package=omarchy-boot-systemd
+without_swap() {
+  if [[ -n ${OMARCHY_ISO_BOOT_LOADER:-} ]]; then
+    echo "ERROR: $OMARCHY_ARCH: $1, so OMARCHY_ISO_BOOT_LOADER=systemd-boot can't be met" >&2
+    exit 1
+  fi
+  echo "WARNING: $OMARCHY_ARCH: $1; UEFI installs will boot Limine" >&2
+}
+if [[ ${OMARCHY_ISO_BOOT_LOADER:-systemd-boot} != "systemd-boot" ]]; then
+  echo "$OMARCHY_ARCH: OMARCHY_ISO_BOOT_LOADER=$OMARCHY_ISO_BOOT_LOADER; UEFI installs will boot Limine" >&2
 elif [[ -d /omarchy-source && ! -f /omarchy-source/bin/omarchy-boot-switch ]]; then
-  echo "$OMARCHY_ARCH: the Omarchy checkout has no omarchy-boot-switch; UEFI installs will boot Limine" >&2
+  without_swap "the Omarchy checkout has no omarchy-boot-switch"
+elif [[ " ${local_packages[*]} " == *" omarchy-boot-systemd "* && -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
+  boot_swap_package=omarchy-boot-systemd
 elif pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Sp omarchy-boot-systemd >/dev/null 2>&1; then
   boot_swap_package=omarchy-boot-systemd
   pacman --config "$online_pacman_conf" --noconfirm -Sw omarchy-boot-systemd \
@@ -1038,7 +1108,7 @@ elif pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Sp omarchy-b
   fi
   mapfile -t -O "${#required_package_files[@]}" required_package_files <<<"$swap_package_files"
 else
-  echo "$OMARCHY_ARCH: no repository offers omarchy-boot-systemd; UEFI installs will boot Limine" >&2
+  without_swap "no repository offers omarchy-boot-systemd"
 fi
 
 # The online transaction intentionally excludes packages built from the local
@@ -1066,19 +1136,6 @@ if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
     fi
     required_package_files+=("$local_package_file")
     local_package_files+=("$local_package_file")
-  done
-fi
-
-# Omarchy's boot splash is untested with systemd-boot: an image with it doesn't
-# ship omarchy-boot-systemd, whose UEFI installs would boot the two together.
-# Integrating them is its own work.
-if [[ -n $boot_swap_package ]]; then
-  for settings_file in "${required_package_files[@]}"; do
-    [[ $settings_file == "$OMARCHY_SETTINGS_PACKAGE"-[0-9]* ]] || continue
-    if bsdtar -tf "$offline_mirror_dir/$settings_file" etc/initcpio/install/omarchy-splash >/dev/null 2>&1; then
-      echo "ERROR: $OMARCHY_SETTINGS_PACKAGE has Omarchy's boot splash, which does not support $boot_swap_package yet" >&2
-      exit 1
-    fi
   done
 fi
 
@@ -1415,7 +1472,7 @@ write_root_image_sha256() {
   # (orchestrator prepare_install_target), so a truncated copy on a badly
   # flashed USB fails the install while it is still free to fail. Next to the
   # image, so it ships on the ISO beside it. A platform layer next to the image
-  # (the N1x's, build-root-image.sh) is listed in the same file, so the same
+  # (the RTX Spark's, build-root-image.sh) is listed in the same file, so the same
   # boot-time `sha256sum --check` covers it.
   (
     cd "$root_image_dir"
@@ -1426,9 +1483,9 @@ write_root_image_sha256() {
 
 stage_snapdragon_firmware() {
   # Snapdragon: each laptop's ADSP firmware, as plain files next to the
-  # root image with a SHA256SUMS list. The live UKI holds only linux-firmware's;
-  # the OEM packages' ADSP files are over 300 MiB, and GRUB has to place the
-  # whole UKI in memory (omarchy-iso#128). Without its ADSP a laptop never
+  # root image with a SHA256SUMS list. The Qualcomm live initramfs holds only
+  # linux-firmware's; the OEM packages' ADSP files are over 300 MiB, over the
+  # 128 MiB live initramfs gate (omarchy-iso#128). Without its ADSP a laptop never
   # reports its USB-C plug orientation, so a stick plugged in one way round runs
   # at USB 2. The live initramfs (qualcomm/early-startup) copies the files its
   # board names from here, checked against SHA256SUMS, before it starts the ADSP.
@@ -1737,6 +1794,9 @@ else
     "$mkarchiso_command" -v -w "$build_cache_dir/work/" -o "$iso_staging/" "$build_cache_dir/"
   echo "[timing] mkarchiso end $(date +%s)"
 fi
+
+# Before the ISO leaves the staging directory, whose trap removes it.
+fail_on_swallowed_errors || exit 1
 
 built_isos=()
 for iso in "$iso_staging"/*.iso; do

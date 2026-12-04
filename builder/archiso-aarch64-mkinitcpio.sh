@@ -90,8 +90,8 @@ configure_archiso_aarch64_mkinitcpio() {
   printf -v replacement 'HOOKS=(%s)' "${filtered_hooks[*]}"
   sed -i "s|^HOOKS=.*$|$replacement|" "$config"
 
-  # N1x firmware exposes the built-in keyboard to Limine, but Linux needs the
-  # I2C controller (MediaTek MT8901 IP on the N1x, ACPI NVDA0200; Tegra on
+  # RTX Spark firmware exposes the built-in keyboard to Limine, but Linux needs the
+  # I2C controller (MediaTek MT8901 IP on the RTX Spark, ACPI NVDA0200; Tegra on
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.

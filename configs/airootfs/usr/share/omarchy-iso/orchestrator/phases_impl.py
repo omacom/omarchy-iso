@@ -3,16 +3,17 @@
 Phase ordering (full-disk and protected/pre-mounted):
 
     prepare_live           → start the staged per-machine pacman keyring unit
-                             in tmpfs, disk cleanup when wiping, load
-                             configurator handlers (archinstall patch happens
-                             in the wrapper before Python imports it)
+                             in tmpfs, load configurator handlers (archinstall
+                             patch happens in the wrapper before Python imports
+                             it)
     prepare_install_target → everything that can fail before the disk is
                              touched: the pre-mounted target/ESP when the JSON
                              uses pre_mounted_config (a freshly made btrfs,
                              since the image replaces all of it), the root
                              image and its checksum, the package mirror's
                              checksums, and a disk layout the image can land
-                             on
+                             on, and that the install is encrypted; then disk
+                             cleanup when wiping
     arch_install_system    → one archinstall flow for partition/mount-or-use,
                              root image write, per-machine
                              package delta, Limine setup, useradd, fstab; the
@@ -21,7 +22,7 @@ Phase ordering (full-disk and protected/pre-mounted):
     run_system_finalizer   → arch-chroot root omarchy-apply-system, including Snapper
     finalize_limine_boot   → final Limine config/UKI build after hardware drop-ins
     run_chroot_finalizer   → arch-chroot -u user omarchy-provision-user
-    configure_login        → greetd login screen + encrypted-install autologin
+    configure_login        → greetd autologin behind the LUKS prompt
     configure_ssh_access   → authorized_keys for autoinstall; no-op otherwise
     configure_tailscale    → tailnet join staged for first boot; no-op otherwise
     validate_boot          → assert UKI / limine.conf / kernel cmdline are sane,
@@ -48,6 +49,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
@@ -57,8 +59,11 @@ from . import archinstall_adapter as arch
 from .command import capture, capture_identifier, require_text
 from .context import InstallContext, hw_platform, iso_kernel
 from .free_space import (
+    boot_beside_windows,
     execute_free_space_plan,
     free_space_plan,
+    restore_windows_esp,
+    start_windows_esp_publication,
     rollback_free_space_parts,
     validate_free_space_plan,
 )
@@ -178,8 +183,8 @@ def _time_step(label: str):
 
 # The root image: the invariant target system as a btrfs filesystem image
 # (build-root-image.sh), shipped as omarchy-root.sfs: a squashfs holding the raw
-# image as omarchy-root.img, which the kernel can mount. The install mounts it
-# and writes the image onto the target partition in place of pacstrapping it;
+# image as omarchy-root.img, which the kernel can mount. The install writes
+# the image onto the target partition in place of pacstrapping it, unmounted;
 # Try Omarchy boots the same image (/usr/local/bin/omarchy-try).
 # build-iso.sh ships it as a plain file on the ISO, read straight off the boot
 # medium, with its sha256 next to it. Its one subvolume becomes @.
@@ -246,9 +251,8 @@ def _root_image_required_packages() -> list[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# prepare_live: ready the live ISO for the install — tear down any previous
-# holders on the install disk (via the bash helper), then parse the
-# configurator output.
+# prepare_live: ready the live ISO for the install and parse the configurator
+# output.
 #
 # The live pacman keyring is deliberately NOT waited on. The offline repo is
 # SigLevel = Never (see configs/pacman-offline.conf for why that is required:
@@ -284,21 +288,7 @@ def _copy_firmware_stage_into_target(ctx: InstallContext) -> None:
     shutil.copytree(LIVE_FIRMWARE_STAGE, dst, dirs_exist_ok=True)
 
 
-def _install_is_encrypted(ctx: InstallContext) -> bool:
-    if getattr(ctx, "encrypt", False):
-        return True
-    disk_cfg = (getattr(ctx, "user_configuration", None) or {}).get("disk_config") or {}
-    if disk_cfg.get("disk_encryption"):
-        return True
-    plan = free_space_plan(ctx)
-    return bool(plan and plan.get("encrypt"))
-
-
 def prepare_live(ctx: InstallContext) -> None:
-    if not _install_is_encrypted(ctx):
-        from .luks_calibration import cancel_calibration
-        cancel_calibration()
-
     # Start the target's per-machine pacman keyring in tmpfs right away so it
     # overlaps disk cleanup, medium verification, image writing, and setup.
     # The live ISO carries the same keyring packages as the root image; if a
@@ -308,27 +298,29 @@ def prepare_live(ctx: InstallContext) -> None:
         _start_target_keyring_init(ctx, keyrings_dir=LIVE_KEYRINGS_DIR)
 
     _stage_qualcomm_firmware()
-    if ctx.is_protected:
-        info("› protected mode: skipping whole-disk cleanup")
-    else:
-        disk = _install_disk(ctx)
-        if disk:
-            info(f"› cleaning up holders on install disk: {disk}")
-            with _time_step("LIVE.cleanup_disk"):
-                result = capture(["omarchy-iso-cleanup-disk", disk])
-            for line in (result.stdout + result.stderr).splitlines():
-                info(f"  {line}")
-            if result.returncode != 0:
-                # Its last line says what still holds the disk, for the failure screen.
-                lines = result.stdout.strip().splitlines()
-                raise RuntimeError(lines[-1] if lines else f"Could not release {disk}")
-
     info("› loading configurator output")
     with _time_step("LIVE.load_arch_config"):
         ctx.state["arch_config_handler"] = arch.load_arch_config(
             ctx.arch_config_path, ctx.creds_path
         )
         ctx.state["mirror_handler"] = arch.make_mirror_handler(offline=True)
+
+
+def _release_install_disk(ctx: InstallContext) -> None:
+    """Release the disk being wiped. This wipes the signatures on it, so it
+    runs after everything that can refuse the install."""
+    disk = _install_disk(ctx)
+    if not disk:
+        return
+    info(f"› cleaning up holders on install disk: {disk}")
+    with _time_step("LIVE.cleanup_disk"):
+        result = capture(["omarchy-iso-cleanup-disk", disk])
+    for line in (result.stdout + result.stderr).splitlines():
+        info(f"  {line}")
+    if result.returncode != 0:
+        # Its last line says what still holds the disk, for the failure screen.
+        lines = result.stdout.strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"Could not release {disk}")
 
 
 def _install_disk(ctx: InstallContext) -> str | None:
@@ -351,21 +343,47 @@ def _install_disk(ctx: InstallContext) -> str | None:
 def prepare_install_target(ctx: InstallContext) -> None:
     """Everything that can fail before the disk is touched. The next phase
     partitions, formats and encrypts as its first step, and a failure after
-    that leaves a wiped (or wiped and encrypted) disk with no system on it:
-    so the image, its checksum and a layout the image can land on are all
-    checked here, where failing costs nothing."""
+    that leaves a wiped and encrypted disk with no system on it: so the
+    image, its checksum, a layout the image can land on and its encryption
+    are all checked here, where failing costs nothing. The disk is released
+    last."""
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
         return
     if ctx.is_protected:
+        if not _storage_intent(ctx).get("luks_uuid"):
+            raise RuntimeError(
+                "every install is encrypted, but this pre-mounted target names no LUKS volume "
+                "(omarchy_install.storage.luks_uuid)"
+            )
         verify_protected_mounts(ctx)
         # The protected layout exists already; check the real mounts.
         _, device = _root_image_target_mounts(ctx.target)
         verify_pre_mounted_root_empty(ctx, device)
     else:
         verify_root_image_layout(ctx.user_configuration.get("disk_config") or {})
+        verify_disk_encryption(ctx)
     verify_install_medium(ctx)
+    if not ctx.is_protected:
+        _release_install_disk(ctx)
+
+
+def verify_disk_encryption(ctx: InstallContext) -> None:
+    """Every install is encrypted. A full-disk install is one archinstall
+    encrypts, so its JSON must ask for LUKS and its credentials carry the
+    passphrase: archinstall reads it from user_credentials.json, and a
+    disk_encryption block without one there formats no LUKS at all."""
+    disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
+    if disk_encryption.get("encryption_type") != "luks" or not disk_encryption.get("partitions"):
+        raise RuntimeError(
+            "every install is encrypted, but user_configuration.json has no LUKS "
+            "disk_config.disk_encryption naming the partition to encrypt"
+        )
+    if not ctx.user_credentials.get("encryption_password"):
+        raise RuntimeError(
+            "every install is encrypted, but user_credentials.json has no encryption_password"
+        )
 
 
 def verify_root_image_layout(disk_config: dict) -> None:
@@ -489,7 +507,7 @@ def verify_pre_mounted_root_empty(ctx: InstallContext, device: str) -> None:
 def verify_install_medium(ctx: InstallContext) -> None:
     """The image (and the package mirror) are present and hash to what the
     build recorded. A truncated or corrupt copy (a badly flashed USB is the
-    common case) would also fail the write's per-frame checksums, but only
+    common case) would also fail the write's per-block checksums, but only
     after the disk is formatted.
 
     ROOT_IMAGE_VERIFY_HELPER is the single source of truth: it collects the
@@ -702,7 +720,8 @@ def arch_install_system(ctx: InstallContext) -> None:
         with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             # The btrfs archinstall makes here is overwritten by the root
             # image a moment later, so it need not TRIM the device first.
-            with arch.defer_argon2_keyslot() as deferred_keyslots:
+            staged_root_only = ctx.defer_provisioning and _single_root_encrypted_partition(ctx, config)
+            with arch.defer_argon2_keyslot(staged_keyslot=staged_root_only) as deferred_keyslots:
                 arch.perform_filesystem_operations(
                     config,
                     throwaway_root_fs=True,
@@ -730,6 +749,8 @@ def arch_install_system(ctx: InstallContext) -> None:
             _start_luks_keyslot_enroll(ctx)
         with _time_step("STEP.install_root_image"), time_substep(ctx, "Write root image"):
             _install_root_image(ctx)
+        with _time_step("STEP.boot_beside_windows"):
+            _boot_beside_windows(ctx)
         _start_luks_keyslot_enroll(ctx)
         if config.auth_config and config.auth_config.users:
             _start_skel_warmup(ctx)
@@ -766,7 +787,7 @@ def arch_install_system(ctx: InstallContext) -> None:
             # arch_install_system was invoked directly). No-op if already running.
             _start_target_keyring_init(ctx)
 
-            if not pre_mounted and arch.is_encrypted(config):
+            if not pre_mounted:
                 installer.generate_key_files()
 
             if config.mirror_config:
@@ -831,6 +852,10 @@ def arch_install_system(ctx: InstallContext) -> None:
 
         _start_library_warmup(ctx)
         _mount_offline_package_cache(ctx)
+        # omarchy-root.sfs holds the pre-recompression offline.db from the build
+        # cache; refresh it from the shipped mirror before any Phase 2 pacman or
+        # pacstrap transaction (including the systemd-boot stack swap).
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         _mask_mkinitcpio_pacman_hooks(ctx)
         try:
             info("› installing per-machine packages (mkinitcpio deferred to final Limine UKI build)")
@@ -858,7 +883,7 @@ def arch_install_system(ctx: InstallContext) -> None:
                         installer.add_additional_packages(missing_headers)
 
                 # The image holds the plain default set. A board with a default set
-                # of its own (the N1x, the Snapdragon laptops) gets what that set
+                # of its own (the RTX Spark, the Snapdragon laptops) gets what that set
                 # adds, in this masked-hooks transaction like the rest of the delta.
                 platform_packages = _platform_delta_packages(installer.target)
                 if platform_packages:
@@ -1428,7 +1453,7 @@ def _install_root_image(ctx: InstallContext) -> None:
 
 def _platform_layer(directory: Path = ROOT_IMAGE_DIR) -> Path | None:
     """The layer build-root-image.sh packed for this machine's platform next to
-    the root image (the N1x's NVIDIA stack), or None. Listed in the image's
+    the root image (the RTX Spark's NVIDIA stack), or None. Listed in the image's
     sha256 file, so omarchy-root-image-verify checked it with the image."""
     detected = hw_platform()
     if not detected:
@@ -1495,7 +1520,7 @@ def _apply_platform_layer(
     database entries, and the module index, linker cache and system users their
     hooks left, all made against this same image at build time. Nothing then
     installs them again: _platform_delta_packages finds them present, and so
-    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an N1x
+    does omarchy-pkg-add when Omarchy's hardware scripts queue them. On an RTX Spark
     that pacstrap took 22.6s, most of it depmod and ldconfig reading the new
     disk cold.
 
@@ -2196,26 +2221,115 @@ def _boot_loader(ctx: InstallContext) -> str:
     needs, on UEFI machines; Limine on BIOS firmware, which systemd-boot cannot
     start. (Apple Silicon is never installed from this image.) Intel Macs keep
     Limine too, as omarchy-boot-switch keeps them: their firmware needs testing
-    with systemd-boot first. OMARCHY_ISO_BOOT_LOADER=limine keeps a UEFI
-    install on Limine, and an ISO whose mirror has no omarchy-boot-systemd has
-    no other choice. Decided once per install."""
+    with systemd-boot first. An install into partitions someone else made
+    (protected mode) keeps Limine too: a pre-mounted ESP may sit where the
+    boot tooling doesn't look or be shared with another systemd-boot. A
+    free-space install beside Windows gets systemd-boot once
+    _boot_beside_windows has put it on Windows' ESP, where systemd-boot lists
+    Windows by itself, with the boot images on an XBOOTLDR partition; one
+    beside anything else, or whose runtime can't boot that way, keeps Limine
+    on an ESP of its own, since systemd-boot lists only what is on the ESP it
+    starts from. omarchy_install.boot.loader = "systemd-boot" asks for it
+    anyway.
+    omarchy_install.boot.loader = "limine" or OMARCHY_ISO_BOOT_LOADER=limine
+    keeps a UEFI install on Limine, and an ISO whose mirror has no
+    omarchy-boot-systemd has no other choice. Decided once per install."""
     state = getattr(ctx, "state", None)
     loader = state.get("boot_loader") if isinstance(state, dict) else None
     if loader is None:
         loader = "limine"
-        kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
-        if (
-            os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot") != "limine"
-            and platform.machine() in ("x86_64", "aarch64")
-            and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
-            and arch.has_uefi()
-            and "linux-t2" not in kernels
-            and not _is_apple_t2_hardware()
+        boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
+        if _systemd_boot_possible(ctx) and (
+            boot.get("loader") == "systemd-boot"
+            or not getattr(ctx, "is_protected", False)
+            or (isinstance(state, dict) and state.get("windows_esp"))
         ):
             loader = "systemd-boot"
         if isinstance(state, dict):
             state["boot_loader"] = loader
     return loader
+
+
+def _systemd_boot_possible(ctx: InstallContext) -> bool:
+    """Everything systemd-boot needs that doesn't depend on whose partitions
+    these are (see _boot_loader)."""
+    kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
+    boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
+    return (
+        boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+        and platform.machine() in ("x86_64", "aarch64")
+        and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
+        and arch.has_uefi()
+        and "linux-t2" not in kernels
+        and not _is_apple_t2_hardware()
+    )
+
+
+def _boot_beside_windows(ctx: InstallContext) -> None:
+    """A free-space install beside Windows boots systemd-boot from Windows' ESP
+    with its boot images on an XBOOTLDR partition (free_space.boot_beside_windows),
+    where the root image's Omarchy knows that layout (omarchy-boot-partitions)
+    and nothing else keeps it on Limine. Runs once the root image is in place
+    and before anything asks _boot_loader."""
+    if free_space_plan(ctx) is None or ctx.state.get("boot_loader") is not None:
+        return
+    if not (ctx.target / "usr/bin/omarchy-boot-partitions").exists():
+        info("› this Omarchy can't boot from Windows' ESP yet; the free-space install keeps Limine on an EFI partition of its own")
+        return
+    if not _systemd_boot_possible(ctx):
+        return
+    firmware = _read_efibootmgr()
+    boot_beside_windows(ctx, _windows_boot_manager_guids(firmware))
+
+
+def _windows_boot_manager_guids(state: dict | None = None) -> set[str]:
+    """The GPT partitions active "Windows Boot Manager" entries in BootOrder
+    start \\EFI\\Microsoft\\Boot\\bootmgfw.efi from: where Windows actually
+    boots."""
+    state = state or _read_efibootmgr()
+    return {guid for num, (guid, path) in _windows_boot_entries(state).items()
+            if num in state["order"] and num not in state.get("inactive", ())}
+
+
+WINDOWS_LOADER_PATH = "\\efi\\microsoft\\boot\\bootmgfw.efi"
+
+
+def _load_option_target(state: dict, num: str) -> tuple[str, str]:
+    """An entry's GPT partition GUID and file path, lower case, read from its
+    device path apart from any optional data: from the bytes efibootmgr 18
+    prints under it where it does, from the text otherwise."""
+    if dp := state.get("device_paths", {}).get(num):
+        guid = ""
+        parts: list[str] = []
+        try:
+            for node in dp.split("/"):
+                data = bytes.fromhex(node.replace(" ", ""))
+                if data[:2] == b"\x04\x01" and len(data) >= 42 and data[41] == 2:
+                    guid = str(uuid.UUID(bytes_le=data[24:40]))
+                elif data[:2] == b"\x04\x04":
+                    seg = data[4:].decode("utf-16-le", errors="replace").split("\0", 1)[0].strip("\\").lower()
+                    if seg:
+                        parts.append(seg)
+            return guid, ("\\" + "\\".join(parts) if parts else "")
+        except ValueError:
+            pass
+    text = state["entries"].get(num, "")
+    match = re.search(r"(?:\)/|file\()(\\?[^(){}\t]*?\.efi)", text.lower())
+    path = ("\\" + match.group(1).lstrip("\\")) if match else ""
+    return _entry_partition_guid(text), path
+
+
+def _windows_boot_entries(state: dict) -> dict[str, tuple[str, str]]:
+    """Every "Windows Boot Manager" entry starting bootmgfw.efi from a GPT
+    partition, by number: its GUID and path."""
+    found = {}
+    for num, text in state["entries"].items():
+        if text.partition("\t")[0].strip().lower() != "windows boot manager":
+            continue
+        guid, path = _load_option_target(state, num)
+        if guid and path == WINDOWS_LOADER_PATH:
+            found[num] = (guid, path)
+    return found
 
 
 def _target_has_installed_package(target: Path, name: str) -> bool:
@@ -2239,6 +2353,7 @@ def _install_systemd_boot_stack(ctx: InstallContext) -> None:
     and limine-snapper-restore.desktop has no MimeType). Older omarchy-boot-systemd
     builds that do not conflict with limine still have limine removed afterwards."""
     with _time_step("BOOT.install omarchy-boot-systemd (replaces the Limine stack)"):
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         with tempfile.TemporaryDirectory(prefix="omarchy-boot-swap-hooks-") as hookdir:
             for name in SYSTEMD_BOOT_SWAP_MASKED_HOOKS:
                 (Path(hookdir) / name).symlink_to("/dev/null")
@@ -2506,6 +2621,11 @@ def _install_systemd_boot_efi(
     if removable:
         _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "BOOT" / f"BOOT{_efi_arch_suffix()}.EFI")
         return
+    # On Windows' ESP the firmware changes only once omarchy-boot-switch install
+    # has written and verified the boot files (finalize_systemd_boot).
+    if ctx.state.get("windows_esp"):
+        ctx.state["systemd_boot_register"] = (str(disk), part)
+        return
     _copy_required(source, ctx.target / esp_mount.lstrip("/") / "EFI" / "systemd" / f"systemd-boot{arch_name}.efi")
     loader = _systemd_boot_loader()
     _run_efi_boot_register(
@@ -2536,7 +2656,13 @@ def _register_limine_efi_entry(
     pre_state: dict | None = None,
     label: str = "Limine",
     replaced_guids: set[str] | None = None,
+    keep_existing: bool = False,
+    record: dict | None = None,
 ) -> None:
+    """`keep_existing` deletes no boot option that was there before, not even
+    a stale or duplicate one; with `record`, the new entry's number is chosen
+    first, the first free one, and kept in record["created"] before efibootmgr
+    runs, so one it writes and then fails to order is still known."""
     pre_state = pre_state or _read_efibootmgr()
     if pre_state.get("unreadable"):
         # Every write below would be refused the same way.
@@ -2570,7 +2696,7 @@ def _register_limine_efi_entry(
         if _is_limine_entry_for(text, esp, loader, label) and num not in pre_state.get("inactive", ())
     ]
     deleted: list[str] = []
-    if stale:
+    if stale and not keep_existing:
         # Remove dead "Limine" entries pointing to wiped/non-existent GPT
         # partitions before creating a new one: avoids duplicate-label warnings
         # and frees NVRAM slots without touching any live install's entry.
@@ -2584,7 +2710,11 @@ def _register_limine_efi_entry(
         limine_num = identical[0]
         _efi_emit("info", f"› Reusing the '{label}' boot entry Boot{limine_num}, which already starts this loader")
     else:
-        created = _create_limine_efi_entry(disk, part, loader, label)
+        bootnum = None
+        if record is not None:
+            bootnum = next(f"{n:04X}" for n in range(0x10000) if f"{n:04X}" not in pre_state["entries"])
+            record["created"] = bootnum
+        created = _create_limine_efi_entry(disk, part, loader, label, bootnum=bootnum)
         detail = (created.stderr or "").strip()
         if created.returncode != 0:
             # Attach the reason to the failure. efibootmgr's stderr did reach
@@ -2636,13 +2766,15 @@ def _register_limine_efi_entry(
                 label,
             )
             return
-        limine_num = new_limine[0]
+        limine_num = bootnum if bootnum in new_limine else new_limine[0]
+        if record is not None:
+            record["created"] = limine_num
 
     # Duplicates of the reused entry go, never the reused one. One whose
     # delete fails is still a working copy, and stays in BootOrder.
     deleted.extend(
         num
-        for num in identical[1:]
+        for num in ([] if keep_existing else identical[1:])
         if subprocess.run(
             ["efibootmgr", "--bootnum", num, "--delete-bootnum"],
             check=False, capture_output=True,
@@ -2698,10 +2830,13 @@ def _register_limine_efi_entry(
         )
 
 
-def _create_limine_efi_entry(disk: Path, part: int, loader: str, label: str = "Limine") -> subprocess.CompletedProcess:
+def _create_limine_efi_entry(
+    disk: Path, part: int, loader: str, label: str = "Limine", bootnum: str | None = None,
+) -> subprocess.CompletedProcess:
     return capture([
         "efibootmgr",
         "--create",
+        *(["--bootnum", bootnum] if bootnum else []),
         "--disk", str(disk),
         "--part", str(part),
         "--label", label,
@@ -3151,10 +3286,7 @@ def _is_mountpoint(path: Path) -> bool:
 # ── pre-mounted fstab / crypttab / cmdline ───────────────────────────────────
 
 def _btrfs_root_device(ctx: InstallContext) -> str:
-    storage = _storage_intent(ctx)
-    if storage.get("luks_uuid"):
-        return storage.get("root_mapper") or "/dev/mapper/omarchy_root"
-    return storage["root_device"]
+    return _storage_intent(ctx).get("root_mapper") or "/dev/mapper/omarchy_root"
 
 
 def _blkid_uuid(device: str) -> str:
@@ -3164,6 +3296,10 @@ def _blkid_uuid(device: str) -> str:
     if not uuid:
         raise RuntimeError(f"blkid returned no UUID for {device}")
     return uuid
+
+
+def _partuuid(device: str) -> str:
+    return capture_identifier(["lsblk", "-dno", "PARTUUID", device], f"the GPT partition GUID of {device}").lower()
 
 
 def _esp_device(ctx: InstallContext) -> str:
@@ -3185,10 +3321,18 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
     btrfs_dev = _btrfs_root_device(ctx)
     btrfs_uuid = _blkid_uuid(btrfs_dev)
-    esp_uuid = _blkid_uuid(_esp_device(ctx))
     esp_mount = boot["esp_mount"]
 
-    btrfs_opts = "noatime,compress=zstd,subvol="
+    btrfs_opts = "noatime,compress=zstd:1,subvol="
+    xbootldr = _storage_intent(ctx).get("xbootldr_device")
+    if xbootldr:
+        # Beside Windows, by GPT partition GUID: FAT serial numbers can repeat,
+        # and then both rows could mount Windows' ESP.
+        esp_spec, xbootldr_spec = f"PARTUUID={_partuuid(_esp_device(ctx))}", f"PARTUUID={_partuuid(xbootldr)}"
+        if esp_spec == xbootldr_spec or os.path.realpath(_esp_device(ctx)) == os.path.realpath(xbootldr):
+            raise RuntimeError(f"the ESP and the XBOOTLDR partition are the same partition ({xbootldr})")
+    else:
+        esp_spec = f"UUID={_blkid_uuid(_esp_device(ctx))}"
     lines = [
         "# /etc/fstab — generated by Omarchy ISO",
         "# <device>  <mount>  <fs>  <options>  <dump>  <pass>",
@@ -3196,17 +3340,18 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
         f"UUID={btrfs_uuid}  /home                  btrfs  {btrfs_opts}@home   0 0",
         f"UUID={btrfs_uuid}  /var/log               btrfs  {btrfs_opts}@log    0 0",
         f"UUID={btrfs_uuid}  /var/cache/pacman/pkg  btrfs  {btrfs_opts}@pkg    0 0",
-        f"UUID={esp_uuid}  {esp_mount}                   vfat   umask=0077              0 2",
-        "",
+        # Windows' ESP is never repaired by Linux's fsck at boot: pass 0.
+        f"{esp_spec}  {esp_mount}                   vfat   umask=0077              0 {0 if xbootldr else 2}",
     ]
+    # Beside Windows' ESP, the XBOOTLDR partition holding the boot images.
+    if xbootldr:
+        lines.append(f"{xbootldr_spec}  {boot['xbootldr_mount']}                   vfat   umask=0077              0 2")
+    lines.append("")
     (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
 
 
 def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
-    storage = _storage_intent(ctx)
-    luks_uuid = storage.get("luks_uuid")
-    if not luks_uuid:
-        return
+    luks_uuid = _storage_intent(ctx)["luks_uuid"]
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,discard,no-read-workqueue\n")
 
@@ -3225,25 +3370,18 @@ def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
 CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 
-def _build_pre_mounted_cmdline(ctx: InstallContext, btrfs_uuid: str) -> str:
+def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
     storage = _storage_intent(ctx)
-    if storage.get("luks_uuid"):
-        root_mapper = storage.get("root_mapper") or "/dev/mapper/omarchy_root"
-        return (
-            f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
-            f"root={root_mapper} zswap.enabled=0 "
-            "rootflags=subvol=@ rw rootfstype=btrfs"
-        )
     return (
-        f"root=UUID={btrfs_uuid} zswap.enabled=0 "
+        f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
+        f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
         "rootflags=subvol=@ rw rootfstype=btrfs"
     )
 
 
 def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
-    btrfs_uuid = _blkid_uuid(_btrfs_root_device(ctx))
-    cmdline = _build_pre_mounted_cmdline(ctx, btrfs_uuid)
+    cmdline = _build_pre_mounted_cmdline(ctx)
 
     _write_pre_mounted_crypttab(ctx)
     _write_limine_defaults(
@@ -3258,13 +3396,28 @@ def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
 
 _BOOT_ENTRY_RE = re.compile(r"^Boot([0-9A-Fa-f]{4})(\*?)\s+(.*)$")
 _BOOT_ORDER_RE = re.compile(r"^BootOrder:\s*(.*)$")
+_BOOT_NEXT_RE = re.compile(r"^BootNext:\s*([0-9A-Fa-f]{4})\s*$")
+_BOOT_DP_RE = re.compile(r"^\s+dp:\s*([0-9A-Fa-f /]+?)\s*$")
 
 
 def _parse_efibootmgr(raw: str) -> dict:
     entries: dict[str, str] = {}
     inactive: set[str] = set()
     order: list[str] = []
+    boot_next = ""
+    device_paths: dict[str, str] = {}
+    num = None
     for line in raw.splitlines():
+        m = _BOOT_NEXT_RE.match(line)
+        if m:
+            boot_next = m.group(1).upper()
+            continue
+        # efibootmgr 18 --verbose follows each entry with its device path as
+        # bytes, apart from the optional data it prints after the path's text.
+        m = _BOOT_DP_RE.match(line)
+        if m and num is not None:
+            device_paths[num] = m.group(1)
+            continue
         m = _BOOT_ENTRY_RE.match(line)
         if m:
             num = m.group(1).upper()
@@ -3275,7 +3428,8 @@ def _parse_efibootmgr(raw: str) -> dict:
         m = _BOOT_ORDER_RE.match(line)
         if m:
             order = [n.strip().upper() for n in m.group(1).split(",") if n.strip()]
-    return {"entries": entries, "inactive": inactive, "order": order, "raw": raw}
+    return {"entries": entries, "inactive": inactive, "order": order, "next": boot_next,
+            "device_paths": device_paths, "raw": raw}
 
 
 def _read_efibootmgr() -> dict:
@@ -3447,21 +3601,24 @@ def _write_offline_target_pacman_conf(source: Path, dest: Path) -> None:
     Without CacheDir, pacman copies every hardware package installed during
     target setup from file:///var/cache/omarchy/mirror/offline/ into
     /mnt/var/cache/pacman/pkg/ (~20 MiB on Intel laptops) before extracting it,
-    and leaves those copies behind. post-install/pacman.sh replaces this
-    temporary config with the online pacman.conf once offline installs finish.
+    and leaves those copies behind. Listing /var/cache/pacman/pkg/ second gives
+    libalpm a writable cache directory without copying packages out of the
+    read-only offline mirror. post-install/pacman.sh replaces this temporary
+    config with the online pacman.conf once offline installs finish.
     """
     text = source.read_text()
     cache_line = f"CacheDir = {OFFLINE_MIRROR_DIR}/"
+    cache_block = f"{cache_line}\nCacheDir = /var/cache/pacman/pkg/"
     if not re.search(rf"^\s*{re.escape(cache_line)}\s*$", text, flags=re.MULTILINE):
         text, count = re.subn(
             r"^(\[options\][^\n]*\n)",
-            rf"\1{cache_line}\n",
+            rf"\1{cache_block}\n",
             text,
             count=1,
             flags=re.MULTILINE,
         )
         if count == 0:
-            text = f"[options]\n{cache_line}\n{text}"
+            text = f"[options]\n{cache_block}\n{text}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
 
@@ -3472,7 +3629,8 @@ def _sync_offline_target_db(source_mirror: Path, target: Path) -> None:
     omarchy-root-image is built against the un-recompressed build cache while
     stage_shipped_mirror recompresses the shipped offline mirror packages and
     rewrites offline.db.tar.gz. Refreshing the target's cached offline.db keeps
-    omarchy-pkg-add checksums aligned with the shipped packages on the medium.
+    every offline package install (Phase 2 swaps/deltas and omarchy-pkg-add)
+    checksum-aligned with the shipped packages on the medium.
     """
     offline_db = source_mirror / "offline.db"
     if not offline_db.is_file():
@@ -3753,8 +3911,8 @@ def run_system_finalizer(ctx: InstallContext) -> None:
 # lazily), every install keeps it in /var/lib/omarchy/provisioning/packages:
 # that runtime's first-boot setup and factory reset finalize a user offline
 # from there, after /opt/packages is gone. Deferred-provisioning installs
-# additionally arm the first-boot setup service and, on encrypted targets,
-# stage the throwaway LUKS passphrase: the keyfile embedded in the initramfs
+# additionally arm the first-boot setup service and stage the throwaway LUKS
+# passphrase: the keyfile embedded in the initramfs
 # auto-unlocks boot during the provisioning window, and first-boot setup
 # re-keys the volume to the owner's password and removes it.
 #
@@ -3809,8 +3967,7 @@ def stage_provisioning_state(ctx: InstallContext) -> None:
     link.unlink(missing_ok=True)
     link.symlink_to("/etc/systemd/system/omarchy-provision-owner.service")
 
-    if _provision_install_encrypted(ctx):
-        _stage_provisioning_luks_unlock(ctx, provisioning_dir)
+    _stage_provisioning_luks_unlock(ctx, provisioning_dir)
 
     _stage_oem_bundle(ctx)
 
@@ -3892,7 +4049,7 @@ def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
     omarchy-boot-switch install unmounted the store again. Run with
     private_mounts, so the mount goes with the command's mount namespace."""
     return [
-        "env", f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}", "/bin/bash", "-c",
+        "env", *_systemd_boot_partitions_env(ctx), "/bin/bash", "-c",
         'mount /var/lib/omarchy/boot || { echo "the boot store at /var/lib/omarchy/boot would not mount" >&2; exit 1; }; exec "$@"',
         "with-boot-store", *command,
     ]
@@ -3913,13 +4070,37 @@ def _stage_node_tarball(provisioning_dir) -> None:
         shutil.copy2(tarballs[0], target_tarball)
 
 
-def _provision_install_encrypted(ctx: InstallContext) -> bool:
-    if _storage_intent(ctx).get("luks_uuid"):
+def _partition_mounts_root(part) -> bool:
+    if isinstance(part, dict):
+        if str(part.get("mountpoint") or "") == "/":
+            return True
+        return any(str((sv or {}).get("mountpoint") or "") == "/" for sv in (part.get("btrfs") or ()))
+    if str(getattr(part, "mountpoint", "") or "") == "/":
         return True
-    disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption")
-    if disk_encryption and disk_encryption.get("encryption_type", "luks") != "no_encryption":
-        return True
-    return ctx.encrypt
+    return any(str(getattr(sv, "mountpoint", "") or "") == "/" for sv in (getattr(part, "btrfs_subvols", None) or ()))
+
+
+def _single_root_encrypted_partition(ctx: InstallContext, config) -> bool:
+    """True only when disk_encryption encrypts a single partition mounting '/'.
+
+    Owner first-boot setup only re-keys the root LUKS volume; restricting the
+    fast PBKDF2 staged keyslot to single-root encrypted layouts ensures any
+    additional encrypted partition keeps full Argon2id.
+    """
+    disk_enc = getattr(getattr(config, "disk_config", None), "disk_encryption", None)
+    parts = getattr(disk_enc, "partitions", None)
+    if parts is not None:
+        return len(parts) == 1 and _partition_mounts_root(parts[0])
+    disk_cfg = ctx.user_configuration.get("disk_config") or {}
+    enc_ids = (disk_cfg.get("disk_encryption") or {}).get("partitions") or []
+    if len(enc_ids) != 1:
+        return False
+    target_id = enc_ids[0]
+    for mod in disk_cfg.get("device_modifications") or ():
+        for part in (mod or {}).get("partitions") or ():
+            if (part or {}).get("obj_id") == target_id:
+                return _partition_mounts_root(part)
+    return False
 
 
 def _provision_encryption_password(ctx: InstallContext) -> str | None:
@@ -3964,6 +4145,21 @@ def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> No
     files_dropin = ctx.target / PROVISION_KEY_DROPIN
     files_dropin.parent.mkdir(parents=True, exist_ok=True)
     files_dropin.write_text("FILES+=(/etc/omarchy/provisioning.key)\n")
+
+    _stage_provisioning_luks_calibration(provisioning_dir)
+
+
+def _stage_provisioning_luks_calibration(provisioning_dir: Path) -> None:
+    """Persist this boot's validated Argon2id calibration for first-boot LUKS
+    re-keying so omarchy-provision-owner avoids a ~7 s live PBKDF benchmark."""
+    from .luks_calibration import ITER_TIME, KEY_SIZE, cached_calibration
+
+    data = cached_calibration(ITER_TIME, KEY_SIZE)
+    if data is None:
+        return
+    cal_file = provisioning_dir / "luks-calibration.json"
+    cal_file.write_text(json.dumps(data) + "\n")
+    cal_file.chmod(0o600)
 
 
 def _initramfs_carries_provisioning_key(target: Path) -> bool:
@@ -4232,11 +4428,11 @@ def _changed_initramfs_configs(target: Path, *, allow_n1x: bool = False) -> list
 
 
 def _n1x_prebuilt_uki(target: Path, arm_platform: str) -> Path | None:
-    """The image's N1x UKI, for an N1x whose hardware setup wrote exactly the
+    """The image's RTX Spark UKI, for an RTX Spark whose hardware setup wrote exactly the
     early-loading modules it was built with (build-root-image.sh records them):
     the image's own and n1x.sh's, the NVIDIA stack and the I2C keyboard. An
-    N1x whose firmware keeps the GPU off, or that adds anything else, builds
-    its own, as every N1x did before."""
+    RTX Spark whose firmware keeps the GPU off, or that adds anything else, builds
+    its own, as every RTX Spark did before."""
     uki = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.efi"
     recorded = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-n1x.modules"
     if arm_platform != "n1x" or not uki.is_file() or not recorded.is_file():
@@ -5036,9 +5232,170 @@ def _skip_unused_t2_preset(ctx: InstallContext) -> None:
 
 
 def _systemd_boot_esp_mount(ctx: InstallContext) -> str:
-    """The ESP where this install mounted it: /efi for an unencrypted install
-    into free space. The runtime finds it there itself from then on."""
+    """The ESP where this install mounted it, as the cmdline step recorded it.
+    The runtime finds it there itself from then on."""
     return ctx.state.get("boot_esp_mount") or _boot_intent(ctx)["esp_mount"]
+
+
+def _systemd_boot_images_mount(ctx: InstallContext) -> str:
+    """Where the boot images go: the XBOOTLDR partition beside Windows' ESP, or
+    the ESP itself."""
+    return _boot_intent(ctx).get("xbootldr_mount") or _systemd_boot_esp_mount(ctx)
+
+
+def _systemd_boot_partitions_env(ctx: InstallContext) -> list[str]:
+    """The partitions named to the runtime's boot tooling in the target, which
+    can't find them there itself: the ESP, and the XBOOTLDR partition beside
+    it, without which the images would go onto Windows' ESP."""
+    env = [f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}"]
+    if xbootldr := _boot_intent(ctx).get("xbootldr_mount"):
+        env.append(f"OMARCHY_BOOT_XBOOTLDR={xbootldr}")
+    return env
+
+
+def _assert_mounted_partuuid(mountpoint: Path, device: str, label: str | None = None) -> None:
+    """Verify `mountpoint` is backed by the GPT partition `device` by PARTUUID."""
+    source = capture(["findmnt", "-no", "SOURCE", str(mountpoint)]).stdout.strip()
+    mounted = capture(["lsblk", "-dno", "PARTUUID", source]).stdout.strip().lower() if source else ""
+    if not mounted or mounted != _partuuid(device):
+        raise RuntimeError(f"{label or mountpoint} is mounted from {source or 'nothing'}, not {device}")
+
+
+def _check_boot_files_beside_windows(ctx: InstallContext) -> None:
+    """What the firmware will start is on disk before it is pointed at:
+    systemd-boot and loader.conf on Windows' ESP, the images beside it, each
+    on the partition it should be on, by GPT partition GUID."""
+    esp = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+    images = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
+    for mountpoint, device in ((esp, _esp_device(ctx)), (images, _storage_intent(ctx)["xbootldr_device"])):
+        _assert_mounted_partuuid(mountpoint, device)
+    loader = esp / "EFI" / "systemd" / f"systemd-boot{_efi_arch_suffix().lower()}.efi"
+    if not (loader.is_file() and loader.stat().st_size and (esp / "loader" / "loader.conf").is_file()):
+        raise RuntimeError(f"omarchy-boot-switch install left no systemd-boot and loader.conf on {esp}")
+    if not _systemd_boot_ukis(ctx, images):
+        raise RuntimeError("omarchy-boot-switch install left no boot image on the XBOOTLDR partition")
+    _check_uki_cmdlines(ctx, _storage_intent(ctx), images)
+    for mountpoint, label in ((esp, "Windows' ESP"), (images, "the XBOOTLDR partition")):
+        if subprocess.run(["sync", "-f", str(mountpoint)], capture_output=True, check=False).returncode != 0:
+            raise RuntimeError(f"syncing {label} failed")
+
+
+def _firmware_state(state: dict) -> dict:
+    """Every boot option as efibootmgr shows it, with its device path and
+    whether it is active, and BootOrder and BootNext: what a failed install
+    puts back, and what registering must not change."""
+    return {
+        "entries": {num: {"text": text, "dp": state.get("device_paths", {}).get(num, ""),
+                          "active": num not in state.get("inactive", ())}
+                    for num, text in state["entries"].items()},
+        "order": list(state["order"]), "next": state.get("next", ""),
+    }
+
+
+def _windows_entries_changed(before: dict, state: dict) -> list[str]:
+    """Every Windows Boot Manager option there before, switched off or out of
+    BootOrder included, has the same device path, active state and place in or
+    out of BootOrder."""
+    now = _firmware_state(state)
+    problems = []
+    for num, entry in before["entries"].items():
+        if entry["text"].partition("\t")[0].strip().lower() != "windows boot manager":
+            continue
+        if now["entries"].get(num) != entry:
+            problems.append(f"Boot{num} isn't the Windows Boot Manager option it was")
+        elif (num in before["order"]) != (num in now["order"]):
+            problems.append(f"Boot{num} {'left' if num in before['order'] else 'joined'} BootOrder")
+    return problems
+
+
+def _register_beside_windows(ctx: InstallContext) -> None:
+    """The "Omarchy Boot" entry for systemd-boot on Windows' ESP, first in
+    BootOrder beside Windows Boot Manager. The firmware's whole state is
+    recorded first for restore_firmware, no option that was there is deleted,
+    and the entry this creates is recorded as it is created. It has to read
+    back active and in BootOrder, as there is no fallback loader to stand in
+    for it, and every Windows Boot Manager option has to be as it was."""
+    pending = ctx.state.pop("systemd_boot_register", None)
+    if pending is None:
+        raise RuntimeError("no Omarchy Boot entry was prepared for Windows' ESP")
+    disk, part = pending
+    loader = _systemd_boot_loader()
+    pre_state = _read_efibootmgr()
+    if pre_state.get("unreadable"):
+        raise RuntimeError(f"the firmware's boot entries can't be read ({pre_state['unreadable']})")
+    esp_guid = _partition_guid(Path(disk), part)
+    before = {**_firmware_state(pre_state), "esp_guid": esp_guid, "loader": loader, "created": None}
+    ctx.state["firmware_before"] = before
+    _register_limine_efi_entry(Path(disk), part, loader, pre_state=pre_state, label=SYSTEMD_BOOT_LABEL,
+                               keep_existing=True, record=before)
+    post_state = _read_efibootmgr()
+    first = post_state["order"][0] if post_state["order"] else ""
+    if not first or first in post_state.get("inactive", ()) or not _is_limine_entry_for(
+        post_state["entries"].get(first, ""), esp_guid, loader, SYSTEMD_BOOT_LABEL,
+    ):
+        raise RuntimeError(
+            "the firmware does not have an active Omarchy Boot entry first in BootOrder, and nothing else starts this install"
+        )
+    if problems := _windows_entries_changed(before, post_state):
+        raise RuntimeError("registering Omarchy Boot changed Windows Boot Manager's entries: " + "; ".join(problems))
+
+
+EFI_GLOBAL_VARIABLE = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFIVARS = Path("/sys/firmware/efi/efivars")
+
+
+def restore_firmware(ctx: InstallContext) -> None:
+    """After a failed install beside Windows: restore or clear BootNext while
+    every entry still exists, delete only the "Omarchy Boot" entry this run
+    created, put BootOrder back as it was, and check the result against the
+    saved state."""
+    state = getattr(ctx, "state", None)
+    before = state.pop("firmware_before", None) if isinstance(state, dict) else None
+    if not before:
+        return
+    now = _read_efibootmgr()
+    if now.get("unreadable"):
+        error(f"Warning: the boot entries can't be read to put them back ({now['unreadable']})")
+        return
+    problems = []
+    created = before.get("created")
+    restorable_next = before["next"] if before["next"] in before["entries"] else ""
+    if restorable_next:
+        nexted = capture(["efibootmgr", "--bootnext", restorable_next])
+        if nexted.returncode != 0:
+            problems.append(f"efibootmgr refused BootNext {restorable_next}: {(nexted.stderr or '').strip()}")
+    elif now.get("next"):
+        # Unpatched efibootmgr 18 fails --delete-bootnext when Boot0001 is
+        # absent (rhboot/efibootmgr@0ca99d44); fall back to removing the
+        # BootNext efivar directly only if efibootmgr leaves it set.
+        if capture(["efibootmgr", "--delete-bootnext"]).returncode != 0 and _read_efibootmgr().get("next"):
+            variable = EFIVARS / f"BootNext-{EFI_GLOBAL_VARIABLE}"
+            capture(["chattr", "-i", str(variable)])
+            capture(["rm", "-f", str(variable)])
+    if created and created not in before["entries"]:
+        if _is_limine_entry_for(now["entries"].get(created, ""), before["esp_guid"], before["loader"], SYSTEMD_BOOT_LABEL):
+            capture(["efibootmgr", "--bootnum", created, "--delete-bootnum"])
+        elif created in now["entries"]:
+            problems.append(f"Boot{created} isn't the Omarchy Boot entry this install created any more, so it stays")
+    if before["order"]:
+        ordered = capture(["efibootmgr", "--bootorder", ",".join(before["order"])])
+    else:
+        ordered = capture(["efibootmgr", "--delete-bootorder"])
+    if ordered.returncode != 0:
+        problems.append(f"efibootmgr refused BootOrder {','.join(before['order']) or '(none)'}: {(ordered.stderr or '').strip()}")
+    after = _read_efibootmgr()
+    if created and created not in before["entries"] and created in after["entries"] and not problems:
+        problems.append(f"Boot{created} is still there")
+    if after["order"] != before["order"]:
+        problems.append(f"BootOrder is {','.join(after['order']) or 'empty'}, not {','.join(before['order']) or 'empty'}")
+    if after.get("next", "") != restorable_next:
+        problems.append(f"BootNext is {after.get('next') or 'unset'}, not {restorable_next or 'unset'}")
+    problems += [f"Boot{num} is gone" for num in before["entries"] if num not in after["entries"]]
+    problems += _windows_entries_changed(before, after)
+    if problems:
+        error("Warning: the firmware's boot entries didn't all go back: " + "; ".join(problems))
+    else:
+        info("› the firmware's boot entries are as they were")
 
 
 def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
@@ -5056,14 +5413,175 @@ def _recorded_initramfs_inputs(recorded: Path) -> dict[str, str] | None:
     return inputs
 
 
+def _omarchy_boot_switch_supports_initramfs(target: Path) -> bool:
+    """Return False if the target's omarchy-boot-switch script is present and
+    predates --initramfs support."""
+    for rel in ("usr/bin/omarchy-boot-switch", "usr/share/omarchy/bin/omarchy-boot-switch"):
+        script = target / rel
+        if script.is_file():
+            try:
+                return "--initramfs" in script.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+    return True
+
+
+def _prebuilt_initramfs_for_systemd_boot(
+    ctx: InstallContext,
+) -> tuple[str, Path, list[tuple[str, bytes]]] | None:
+    """Return (kernel_pkgbase, prebuilt_uki_path, extra_fw_payload) when the
+    image's pre-built splash UKI initrd can be handed directly to
+    omarchy-boot-switch install --initramfs instead of running mkinitcpio."""
+    prebuilt_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+    prebuilt_uki = prebuilt_dir / "prebuilt-uki.efi"
+    n1x_uki_candidate = prebuilt_dir / "prebuilt-uki-n1x.efi"
+    qualcomm_uki_candidate = prebuilt_dir / "prebuilt-uki-qualcomm.efi"
+    if not (prebuilt_uki.is_file() or n1x_uki_candidate.is_file() or qualcomm_uki_candidate.is_file()):
+        return None
+
+    if not _omarchy_boot_switch_supports_initramfs(ctx.target):
+        info("› omarchy-boot-switch lacks --initramfs; building boot images on this machine")
+        return None
+
+    # Only splash pre-built UKIs derive their hooks from 00-omarchy-hooks.conf
+    # (including omarchy-snapshot-overlay and omarchy-restore). Legacy Plymouth
+    # UKIs lack omarchy-restore, so systemd-boot builds on the machine there.
+    splash_marker = prebuilt_dir / "prebuilt-uki.splash"
+    if not (splash_marker.exists() or splash_marker.is_symlink()):
+        return None
+    if not splash_marker.is_file():
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+    try:
+        baked_splash = splash_marker.read_bytes()
+    except OSError:
+        info("› pre-built splash marker is unreadable; building boot images on this machine")
+        return None
+
+    prebuilt_kernel, prebuilt_kernel_ok = _read_prebuilt_kernel(ctx.target, "linux")
+    prebuilt_kernel_unreadable = not prebuilt_kernel_ok
+    kernel_dirs = _kernel_directories(ctx)
+    installed_kernels = list(dict.fromkeys(name for _, name in kernel_dirs))
+    kver_file = prebuilt_dir / "prebuilt-uki.kver"
+    baked_kver: str | None = None
+    if kver_file.exists() or kver_file.is_symlink():
+        if not kver_file.is_file():
+            prebuilt_kernel_unreadable = True
+        else:
+            try:
+                baked_kver = kver_file.read_text(encoding="utf-8").strip()
+                if not baked_kver:
+                    prebuilt_kernel_unreadable = True
+            except (OSError, UnicodeDecodeError):
+                prebuilt_kernel_unreadable = True
+    if prebuilt_kernel_unreadable or baked_kver is None:
+        info("› pre-built UKI kernel release record is missing or unreadable; building boot images on this machine")
+        return None
+
+    # Require an unambiguous single release match for prebuilt_kernel: if a
+    # package transaction upgraded the kernel while kernel-modules-hook kept
+    # the old modules directory around, omarchy-boot-rebuild selects the
+    # package-owned release and looks up --initramfs by pkgbase alone, which
+    # would pair the old initramfs with the new kernel.
+    matching_kvers = [d.name for d, name in kernel_dirs if name == prebuilt_kernel]
+    if matching_kvers != [baked_kver]:
+        if not matching_kvers:
+            detail = (
+                "is not installed"
+                if not installed_kernels
+                else f"was replaced ({', '.join(installed_kernels)})"
+            )
+        else:
+            detail = f"release mismatch (baked {baked_kver}, target {', '.join(matching_kvers)})"
+        info(f"› image kernel {prebuilt_kernel} {detail}; "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    try:
+        added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
+    except (OSError, UnicodeDecodeError):
+        info("› pre-built module metadata is unreadable; building boot images on this machine")
+        return None
+    n1x_uki = (
+        _n1x_prebuilt_uki(ctx.target, _installed_arm_platform(ctx))
+        if n1x_uki_candidate.is_file()
+        else None
+    )
+    if n1x_uki:
+        info("› RTX Spark: using the image's RTX Spark initramfs, built with this machine's initramfs modules")
+        prebuilt_uki = n1x_uki
+        added_modules = []
+    qualcomm_plan = (
+        _qualcomm_prebuilt_uki(ctx.target, hw_platform())
+        if not n1x_uki and qualcomm_uki_candidate.is_file()
+        else None
+    )
+    qualcomm_uki, qualcomm_fw_payload = qualcomm_plan if qualcomm_plan else (None, [])
+    if qualcomm_uki:
+        info("› Qualcomm: using the image's Snapdragon initramfs, built with shared Snapdragon modules")
+        prebuilt_uki = qualcomm_uki
+        added_modules = []
+
+    if not prebuilt_uki.is_file():
+        return None
+    if not (n1x_uki or qualcomm_uki or not _arm_platform_boot()):
+        return None
+    if added_modules:
+        info(f"› hardware setup added initramfs modules ({'; '.join(added_modules)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
+    if changed_configs:
+        info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
+    baked_keymap = _baked_keymap(ctx.target)
+    if not _splash_layout_matches(ctx.target, baked_splash, baked_keymap):
+        info("› keyboard layout differs from the pre-built splash UKI; "
+             "building boot images on this machine so the LUKS prompt uses it")
+        return None
+
+    if _initramfs_carries_provisioning_key(ctx.target):
+        info("› the first boot unlocks with the provisioning key; "
+             "building boot images on this machine so the initramfs carries it")
+        return None
+
+    from .uki_cmdline import uki_sections_intact
+    if not uki_sections_intact(prebuilt_uki):
+        info("› pre-built UKI is truncated or malformed; building boot images on this machine")
+        return None
+
+    # Verify the target ESP can hold the larger generic UKI (plus omarchy-boot-sync's
+    # 8 MiB headroom and profile/loader slack). On tight shared ESPs, fall back to
+    # building the smaller autodetected machine-specific UKI locally. Beside
+    # Windows the images go on the XBOOTLDR partition, so that is what's checked.
+    esp_root = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
+    if esp_root.is_dir():
+        try:
+            extra_bytes = sum(len(data) for _, data in qualcomm_fw_payload)
+            need_bytes = prebuilt_uki.stat().st_size + extra_bytes + 16 * 1024 * 1024
+            free_bytes = shutil.disk_usage(esp_root).free
+        except OSError:
+            info("› could not check the boot partition's free space for the pre-built initramfs; building boot images on this machine")
+            return None
+        if free_bytes <= need_bytes:
+            info(f"› the boot partition has {free_bytes >> 20} MiB free ({need_bytes >> 20} MiB needed for the pre-built initramfs); "
+                 "building a smaller boot image on this machine")
+            return None
+
+    return prebuilt_kernel, prebuilt_uki, qualcomm_fw_payload
+
+
 def finalize_systemd_boot(ctx: InstallContext) -> None:
     """Build and publish the boot images once target setup has written every
     boot drop-in (hibernation, hardware quirks, the provisioning unlock).
     omarchy-boot-switch install does it in the target, the way a factory reset
-    of this install will: the boot store, mkinitcpio, a UKI per kernel with
-    snapshot profiles, loader.conf and the fallback loader. The pre-built UKI
-    is Limine's fast path and isn't used here: omarchy-boot-switch builds
-    and registers per-kernel snapshot profiles in its own boot store."""
+    of this install will: the boot store, a UKI per kernel with snapshot
+    profiles, loader.conf and the fallback loader. When the image carries a
+    matching pre-built splash UKI, its .initrd is extracted and passed via
+    --initramfs so omarchy-boot-switch skips mkinitcpio and only runs ukify."""
     _skip_unused_t2_preset(ctx)
 
     snapper_root = ctx.target / "etc" / "snapper" / "configs" / "root"
@@ -5075,7 +5593,7 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
 
     _drop_initramfs_modules_the_kernel_lacks(ctx)
 
-    command = ["arch-chroot", str(ctx.target), "env", f"OMARCHY_BOOT_ESP={_systemd_boot_esp_mount(ctx)}",
+    command = ["arch-chroot", str(ctx.target), "env", *_systemd_boot_partitions_env(ctx),
                "omarchy-boot-switch", "install", "--no-efi-register"]
     if not ctx.state.get("boot_fallback", True):
         command.append("--no-fallback")
@@ -5086,8 +5604,54 @@ def finalize_systemd_boot(ctx: InstallContext) -> None:
     if selected:
         command += ["--prefer", selected]
         info(f"› {selected} boots first")
-    with _time_step("BOOT.omarchy-boot-switch install (boot images built on this machine)"):
-        subprocess.run(command, check=True)
+
+    beside_windows = bool(ctx.state.get("windows_esp"))
+    staged_initramfs: Path | None = None
+    step_label = "BOOT.omarchy-boot-switch install (boot images built on this machine)"
+    prebuilt = _prebuilt_initramfs_for_systemd_boot(ctx)
+    try:
+        if prebuilt is not None:
+            prebuilt_kernel, prebuilt_uki, extra_fw = prebuilt
+            from .uki_cmdline import extract_initrd
+            extra_cpio = b""
+            if extra_fw:
+                from .uki_initrd_append import build_newc_cpio
+                extra_cpio = build_newc_cpio(extra_fw)
+            # Stage under /var/lib/omarchy-iso, not /tmp: arch-chroot mounts a
+            # fresh tmpfs over <target>/tmp, which would hide a file staged there.
+            stage_dir = ctx.target / "var" / "lib" / "omarchy-iso"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            fd, staged_name = tempfile.mkstemp(
+                prefix=".prebuilt-initramfs-",
+                suffix=".img",
+                dir=stage_dir,
+            )
+            os.close(fd)
+            staged_initramfs = Path(staged_name)
+            with _time_step("BOOT.extract_prebuilt_initrd"):
+                extracted = extract_initrd(prebuilt_uki, staged_initramfs, extra_cpio=extra_cpio)
+            if extracted:
+                info(f"› using pre-built initramfs for {prebuilt_kernel} ({staged_initramfs.stat().st_size >> 20} MiB)")
+                command += ["--initramfs", f"{prebuilt_kernel}=/var/lib/omarchy-iso/{staged_initramfs.name}"]
+                step_label = "BOOT.omarchy-boot-switch install (using pre-built initramfs)"
+            else:
+                info("› pre-built UKI initrd extraction failed; building boot images on this machine")
+                staged_initramfs.unlink(missing_ok=True)
+                staged_initramfs = None
+
+        # Beside Windows, keep Windows' ESP read-only until omarchy-boot-switch
+        # install is ready to write to it.
+        if beside_windows:
+            start_windows_esp_publication(ctx)
+        with _time_step(step_label):
+            subprocess.run(command, check=True)
+    finally:
+        if staged_initramfs is not None:
+            staged_initramfs.unlink(missing_ok=True)
+    if beside_windows:
+        # Everything checked and synced on disk before the firmware is pointed at it.
+        _check_boot_files_beside_windows(ctx)
+        _register_beside_windows(ctx)
 
     subprocess.run(
         ["btrfs", "quota", "disable", str(ctx.target)],
@@ -5145,12 +5709,11 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     # embedded root=/cryptdevice= via embed_cmdline); legacy Plymouth images
     # pre-build a systemd + sd-encrypt UKI.
     #
-    # Encrypted installs take the pre-built path too, and Limine passes the
-    # install's cmdline from its entry (while embed_cmdline writes it in place
-    # for direct EFI / Secure Boot): cryptdevice= serves busybox splash UKIs
-    # (and later kernel rebuilds), while rd.luks.name= serves legacy Plymouth
-    # systemd + sd-encrypt UKIs, unlocking the LUKS partition at a passphrase
-    # prompt before mounting root=/dev/mapper/root.
+    # Limine passes the install's cmdline from its entry (while embed_cmdline
+    # writes it in place for direct EFI / Secure Boot): cryptdevice= serves
+    # busybox splash UKIs (and later kernel rebuilds), while rd.luks.name=
+    # serves legacy Plymouth systemd + sd-encrypt UKIs, unlocking the LUKS
+    # partition at a passphrase prompt before mounting root=/dev/mapper/root.
     prebuilt_uki = ctx.target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.efi"
     # Limine names a UKI after the kernel package it belongs to, and the image
     # records which one it was built with (stock linux on older images).
@@ -5225,7 +5788,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         # builds them for everyone; the pre-built one stays the fast path for
         # every machine that adds nothing.
         added_modules = sorted(_initramfs_module_lines(ctx.target) - _prebuilt_module_lines(ctx.target))
-        # An N1x always adds the same ones, and the image carries a UKI built with
+        # An RTX Spark always adds the same ones, and the image carries a UKI built with
         # them: it takes that one instead. Check for the artifact before running
         # the platform chroot so x86_64 and Snapdragon skip it.
         n1x_uki = (
@@ -5234,7 +5797,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             else None
         )
         if n1x_uki:
-            info("› N1x: using the image's N1x UKI, built with this machine's initramfs modules")
+            info("› RTX Spark: using the image's RTX Spark UKI, built with this machine's initramfs modules")
             prebuilt_uki = n1x_uki
             added_modules = []
         # A Snapdragon ISO ships a Qualcomm UKI built with all Snapdragon DTBs
@@ -5308,7 +5871,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
                              "building the UKI on this machine so the LUKS prompt uses it")
                 elif vconsole_is_nonlatin(vconsole):
                     info("› non-Latin keyboard layout; keeping pre-built UKI on US for the LUKS prompt")
-        # And for an encrypted deferred install: its first boot unlocks with the
+        # And for a deferred install: its first boot unlocks with the
         # provisioning key, which only an initramfs built here carries.
         provisioning_key = _initramfs_carries_provisioning_key(ctx.target)
         if prebuilt_uki.is_file() and provisioning_key:
@@ -5348,8 +5911,8 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
 
     # A board with a platform of its own boots by its hardware scripts' rules,
     # which limine-mkinitcpio applies and a UKI built in the image cannot know.
-    # The N1x's are its modules and its cmdline (the console on the panel, which
-    # validate_boot checks), and the N1x UKI carries the one while Limine's
+    # The RTX Spark's are its modules and its cmdline (the console on the panel, which
+    # validate_boot checks), and the RTX Spark UKI carries the one while Limine's
     # entry and the embedded cmdline carry the other. Every other machine, a
     # generic aarch64 one included, takes the image's UKI.
     def _run_limine_install() -> None:
@@ -5640,20 +6203,20 @@ def _read_omarchy_mirror() -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# configure_login: point greetd's login screen at the install's user. Encrypted
-# installs autologin because the LUKS prompt is the auth boundary; unencrypted
-# installs leave the login screen as the auth screen.
+# configure_login: point greetd's login screen at the install's user. Every
+# install is encrypted and autologins, because the LUKS prompt is the auth
+# boundary.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def configure_login(ctx: InstallContext) -> None:
     # Deferred-provisioning installs have no user yet; omarchy-provision-owner
     # sets the login up at first boot.
     if not ctx.defer_provisioning:
-        login = [ctx.username, "--autologin"] if ctx.encrypt else [ctx.username]
         # The target's own, run from here on its tree rather than in a chroot.
         # Uncaptured, so a refusal ("no such user") shows in the install log.
         subprocess.run(
-            [str(ctx.target / "usr" / "bin" / "omarchy-system-login"), "--root", str(ctx.target), *login],
+            [str(ctx.target / "usr" / "bin" / "omarchy-system-login"), "--root", str(ctx.target),
+             ctx.username, "--autologin"],
             check=True,
         )
 
@@ -5728,14 +6291,14 @@ def configure_ssh_access(ctx: InstallContext) -> None:
         raise RuntimeError(f"ufw did not record an allow rule for port 22 in {rules}")
 
 
-# DEV ONLY (N1x bring-up): only the N1x development ISO carries this script
+# DEV ONLY (RTX Spark bring-up): only the RTX Spark development ISO carries this script
 # (builder/n1x-dev-ssh), and build_phases lists this phase only when it is
 # there. It authorizes the development key for root on the installed system.
 DEV_SSH_SCRIPT = Path("/usr/local/sbin/omarchy-n1x-dev-ssh")
 
 
 def configure_dev_ssh(ctx: InstallContext) -> None:
-    info("› DEV ONLY: authorizing the N1x development SSH key for root")
+    info("› DEV ONLY: authorizing the RTX Spark development SSH key for root")
     subprocess.run([str(DEV_SSH_SCRIPT), "--target", str(ctx.target)], check=True)
 
 
@@ -5881,7 +6444,11 @@ def validate_boot(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
     storage = _storage_intent(ctx)
     if _boot_loader(ctx) == "systemd-boot":
-        _validate_systemd_boot(ctx, boot, storage, ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/"))
+        _validate_systemd_boot(
+            ctx, boot, storage,
+            ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/"),
+            ctx.target / _systemd_boot_images_mount(ctx).lstrip("/"),
+        )
     else:
         _validate_limine_boot(ctx, boot, storage, ctx.target / boot["esp_mount"].lstrip("/"))
 
@@ -5915,11 +6482,16 @@ def _systemd_boot_uki_cmdlines(ctx: InstallContext, esp_mount: Path) -> list[str
     return cmdlines
 
 
-def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path) -> None:
+def _validate_systemd_boot(
+    ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path, images_mount: Path | None = None,
+) -> None:
     """omarchy-boot-switch install verified the boot images against the
     installed kernels; this checks what the firmware will find: systemd-boot,
     its config, a boot image for the kernel this install boots carrying the
-    install's cmdline, the boot store's fstab line, and a route to the loader."""
+    install's cmdline (on `images_mount`, the XBOOTLDR partition beside
+    Windows' ESP, or the ESP), the boot store's fstab line, and a route to the
+    loader."""
+    images_mount = images_mount or esp_mount
     if not arch.has_uefi():
         raise RuntimeError("systemd-boot install on BIOS firmware")
     # omarchy-boot-switch install always puts it there, and the "Omarchy Boot"
@@ -5936,21 +6508,13 @@ def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_m
     candidates = [kernel] if kernel in installed_kernels else installed_kernels or [kernel]
     machine_id = (ctx.target / "etc" / "machine-id").read_text().strip()
     names = tuple(f"omarchy-{machine_id[:8]}-{name}-" for name in candidates)
-    ukis = [uki for uki in _systemd_boot_ukis(ctx, esp_mount) if uki.stat().st_size]
+    ukis = [uki for uki in _systemd_boot_ukis(ctx, images_mount) if uki.stat().st_size]
     if not any(uki.name.startswith(names) for uki in ukis):
-        raise RuntimeError(f"no boot image for {' / '.join(candidates)} in {esp_mount / 'EFI' / 'Linux'}")
+        raise RuntimeError(f"no boot image for {' / '.join(candidates)} in {images_mount / 'EFI' / 'Linux'}")
+    if images_mount != esp_mount and (strays := _systemd_boot_ukis(ctx, esp_mount)):
+        raise RuntimeError(f"{strays[0]} went onto Windows' ESP instead of {images_mount}")
 
-    cmdlines = _systemd_boot_uki_cmdlines(ctx, esp_mount)
-    if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
-        raise RuntimeError("a boot image carries no cmdline with root=")
-    # As on Limine: every N1x entry keeps the console off the SPCR serial port.
-    if _installed_arm_platform(ctx) == "n1x":
-        for cmdline in cmdlines:
-            missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
-            if missing:
-                raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
-    if ctx.encrypt and not all("cryptdevice=" in cmdline for cmdline in cmdlines):
-        raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
+    _check_uki_cmdlines(ctx, storage, images_mount)
 
     fstab = ctx.target / "etc" / "fstab"
     if "/var/lib/omarchy/boot" not in (fstab.read_text() if fstab.is_file() else ""):
@@ -5961,7 +6525,32 @@ def _validate_systemd_boot(ctx: InstallContext, boot: dict, storage: dict, esp_m
         loader=_systemd_boot_loader(),
         fallback_is_ours=not ctx.is_protected or bool(boot.get("enable_fallback")),
         label=SYSTEMD_BOOT_LABEL,
+        in_boot_order=bool(ctx.state.get("windows_esp")),
     )
+
+
+def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) -> None:
+    """Every boot image carries a cmdline that mounts this install's root."""
+    cmdlines = _systemd_boot_uki_cmdlines(ctx, images_mount)
+    if not cmdlines or not all("root=" in cmdline for cmdline in cmdlines):
+        raise RuntimeError("a boot image carries no cmdline with root=")
+    # As on Limine: every RTX Spark entry keeps the console off the SPCR serial port.
+    if _installed_arm_platform(ctx) == "n1x":
+        for cmdline in cmdlines:
+            missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
+            if missing:
+                raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
+    if not all("cryptdevice=" in cmdline for cmdline in cmdlines):
+        raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
+    # Where the install knows its LUKS volume, every image unlocks that one and
+    # mounts its mapping, not merely some root.
+    if luks_uuid := storage.get("luks_uuid"):
+        root = storage.get("root_mapper") or "/dev/mapper/omarchy_root"
+        unlock = f"cryptdevice=UUID={luks_uuid}:{Path(root).name}"
+        for cmdline in cmdlines:
+            tokens = cmdline.split()
+            if not any(t == unlock or t.startswith(unlock + ":") for t in tokens) or f"root={root}" not in tokens:
+                raise RuntimeError(f"a boot image doesn't unlock LUKS {luks_uuid} as {Path(root).name} and mount {root}: {cmdline}")
 
 
 def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mount: Path) -> None:
@@ -5980,7 +6569,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
 
     # cryptdevice= has to reach the next limine-mkinitcpio rebuild: through
     # the entry in limine.conf, or through /etc/kernel/cmdline.
-    if ctx.encrypt and "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
+    if "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
         raise RuntimeError(f"Encrypted install but neither {limine_conf} nor {kernel_cmdline} has cryptdevice=")
 
     default_limine = ctx.target / "etc" / "default" / "limine"
@@ -5994,7 +6583,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
             raise RuntimeError(f"{limine_binary} missing or empty")
 
         if not _limine_uki_enabled(config_text):
-            _validate_linux_boot_entry(esp_mount, limine_conf_text, ctx.encrypt)
+            _validate_linux_boot_entry(esp_mount, limine_conf_text)
         else:
             # Hardware packages (omarchy-hw-intel-ptl, …) can swap the configured
             # kernel out mid-install, so trust what's on disk over what we asked
@@ -6065,11 +6654,11 @@ def _validate_package_signing(ctx: InstallContext, mirror: Path = OFFLINE_MIRROR
         )
 
 
-# The N1x firmware publishes an ACPI SPCR serial console the kernel adopts
+# The RTX Spark firmware publishes an ACPI SPCR serial console the kernel adopts
 # unless told otherwise, and Limine hands each entry's cmdline to the UKI as
 # load options that replace the embedded one. So the contract has to hold in
 # the generated limine.conf itself: every entry keeps the console on the panel.
-# Losing it looks like a black screen, which is how the first N1x installs went.
+# Losing it looks like a black screen, which is how the first RTX Spark installs went.
 N1X_REQUIRED_CMDLINE = ("console=tty0", "acpi=nospcr")
 
 
@@ -6154,7 +6743,7 @@ def _validate_platform_boot_entries(limine_conf_text: str, arm_platform: str, ke
             )
 
 
-def _validate_linux_boot_entry(esp_mount: Path, config_text: str, encrypted: bool) -> None:
+def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
     """Check the kernel and initramfs that limine-entry-tool copied to the ESP."""
     # limine-entry-tool writes an indented //<kernel> entry per kernel under
     # /+Omarchy; deeper entries belong to snapshots.
@@ -6179,7 +6768,7 @@ def _validate_linux_boot_entry(esp_mount: Path, config_text: str, encrypted: boo
         cmdline = re.search(r"(?m)^\s*cmdline:\s*(.*)$", entry)
         if not cmdline or not re.search(r"(?:^|\s)root=\S+", cmdline.group(1)):
             continue
-        if encrypted and not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
+        if not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
             continue
         kernel = re.findall(r"(?m)^\s*path:\s*(\S+)\s*$", entry)
         modules = re.findall(r"(?m)^\s*module_path:\s*(\S+)\s*$", entry)
@@ -6193,7 +6782,9 @@ def _validate_linux_boot_entry(esp_mount: Path, config_text: str, encrypted: boo
     raise RuntimeError(f"{esp_mount / 'limine.conf'} has no bootable Omarchy Linux entry with a kernel and initramfs")
 
 
-def _validate_uefi_boot_routes(esp_mount: Path, *, loader: str, fallback_is_ours: bool, label: str = "Limine") -> None:
+def _validate_uefi_boot_routes(
+    esp_mount: Path, *, loader: str, fallback_is_ours: bool, label: str = "Limine", in_boot_order: bool = False,
+) -> None:
     """Check the two ways firmware can reach this install, and insist on one.
 
     The named "Limine" boot variable is the route we prefer and the one
@@ -6225,7 +6816,9 @@ def _validate_uefi_boot_routes(esp_mount: Path, *, loader: str, fallback_is_ours
     entries = state["entries"]
 
     def starts_this_install(num: str) -> bool:
-        if num in state.get("inactive", ()):
+        # Beside Windows there is no fallback loader of Omarchy's: an entry
+        # counts only where the firmware will try it, in BootOrder.
+        if num in state.get("inactive", ()) or (in_boot_order and num not in state["order"]):
             return False
         if esp:
             return _is_limine_entry_for(entries[num], esp, loader, label)
@@ -6303,20 +6896,19 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
     if not link.is_symlink():
         raise RuntimeError("deferred-provisioning install but omarchy-provision-owner.service is not enabled")
 
-    if _provision_install_encrypted(ctx):
-        for required in (provisioning_dir / "luks-key", ctx.target / PROVISION_KEYFILE):
-            if not required.exists():
-                raise RuntimeError(f"encrypted deferred-provisioning install but {required} is missing")
-        if _boot_loader(ctx) == "systemd-boot":
-            esp_mount = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
-            if not any("cryptkey=rootfs:" in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, esp_mount)):
-                raise RuntimeError("encrypted deferred-provisioning install but no boot image has cryptkey= for auto-unlock")
-        else:
-            limine_conf_text = (
-                ctx.target / _boot_intent(ctx)["esp_mount"].lstrip("/") / "limine.conf"
-            ).read_text()
-            if "cryptkey=rootfs:" not in limine_conf_text:
-                raise RuntimeError("encrypted deferred-provisioning install but limine.conf has no cryptkey= for auto-unlock")
+    for required in (provisioning_dir / "luks-key", ctx.target / PROVISION_KEYFILE):
+        if not required.exists():
+            raise RuntimeError(f"encrypted deferred-provisioning install but {required} is missing")
+    if _boot_loader(ctx) == "systemd-boot":
+        images_mount = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
+        if not any("cryptkey=rootfs:" in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, images_mount)):
+            raise RuntimeError("encrypted deferred-provisioning install but no boot image has cryptkey= for auto-unlock")
+    else:
+        limine_conf_text = (
+            ctx.target / _boot_intent(ctx)["esp_mount"].lstrip("/") / "limine.conf"
+        ).read_text()
+        if "cryptkey=rootfs:" not in limine_conf_text:
+            raise RuntimeError("encrypted deferred-provisioning install but limine.conf has no cryptkey= for auto-unlock")
 
 
 def _assert_boot_hooks_restored(ctx: InstallContext) -> None:
@@ -6387,23 +6979,39 @@ def _installed_kernels(ctx: InstallContext) -> list[str]:
 
 def _validate_pre_mounted_filesystems(ctx: InstallContext) -> None:
     storage = _storage_intent(ctx)
+    boot = _boot_intent(ctx)
     fstab = ctx.target / "etc" / "fstab"
     if not fstab.exists():
         raise RuntimeError(f"{fstab} missing")
-    fstab_text = fstab.read_text()
-    btrfs_uuid = _blkid_uuid(_btrfs_root_device(ctx))
-    esp_uuid = _blkid_uuid(_esp_device(ctx))
-    if btrfs_uuid not in fstab_text:
-        raise RuntimeError(f"{fstab} missing btrfs UUID {btrfs_uuid}")
-    if esp_uuid not in fstab_text:
-        raise RuntimeError(f"{fstab} missing ESP UUID {esp_uuid}")
+    rows = [line.split() for line in fstab.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
-    if storage.get("luks_uuid"):
-        crypttab = ctx.target / "etc" / "crypttab.initramfs"
-        if not crypttab.exists():
-            raise RuntimeError(f"{crypttab} missing")
-        if storage["luks_uuid"] not in crypttab.read_text():
-            raise RuntimeError(f"{crypttab} missing LUKS UUID {storage['luks_uuid']}")
+    def row(mountpoint: str, spec: str, fstype: str, passno: str | None = None) -> None:
+        """Exactly one fstab row for `mountpoint`, naming `spec`."""
+        found = [r for r in rows if len(r) >= 6 and r[1] == mountpoint]
+        if len(found) != 1:
+            raise RuntimeError(f"{fstab} has {len(found)} rows for {mountpoint}")
+        if found[0][0] != spec or found[0][2] != fstype or (passno is not None and found[0][5] != passno):
+            raise RuntimeError(f"{fstab} mounts {' '.join(found[0])} at {mountpoint}, not {spec} ({fstype})")
+
+    row("/", f"UUID={_blkid_uuid(_btrfs_root_device(ctx))}", "btrfs")
+    beside_windows = bool(storage.get("xbootldr_device"))
+    if beside_windows:
+        row(boot["esp_mount"], f"PARTUUID={_partuuid(_esp_device(ctx))}", "vfat", "0")
+        row(boot["xbootldr_mount"], f"PARTUUID={_partuuid(storage['xbootldr_device'])}", "vfat")
+        if _partuuid(_esp_device(ctx)) == _partuuid(storage["xbootldr_device"]):
+            raise RuntimeError("the ESP and the XBOOTLDR partition are the same partition")
+        # GPT partition GUIDs say which partition is really mounted where the
+        # boot tooling writes.
+        for mountpoint, device in ((boot["esp_mount"], _esp_device(ctx)), (boot["xbootldr_mount"], storage["xbootldr_device"])):
+            _assert_mounted_partuuid(ctx.target / mountpoint.lstrip("/"), device, label=mountpoint)
+    else:
+        row(boot["esp_mount"], f"UUID={_blkid_uuid(_esp_device(ctx))}", "vfat")
+
+    crypttab = ctx.target / "etc" / "crypttab.initramfs"
+    if not crypttab.exists():
+        raise RuntimeError(f"{crypttab} missing")
+    if storage["luks_uuid"] not in crypttab.read_text():
+        raise RuntimeError(f"{crypttab} missing LUKS UUID {storage['luks_uuid']}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -6504,6 +7112,7 @@ def create_factory_snapshot(ctx: InstallContext) -> None:
 FACTORY_SCRUB_PATHS = (
     "var/lib/omarchy/provisioning/authorized_keys",
     "var/lib/omarchy/provisioning/luks-key",
+    "var/lib/omarchy/provisioning/luks-calibration.json",
     "etc/omarchy/provisioning.key",
     "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf",
     "etc/cmdline.d/99-omarchy-provisioning-unlock.conf",
@@ -6645,6 +7254,14 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
     """
     if not ctx.is_protected:
         return
+
+    # Before the release unmounts it: the firmware and Windows' ESP get back what
+    # they had, each whether or not the other could.
+    for restore in (restore_firmware, restore_windows_esp):
+        try:
+            restore(ctx)
+        except Exception as exc:  # noqa: BLE001 - the rest of the cleanup still runs
+            error(f"Warning: {restore.__name__} failed: {exc}")
 
     btrfs_root = ctx.target / "btrfs-root"
     if os.path.ismount(btrfs_root):

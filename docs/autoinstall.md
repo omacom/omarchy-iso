@@ -15,13 +15,12 @@ These are the configurator's own output files, so the way to get a starting set 
 | `user_configuration.json` | Yes | archinstall config: disk, hostname, timezone, keyboard |
 | `user_credentials.json` | Unless deferred | Username and password hash |
 | `defer-provisioning` | No | Empty marker file; stands in for `user_credentials.json` and defers user creation to first boot |
-| `user_encrypt_installation.txt` | No | `true` when `user_configuration.json` carries a `disk_encryption` block; defaults to false |
 | `authorized_keys` | No | SSH public keys in sshd's own format, one per line |
 | `tailscale_authkey` | No | Tailscale auth key; the machine joins your tailnet on first boot |
 
 `user_configuration.json` and either `user_credentials.json` or `defer-provisioning` must be present, or the installer falls back to the configurator. Generate the password hash for `user_credentials.json` with `openssl passwd -6 "yourpassword"`.
 
-Encryption itself is configured by the `disk_encryption` block inside `user_configuration.json`, which names the partitions to encrypt. The passphrase goes at the top level of `user_credentials.json` as `encryption_password`: archinstall reads it there and ignores the copy the configurator writes into the block, so a cidata drive built from an encrypted install should be treated as the secret it is. The flag file must match the configuration: it drives the encrypted install's autologin and the final boot validation, not the encryption.
+Every install is encrypted, an autoinstall too. The `disk_encryption` block inside `user_configuration.json` names the partition to encrypt, and the passphrase goes at the top level of `user_credentials.json` as `encryption_password`: archinstall reads it there and ignores the copy the configurator writes into the block, so a cidata drive should be treated as the secret it is. A deferred-provisioning drive needs no passphrase: the installer makes a throwaway one and first-boot setup re-keys the disk to the owner's password. A configuration without the block, or credentials without the passphrase on a drive that is not deferred, fails the install before any disk is touched. A `user_encrypt_installation.txt` left on a drive from an older ISO is ignored.
 
 `authorized_keys` is the same file sshd reads — copy your own or write one key per line:
 
@@ -63,6 +62,6 @@ qm start 101
 
 Boot order is disk first: the empty disk falls through to the ISO on the first boot, and the installed system boots from disk afterwards. The machine reboots into Omarchy on its own when the install finishes.
 
-Encrypted autoinstalls are not fully unattended — the LUKS passphrase prompt still needs someone at the first boot.
+An autoinstall is not fully unattended: the LUKS passphrase prompt still needs someone at every boot. A machine that must boot by itself turns on Passwordless Login (Setup > Security, or `omarchy-setup-security-passwordless-login`), which puts a key in the initramfs.
 
 `omarchy_install.language` in `user_configuration.json` takes a code from Omarchy's language registry, like `da` or `ja`, and becomes the installed system's language. Leave it out, or set `en`, for English.

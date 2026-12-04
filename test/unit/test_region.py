@@ -205,7 +205,7 @@ class RegionSelectionTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", return_value=True))
                 stack.enter_context(mock.patch.object(phases_impl, "_platform_delta_packages", return_value=[]))
                 stack.enter_context(mock.patch.object(phases_impl.arch, "target_missing_packages", return_value=[], create=True))
-                for name, value in (("is_pre_mount", pre_mounted), ("is_encrypted", False), ("root_user", None)):
+                for name, value in (("is_pre_mount", pre_mounted), ("root_user", None)):
                     stack.enter_context(mock.patch.object(phases_impl.arch, name, return_value=value, create=True))
                 for name in ("sanity_check", "perform_filesystem_operations", "install_base_delta", "defer_argon2_keyslot"):
                     stack.enter_context(mock.patch.object(phases_impl.arch, name, create=True))

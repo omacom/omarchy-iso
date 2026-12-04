@@ -199,3 +199,57 @@ def read_cmdline(uki: Path) -> str | None:
     if len(data) < length:
         return None
     return data.rstrip(b"\0").decode(errors="replace").strip()
+
+
+def extract_initrd(uki: Path, dest: Path, extra_cpio: bytes = b"") -> bool:
+    """Extract the validated .initrd section of a PE32+ UKI into dest.
+
+    When extra_cpio is supplied, pads the extracted initrd to a 4-byte boundary
+    and appends extra_cpio so Linux unpacks both archives sequentially. Returns
+    False (and removes any partial dest) if the PE image is malformed, truncated,
+    missing .linux/.initrd, or unreadable.
+    """
+    try:
+        with uki.open("rb") as image:
+            image.seek(0, 2)
+            file_size = image.tell()
+            image.seek(0)
+            sections = _validate_pe_sections(
+                image.read(_HEADER_READ),
+                file_size=file_size,
+                require_boot_sections=True,
+            )
+            if sections is None:
+                return False
+            initrd = next(
+                (
+                    (raw_offset, min(virtual_size, raw_size))
+                    for name, virtual_size, _, raw_size, raw_offset in sections
+                    if name == b".initrd"
+                ),
+                None,
+            )
+            if initrd is None or initrd[1] <= 0:
+                return False
+            offset, length = initrd
+            image.seek(offset)
+            remaining = length
+            with dest.open("wb") as out:
+                while remaining > 0:
+                    chunk = image.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    remaining -= len(chunk)
+                if remaining != 0:
+                    dest.unlink(missing_ok=True)
+                    return False
+                if extra_cpio:
+                    pad = (-length) & 3
+                    if pad:
+                        out.write(b"\x00" * pad)
+                    out.write(extra_cpio)
+    except OSError:
+        dest.unlink(missing_ok=True)
+        return False
+    return True

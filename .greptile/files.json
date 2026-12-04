@@ -1,0 +1,99 @@
+{
+  "files": [
+    {
+      "path": "README.md",
+      "description": "What the ISO builds and publishes, download/signature verification, the nightly build, VM images, autoinstall, building with omarchy-iso-make, unit/integration/upgrade tests, and signing and releasing."
+    },
+    {
+      "path": "builder/qualcomm/README.md",
+      "description": "Qualcomm Snapdragon live boot: live UKI, Qualcomm initramfs, early ADSP/SOCCP firmware startup, medium firmware staging and SHA256SUMS verification, and legacy fallback.",
+      "scope": [
+        "builder/archiso-aarch64-mkinitcpio.sh",
+        "builder/build-iso.sh",
+        "builder/qualcomm/**",
+        "builder/qcom-oem-firmware.sh",
+        "configs/grub/**",
+        "configs/airootfs/usr/share/omarchy-iso/orchestrator/uki_initrd_append.py"
+      ]
+    },
+    {
+      "path": "docs/autoinstall.md",
+      "description": "Unattended cidata installs: required config files, mandatory LUKS encryption, deferred provisioning, authorized_keys SSH setup, tailscale_authkey first-boot join, and region overrides.",
+      "scope": [
+        "configs/airootfs/usr/local/bin/omarchy-cidata-load",
+        "configs/airootfs/usr/share/omarchy-iso/orchestrator/main.py",
+        "configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py",
+        "configs/airootfs/usr/share/omarchy-iso/orchestrator/region.py"
+      ]
+    },
+    {
+      "path": "docs/n1x.md",
+      "description": "NVIDIA RTX Spark aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
+      "scope": [
+        "bin/omarchy-iso-make",
+        "builder/build-iso.sh",
+        "builder/n1x-dev-ssh/**",
+        "builder/arm64-kernel-image.sh",
+        "builder/aarch64-*",
+        "builder/archiso-aarch64-*",
+        "builder/archiso-v87-aarch64-*",
+        "configs/grub/**",
+        "configs/pacman-online-aarch64-*.conf",
+        "test/arm64-*"
+      ]
+    },
+    {
+      "path": "docs/oem.md",
+      "description": "OEM factory ISO: automatic sole-disk install, safety refusals, oem.json branding and EULA bundle, logo character constraints, and factory setup scripts.",
+      "scope": [
+        "bin/omarchy-iso-make",
+        "bin/omarchy-iso-release",
+        "builder/oem-bundle.py",
+        "builder/build-iso.sh",
+        "configs/airootfs/root/configurator",
+        "configs/airootfs/usr/share/omarchy-iso/oem-disk.py",
+        "configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py"
+      ]
+    },
+    {
+      "path": "docs/translations.md",
+      "description": "Installer i18n: en.json source strings, %1/%2 placeholders, language-defaults.json, kmscon vs Terminus font coverage, and keyboard/CJK reload flow.",
+      "scope": [
+        "configs/airootfs/root/configurator",
+        "configs/airootfs/root/.automated_script.sh",
+        "configs/airootfs/usr/local/bin/omarchy-install-dashboard",
+        "configs/airootfs/usr/share/omarchy-iso/i18n/**",
+        "configs/airootfs/usr/share/omarchy-iso/i18n.sh",
+        "configs/airootfs/usr/share/omarchy-iso/language-defaults.json",
+        "configs/airootfs/usr/share/omarchy-iso/console-font.py",
+        "configs/airootfs/usr/share/omarchy-iso/kmscon-session.sh"
+      ]
+    },
+    {
+      "path": "docs/usb-boot.md",
+      "description": "Hybrid ISO partition table layout (protective MBR, active dummy entry, valid GPT) required for fixed-reporting USB-C drives and enforced by iso-partition-table.sh.",
+      "scope": [
+        "builder/archiso-valid-gpt.patch",
+        "builder/iso-partition-table.sh",
+        "builder/build-iso.sh"
+      ]
+    },
+    {
+      "path": "docs/vm-images.md",
+      "description": "Pre-installed VM .qcow2 images, unpacked/ direct-boot artifacts, vm-boot, and first-boot sealing across stable and edge.",
+      "scope": [
+        "bin/omarchy-vm",
+        "test/vm-image/**",
+        ".github/workflows/nightly-build.yml"
+      ]
+    },
+    {
+      "path": "test/fake-pci.md",
+      "description": "--fake-pci vfio-user-pci hardware injection in the QEMU integration test harness.",
+      "scope": [
+        "bin/omarchy-iso-test",
+        "test/integration"
+      ]
+    }
+  ]
+}

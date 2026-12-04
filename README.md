@@ -41,7 +41,7 @@ The output must say `Good signature from "Omarchy <pkgs@omarchy.org>"` and show 
 
 ### More in the manual
 
-- [Getting started](https://omarchy.org/manual/getting-started/): the install step by step, installing for another owner, and installing without encryption.
+- [Getting started](https://omarchy.org/manual/getting-started/): the install step by step, and installing for another owner.
 - [Dual-boot install](https://omarchy.org/manual/dual-boot-install/): install Omarchy in the free space of a drive, beside Windows or another OS.
 - [Unattended installs](https://omarchy.org/manual/unattended-installs/): let the ISO install itself from a configuration on a second drive, with no keyboard and no wizard.
 
@@ -81,31 +81,32 @@ The pre-disk summary lists only answers the user gave (and is skipped if only us
 ./bin/omarchy-iso-make --snapdragon --local-source ../omarchy-installer ../omarchy-pkgs
 ```
 
-The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the N1x NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. Apple Silicon Macs install from macOS instead.
+The plain image (`--arch aarch64`) serves NVIDIA boards, Raspberry Pi, and other USB-booting hardware, and pre-packs the RTX Spark NVIDIA stack as a platform layer beside the root image. The Snapdragon image (`--snapdragon`, released as `omarchy-<version>-snapdragon.iso`) adds the Snapdragon live UKI (GRUB boots it on Snapdragon and `systemd-stub` matches the SMBIOS device tree; other boards boot the kernel directly), `linux-firmware-qcom`, `qcom-firmware-extract`, baked Qualcomm platform packages, and >1 GiB of OEM signed firmware. Apple Silicon Macs install from macOS instead.
 
 Both images default to the stable channel (`--rc` or `--edge` selects another via `configs/pacman-online-aarch64-<channel>.conf` and `arm-*mirror.omarchy.org`) and build on `linux-omarchy`; `--package-dir` can place a test kernel or pinned packages ahead of it (see [docs/n1x.md](docs/n1x.md)). At install time, `omarchy-hw-platform` detects the board, extracts any matching platform layer, installs remaining platform packages from the offline mirror, and — on Snapdragon machines with Windows — copies vendor-signed firmware off the Windows partition before touching the disk. The build refuses a runtime missing the platform detector or `install/hardware/qualcomm/`.
 
 ## Testing the ISO
 
-- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`).
+- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
 - **Interactive VM boot:** `./bin/omarchy-iso-boot [release/omarchy.iso]`.
 - **Dual-boot fixture:** `./bin/omarchy-iso-test-windows-disk [release/omarchy.iso]` builds a synthetic `/tmp` disk with an ESP, data partition, and unallocated space (no Windows) to exercise partition preservation.
 
 ### Acceptance testing
 
-`./bin/omarchy-iso-test [release/omarchy.iso]` drives the real interactive install in a headless VM (QMP screendumps + OCR + virtual keystrokes), boots the installed system, and runs `test/acceptance` synced from `$OMARCHY_PATH`. Visual checkpoints (`success-<step>.png` / `failure-<step>.png`) and logs land in `test-runs/<iso>/runs/<timestamp>/` and open in `imv` (skip with `--no-preview`; add `--encrypt` for the encrypted flow).
+`./bin/omarchy-iso-test [release/omarchy.iso]` drives the real interactive install in a headless VM (QMP screendumps + OCR + virtual keystrokes), boots the installed system, and runs `test/acceptance` synced from `$OMARCHY_PATH`. Visual checkpoints (`success-<step>.png` / `failure-<step>.png`) and logs land in `test-runs/<iso>/runs/<timestamp>/` and open in `imv` (skip with `--no-preview`).
 
 ```bash
 ./bin/omarchy-iso-test release/omarchy.iso --install-only                              # build reusable base
+./bin/omarchy-iso-test release/omarchy.iso --provision --install-only                  # deferred first-boot owner setup (also runs in CI)
 ./bin/omarchy-iso-test release/omarchy.iso --reuse-base --sync-omarchy ../omarchy      # iterate on tests
 ./bin/omarchy-iso-test release/omarchy-oem-*.iso --oem --oem-config acme/oem.json --install-only
 ```
 
-With `--oem`, the harness waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
+With `--provision` (run in CI as `x86_64: deferred provisioning`), the harness installs without creating an owner account, drives first-boot setup on reboot, and checks the applied LUKS sector size and hostname. With `--oem`, it waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
 
 ### Integration testing
 
-Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) into a reusable base image and boot throwaway overlays with isolated firmware NVRAM (shared harness in `test/integration.d/base-test.sh`; artifacts in `test-runs/<iso>-integration/runs/<timestamp>-<scenario>/`; supports `--no-preview`).
+Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) into a reusable base image and boot throwaway overlays with isolated firmware NVRAM (shared harness in `test/integration.d/base-test.sh`; artifacts in `test-runs/<iso>-integration-luks/runs/<timestamp>-<scenario>/`; every install is LUKS-encrypted and the harness types the passphrase at each boot; supports `--no-preview`).
 
 ```bash
 ./test/integration release/omarchy.iso                   # install once, run all scenarios
@@ -114,23 +115,30 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 ```
 
 - `factory-reset` fixtures Windows and foreign Linux boot entries on the ESP (and Limine entries on BIOS), runs `omarchy-system-factory-reset`, and asserts foreign entries survive while the old Omarchy identity is retired.
-- `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and proves `omarchy-root-image-verify.service` halts pre-flight with "re-flash" before touching the disk (runs standalone with `OMARCHY_INTEGRATION_ISO`).
+- `snapshot` creates a snapshot, mutates the root, boots into the read-only snapshot overlay on `systemd-boot` (or restores via `limine-snapper-restore` on Limine), restores, and verifies zero failed units.
+- `boot-switch` tests reverting and completing the two-boot Limine to `systemd-boot` migration (`omarchy-boot-switch`) on UEFI, then enables Secure Boot on the migrated machine.
+- `secure-boot` boots under SMM-enforced OVMF (`OVMF_CODE.secboot.4m.fd`), `swtpm` TPM 2.0, and Intel IOMMU to test `omarchy-boot-secure` Setup Mode, User Mode append, unsigned-kernel rejection, `sbctl` untracking, snapshots under Secure Boot, Windows ESP preservation, and teardown.
+- `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and checks that a failed `omarchy-root-image-verify.service` halts pre-flight with "re-flash" and leaves a disk containing an existing filesystem byte-for-byte unchanged (runs standalone with `OMARCHY_INTEGRATION_ISO`).
 
 ### Upgrade testing
 
-`test/upgrade-test` switches an installed system to another channel via `omarchy-channel-set`, reboots, and checks exit status, skipped migrations, channel and Omarchy package updates, booted kernel, failed units, desktop/shell theme, wallpaper, and `systemd-boot` or Limine boot config, writing `report.md` and before/after screenshots to the evidence folder.
+`test/upgrade-test` types the disk passphrase at the installed system's first boot, turns on Passwordless Login (before the update, or after it when only the target channel has it), switches the system to another channel via `omarchy-channel-set`, reboots, and checks exit status, skipped migrations, channel and Omarchy package updates, booted kernel, failed units, desktop/shell theme, wallpaper, and `systemd-boot` or Limine boot config, writing `report.md` and before/after screenshots to the evidence folder.
 
 ```bash
 ./test/integration release/omarchy.iso boot                                # pass --release-iso for shipped ISOs
-./test/upgrade-test test-runs/omarchy-integration edge upgrade-evidence    # edge or rc
+./test/upgrade-test test-runs/omarchy-integration-luks edge upgrade-evidence    # edge or rc
+./test/upgrade-test --secure-boot test-runs/omarchy-integration-luks rc upgrade-evidence
 gh workflow run upgrade-test.yml -f to=edge                                # add -f from=<version> for older releases
+gh workflow run upgrade-test.yml -f to=rc -f from=4.5.0 -f secure_boot=true
 ```
+
+Pass `--secure-boot` (or `-f secure_boot=true` in `upgrade-test.yml`) to verify the post-upgrade Secure Boot path. That mode requires `swtpm` and `OVMF_CODE.secboot.4m.fd`, adds two boots to switch from Limine to `systemd-boot` when needed, boots SMM OVMF with TPM 2.0 and Intel IOMMU in Setup Mode to run `omarchy-boot-secure enable --yes`, and reboots once more under enforcing Secure Boot to assert all 14 `omarchy-boot-secure status` checks and zero failed units.
 
 Pass `--release-iso` to `test/integration` when starting from a shipped release (such as `4.0.6`) so legacy first-boot `ConditionNeedsUpdate=` units are noted rather than failed. The workflow posts and updates a PR comment when run on a PR branch.
 
 ### Release rehearsal and RC validation
 
-Twice a day, "Install test" builds `quattro`'s tip as a release using `test/rehearsal-pins` (`bin/omarchy-pkgs release rc`, lockstep `omarchy-boot-systemd` when present, `--local-source --rehearsal` producing `*-rehearsal.iso`, all other packages from edge) and runs every install job. Trigger or build it manually:
+Twice a day, "Install test" builds `quattro`'s tip as a release using `test/rehearsal-pins` (`bin/omarchy-pkgs release rc`, lockstep `omarchy-boot-systemd`, `--local-source --rehearsal` producing `*-rehearsal.iso`, all other packages from edge) and runs every install job. Trigger or build it manually:
 
 ```bash
 gh workflow run install-test.yml --ref <branch> -f channel=rehearsal
@@ -146,19 +154,20 @@ gh workflow run upgrade-test.yml -R omacom/omarchy-iso --ref quattro -f to=rc -f
 gh workflow run upgrade-test.yml -R omacom/omarchy-iso --ref quattro -f to=rc -f from=4.0.6 # 4. older supported series & prior RC
 ```
 
-Finish the fresh `rc` install and upgrade runs before publishing the next candidate to `rc`. Always pass `from`, and run one upgrade workflow at a time (a new run on the same branch cancels the one in progress). `upgrade-test.yml` tests unencrypted x86_64 only — verify an aarch64 upgrade and an encrypted upgrade manually in a VM.
+Finish the fresh `rc` install and upgrade runs before publishing the next candidate to `rc`. Always pass `from`, and run one upgrade workflow at a time (a new run on the same branch cancels the one in progress). `upgrade-test.yml` tests x86_64 only, with Passwordless Login on so the reboot unlocks by itself — verify an aarch64 upgrade, and an upgrade that unlocks at the passphrase prompt, manually in a VM.
 
 ## Releasing and publishing
 
-- **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--rc`, or `--no-make` (publishes the latest existing build).
-- **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso>` writes `<iso>.sig` using the signing key from the shared Omarchy 1Password vault.
-- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`).
+- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
+- **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
+- **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
+- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
 
 ### What is published, and where
 
 | What | Where | When |
 | --- | --- | --- |
-| Release ISO | `https://iso.omarchy.org/omarchy-<version>-x86.iso`, `-aarch64.iso` and `-snapdragon.iso` (before 4.5.0: `omarchy-<version>.iso`) | Each release |
+| Release ISO | `https://iso.omarchy.org/omarchy[-<preset>]-<version>-{x86,aarch64,snapdragon}.iso` (before 4.5.0: `omarchy-<version>.iso`) | Each release |
 | Edge ISO | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.iso`, `.../edge-aarch64/<version>/omarchy-edge-<version>-aarch64.iso` and `.../edge-snapdragon/<version>/omarchy-edge-<version>-snapdragon.iso` | Every night |
 | VM image of edge (x86_64) | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.qcow2` | Every night |
 | VM image of the latest release | `https://nightly.omarchy.org/stable/<version>/<run>/omarchy-<version>.qcow2` | Once per release |
@@ -168,9 +177,9 @@ Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.
 
 ### Nightly builds and `latest.json`
 
-`.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus N1x install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
+`.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus RTX Spark install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
 
-Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
+Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. The image's disk is encrypted like any install, and `vm-seal` turns on Passwordless Login so it boots without a prompt; its passphrase and key are public, so that encryption protects nothing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
 
 | Field | What it is |
 | --- | --- |
@@ -184,8 +193,8 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 
 - **Live boot & Just try:** Interactive media boot into the Omarchy Configurator inside `kmscon`. On x86_64 consumer ISOs, the welcome screen also offers **Just try**, which soft-reboots (`systemctl soft-reboot`) into a live Omarchy desktop over a tmpfs + `omarchy-root.sfs` + `omarchy-try.sfs` overlay without touching any disk.
 - **Background prep units:** Once the greeter draws its logo (`omarchy-greeter-ready.service`, released immediately on unattended and OEM paths), background units verify the medium's SHA-256 checksums (`omarchy-mirror-verify.service`, `omarchy-root-image-verify.service`), calibrate LUKS Argon2id (`omarchy-luks-calibrate.service`), pre-build a per-machine pacman keyring, and warm the page cache.
-- **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and optionally encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
-- **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS and Intel T2 Macs) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, and target unmount/close so the stick can be removed before rebooting.
+- **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
+- **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS, Intel T2 Macs and installs into partitions made beforehand; a free-space install beside Windows gets systemd-boot on Windows' own ESP, which lists Windows by itself, with its boot images on an XBOOTLDR partition of its own) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, and target unmount/close so the stick can be removed before rebooting.
 
 ## Guides
 
@@ -194,4 +203,4 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
 - [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
-- [NVIDIA N1x laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for N1x laptops.
+- [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.

@@ -9,15 +9,9 @@
 # installer by itself, whose welcome takes Space for Just try and Return for
 # Start Install. Space is pressed there and the desktop waited for. A terminal there fetches a
 # bootstrap that authorizes the harness's key and starts sshd, and the rest
-# is checked over SSH. Runs on the default variant only: Try boots the ISO,
-# which no install variant changes.
+# is checked over SSH. Boots the ISO alone, which no install variant changes.
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
-
-if [[ ${VARIANT:-default} != default ]]; then
-  log "Try Omarchy runs on the default variant only; skipping for ${VARIANT:-default}"
-  exit 0
-fi
 
 # The installer's welcome, reached with no key pressed since the VM started.
 # GRUB draws a menu it shows on the serial console too, under a "GNU GRUB"
@@ -186,10 +180,21 @@ check "the session probed again the devices left without a driver" try_ssh \
 check "systemd-gpt-auto-generator is off" try_ssh \
   '[ "$(readlink /etc/systemd/system-generators/systemd-gpt-auto-generator)" = /dev/null ]'
 check "no unit failed" no_unit_failed
-# The soft reboot ends on tty1 (systemd's reduce_vt()), and the starting screen
-# is drawn there until the session takes the screen.
-check "Try drew the starting screen again on tty1" try_ssh \
-  'sudo journalctl -b -u omarchy-try-console -o cat | grep -qx "Drew the starting screen on tty1"'
+# The soft reboot's transaction stops every unit at once, and a cycle among
+# their orderings makes systemd drop one of the stops, the starting screen's
+# among them.
+check "the soft reboot found no ordering cycle" try_ssh \
+  'log=$(sudo journalctl -b -o cat) && [ -n "$log" ] && ! grep -q "Found ordering cycle" <<<"$log"'
+# The soft reboot ends on tty1 (systemd's reduce_vt()), where omarchy-try
+# leaves the starting screen, and Hyprland adopts the picture it finds lit
+# (AQ_SPLASH_ADOPT) rather than starting on black. The flag that offers it is
+# gone once the desktop is up.
+check "the starting screen was kept on tty1 through the soft reboot" try_ssh \
+  'sudo journalctl -b -u omarchy-try-screen -o cat | grep -qx "Kept the starting screen on /dev/tty1"'
+check "the desktop adopted the starting screen" try_ssh \
+  'grep -q "adopts the picture" "$(ls -t /run/user/$(id -u)/hypr/*/hyprland.log | head -1)"'
+check "the starting screen is offered to no later compositor" try_ssh \
+  'timeout 60 bash -c "while [ -e /run/omarchy-splash-hold/adopt ]; do sleep 1; done"'
 # The hardware setup an install runs for this machine ran in the session
 # (omarchy-try-hardware), from the stick's offline repository.
 # The system part runs beside the desktop's start, so it may still run here.
@@ -202,10 +207,9 @@ check "Try ran this machine's hardware setup" try_ssh \
 check "the bar shows no passwordless sudo warning" try_ssh 'omarchy-sudo-passwordless --active; [ $? = 1 ]'
 check "Try idles as an install does" try_ssh '[ "$(omarchy-toggle-idle status | jq -r .enabled)" = false ]'
 check "a reboot from Try arms no watchdog" try_ssh '[ "$(systemctl show -p RebootWatchdogUSec --value)" = 0 ]'
-# The welcome waits up to 120 s for the shell, then up to 180 s for
-# first-run's notifications (omarchy-try-welcome).
+# The welcome waits up to 120 s for the shell (omarchy-try-welcome).
 check "Try says once what the session is" try_ssh \
-  'timeout 330 bash -c "until [ -e ~/.local/state/omarchy/try-welcomed ]; do sleep 2; done"'
+  'timeout 150 bash -c "until [ -e ~/.local/state/omarchy/try-welcomed ]; do sleep 2; done"'
 # The layers are stamped as updated (build-try-layer.sh), so the boot redid
 # none of pacman's work: ldconfig alone is seconds from a USB stick.
 check "the boot skipped the ConditionNeedsUpdate= units" try_ssh \

@@ -5,7 +5,8 @@
 #   draws its logo (or a non-interactive boot starts), with a bounded fallback.
 # - /root/.zprofile skips /etc/zsh/zshrc (grml-zsh-config + compinit) on tty1
 #   autologin while keeping /root/.zlogin and full zsh on other VTs / SSH.
-# - build-iso.sh drops unused iwd.service and ModemManager.service from live
+# - build-iso.sh drops unused iwd.service, ModemManager.service, and
+#   pacman-init.service from live
 #   multi-user.target.wants.
 
 set -euo pipefail
@@ -41,49 +42,6 @@ grep -q '^RemainAfterExit=' "$LUKS_UNIT" \
   && fail "omarchy-luks-calibrate.service must not set RemainAfterExit (wait helpers check inactive state)"
 grep -q '^After=omarchy-greeter-ready\.service$' "$LUKS_UNIT" \
   || fail "omarchy-luks-calibrate.service must run immediately after omarchy-greeter-ready.service"
-grep -q '^ConditionPathExists=!/run/omarchy-iso/skip-luks-calibrate$' "$LUKS_UNIT" \
-  || fail "omarchy-luks-calibrate.service must skip when /run/omarchy-iso/skip-luks-calibrate exists"
-
-AUTO_SCRIPT="$ROOT/configs/airootfs/root/.automated_script.sh"
-cidata_line=$(grep -vnE '^[[:space:]]*#' "$AUTO_SCRIPT" | grep "omarchy-cidata-load" | head -1 | cut -d: -f1)
-skip_line=$(grep -vnE '^[[:space:]]*#' "$AUTO_SCRIPT" | grep "configure_luks_calibration_for_cidata" | tail -1 | cut -d: -f1)
-ready_line=$(awk -v s="$cidata_line" 'NR > s && !/^[[:space:]]*#/ && /signal_greeter_ready/ { print NR; exit }' "$AUTO_SCRIPT")
-(( cidata_line < skip_line && skip_line < ready_line )) \
-  || fail ".automated_script.sh must evaluate cidata encryption before signal_greeter_ready (cidata=$cidata_line skip=$skip_line ready=$ready_line)"
-
-cidata_dir="$fixture/cidata-root"
-mkdir -p "$cidata_dir"
-skip_file="$fixture/skip-luks-calibrate"
-helpers_file="$fixture/cidata-helpers.sh"
-awk '/^cidata_install_is_encrypted\(\)/,/^signal_greeter_ready\(\)/ { if (!/^signal_greeter_ready\(\)/) print }' "$AUTO_SCRIPT" >"$helpers_file"
-bash -euo pipefail -c '
-  source "$1"
-  cidata_dir=$2
-  export OMARCHY_SKIP_LUKS_CALIBRATE_FILE=$3
-  systemctl() { :; }
-
-  printf "false\n" >"$cidata_dir/user_encrypt_installation.txt"
-  printf "{\"disk_config\": {}}\n" >"$cidata_dir/user_configuration.json"
-  configure_luks_calibration_for_cidata "$cidata_dir"
-  [[ -e $OMARCHY_SKIP_LUKS_CALIBRATE_FILE ]] || { echo "expected skip marker for unencrypted cidata" >&2; exit 1; }
-
-  printf "true\n" >"$cidata_dir/user_encrypt_installation.txt"
-  configure_luks_calibration_for_cidata "$cidata_dir"
-  [[ ! -e $OMARCHY_SKIP_LUKS_CALIBRATE_FILE ]] || { echo "expected skip marker removed for encrypted cidata" >&2; exit 1; }
-
-  rm -f "$cidata_dir/user_encrypt_installation.txt"
-  printf "{\"disk_config\": {\"disk_encryption\": {\"encryption_type\": \"luks\"}}}\n" >"$cidata_dir/user_configuration.json"
-  configure_luks_calibration_for_cidata "$cidata_dir"
-  [[ ! -e $OMARCHY_SKIP_LUKS_CALIBRATE_FILE ]] || { echo "expected skip marker absent for disk_encryption cidata" >&2; exit 1; }
-
-  printf "{\"omarchy_install\": {\"free_space_plan\": {\"encrypt\": true}}}\n" >"$cidata_dir/user_configuration.json"
-  configure_luks_calibration_for_cidata "$cidata_dir"
-  [[ ! -e $OMARCHY_SKIP_LUKS_CALIBRATE_FILE ]] || { echo "expected skip marker absent for encrypted free_space_plan" >&2; exit 1; }
-
-  printf "{\"omarchy_install\": {\"free_space_plan\": {\"encrypt\": false}}}\n" >"$cidata_dir/user_configuration.json"
-  configure_luks_calibration_for_cidata "$cidata_dir"
-  [[ -e $OMARCHY_SKIP_LUKS_CALIBRATE_FILE ]] || { echo "expected skip marker for unencrypted free_space_plan" >&2; exit 1; }
-' _ "$helpers_file" "$cidata_dir" "$skip_file" || fail "cidata encryption detection failed"
 GEN="$ROOT/configs/airootfs/etc/systemd/system-generators/omarchy-luks-calibrate-order"
 [[ -x $GEN ]] || fail "omarchy-luks-calibrate-order generator missing or not executable"
 grep -q '"/etc/systemd/system-generators/omarchy-luks-calibrate-order"\]="0:0:755"' "$ROOT/configs/profiledef.sh" \
@@ -196,10 +154,12 @@ grep -q 'signal_greeter_ready' "$AUTO" || fail ".automated_script.sh never signa
 grep -q '== /dev/tty1' "$ZPROFILE" || fail ".zprofile does not scope NO_GLOBAL_RCS to /dev/tty1"
 grep -q 'setopt NO_GLOBAL_RCS' "$ZPROFILE" || fail ".zprofile does not set NO_GLOBAL_RCS"
 
-# 7. build-iso.sh drops iwd.service and ModemManager.service from live boot
+# 7. build-iso.sh drops iwd.service, ModemManager.service, and pacman-init.service from live boot
 grep -q 'multi-user\.target\.wants/iwd\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove iwd.service from live multi-user.target.wants"
 grep -q 'multi-user\.target\.wants/ModemManager\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove ModemManager.service from live multi-user.target.wants"
+grep -q 'multi-user\.target\.wants/pacman-init\.service' "$BUILD_ISO" \
+  || fail "build-iso.sh does not remove pacman-init.service from live multi-user.target.wants"
 
 echo "ok - live boot-to-logo optimizations verified"

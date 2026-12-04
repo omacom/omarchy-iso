@@ -84,7 +84,6 @@ class FreeSpaceValidationTests(unittest.TestCase):
             "efi_end_b": 212 * GIB,
             "root_start_b": 212 * GIB,
             "root_end_b": 999 * GIB,
-            "encrypt": True,
         }
         self.sfdisk_out = SFDISK_DUAL_BOOT.replace("/dev/nvme0n1", str(self.fake_disk))
         self.enterContext(mock.patch.object(fs, "_is_block_device", return_value=True))
@@ -142,7 +141,6 @@ class FreeSpaceValidationTests(unittest.TestCase):
             {"root_start_b": 211 * GIB},
             {"root_end_b": self.disk_size + 1},
             {"efi_start_b": True},
-            {"encrypt": "yes"},
             {"needs_mklabel": 0},
         ):
             bad = dict(self.plan, **overrides)
@@ -182,9 +180,9 @@ class FreeSpaceValidationTests(unittest.TestCase):
         ):
             fs.validate_free_space_plan(make_ctx(self.tmp, blank))
 
-    def test_rejects_encrypt_without_password(self):
+    def test_rejects_a_plan_without_password(self):
         ctx = make_ctx(self.tmp, self.plan, password="")
-        with self.assertRaisesRegex(RuntimeError, "encryption_password is missing"):
+        with self.assertRaisesRegex(RuntimeError, "needs encryption_password"):
             fs.validate_free_space_plan(ctx)
 
 
@@ -433,7 +431,7 @@ class PhasesIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ctx = make_ctx(Path(tmpdir), {"disk": "/dev/nvme0n1", "needs_mklabel": False,
                                           "efi_start_b": 1, "efi_end_b": 2,
-                                          "root_start_b": 2, "root_end_b": 3, "encrypt": True})
+                                          "root_start_b": 2, "root_end_b": 3})
             order = []
             with mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")),                     mock.patch.object(phases, "validate_free_space_plan", side_effect=lambda _: order.append("plan")),                     mock.patch.object(phases, "verify_protected_mounts", side_effect=AssertionError("must not run")):
                 phases.prepare_install_target(ctx)
@@ -443,6 +441,7 @@ class PhasesIntegrationTests(unittest.TestCase):
         phases = self._load_phases()
         with tempfile.TemporaryDirectory() as tmpdir:
             ctx = make_ctx(Path(tmpdir), None)
+            ctx.omarchy_install["storage"]["luks_uuid"] = "dead-beef"
             order = []
             with mock.patch.object(phases, "verify_protected_mounts", side_effect=lambda _: order.append("mounts")),                     mock.patch.object(phases, "_root_image_target_mounts", return_value=([], "/dev/mapper/omarchy_root")),                     mock.patch.object(phases, "verify_pre_mounted_root_empty", side_effect=lambda *_: order.append("empty")),                     mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")):
                 phases.prepare_install_target(ctx)
@@ -487,7 +486,6 @@ class PhasesIntegrationTests(unittest.TestCase):
                 "efi_end_b": 212 * GIB,
                 "root_start_b": 212 * GIB,
                 "root_end_b": 999 * GIB,
-                "encrypt": True,
             }
             ctx = make_ctx(tmp, plan, esp_mount="/boot")
             cmds = []
@@ -509,12 +507,15 @@ class PhasesIntegrationTests(unittest.TestCase):
             efi_dev = f"{fake_disk.resolve()}p3"
             root_dev = f"{fake_disk.resolve()}p4"
             self.assertEqual(ctx.state["free_space_created_parts"], {"disk": str(fake_disk.resolve()), "parts": [3, 4]})
+            self.assertEqual(ctx.state["free_space_efi_part"], 3)
             self.assertEqual(ctx.state["luks_deferred_keyslots"], [fake_deferred])
             self.assertEqual(ctx.omarchy_install["storage"]["esp_device"], efi_dev)
             self.assertEqual(ctx.omarchy_install["storage"]["root_device"], root_dev)
             self.assertEqual(ctx.omarchy_install["storage"]["root_mapper"], "/dev/mapper/omarchy_root")
             self.assertEqual(ctx.omarchy_install["storage"]["luks_uuid"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
             self.assertIn(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", "/dev/mapper/omarchy_root"], cmds)
+            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@", "/dev/mapper/omarchy_root", str(ctx.target)], cmds)
+            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@home", "/dev/mapper/omarchy_root", str(ctx.target / "home")], cmds)
             self.assertIn(["mount", "-t", "vfat", efi_dev, str(ctx.target / "boot")], cmds)
             self.assertIn(["wipefs", "-af", efi_dev], cmds)
             self.assertIn(["wipefs", "-af", root_dev], cmds)
@@ -551,6 +552,286 @@ class DiskCmdErrorAndKeyCleanupTest(unittest.TestCase):
                     luks.format_and_open_luks("/dev/nvme0n1p4", "omarchy_root", b"secret")
             self.assertFalse(vk.exists())
             self.assertFalse(tk.exists())
+
+
+class FakeDisk:
+    """A GPT disk as the commands boot_beside_windows runs see it: partitions
+    with their type, filesystem and GUID, what sfdisk writes, what udev then
+    reports, and every command run, in order. Mounts are recorded; the
+    mounted ESP's files are a real directory, target/efi."""
+
+    WINDOWS, DATA, OWN = "/dev/nvme0n1p1", "/dev/nvme0n1p3", "/dev/nvme0n1p5"
+
+    def __init__(self, disk: str):
+        self.disk = disk
+        self.parts = {
+            1: {"NAME": self.WINDOWS, "PARTTYPE": fs.ESP_TYPE, "FSTYPE": "vfat", "PARTUUID": "aaaa-1", "start": 1, "size": 100},
+            3: {"NAME": self.DATA, "PARTTYPE": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "FSTYPE": "ntfs", "PARTUUID": "aaaa-3", "start": 200, "size": 900},
+            5: {"NAME": self.OWN, "PARTTYPE": fs.ESP_TYPE, "FSTYPE": "vfat", "PARTUUID": "aaaa-5", "start": 1100, "size": 2048},
+        }
+        self.label = "gpt"
+        self.commands: list[list[str]] = []
+        self.mounted: dict[str, str] = {}
+        self.fail_set: set[str] = set()   # types sfdisk refuses to set
+        self.ignore_set: set[str] = set()  # types sfdisk "sets" without effect
+        self.stale_udev = False
+
+    def by_name(self, name):
+        return next(p for p in self.parts.values() if p["NAME"] == name)
+
+    def table(self, _disk):
+        return self.label, [(n, p["start"], p["size"]) for n, p in self.parts.items()]
+
+    def capture(self, cmd, **_kwargs):
+        cmd = list(cmd)
+        self.commands.append(cmd)
+        out = ""
+        if cmd[:3] == ["lsblk", "-npP", "-o"]:
+            out = "".join(f'NAME="{p["NAME"]}" TYPE="part" PARTTYPE="{p["PARTTYPE"]}" FSTYPE="{p["FSTYPE"]}" PARTUUID="{p["PARTUUID"]}"\n'
+                          for p in self.parts.values())
+        elif cmd[:2] == ["sfdisk", "--part-type"] and len(cmd) == 4:
+            out = self.parts[int(cmd[3])]["PARTTYPE"].upper()
+        elif cmd[:2] == ["lsblk", "-dno"]:
+            part = self.by_name(cmd[3])
+            out = (part["udev"] if self.stale_udev and "udev" in part else part[cmd[2]]) if cmd[2] != "PARTUUID" else part["PARTUUID"]
+        elif cmd[:2] == ["findmnt", "-no"]:
+            out = self.mounted.get(cmd[3], "")
+        return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+
+    def run(self, cmd, **_kwargs):
+        cmd = list(cmd)
+        self.commands.append(cmd)
+        rc = 0
+        if cmd[0] == "sfdisk" and "--part-type" in cmd:
+            part, parttype = self.parts[int(cmd[-2])], cmd[-1]
+            if parttype in self.fail_set:
+                rc = 1
+            elif parttype not in self.ignore_set:
+                part.setdefault("udev", part["PARTTYPE"])
+                part["PARTTYPE"] = parttype
+        elif cmd[0] == "udevadm":
+            for part in self.parts.values():
+                if not self.stale_udev:
+                    part.pop("udev", None)
+        elif cmd[0] == "mount" and "remount" not in " ".join(cmd):
+            self.mounted[cmd[-1]] = cmd[-2]
+        elif cmd[0] == "umount":
+            self.mounted.pop(cmd[-1], None)
+        return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+
+
+class BootBesideWindowsTests(unittest.TestCase):
+    """A free-space install beside Windows boots systemd-boot from the ESP
+    Windows Boot Manager's boot entry names: the partition it made becomes an
+    XBOOTLDR partition, unmounted while it changes and checked after, Windows'
+    ESP is looked at read-only, and anything uncertain keeps today's layout. A
+    failed install takes back off that ESP exactly what wasn't there."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        disk = self.tmp / "nvme0n1"
+        disk.write_bytes(b"")
+        self.ctx = make_ctx(self.tmp, {"disk": str(disk)})
+        self.world = FakeDisk(str(disk.resolve()))
+        self.ctx.omarchy_install["storage"]["esp_device"] = FakeDisk.OWN
+        self.ctx.state["free_space_efi_part"] = 5
+        self.esp = self.ctx.target / "efi"
+        self.boot = self.ctx.target / "boot"
+        (self.esp / "EFI/Microsoft/Boot").mkdir(parents=True)
+        (self.esp / "EFI/Microsoft/Boot/bootmgfw.efi").write_text("windows")
+        (self.esp / "EFI/Boot").mkdir()
+        (self.esp / "EFI/Boot/bootx64.efi").write_text("fallback")
+        self.free = 300 * MIB
+        self.enterContext(mock.patch.object(fs, "capture", side_effect=self.world.capture))
+        self.enterContext(mock.patch.object(fs.subprocess, "run", side_effect=self.world.run))
+        self.enterContext(mock.patch.object(fs, "_read_partition_table", side_effect=self.world.table))
+        self.settled = subprocess.CompletedProcess([], 0)
+        self.enterContext(mock.patch.object(fs, "settle_disk_devices", side_effect=lambda _disk: self.settled))
+        self.enterContext(mock.patch.object(fs.os, "statvfs", side_effect=lambda _: types.SimpleNamespace(f_bavail=self.free, f_frsize=1)))
+
+    def beside(self, guids=frozenset({"aaaa-1"})):
+        return fs.boot_beside_windows(self.ctx, set(guids))
+
+    def index(self, prefix):
+        return next(i for i, c in enumerate(self.world.commands) if c[:len(prefix)] == prefix)
+
+    def test_the_new_partition_becomes_xbootldr_beside_the_esp_windows_boots_from(self):
+        self.assertEqual(self.beside(), FakeDisk.WINDOWS)
+        commands = self.world.commands
+        self.assertIn(["mount", "-t", "vfat", "-o", "ro", FakeDisk.WINDOWS, str(self.esp)], commands)
+        self.assertFalse(any(c[0] == "mount" and "rw" in " ".join(c) for c in commands), "Windows' ESP stays read-only")
+        self.assertLess(self.index(["umount", str(self.boot)]),
+                        self.index(["sfdisk", "--no-reread", "--no-tell-kernel", "--part-type", self.world.disk, "5", fs.XBOOTLDR_TYPE]))
+        self.assertLess(self.index(["udevadm", "trigger", "--action=change", FakeDisk.OWN]),
+                        self.index(["mount", "-t", "vfat", FakeDisk.OWN, str(self.boot)]))
+        self.assertEqual(self.world.parts[5]["PARTTYPE"], fs.XBOOTLDR_TYPE)
+        boot, storage = self.ctx.omarchy_install["boot"], self.ctx.omarchy_install["storage"]
+        self.assertEqual((boot["esp_mount"], boot["xbootldr_mount"], boot["enable_fallback"]), ("/efi", "/boot", False))
+        self.assertEqual((storage["esp_device"], storage["xbootldr_device"]), (FakeDisk.WINDOWS, FakeDisk.OWN))
+        saved = self.ctx.state["windows_esp_mount"]
+        self.assertEqual(saved, {"device": FakeDisk.WINDOWS, "partuuid": "aaaa-1", "mount": str(self.esp)})
+
+    def assert_declined(self, why):
+        self.assertIsNone(why())
+        self.assertEqual(self.world.parts[5]["PARTTYPE"], fs.ESP_TYPE)
+        self.assertFalse(any(c[0] == "sfdisk" and "--no-reread" in c for c in self.world.commands))
+        self.assertEqual(self.ctx.omarchy_install["boot"]["esp_mount"], "/boot")
+        self.assertEqual(self.ctx.omarchy_install["storage"]["esp_device"], FakeDisk.OWN)
+        self.assertNotIn(str(self.esp), self.world.mounted)
+        self.assertNotIn("windows_esp", self.ctx.state)
+
+    def test_anything_uncertain_keeps_an_esp_of_its_own(self):
+        cases = {
+            "no Windows Boot Manager entry": lambda: self.beside(set()),
+            "an entry naming no ESP on this disk": lambda: self.beside({"ffff-9"}),
+            "an entry naming the data partition": lambda: self.beside({"aaaa-3"}),
+            "two ESPs Windows Boot Manager names": lambda: (
+                self.world.parts.__setitem__(2, {"NAME": "/dev/nvme0n1p2", "PARTTYPE": fs.ESP_TYPE, "FSTYPE": "vfat",
+                                                 "PARTUUID": "aaaa-2", "start": 150, "size": 40}),
+                self.beside({"aaaa-1", "aaaa-2"}))[1],
+            "an XBOOTLDR partition already on the disk": lambda: (
+                self.world.parts[3].__setitem__("PARTTYPE", fs.XBOOTLDR_TYPE), self.beside())[1],
+            "an MBR disk": lambda: (setattr(self.world, "label", "dos"), self.beside())[1],
+            "another systemd-boot on Windows' ESP": lambda: ((self.esp / "EFI/systemd").mkdir(), self.beside())[1],
+            "a loader.conf on Windows' ESP": lambda: (self.write_esp("loader/loader.conf", "timeout 0\n"), self.beside())[1],
+            "Windows' ESP too full": lambda: (setattr(self, "free", 512 * 1024), self.beside())[1],
+            "no boot manager on that ESP": lambda: ((self.esp / "EFI/Microsoft/Boot/bootmgfw.efi").unlink(), self.beside())[1],
+        }
+        for label, case in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                self.assert_declined(case)
+
+    def test_a_type_that_doesnt_take_comes_back_as_esp_and_keeps_the_layout(self):
+        for label, setup in {
+            "sfdisk refuses": lambda: self.world.fail_set.add(fs.XBOOTLDR_TYPE),
+            "the type doesn't read back": lambda: self.world.ignore_set.add(fs.XBOOTLDR_TYPE),
+            "udev still reports the old type": lambda: setattr(self.world, "stale_udev", True),
+        }.items():
+            with self.subTest(label):
+                self.setUp()
+                setup()
+                self.assertIsNone(self.beside())
+                self.assertEqual(self.world.parts[5]["PARTTYPE"], fs.ESP_TYPE)
+                self.assertEqual(self.ctx.omarchy_install["boot"]["esp_mount"], "/boot")
+                self.assertNotIn("windows_esp", self.ctx.state)
+                self.assertEqual(self.world.mounted.get(str(self.boot)), FakeDisk.OWN)
+                self.assertNotIn(str(self.esp), self.world.mounted)
+
+    def test_an_esp_type_that_wont_come_back_stops_the_install(self):
+        self.world.ignore_set.add(fs.XBOOTLDR_TYPE)
+        self.world.fail_set.add(fs.ESP_TYPE)
+        self.world.parts[5]["PARTTYPE"] = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        with self.assertRaisesRegex(RuntimeError, "EFI type would not come back"):
+            self.beside()
+
+    def test_udev_has_to_settle_for_a_type_to_count(self):
+        # Once: the XBOOTLDR type doesn't count, and the EFI type comes back.
+        results = iter([subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)])
+        with mock.patch.object(fs, "settle_disk_devices", side_effect=lambda _disk: next(results)):
+            self.assertIsNone(self.beside())
+        self.assertEqual(self.world.parts[5]["PARTTYPE"], fs.ESP_TYPE)
+        self.assertEqual(self.ctx.omarchy_install["boot"]["esp_mount"], "/boot")
+        # Never: the EFI type can't be confirmed either, and the install stops.
+        self.setUp()
+        self.settled = subprocess.CompletedProcess([], 1)
+        with self.assertRaisesRegex(RuntimeError, "EFI type would not come back"):
+            self.beside()
+
+    def publish(self, before=None, during=None):
+        """What finalize_systemd_boot does around omarchy-boot-switch install,
+        with `before` and `during` writing other things on the ESP."""
+        self.beside()
+        self.world.mounted[str(self.esp)] = FakeDisk.WINDOWS
+        (before or (lambda: None))()
+        fs.start_windows_esp_publication(self.ctx)
+        (self.esp / "EFI/systemd").mkdir(exist_ok=True)
+        (self.esp / "EFI/systemd/systemd-bootx64.efi").write_text("ours")
+        (during or (lambda: None))()
+        (self.esp / "loader").mkdir(exist_ok=True)
+        (self.esp / "loader/loader.conf").write_text("timeout 0\n")
+
+    def write_esp(self, rel, text="not ours"):
+        (self.esp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.esp / rel).write_text(text)
+
+    def esp_files(self):
+        return sorted(p.relative_to(self.esp).as_posix() for p in self.esp.rglob("*") if p.is_file())
+
+    def restore(self):
+        logged = []
+        with mock.patch.object(fs, "info", side_effect=logged.append):
+            fs.restore_windows_esp(self.ctx)
+        return logged
+
+    WINDOWS_FILES = ["EFI/Boot/bootx64.efi", "EFI/Microsoft/Boot/bootmgfw.efi"]
+
+    def test_publication_checks_the_partition_before_mounting_it_writable(self):
+        self.beside()
+        self.world.mounted[str(self.esp)] = FakeDisk.OWN
+        with self.assertRaisesRegex(RuntimeError, "isn't Windows' ESP"):
+            fs.start_windows_esp_publication(self.ctx)
+        self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
+        self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_publication_never_writes_over_a_dir_that_appeared_where_it_writes(self):
+        for rel in ("EFI/systemd/other.efi", "loader/loader.conf"):
+            with self.subTest(rel=rel):
+                self.setUp()
+                with self.assertRaisesRegex(RuntimeError, "won't write over it"):
+                    self.publish(before=lambda: self.write_esp(rel, "someone else's"))
+                self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
+                self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_a_failure_before_publication_touches_nothing(self):
+        self.beside()
+        self.world.mounted[str(self.esp)] = FakeDisk.WINDOWS
+        self.write_esp("EFI/systemd/other.efi")
+        fs.restore_windows_esp(self.ctx)
+        self.assertTrue((self.esp / "EFI/systemd/other.efi").exists())
+        self.assertFalse(any("remount,rw" in " ".join(c) for c in self.world.commands))
+
+    def test_a_clean_rollback_removes_only_our_dirs_including_staging_leftovers(self):
+        self.publish(during=lambda: (
+            self.write_esp("loader/loader.conf.Ab12Cd", "staged"),
+            self.write_esp("EFI/systemd/systemd-bootx64.efi.new", "staged"),
+            self.write_esp("EFI/OEM/capsule.bin", "oem"),
+        ))
+        self.restore()
+        self.assertEqual(self.esp_files(), sorted(self.WINDOWS_FILES + ["EFI/OEM/capsule.bin"]))
+        self.assertFalse((self.esp / "EFI/systemd").exists())
+        self.assertFalse((self.esp / "loader").exists())
+        self.assertIn(["sync", "-f", str(self.esp)], self.world.commands)
+        self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_a_mid_publication_failure_still_cleans_up_for_retry(self):
+        self.beside()
+        self.world.mounted[str(self.esp)] = FakeDisk.WINDOWS
+        fs.start_windows_esp_publication(self.ctx)
+        self.write_esp("EFI/systemd/systemd-bootx64.efi", "ours")
+        self.write_esp("loader/loader.conf", "timeout 0\n")
+        self.restore()
+        self.assertEqual(self.esp_files(), self.WINDOWS_FILES)
+        self.assertFalse((self.esp / "EFI/systemd").exists())
+        self.assertFalse((self.esp / "loader").exists())
+        self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_a_lone_random_seed_in_loader_is_accepted_and_preserved_on_rollback(self):
+        self.write_esp("loader/random-seed", "seed")
+        self.publish()
+        self.restore()
+        self.assertEqual(self.esp_files(), sorted(self.WINDOWS_FILES + ["loader/random-seed"]))
+        self.assertFalse((self.esp / "EFI/systemd").exists())
+        self.assertFalse((self.esp / "loader/loader.conf").exists())
+
+    def test_a_restore_that_isnt_sure_of_the_partition_touches_nothing(self):
+        self.publish()
+        self.world.mounted[str(self.esp)] = FakeDisk.OWN
+        logged = self.restore()
+        self.assertTrue((self.esp / "loader/loader.conf").exists())
+        self.assertTrue(self.ctx.state.get("windows_esp_written"))
+        self.assertTrue(any("isn't Windows' ESP" in line for line in logged), logged)
+
 
 if __name__ == "__main__":
     unittest.main()

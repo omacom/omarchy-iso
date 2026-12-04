@@ -158,12 +158,15 @@ replay_add() {
 
 # The firmware a module names (modinfo, whose names can be globs), and the
 # modules it builds on name: ath12k's PCI driver (ath12k_wifi7) names none
-# itself, its core module ath12k does.
+# itself, its core module ath12k does. A module naming firmware in a folder
+# of its own name owns that folder, so a chip it drives but does not list
+# (QCC2072) counts; a shared vendor folder like intel/ never does.
 module_firmware() {
-  local dep
-  modinfo -F firmware "$1" 2>/dev/null
-  for dep in $(modinfo -F depends "$1" 2>/dev/null | tr ',' ' '); do
-    modinfo -F firmware "$dep" 2>/dev/null
+  local mod firmware
+  for mod in "$1" $(modinfo -F depends "$1" 2>/dev/null | tr ',' ' '); do
+    firmware=$(modinfo -F firmware "$mod" 2>/dev/null)
+    printf '%s\n' "$firmware"
+    [[ $'\n'$firmware == *$'\n'"$mod"/* ]] && printf '%s/*\n' "$mod"
   done
 }
 
@@ -220,6 +223,16 @@ system_setup() {
   # single -Sy can skip refreshing it and fail package checksum verification.
   pacman -Syy --noconfirm >/dev/null || status=1
   omarchy-apply-hardware --install-user "$user" || status=1
+  # omarchy-try-t2.sfs preinstalls apple-bcm-firmware-fetcher on a non-Apple
+  # builder, so post_install never extracted firmware and pacman -S --needed
+  # skips it. Run it once after hardware setup so brcmfmac reloads with its
+  # modprobe config in place; continue if macOS is absent.
+  if [[ -x $root/usr/bin/apple-bcm-firmware-fetcher &&
+    ! -s $root/var/lib/apple-bcm-firmware-fetcher/installed-files ]]; then
+    if ! "$root/usr/bin/apple-bcm-firmware-fetcher"; then
+      echo "Try Omarchy: could not fetch Apple T2 Broadcom firmware from macOS; continuing without it" >&2
+    fi
+  fi
 
   systemctl daemon-reload || status=1
   mapfile -t rules_added < <(comm -13 <(printf '%s\n' "$rules_before") <(rules_files) | cut -d' ' -f2-)

@@ -363,7 +363,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         for name in ("verify_protected_mounts", "verify_install_medium",
-                     "verify_root_image_layout", "verify_pre_mounted_root_empty"):
+                     "verify_root_image_layout", "verify_pre_mounted_root_empty", "_release_install_disk"):
             patch = mock.patch.object(
                 phases_impl, name, side_effect=lambda *a, _n=name, **k: self.calls.append(_n)
             )
@@ -376,17 +376,41 @@ class PrepareInstallTargetTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_full_disk_checks_json_layout_then_image(self):
-        ctx = types.SimpleNamespace(
-            is_protected=False, target=Path("/mnt"),
-            user_configuration={"disk_config": btrfs_root_layout()},
+    def full_disk(self, disk_encryption, user_credentials):
+        return types.SimpleNamespace(
+            is_protected=False, target=Path("/mnt"), omarchy_install={},
+            user_configuration={"disk_config": {**btrfs_root_layout(), "disk_encryption": disk_encryption}},
+            user_credentials=user_credentials,
         )
+
+    def test_full_disk_checks_json_layout_then_image(self):
+        ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
         phases_impl.prepare_install_target(ctx)
-        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium"])
+        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium", "_release_install_disk"])
+
+    def test_an_install_that_would_not_be_encrypted_fails_before_the_disk(self):
+        # Every install is encrypted: an autoinstall configuration that asks
+        # for none, or gives archinstall no passphrase to format with, stops.
+        for disk_encryption, credentials in (
+            (None, {"encryption_password": "pw"}),
+            ({"encryption_type": "no_encryption", "partitions": ["root"]}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": []}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": ["root"]}, {}),
+        ):
+            with self.subTest(disk_encryption=disk_encryption, credentials=credentials):
+                with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+                    phases_impl.prepare_install_target(self.full_disk(disk_encryption, credentials))
+        protected = types.SimpleNamespace(
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": None}},
+            user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+            phases_impl.prepare_install_target(protected)
+        self.assertEqual(self.calls, ["verify_root_image_layout"] * 4)
 
     def test_protected_checks_real_mounts_then_image(self):
         ctx = types.SimpleNamespace(
-            is_protected=True, target=Path("/mnt"),
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         phases_impl.prepare_install_target(ctx)
@@ -409,6 +433,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.ctx = types.SimpleNamespace(
             is_protected=True, target=Path("/mnt"), state_dir=Path(tmp.name) / "state",
+            omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         self.calls = []
@@ -607,7 +632,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         phases_impl._start_target_keyring_init(self.ctx)
         self.assertEqual(len(self.popens), 1)
 
-    def test_prepare_live_starts_keyring_before_disk_cleanup_when_live_keyrings_exist(self):
+    def test_prepare_live_starts_keyring_when_live_keyrings_exist(self):
         live_keyrings = Path(self.tmp.name) / "live-keyrings"
         live_keyrings.mkdir()
         (live_keyrings / "archlinux.gpg").write_bytes(b"a")
@@ -639,8 +664,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(events[0], ("keyring", live_keyrings))
-        self.assertEqual(events[1][0], "cleanup")
+        self.assertEqual(events, [("keyring", live_keyrings)])
 
     def test_prepare_live_skips_keyring_when_live_keyrings_are_missing(self):
         missing_keyrings = Path(self.tmp.name) / "empty-keyrings"
@@ -672,8 +696,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0][0], "cleanup")
+        self.assertEqual(events, [])
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"
@@ -796,6 +819,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     ):
                         stack.enter_context(mock.patch.object(phases_impl, name))
                     stack.enter_context(mock.patch.object(phases_impl, "_platform_delta_packages", return_value=[]))
+                    stack.enter_context(mock.patch.object(phases_impl, "_sync_offline_target_db", side_effect=lambda *a: events.append("sync_offline_db")))
                     stack.enter_context(mock.patch.object(phases_impl, "_configure_limine_boot", side_effect=lambda *a: events.append("limine")))
                     stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", return_value=True))
                     stack.enter_context(mock.patch.object(phases_impl, "_start_target_keyring_init", side_effect=lambda c: events.append("start_keyring")))
@@ -812,6 +836,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     phases_impl.arch_install_system(ctx)
 
                 self.assertLess(events.index("start_keyring"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("create_users"))
                 self.assertNotIn("join_keyring", events)

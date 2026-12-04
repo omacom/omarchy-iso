@@ -775,3 +775,26 @@ HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
 grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail "start_vm did not invoke qemu-system-x86_64"
 grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
 echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
+
+# ------------------------------------------ parallel Secure Boot wave runner
+#
+# secure-boot-test.sh runs independent SB overlays in parallel waves; verify
+# the wave runner aggregates pass/fail counts, catches silent non-zero exits,
+# and replays worker logs cleanly.
+
+sb_script="$ROOT/test/integration.d/secure-boot-test.sh"
+bash -n "$sb_script"
+take_from "$sb_script" sb_worker_limit run_sb_wave
+stop_sb_vm() { :; }
+SB_RUN_DIR="$work/sb-wave"
+mkdir -p "$SB_RUN_DIR"
+SB_BASE_PORT=2400 MEMORY=8192 FAILURES=0 KNOWN_FAILURES=0 WAVE_PIDS=()
+sb_ok() { echo "ok - worker ran on port $SSH_PORT"; }
+sb_fail_count() { echo "not ok - counted failure"; FAILURES=2; KNOWN_FAILURES=1; }
+sb_fail_exit() { echo "boom"; exit 7; }
+run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>&1
+((FAILURES == 3)) || fail "run_sb_wave expected FAILURES=3 (2 counted + 1 exit), got $FAILURES"
+((KNOWN_FAILURES == 1)) || fail "run_sb_wave expected KNOWN_FAILURES=1, got $KNOWN_FAILURES"
+grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
+grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
+echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"

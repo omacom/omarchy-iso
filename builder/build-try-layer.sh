@@ -108,6 +108,9 @@ in_try() {
 # packages went in; stamp each layer as the installer and the live system
 # (customize_airootfs.sh) do.
 mark_updated() {
+  if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    touch -m -d "@$SOURCE_DATE_EPOCH" "$1/usr"
+  fi
   arch-chroot "$1" /usr/lib/systemd/systemd-update-done
 }
 
@@ -609,6 +612,21 @@ fi
 
 mark_updated "$merged"
 umount -R "$merged"
+rm -f "$upper/var/cache/ldconfig/aux-cache" "$upper/var/log/pacman.log" "$upper/var/lib/lastlog/lastlog2.db"
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  keyring="$upper/home/$TRY_USER/.local/share/keyrings/Default_keyring.keyring"
+  if [[ -f $keyring ]]; then
+    sed -i "s/^ctime=[0-9]*/ctime=$SOURCE_DATE_EPOCH/" "$keyring"
+  fi
+  icons_rev="$upper/home/$TRY_USER/.local/state/omarchy/current/icons.revision"
+  if [[ -f $icons_rev ]]; then
+    printf '%s000000\t%s000000\n' "$SOURCE_DATE_EPOCH" "$SOURCE_DATE_EPOCH" >"$icons_rev"
+  fi
+  theme_gen="$upper/home/$TRY_USER/.local/state/omarchy/current/theme.generation"
+  if [[ -f $theme_gen ]]; then
+    printf '0-%s000000\n' "$SOURCE_DATE_EPOCH" >"$theme_gen"
+  fi
+fi
 
 try_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && try_zstd_level=1
@@ -630,6 +648,9 @@ try_mksquashfs_opts=(-processors "$try_mksquashfs_procs" -mem "$try_mksquashfs_m
 # a 0:0 character device; both must survive for the layer to hide what it
 # deleted. $upper is unmounted and read-only now, so packing omarchy-try.sfs
 # can overlap with the read-only driver_layer overlays below.
+# Drop kernel-generated build-host overlayfs tracking xattrs (origin/uuid/impure)
+# while keeping trusted.overlay.opaque and capability xattrs.
+try_mksquashfs_opts+=(-xattrs-exclude '^trusted\.overlay\.(origin|uuid|impure)$')
 mksquashfs "$upper" "$output" -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet &
 try_sfs_pid=$!
 try_bg_pids+=("$try_sfs_pid")
@@ -700,6 +721,7 @@ driver_layer() { # name, script, lspci line, PCI vendor, device, class
     bash -euo pipefail -c 'trap "exit 143" TERM INT; driver_layer_populate "$@"' _ \
     "$name" "$script" "$line" "$vendor" "$device" "$class" "$dir" "$upper" "$image_root" "$pacman_conf"
   mapfile -t packages <"$dir/packages"
+  rm -f "$dir/upper/var/cache/ldconfig/aux-cache" "$dir/upper/var/log/pacman.log"
   mksquashfs "$dir/upper" "$(dirname "$output")/omarchy-try-$name.sfs" \
     -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet
   echo "Try $name layer: $(du -h "$(dirname "$output")/omarchy-try-$name.sfs" | cut -f1) (${packages[*]})"

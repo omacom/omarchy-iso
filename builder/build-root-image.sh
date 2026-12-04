@@ -208,7 +208,10 @@ write_layer() {
     return 1
   fi
 
-  tar -C "$upper" --numeric-owner --acls --xattrs --xattrs-include='*' \
+  local epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
+  LC_ALL=C.UTF-8 tar -C "$upper" --sort=name --clamp-mtime --mtime="@$epoch" \
+    --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+    --numeric-owner --acls --xattrs --xattrs-include='*' \
     --xattrs-exclude='trusted.overlay.*' \
     --exclude=./boot --exclude=./dev --exclude=./proc --exclude=./sys \
     --exclude=./run --exclude=./tmp --exclude=./var/cache --exclude=./var/log \
@@ -1069,9 +1072,14 @@ rm -rf "$root/etc/pacman.d/gnupg"
 # pacman.log into that subvolume so the installed system keeps its history;
 # everything else from the build is noise.
 find "$root/var/log" -mindepth 1 ! -name pacman.log -delete
+if [[ -f "$root/var/log/pacman.log" && -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  log_ts=$(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%dT%H:%M:%S+0000')
+  sed -i -E "s|^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}\]|[$log_ts]|; s|$work|/tmp/omarchy-root-image|g; s|/tmp/pacman\.conf\.[A-Za-z0-9]+|/tmp/pacman.conf|g; s|/tmp/alpm_[A-Za-z0-9]+/|/tmp/alpm/|g" "$root/var/log/pacman.log"
+fi
 
-# Nothing downloaded, nothing to keep; and no build-host resolv.conf.
-rm -rf "$root/var/cache/pacman/pkg"/* "$root/etc/resolv.conf"
+# Nothing downloaded, nothing to keep; no build-host resolv.conf or ldconfig
+# aux-cache (its inode/timestamp entries vary across builds).
+rm -rf "$root/var/cache/pacman/pkg"/* "$root/etc/resolv.conf" "$root/var/cache/ldconfig/aux-cache"
 
 if [[ -n ${OMARCHY_IMAGE_LOCALDB_COPY:-} ]]; then
   rm -rf "$OMARCHY_IMAGE_LOCALDB_COPY"

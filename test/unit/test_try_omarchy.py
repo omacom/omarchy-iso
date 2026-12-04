@@ -430,8 +430,9 @@ class DedupAndBuildIsoTest(unittest.TestCase):
         self.assertNotIn("fc-cache -f >/dev/null 2>&1 || true", text)
         self.assertIn('/var/cache/fontconfig/*.cache-*', text)
         # Clamp must run after trimming noto-cjk and before fc-cache.
-        self.assertLess(text.index("NotoSansCJK-Regular.ttc -delete"), text.index("touch -m -d"))
-        self.assertLess(text.index("touch -m -d"), text.index("fc-cache -s -f"))
+        font_clamp = text.index('find /usr/share/fonts -type d -exec touch -m -d "@$font_epoch" {} +')
+        self.assertLess(text.index("NotoSansCJK-Regular.ttc -delete"), font_clamp)
+        self.assertLess(font_clamp, text.index("fc-cache -s -f"))
 
     def test_dedup_creates_missing_loop_node_before_attaching(self):
         text = DEDUP.read_text()

@@ -2,6 +2,17 @@
 
 set -e
 
+export TZ=UTC LC_ALL=C.UTF-8
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  if [[ ! $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]; then
+    echo "ERROR: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2
+    exit 1
+  fi
+else
+  SOURCE_DATE_EPOCH=$(date +%s)
+fi
+export SOURCE_DATE_EPOCH
+
 OMARCHY_ISO_REF="${OMARCHY_ISO_REF:-quattro}"
 OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
@@ -242,6 +253,15 @@ else
   chmod 0755 "$mkarchiso_command"
 fi
 
+# xorriso preserves source file mtimes newer than SOURCE_DATE_EPOCH, and
+# mkarchiso writes arch/grubenv and boot/*.uuid right before _build_iso_image.
+# Clamp every entry in isofs_dir immediately before xorriso runs.
+if [[ $(grep -cFx '    _msg_info "Creating ISO image..."' "$mkarchiso_command") != 1 ]]; then
+  echo "ERROR: $mkarchiso_command missing _build_iso_image anchor for mtime clamp" >&2
+  exit 1
+fi
+sed -i 's|^    _msg_info "Creating ISO image..."$|    find "${isofs_dir}" -newermt "@${SOURCE_DATE_EPOCH}" -exec touch -h -m -d "@${SOURCE_DATE_EPOCH}" {} +\n&|' "$mkarchiso_command"
+
 # The root image writer (builder/omarchy-image-write.c): build-root-image.sh
 # seals the image with it below, and the live root ships it to write the image
 # at install time. The container's libzstd is the one the
@@ -440,7 +460,7 @@ if [[ ${OMARCHY_INSTALL_DEBUG:-} == "1" ]]; then
   touch "$build_cache_dir/airootfs/usr/share/omarchy-iso/install-debug"
   {
     echo "debug=1"
-    echo "built_at=$(date -Is)"
+    echo "built_at=$(date -u -d "@$SOURCE_DATE_EPOCH" -Is)"
     echo "ref=$OMARCHY_ISO_REF"
     echo "mirror=$OMARCHY_MIRROR"
     echo "runtime_package=$OMARCHY_RUNTIME_PACKAGE"

@@ -237,13 +237,12 @@ def process_one(indexed_item):
     global free_tokens
     rank, (orig_size, name, pkg) = indexed_item
     threads = threads_for_package(orig_size, rank)
-    if threads > 1:
-        zstd_args = [
-            "zstd", "-q", f"-T{threads}", "--ultra", "-22", "--long=27",
-            "-B64M", "--zstd=overlapLog=8",
-        ]
-    else:
-        zstd_args = ["zstd", "-q", "-T1", "--ultra", "-22", "--long=27"]
+    # Always set -B64M --zstd=overlapLog=8 so single-thread and multi-thread
+    # compression produce identical frames across machines.
+    zstd_args = [
+        "zstd", "-q", f"-T{threads}", "--ultra", "-22", "--long=27",
+        "-B64M", "--zstd=overlapLog=8",
+    ]
 
     tmp = os.path.join(work_dir, name)
     with token_cond:
@@ -333,6 +332,18 @@ mapfile -d '' -t repacked <"$repacked_list"
 if [[ -f "$dir/offline.db.tar.gz" ]]; then
   repo-add -q "$dir/offline.db.tar.gz" "${repacked[@]}" >/dev/null
   rm -f "$dir"/offline.db*.old "$dir"/offline.files*.old
+  epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
+  for kind in db files; do
+    [[ -f "$dir/offline.$kind.tar.gz" ]] || continue
+    repack_dir="$work/repack-$kind"
+    mkdir -p "$repack_dir"
+    bsdtar -xf "$dir/offline.$kind.tar.gz" -C "$repack_dir"
+    find "$repack_dir" -mindepth 1 -maxdepth 1 -type d -printf '%P\n' | LC_ALL=C.UTF-8 sort |
+      LC_ALL=C.UTF-8 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+        --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+        -cf - -C "$repack_dir" -T - | gzip -n >"$work/offline.$kind.tar.gz"
+    mv -f "$work/offline.$kind.tar.gz" "$dir/offline.$kind.tar.gz"
+  done
 fi
 
 saved_bytes=$((before_bytes - after_bytes))

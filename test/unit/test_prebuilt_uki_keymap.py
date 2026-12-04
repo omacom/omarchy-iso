@@ -298,6 +298,12 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
             deployed_bytes[deployed_info["rptr"]:deployed_info["rptr"] + deployed_info["rsize"]],
             base_bytes[base_initrd_info["rptr"]:base_initrd_info["rptr"] + base_initrd_info["rsize"]],
         )
+        wl = target / "usr/lib/modprobe.d/broadcom-wl-dkms.conf"
+        wl.parent.mkdir(parents=True, exist_ok=True)
+        wl.write_text("blacklist bcma\n")
+        calls_wl = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_wl))
+        self.assertFalse(any("--add-uki" in c for c in calls_wl))
 
     def test_failed_cmdline_embed_publishes_no_uki_and_cleans_staging(self):
         from orchestrator import uki_cmdline
@@ -433,10 +439,18 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modules").write_text(
             "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nMODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
         )
+        (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text("blacklist nouveau\n")
+        nv = target / "usr/lib/modprobe.d/nvidia-utils.conf"
+        nv.parent.mkdir(parents=True, exist_ok=True)
+        nv.write_text("blacklist nouveau\n")
         with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
             calls = self._run_finalize(target)
         self.assertTrue(any("--add-uki" in c for c in calls))
         self.assertFalse(any("limine-mkinitcpio" in c for c in calls))
+        (target / "usr/lib/modprobe.d/extra.conf").write_text("blacklist bcma\n")
+        with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
+            calls_extra = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_extra))
 
         # Any tampering inside an RTX Spark drop-in (unset HOOKS, HOOKS=(), extra hook)
         # or adding an unrelated drop-in must rebuild.
@@ -833,45 +847,6 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         calls_lc = self._run_finalize(t_leg_corrupt)
         self.assertTrue(any("limine-mkinitcpio" in c for c in calls_lc))
         self.assertFalse(any("--add-uki" in c for c in calls_lc))
-
-    def test_finalize_modprobe_blacklists_generic_and_n1x(self):
-        target = self._make_target()
-        (target / "var/lib/omarchy-iso/prebuilt-uki.modprobe").write_text("")
-        calls_base = self._run_finalize(target)
-        self.assertTrue(any("--add-uki" in c for c in calls_base))
-        self.assertFalse(any("limine-mkinitcpio" in c for c in calls_base))
-
-        wl = target / "usr/lib/modprobe.d/broadcom-wl-dkms.conf"
-        wl.parent.mkdir(parents=True, exist_ok=True)
-        wl.write_text("blacklist bcma\nblacklist b43\n")
-        calls_wl = self._run_finalize(target)
-        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_wl))
-        self.assertFalse(any("--add-uki" in c for c in calls_wl))
-
-        # N1x carries nvidia-utils' blacklist nouveau in prebuilt-uki-n1x.modprobe,
-        # so an N1x install reuses its UKI while an extra blacklist still rebuilds.
-        t_n1x = self._make_target()
-        bodies = self._write_n1x_script(t_n1x)
-        for name, body in bodies.items():
-            (t_n1x / "etc/mkinitcpio.conf.d" / name).write_text(body)
-        (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.efi").write_bytes(_make_splash_test_uki())
-        (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.modules").write_text(
-            "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nMODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
-        )
-        (t_n1x / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text("blacklist nouveau\n")
-        nv = t_n1x / "usr/lib/modprobe.d/nvidia-utils.conf"
-        nv.parent.mkdir(parents=True, exist_ok=True)
-        nv.write_text("blacklist nouveau\n")
-        with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
-            calls_n1x = self._run_finalize(t_n1x)
-        self.assertTrue(any("--add-uki" in c for c in calls_n1x))
-        self.assertFalse(any("limine-mkinitcpio" in c for c in calls_n1x))
-
-        (t_n1x / "usr/lib/modprobe.d/extra.conf").write_text("blacklist bcma\n")
-        with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
-            calls_n1x_extra = self._run_finalize(t_n1x)
-        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_n1x_extra))
-        self.assertFalse(any("--add-uki" in c for c in calls_n1x_extra))
 
 
 if __name__ == "__main__":

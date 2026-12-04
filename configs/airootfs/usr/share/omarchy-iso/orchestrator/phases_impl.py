@@ -5531,6 +5531,12 @@ def _prebuilt_initramfs_for_systemd_boot(
              "building boot images on this machine instead of using the pre-built initramfs")
         return None
 
+    missing_blacklists = _prebuilt_uki_missing_blacklists(ctx.target, prebuilt_uki)
+    if missing_blacklists:
+        info(f"› hardware setup added driver blacklists ({'; '.join(missing_blacklists)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
     changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
     if changed_configs:
         info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "

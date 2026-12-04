@@ -846,6 +846,7 @@ class SystemdBootInstallTest(unittest.TestCase):
                 self.write("usr/lib/modules/7.4-omarchy/modules.dep", ""),
             )),
             ("non_us_keymap", lambda: self.write("etc/vconsole.conf", "KEYMAP=de\n")),
+            ("added_modprobe_blacklist", lambda: self.write("usr/lib/modprobe.d/broadcom-wl-dkms.conf", "blacklist bcma\n")),
         )
         for label, mutate in cases:
             with self.subTest(case=label):

@@ -165,9 +165,12 @@ if (( entries != ${#packages[@]} || names != entries )); then
 fi
 
 rm -f "$dir"/offline.db* "$dir"/offline.files*
+epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
 for kind in db files; do
-  find "$work/$kind" -mindepth 1 -maxdepth 1 -type d -printf '%P\n' | sort |
-    bsdtar -czf "$dir/offline.$kind.tar.gz" -C "$work/$kind" -T -
+  find "$work/$kind" -mindepth 1 -maxdepth 1 -type d -printf '%P\n' | LC_ALL=C.UTF-8 sort |
+    LC_ALL=C.UTF-8 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+      --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+      -cf - -C "$work/$kind" -T - | gzip -n >"$dir/offline.$kind.tar.gz"
   ln -s "offline.$kind.tar.gz" "$dir/offline.$kind"
 done
 echo "Indexed ${#packages[@]} packages $indexed_note."

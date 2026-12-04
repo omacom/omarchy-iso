@@ -1,0 +1,206 @@
+#!/bin/bash
+#
+# Guard the reproducible ISO build invariants without running a full ISO build:
+# environment forwarding, SOURCE_DATE_EPOCH validation, deterministic offline
+# mirror databases and recompressed packages, timestamp-free boot menu PNGs,
+# deterministic hardware layer tarballs, and the mkarchiso anchor contract.
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'not ok - %s\n' "$1" >&2
+  exit 1
+}
+
+for tool in repo-add zstd magick bsdtar tar gzip python3; do
+  command -v "$tool" >/dev/null || fail "missing required tool: $tool"
+done
+
+EPOCH=1700000000
+
+# 1. bin/omarchy-iso-make forwards TZ=UTC, LC_ALL=C.UTF-8, and SOURCE_DATE_EPOCH when set.
+mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home"
+cp "$ROOT/bin/omarchy-iso-make" "$work/repo/bin/"
+cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
+cat >"$work/stubs/git" <<'STUB'
+#!/bin/bash
+exit 0
+STUB
+cat >"$work/stubs/docker" <<'STUB'
+#!/bin/bash
+if [[ $1 == "version" ]]; then
+  exit 0
+elif [[ $1 == "run" ]]; then
+  printf '%s\n' "$@" >"$TEST_DOCKER_LOG"
+  printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
+fi
+STUB
+chmod +x "$work/stubs"/*
+
+export TEST_DOCKER_LOG="$work/docker.log" TEST_RELEASE="$work/repo/release"
+(cd "$work/repo" && env -u SOURCE_DATE_EPOCH PATH="$work/stubs:$PATH" HOME="$work/home" \
+  "$work/repo/bin/omarchy-iso-make" --keep-pkg-cache --no-boot-offer) >/dev/null
+grep -qxF 'TZ=UTC' "$TEST_DOCKER_LOG" || fail "omarchy-iso-make did not pass TZ=UTC"
+grep -qxF 'LC_ALL=C.UTF-8' "$TEST_DOCKER_LOG" || fail "omarchy-iso-make did not pass LC_ALL=C.UTF-8"
+if grep -q '^SOURCE_DATE_EPOCH=' "$TEST_DOCKER_LOG"; then
+  fail "omarchy-iso-make passed SOURCE_DATE_EPOCH when unset"
+fi
+
+rm -f "$TEST_RELEASE"/*.iso
+(cd "$work/repo" && SOURCE_DATE_EPOCH="$EPOCH" PATH="$work/stubs:$PATH" HOME="$work/home" \
+  "$work/repo/bin/omarchy-iso-make" --keep-pkg-cache --no-boot-offer) >/dev/null
+grep -qxF "SOURCE_DATE_EPOCH=$EPOCH" "$TEST_DOCKER_LOG" ||
+  fail "omarchy-iso-make did not forward SOURCE_DATE_EPOCH=$EPOCH"
+echo "ok - omarchy-iso-make forwards TZ, LC_ALL, and SOURCE_DATE_EPOCH"
+
+# 2. builder/build-iso.sh rejects invalid SOURCE_DATE_EPOCH immediately.
+if SOURCE_DATE_EPOCH=not-a-timestamp bash "$ROOT/builder/build-iso.sh" >"$work/bad-epoch.out" 2>&1; then
+  fail "build-iso.sh accepted non-numeric SOURCE_DATE_EPOCH"
+fi
+grep -Fq 'SOURCE_DATE_EPOCH must be a non-negative integer' "$work/bad-epoch.out" ||
+  fail "build-iso.sh gave unexpected error for invalid SOURCE_DATE_EPOCH"
+echo "ok - build-iso.sh validates SOURCE_DATE_EPOCH"
+
+# 3. builder/index-offline-mirror.sh produces deterministic gzip-timestamp-free DBs
+# across differing input file mtimes.
+make_pkg() {
+  local out_dir=$1 name=$2 mtime=$3
+  shift 3
+  local stage="$work/stage-$name-$mtime"
+  rm -rf "$stage"
+  mkdir -p "$stage/usr/share/$name"
+  python3 - "$stage/usr/share/$name/blob.bin" <<'PY'
+import sys
+chunk = bytes((i * 31 + (i >> 3)) & 0xFF for i in range(4096))
+block = chunk * 8
+with open(sys.argv[1], "wb") as f:
+    f.write(block + b"SEP" * 200 + block)
+PY
+  printf 'pkgname = %s\npkgver = 1.0-1\npkgdesc = fixture\narch = any\nsize = 66000\n' "$name" >"$stage/.PKGINFO"
+  find "$stage" -exec touch -d "@$mtime" {} +
+  tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
+    -cf - -C "$stage" .PKGINFO usr | zstd -q "$@" -o "$out_dir/$name-1.0-1-any.pkg.tar.zst"
+  touch -d "@$mtime" "$out_dir/$name-1.0-1-any.pkg.tar.zst"
+}
+
+mkdir -p "$work/m1" "$work/m2"
+make_pkg "$work/m1" alpha 1700000100 -3
+make_pkg "$work/m1" bravo 1700000100 -1 --long=25
+cp "$work/m1"/*.pkg.tar.zst "$work/m2/"
+touch -d '@1700009999' "$work/m2"/*.pkg.tar.zst
+
+SOURCE_DATE_EPOCH="$EPOCH" bash "$ROOT/builder/index-offline-mirror.sh" "$work/m1" 2 >/dev/null
+SOURCE_DATE_EPOCH="$EPOCH" bash "$ROOT/builder/index-offline-mirror.sh" "$work/m2" 2 >/dev/null
+
+for kind in db files; do
+  cmp -s "$work/m1/offline.$kind.tar.gz" "$work/m2/offline.$kind.tar.gz" ||
+    fail "index-offline-mirror.sh offline.$kind.tar.gz differed across runs"
+  python3 - "$work/m1/offline.$kind.tar.gz" "$EPOCH" <<'PY'
+import sys, tarfile
+path, epoch = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as f:
+    hdr = f.read(10)
+assert hdr[:2] == b"\x1f\x8b", f"not gzip: {path}"
+assert hdr[4:8] == b"\x00\x00\x00\x00", f"non-zero gzip mtime in {path}: {hdr[4:8]!r}"
+with tarfile.open(path, "r:gz") as tf:
+    names = [m.name for m in tf.getmembers()]
+    assert names == sorted(names), f"unsorted tar members in {path}: {names}"
+    for m in tf.getmembers():
+        assert m.mtime == epoch, f"unclamped mtime {m.mtime} != {epoch} for {m.name}"
+        assert m.uid == 0 and m.gid == 0, f"non-zero owner {m.uid}:{m.gid} for {m.name}"
+PY
+done
+echo "ok - index-offline-mirror.sh produces deterministic offline.db and offline.files"
+
+# 4. builder/recompress-offline-mirror.sh uses identical zstd framing across
+# thread counts (no threads > 1 split dropping -B64M/--zstd=overlapLog=8) and
+# canonically repacks offline.db/files after repo-add.
+python3 - "$ROOT/builder/recompress-offline-mirror.sh" <<'PY'
+import ast, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+py = re.search(r"python3 - .*?<<'PY'\n(.*?)\nPY", src, re.S).group(1)
+tree = ast.parse(py)
+fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "process_one")
+assigns = [
+    n for n in ast.walk(fn)
+    if isinstance(n, ast.Assign)
+    and any(isinstance(t, ast.Name) and t.id == "zstd_args" for t in n.targets)
+]
+assert len(assigns) == 1, f"process_one must define one uniform zstd_args (found {len(assigns)})"
+elts = [c.value for c in assigns[0].value.elts if isinstance(c, ast.Constant)]
+assert "-B64M" in elts and "--zstd=overlapLog=8" in elts, \
+    f"zstd_args missing uniform framing flags: {elts}"
+PY
+
+SOURCE_DATE_EPOCH="$EPOCH" OMARCHY_FAST_COMPRESSION=0 \
+  bash "$ROOT/builder/recompress-offline-mirror.sh" "$work/m1" >/dev/null
+python3 - "$work/m1/offline.db.tar.gz" "$work/m1/offline.files.tar.gz" "$EPOCH" <<'PY'
+import sys, tarfile
+epoch = int(sys.argv[3])
+for path in sys.argv[1:3]:
+    with open(path, "rb") as f:
+        assert f.read(10)[4:8] == b"\x00\x00\x00\x00", f"non-zero gzip mtime in {path}"
+    with tarfile.open(path, "r:gz") as tf:
+        names = [m.name for m in tf.getmembers()]
+        assert names == sorted(names), f"unsorted tar members in {path}"
+        for m in tf.getmembers():
+            assert m.mtime == epoch, f"unclamped mtime {m.mtime} != {epoch} in {path}:{m.name}"
+PY
+echo "ok - recompress-offline-mirror.sh uses uniform zstd framing and canonical DB repack"
+
+# 5. builder/boot-menu-theme.sh emits timestamp-free PNGs across differing input mtimes.
+mkdir -p "$work/logo1/usr/share/plymouth/themes/omarchy" "$work/logo2/usr/share/plymouth/themes/omarchy"
+magick -size 16x8 xc:'#a8cd76' PNG32:"$work/logo1/usr/share/plymouth/themes/omarchy/logo.png"
+cp "$work/logo1/usr/share/plymouth/themes/omarchy/logo.png" "$work/logo2/usr/share/plymouth/themes/omarchy/logo.png"
+touch -d '@1700000100' "$work/logo1/usr/share/plymouth/themes/omarchy/logo.png"
+touch -d '@1700009999' "$work/logo2/usr/share/plymouth/themes/omarchy/logo.png"
+bsdtar -czf "$work/settings1.pkg.tar.gz" -C "$work/logo1" usr
+bsdtar -czf "$work/settings2.pkg.tar.gz" -C "$work/logo2" usr
+
+# shellcheck source=builder/boot-menu-theme.sh
+source "$ROOT/builder/boot-menu-theme.sh"
+build_syslinux_splash "$work/splash1.png" "$work/settings1.pkg.tar.gz"
+build_syslinux_splash "$work/splash2.png" "$work/settings2.pkg.tar.gz"
+cmp -s "$work/splash1.png" "$work/splash2.png" ||
+  fail "build_syslinux_splash produced different PNGs for differing input mtimes"
+python3 - "$work/splash1.png" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert b"date:create" not in data and b"date:modify" not in data and b"tIME" not in data, \
+    "PNG contains embedded timestamp metadata"
+PY
+echo "ok - boot-menu-theme.sh writes deterministic timestamp-free PNGs"
+
+# 6. builder/build-root-image.sh write_layer() clamps mtimes and sorts tar members.
+mkdir -p "$work/layer1/etc" "$work/layer2/etc"
+printf 'a\n' >"$work/layer1/etc/a"
+printf 'b\n' >"$work/layer1/etc/b"
+cp -a "$work/layer1/etc"/* "$work/layer2/etc/"
+touch -d '@1700000100' "$work/layer1/etc" "$work/layer1/etc/a" "$work/layer1/etc/b"
+touch -d '@1700009999' "$work/layer2/etc" "$work/layer2/etc/a" "$work/layer2/etc/b"
+(
+  eval "$(sed -n '/^layer_path() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")"
+  eval "$(sed -n '/^write_layer() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")"
+  export SOURCE_DATE_EPOCH="$EPOCH"
+  export OMARCHY_FAST_COMPRESSION=1
+  export output="$work/out1/omarchy-root.sfs"
+  mkdir -p "$work/out1"
+  write_layer "$work/layer1" test >/dev/null
+  export output="$work/out2/omarchy-root.sfs"
+  mkdir -p "$work/out2"
+  write_layer "$work/layer2" test >/dev/null
+)
+cmp -s "$work/out1/omarchy-layer.test.tar.zst" "$work/out2/omarchy-layer.test.tar.zst" ||
+  fail "write_layer produced different archives for differing mtimes"
+echo "ok - write_layer produces deterministic layer tarballs"
+
+# 7. archiso submodule preserves the _build_iso_image anchor patched by build-iso.sh.
+if [[ -f "$ROOT/archiso/archiso/mkarchiso" ]]; then
+  [[ $(grep -cFx '    _msg_info "Creating ISO image..."' "$ROOT/archiso/archiso/mkarchiso") == 1 ]] ||
+    fail "archiso submodule mkarchiso is missing _build_iso_image anchor"
+  echo "ok - archiso submodule _build_iso_image anchor present"
+fi

@@ -23,6 +23,9 @@ set -euo pipefail
 # layout is unexpected and live boots redo the work: slower, but not a build
 # failure, so warn instead of failing.
 if [[ -x /usr/lib/systemd/systemd-update-done ]]; then
+  if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    touch -m -d "@$SOURCE_DATE_EPOCH" /usr
+  fi
   /usr/lib/systemd/systemd-update-done
   echo "Stamped /etc/.updated and /var/.updated; live boots skip ldconfig, the journal catalog and sysusers."
 else
@@ -111,8 +114,10 @@ if [[ -d $fw ]]; then
 fi
 
 # Nobody reads documentation or compiles against headers in the installer, and
-# it speaks English only.
-rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include
+# it speaks English only. Drop build-time pacman.log and ldconfig aux-cache too.
+rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include \
+  /var/log/pacman.log /var/cache/ldconfig/aux-cache \
+  /etc/brlapi.key /etc/iscsi/initiatorname.iscsi /etc/nvme/hostid
 find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name locale.alias -exec rm -rf {} +
 
 # kmscon draws the CJK installer with one face: Noto Sans Mono CJK, which lives

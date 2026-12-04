@@ -250,8 +250,9 @@ status=$?
 ((status == 0)) || fail "omarchy-try failed with an offline repository: $(cat "$work/t/err")"
 grep -Fqx "mount --bind -o ro $work/t/mirror $work/t/nextroot$work/t/mirror" "$work/t/calls" ||
   fail "the offline repository was not given to the session: $(cat "$work/t/calls")"
-[[ $(sed -n 1,4p "$work/t/run/pacman-offline.conf") == "[options]
+[[ $(sed -n 1,5p "$work/t/run/pacman-offline.conf") == "[options]
 CacheDir = $work/t/mirror/
+CacheDir = /var/cache/pacman/pkg/
 HookDir = /etc/pacman.d/hooks/
 HookDir = /usr/local/lib/omarchy-try/pacman-hooks/" ]] ||
   fail "the session's offline pacman.conf is not the live one with the mirror and masked hooks: $(cat "$work/t/run/pacman-offline.conf")"

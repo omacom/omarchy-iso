@@ -54,13 +54,20 @@ class MiseOfflineTest(unittest.TestCase):
             phases_impl._write_offline_target_pacman_conf(src, dst)
             rendered = dst.read_text()
             self.assertIn(
-                "[options]\nCacheDir = /var/cache/omarchy/mirror/offline/\nArchitecture = auto\n",
+                "[options]\n"
+                "CacheDir = /var/cache/omarchy/mirror/offline/\n"
+                "CacheDir = /var/cache/pacman/pkg/\n"
+                "Architecture = auto\n",
                 rendered,
             )
             # Re-running against a config that already has CacheDir does not duplicate it.
             phases_impl._write_offline_target_pacman_conf(dst, dst)
             self.assertEqual(
                 dst.read_text().count("CacheDir = /var/cache/omarchy/mirror/offline/"),
+                1,
+            )
+            self.assertEqual(
+                dst.read_text().count("CacheDir = /var/cache/pacman/pkg/"),
                 1,
             )
 

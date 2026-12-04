@@ -3601,21 +3601,24 @@ def _write_offline_target_pacman_conf(source: Path, dest: Path) -> None:
     Without CacheDir, pacman copies every hardware package installed during
     target setup from file:///var/cache/omarchy/mirror/offline/ into
     /mnt/var/cache/pacman/pkg/ (~20 MiB on Intel laptops) before extracting it,
-    and leaves those copies behind. post-install/pacman.sh replaces this
-    temporary config with the online pacman.conf once offline installs finish.
+    and leaves those copies behind. Listing /var/cache/pacman/pkg/ second gives
+    libalpm a writable cache directory without copying packages out of the
+    read-only offline mirror. post-install/pacman.sh replaces this temporary
+    config with the online pacman.conf once offline installs finish.
     """
     text = source.read_text()
     cache_line = f"CacheDir = {OFFLINE_MIRROR_DIR}/"
+    cache_block = f"{cache_line}\nCacheDir = /var/cache/pacman/pkg/"
     if not re.search(rf"^\s*{re.escape(cache_line)}\s*$", text, flags=re.MULTILINE):
         text, count = re.subn(
             r"^(\[options\][^\n]*\n)",
-            rf"\1{cache_line}\n",
+            rf"\1{cache_block}\n",
             text,
             count=1,
             flags=re.MULTILINE,
         )
         if count == 0:
-            text = f"[options]\n{cache_line}\n{text}"
+            text = f"[options]\n{cache_block}\n{text}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
 

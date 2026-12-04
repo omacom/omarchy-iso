@@ -205,14 +205,10 @@ if [[ -f "$ROOT/archiso/archiso/mkarchiso" ]]; then
   echo "ok - archiso submodule _build_iso_image anchor present"
 fi
 
-# 7. builder/build-root-image.sh keeps a unique Btrfs UUID while mounted and
-# assigns the deterministic UUID only after umount + losetup -d.
+# 8. builder/build-root-image.sh keeps a unique Btrfs UUID so concurrent builds
+# sharing SOURCE_DATE_EPOCH never collide when mounting or deduplicating images.
 grep -qF 'mkfs.btrfs -q -L omarchy-root-image "$loop"' "$ROOT/builder/build-root-image.sh" ||
   fail "build-root-image.sh must keep a unique UUID during mkfs.btrfs"
-umount_line=$(grep -nFx 'umount "$mnt"' "$ROOT/builder/build-root-image.sh" | head -n1 | cut -d: -f1)
-losetup_line=$(grep -nFx 'losetup -d "$loop"' "$ROOT/builder/build-root-image.sh" | tail -n1 | cut -d: -f1)
-tune_line=$(grep -nF 'btrfstune -f -U "$fsid" "$backing"' "$ROOT/builder/build-root-image.sh" | head -n1 | cut -d: -f1)
-pack_line=$(grep -nF 'mksquashfs "$work/sfs"' "$ROOT/builder/build-root-image.sh" | head -n1 | cut -d: -f1)
-(( umount_line > 0 && umount_line < losetup_line && losetup_line < tune_line && tune_line < pack_line )) ||
-  fail "build-root-image.sh must run btrfstune -f -U after umount and losetup -d and before mksquashfs"
-echo "ok - build-root-image.sh assigns deterministic Btrfs UUID only after unmount"
+! grep -qE '(mkfs\.btrfs|btrfstune).*[[:space:]]-U[[:space:]]' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must not assign a shared Btrfs UUID across concurrent builds"
+echo "ok - build-root-image.sh keeps a unique Btrfs UUID for concurrent builds"

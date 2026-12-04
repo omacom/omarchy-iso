@@ -1700,14 +1700,6 @@ umount "$mnt"
 losetup -d "$loop"
 loop=""
 truncate -s "${shrink_mb}M" "$backing"
-if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
-  # Assign the deterministic filesystem UUID only after unmounting and detaching
-  # the loop device so concurrent builds sharing SOURCE_DATE_EPOCH do not collide
-  # on the same Btrfs fsid in the shared host kernel.
-  fsid=$(uuidgen --sha1 --namespace 6ba7b810-9dad-11d1-80b4-00c04fd430c8 \
-    --name "omarchy-root:${SOURCE_DATE_EPOCH}:${OMARCHY_ARCH:-x86_64}")
-  btrfstune -f -U "$fsid" "$backing"
-fi
 
 # Compress the image for the ISO. zstd collapses the unused space; the data
 # is already compressed inside btrfs and shrinks little.

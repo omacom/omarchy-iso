@@ -151,9 +151,10 @@ except_list=$(awk '
   in_def && /^ +except: / { sub(/^ +except: /, ""); print; exit }
 ' "$WORKFLOW")
 [[ -n $except_list ]] || fail "x86_64 default variant has no except list"
+install_job=$(job_of install)
 for name in $except_list; do
-  grep -Eq "^ +scenarios: (.* )?$name( |$)" "$WORKFLOW" \
-    || fail "scenario $name is in default except: but no other job runs it"
+  grep -Eq "^ +scenarios: (.* )?$name( |$)" <<<"$install_job" \
+    || fail "scenario $name is in default except: but no other x86_64 job runs it"
 done
 
 while read -r line; do
@@ -165,7 +166,7 @@ done < <(sed -nE 's/^ +scenarios: (.*)$/\1/p' "$WORKFLOW")
 
 live_scenarios=$(awk '
   function flush() { if (live && scen != "") print scen; live = 0; scen = "" }
-  /^ +- variant: / { flush(); next }
+  /^ +- (variant|name): / { flush(); next }
   /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
   /^ +live: true$/ { live = 1 }
   END { flush() }
@@ -197,7 +198,7 @@ awk '
   /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
   /^ +ventoy: true$/ { flag = 1; vcount++ }
   END { flush(); if (!vcount) { print "no job sets ventoy: true"; bad = 1 } exit bad }
-' "$WORKFLOW" || fail "ventoy: true flag and ventoy scenario assignment disagree"
+' <<<"$install_job" || fail "ventoy: true flag and ventoy scenario assignment disagree"
 
 # boot-test.sh records systemd-analyze before running read-only command and
 # bootloader checks in the same boot, avoiding extra cold boots.

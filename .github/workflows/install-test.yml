@@ -359,8 +359,9 @@ jobs:
           if [[ -n $EXCEPT ]]; then
             # Each scenario left to another job must have one, or it would
             # run nowhere.
+            install_job=$(awk '/^  [A-Za-z0-9_-]+:/ { keep = ($0 == "  install:") } keep' .github/workflows/install-test.yml)
             for name in $EXCEPT; do
-              grep -Eq "^ +scenarios: (.* )?$name( |$)" .github/workflows/install-test.yml ||
+              grep -Eq "^ +scenarios: (.* )?$name( |$)" <<<"$install_job" ||
                 { echo "::error::$name is left out of the $VARIANT job, and no other job runs it"; exit 1; }
             done
             SCENARIOS=
@@ -752,6 +753,29 @@ jobs:
             results: aarch64-n1x
             platform: aarch64-n1x
             artifact: n1x-
+          - name: boot and desktop
+            scenarios: boot desktop
+            artifact: desktop-
+          - name: snapshot
+            scenarios: snapshot
+            artifact: snapshot-
+          - name: factory-reset
+            scenarios: factory-reset
+            artifact: factory-reset-
+          - name: hibernate
+            scenarios: hibernate
+            artifact: hibernate-
+          - name: kb-de
+            scenarios: boot keymap-locale
+            env: OMARCHY_INTEGRATION_KB_LAYOUT=de
+            artifact: kb-de-
+          - name: used-disk
+            scenarios: used-disk
+            artifact: used-disk-
+          - name: discard
+            scenarios: discard
+            live: true
+            artifact: discard-
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -788,11 +812,36 @@ jobs:
           TEST: ${{ matrix.test }}
           RESULTS: ${{ matrix.results }}
           PLATFORM: ${{ matrix.platform }}
+          SCENARIOS: ${{ matrix.scenarios }}
+          LIVE: ${{ matrix.live && 'true' || '' }}
+          VARIANT_ENV: ${{ matrix.env }}
           # As on x86_64: edge and the rehearsal always ship omarchy-boot-systemd.
           EXPECTED_LOADER: ${{ (env.CHANNEL == 'edge' || env.CHANNEL == 'rehearsal') && 'systemd-boot' || '' }}
         run: |
           sudo chmod 0666 /dev/kvm
-          ./test/arm64-container "./test/$TEST" release/*.iso "test-runs/$RESULTS"
+          if [ -n "$SCENARIOS" ]; then
+            export OMARCHY_INTEGRATION_DISK_CACHE=none OMARCHY_INTEGRATION_DISCARD_DISKS=1
+            export OMARCHY_INTEGRATION_EXPECTED_LOADER="$EXPECTED_LOADER"
+            for setting in $VARIANT_ENV; do export "$setting"; done
+            if [ -n "$LIVE" ]; then
+              ./test/arm64-container bash -euo pipefail -c '
+                export OMARCHY_INTEGRATION_ISO OMARCHY_INTEGRATION_MEMORY=8192 \
+                  OMARCHY_INTEGRATION_INSTALL_TIMEOUT=1800 OMARCHY_INTEGRATION_NO_PREVIEW=true
+                OMARCHY_INTEGRATION_ISO=$(realpath release/*.iso)
+                status=0
+                for name in $1; do
+                  printf "\033[1;35m==> %s\033[0m\n" "test/integration.d/$name-test.sh"
+                  env -u SCENARIO bash "test/integration.d/$name-test.sh" || status=1
+                done
+                exit "$status"
+              ' _ "$SCENARIOS"
+            else
+              # shellcheck disable=SC2086 # scenario names are separate words
+              ./test/arm64-container ./test/integration release/*.iso $SCENARIOS --no-preview --memory 8192 --timeout 1800
+            fi
+          else
+            ./test/arm64-container "./test/$TEST" release/*.iso "test-runs/$RESULTS"
+          fi
 
       # The harness ran as root in its container: test-runs and what QEMU
       # wrote there (the serial logs) belong to root until this step.

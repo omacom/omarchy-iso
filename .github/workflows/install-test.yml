@@ -302,7 +302,7 @@ jobs:
       # one a second try.
       - name: Fetch the ISO (Namespace)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
           ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
@@ -556,11 +556,11 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      # Trusted runs pull the raw ISO over 16 aria2c Range streams; fork PRs get
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
       # 10 minutes + one retry on GitHub's artifact download.
       - name: Fetch the ISO (Namespace)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
           ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
@@ -657,11 +657,11 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      # Trusted runs pull the raw ISO over 16 aria2c Range streams; fork PRs get
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
       # 10 minutes + one retry on GitHub's artifact download.
       - name: Fetch the ISO (Namespace)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
           ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
@@ -758,11 +758,11 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      # Trusted runs pull the raw ISO over 16 aria2c Range streams; fork PRs get
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
       # 10 minutes + one retry on GitHub's artifact download.
       - name: Fetch the ISO (Namespace)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
           ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-aarch64"

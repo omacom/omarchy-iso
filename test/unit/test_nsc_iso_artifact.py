@@ -250,18 +250,18 @@ class TestNscIsoArtifact(unittest.TestCase):
 
             aria_cmd = next(c for c in seen_cmd if c[0] == "aria2c")
             for flag in (
-                "--max-connection-per-server=16",
-                "--split=16",
+                "--max-connection-per-server=8",
+                "--split=8",
                 "--min-split-size=16M",
                 "--disk-cache=64M",
                 "--file-allocation=falloc",
                 "--continue=true",
                 "--timeout=30",
-                "--lowest-speed-limit=1M",
                 "--quiet=true",
                 f"--checksum=sha-256={srv.iso_sha}",
             ):
                 self.assertIn(flag, aria_cmd, f"missing expected aria2c flag: {flag}")
+            self.assertFalse(any(a.startswith("--lowest-speed-limit") for a in aria_cmd))
 
             combined = out_buf.getvalue() + err_buf.getvalue()
             self.assertNotIn(token, combined)

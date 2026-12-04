@@ -9,7 +9,7 @@ Uploads the raw ISO (no zip wrapper) with `nsc artifact upload`, followed by a
 small JSON manifest carrying the ISO filename and optional build metrics
 (`test-runs/build-seconds`, `test-runs/iso-bytes`). Fetching resolves the
 manifest and pre-signed ISO URL through Namespace's ArtifactsService
-ResolveArtifact endpoint and pulls the ISO over 16 parallel HTTP Range streams
+ResolveArtifact endpoint and pulls the ISO over 8 parallel HTTP Range streams
 with aria2c, verifying both byte size and SHA-256 digest.
 """
 
@@ -190,22 +190,23 @@ def build_aria2_cmd(
     filename: str,
     expected_sha256: str = "",
 ) -> list[str]:
-    # Tuned for 10 Gbps Namespace runners (aria2c 1.37.0 caps -x at 16):
-    # - 16 parallel HTTP Range streams saturate multi-gigabit regional blob links.
+    # Tuned for 10 Gbps Namespace runners under 21-way fan-out:
+    # - 8 parallel HTTP Range streams halve aggregate fan-out (~168 vs 336 sockets)
+    #   while still saturating multi-gigabit regional blob links.
     # - 64 MiB disk cache reorders out-of-order range writes in RAM before NVMe flush.
     # - falloc allocates ext4/xfs extents immediately without zero-filling.
-    # - 30s timeout + 1 MiB/s floor drops stalled streams instead of hanging 10 min.
+    # - 30s socket timeout drops truly stalled connections without aborting
+    #   contended-but-progressing downloads (no speed floor).
     cmd = [
         "aria2c",
-        "--max-connection-per-server=16",
-        "--split=16",
+        "--max-connection-per-server=8",
+        "--split=8",
         "--min-split-size=16M",
         "--disk-cache=64M",
         "--file-allocation=falloc",
         "--continue=true",
         "--connect-timeout=15",
         "--timeout=30",
-        "--lowest-speed-limit=1M",
         "--max-tries=5",
         "--retry-wait=2",
         "--allow-overwrite=true",

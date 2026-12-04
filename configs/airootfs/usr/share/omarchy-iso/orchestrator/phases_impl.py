@@ -4190,6 +4190,32 @@ def _prebuilt_module_lines(target: Path) -> set[str]:
     return {line for line in recorded.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
 
 
+_MODPROBE_BLOCK = re.compile(r"\s*(blacklist|install)\s")
+
+
+def _prebuilt_uki_missing_blacklists(target: Path, uki: Path) -> list[str]:
+    """Target modprobe.d blacklist/install lines absent from this UKI's record.
+
+    options lines are skipped because fix-fkeys.sh writes one on nearly every
+    install.
+    """
+    record = uki.with_suffix(".modprobe")
+    recorded = (
+        {line for line in record.read_text(encoding="utf-8", errors="backslashreplace").splitlines() if line}
+        if record.is_file()
+        else set()
+    )
+    current = set()
+    for directory in ("etc/modprobe.d", "usr/lib/modprobe.d"):
+        for conf in (target / directory).glob("*.conf"):
+            if conf.name.startswith(".") or not conf.is_file():
+                continue
+            for line in conf.read_text(encoding="utf-8", errors="backslashreplace").splitlines():
+                if _MODPROBE_BLOCK.match(line):
+                    current.add(" ".join(line.split()))
+    return sorted(current - recorded)
+
+
 _N1X_GENERATED_DROPINS = frozenset({
     "nvidia.conf",
     "omarchy-n1x-input.conf",
@@ -5505,6 +5531,12 @@ def _prebuilt_initramfs_for_systemd_boot(
              "building boot images on this machine instead of using the pre-built initramfs")
         return None
 
+    missing_blacklists = _prebuilt_uki_missing_blacklists(ctx.target, prebuilt_uki)
+    if missing_blacklists:
+        info(f"› hardware setup added driver blacklists ({'; '.join(missing_blacklists)}); "
+             "building boot images on this machine instead of using the pre-built initramfs")
+        return None
+
     changed_configs = [] if qualcomm_uki else _changed_initramfs_configs(ctx.target, allow_n1x=bool(n1x_uki))
     if changed_configs:
         info(f"› target setup changed initramfs config ({', '.join(changed_configs)}); "
@@ -5751,6 +5783,7 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
     keymap_fits = False
     splash_needs_rebuild = False
     provisioning_key = False
+    missing_blacklists: list[str] = []
 
     if has_uefi and uki_enabled and not prebuilt_kernel_unreadable and not prebuilt_kernel_removed:
         # The pre-built UKI was made before any hardware script ran. nvidia.sh and
@@ -5850,12 +5883,17 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         if prebuilt_uki.is_file() and provisioning_key:
             info("› the first boot unlocks with the provisioning key; "
                  "building the UKI on this machine so its initramfs carries it")
+        missing_blacklists = _prebuilt_uki_missing_blacklists(ctx.target, prebuilt_uki) if prebuilt_uki.is_file() else []
+        if missing_blacklists:
+            info(f"› hardware setup added driver blacklists ({'; '.join(missing_blacklists)}); "
+                 "building the UKI on this machine instead of using the pre-built one")
 
     skip_prebuilt = (
         not uki_enabled
         or prebuilt_kernel_unreadable
         or prebuilt_kernel_removed
         or bool(added_modules)
+        or bool(missing_blacklists)
         or (bool(stale_keymap) and not keymap_fits)
         or splash_needs_rebuild
         or provisioning_key

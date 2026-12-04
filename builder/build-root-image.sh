@@ -70,6 +70,15 @@ n1x_module_lines() {
   grep -hE '^\s*MODULES\s*\+?=' "$1" | sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u
 }
 
+# Driver-blocking modprobe.d lines carried by a pre-built UKI, normalized the
+# way the installer reads them (_prebuilt_uki_missing_blacklists). options lines
+# are skipped: fix-fkeys.sh writes one on nearly every install.
+record_modprobe_blocks() {
+  local src=$1 out=$2
+  { grep -hE '^\s*(blacklist|install)\s' "$src"/etc/modprobe.d/*.conf "$src"/usr/lib/modprobe.d/*.conf 2>/dev/null || true; } |
+    sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$out"
+}
+
 install_uki_tmp_files() {
   local dst=$1
   if (( ! ${splash_uki:-0} )); then
@@ -451,7 +460,8 @@ INSTALL
   echo "Pre-built RTX Spark UKI: $(du -h "$out_dir/prebuilt-uki-n1x.efi" | cut -f1)"
   # The lines an RTX Spark install will have: the image's own and n1x.sh's.
   { cat "$root/var/lib/omarchy-iso/prebuilt-uki.modules"; printf '%s\n' "${n1x_lines[@]}"; } |
-    sort -u >"$out_dir/prebuilt-uki-n1x.modules"
+    sort -u >"$out_dir/prebuilt-uki-n1x.modules" || return 1
+  record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki-n1x.modprobe" || return 1
 }
 
 # Set up RTX Spark's packages in a throwaway overlay of $root, freeze its upper
@@ -536,7 +546,7 @@ _build_n1x_stacked_overlay() {
   umount "$overlay/rw" || status=1
   if (( uki_rc != 0 )); then
     echo "WARNING: no RTX Spark pre-built UKI; RTX Spark installs will build their own" >&2
-    rm -f "$out_dir/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.modules"
+    rm -f "$out_dir/prebuilt-uki-n1x".{efi,modules,modprobe}
   fi
   (( layer_rc == 0 )) || status=1
   exit "$status"
@@ -829,6 +839,7 @@ build_qualcomm_uki_in() {
     >"$out_dir/prebuilt-uki-qualcomm.dropins" || return 1
   qualcomm_dtb_compatibles "${dtb_paths[@]}" >"$out_dir/prebuilt-uki-qualcomm.compatibles" || return 1
   qualcomm_initramfs_inputs "$root" >"$out_dir/prebuilt-uki-qualcomm.inputs" || return 1
+  record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki-qualcomm.modprobe" || return 1
 }
 
 build_qualcomm_prebuilt_uki() {
@@ -1219,6 +1230,7 @@ else
   # or changes mkinitcpio configs (e.g. resume) builds its own UKI.
   { grep -hE '^\s*MODULES\s*\+?=' "$root"/etc/mkinitcpio.conf.d/*.conf 2>/dev/null || true; } |
     sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$root/var/lib/omarchy-iso/prebuilt-uki.modules"
+  record_modprobe_blocks "$root" "$root/var/lib/omarchy-iso/prebuilt-uki.modprobe"
   if ! (
     cd "$root/etc" 2>/dev/null || exit 1
     shopt -s nullglob
@@ -1440,8 +1452,8 @@ CONF
     rm -f "$root/etc/mkinitcpio-prebuilt-uki.conf" "$root/etc/kernel/cmdline.prebuilt-uki" \
       "$root/etc/vconsole.conf.prebuilt-uki" "$root/usr/lib/initcpio/install/omarchy-vconsole-room" \
       "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs} \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules}
+      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
     if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
       btrfs filesystem sync "$mnt"
     fi
@@ -1468,8 +1480,8 @@ CONF
 
   if (( ! ${prebuilt_async:-0} && ! prebuilt_ukis )); then
     rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs} \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules}
+      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
   fi
 
   if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
@@ -1480,10 +1492,10 @@ CONF
       # so standard Snapdragon installs copy it in place instead of spending ~7s
       # running mkinitcpio + ukify on the target.
       rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-        "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs}
+        "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
       if [[ $(uname -m) == aarch64 ]] && ! build_qualcomm_prebuilt_uki; then
         echo "WARNING: no Qualcomm pre-built UKI; Snapdragon installs will build their own"
-        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs}
+        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
       fi
     fi
   else
@@ -1519,7 +1531,7 @@ CONF
   if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]]; then
     build_n1x_prebuilt_uki "$n1x_script" || {
       echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
-      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.modules" \
+      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe} \
         "$(layer_path aarch64-n1x)"
     }
   fi
@@ -1602,7 +1614,7 @@ join_prebuilt_boot_images() {
     rm -f "$qcom_uki_log"
     if (( qcom_status != 0 )); then
       echo "WARNING: no Qualcomm pre-built UKI; Snapdragon installs will build their own"
-      rm -f "$prebuilt_out/prebuilt-uki-qualcomm".{efi,modules,files,dropins,compatibles,inputs}
+      rm -f "$prebuilt_out/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
     fi
   fi
 
@@ -1623,7 +1635,7 @@ join_prebuilt_boot_images() {
     rm -f "$n1x_uki_log"
     if (( n1x_status != 0 )); then
       echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
-      rm -f "$prebuilt_out/prebuilt-uki-n1x.efi" "$prebuilt_out/prebuilt-uki-n1x.modules" \
+      rm -f "$prebuilt_out/prebuilt-uki-n1x".{efi,modules,modprobe} \
         "$(layer_path aarch64-n1x)"
     fi
   fi

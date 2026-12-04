@@ -298,6 +298,12 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
             deployed_bytes[deployed_info["rptr"]:deployed_info["rptr"] + deployed_info["rsize"]],
             base_bytes[base_initrd_info["rptr"]:base_initrd_info["rptr"] + base_initrd_info["rsize"]],
         )
+        wl = target / "usr/lib/modprobe.d/broadcom-wl-dkms.conf"
+        wl.parent.mkdir(parents=True, exist_ok=True)
+        wl.write_text("blacklist bcma\n")
+        calls_wl = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_wl))
+        self.assertFalse(any("--add-uki" in c for c in calls_wl))
 
     def test_failed_cmdline_embed_publishes_no_uki_and_cleans_staging(self):
         from orchestrator import uki_cmdline
@@ -433,10 +439,18 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modules").write_text(
             "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nMODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
         )
+        (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text("blacklist nouveau\n")
+        nv = target / "usr/lib/modprobe.d/nvidia-utils.conf"
+        nv.parent.mkdir(parents=True, exist_ok=True)
+        nv.write_text("blacklist nouveau\n")
         with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
             calls = self._run_finalize(target)
         self.assertTrue(any("--add-uki" in c for c in calls))
         self.assertFalse(any("limine-mkinitcpio" in c for c in calls))
+        (target / "usr/lib/modprobe.d/extra.conf").write_text("blacklist bcma\n")
+        with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
+            calls_extra = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_extra))
 
         # Any tampering inside an RTX Spark drop-in (unset HOOKS, HOOKS=(), extra hook)
         # or adding an unrelated drop-in must rebuild.

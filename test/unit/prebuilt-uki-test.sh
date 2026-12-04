@@ -305,11 +305,13 @@ overlay_rc=0
 # Verify RTX Spark and Qualcomm splash builds actually invoke mkinitcpio with
 # LOCALE=en_US.UTF-8, and verify Qualcomm quiet-efivars insertion with base
 # first, later, and absent.
+eval "$(sed -n '/^record_modprobe_blocks() {$/,/^}$/p' "$builder")"
 eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up RTX Spark/ { if (/^# Set up RTX Spark/) exit; print }' "$builder")"
 eval "$(awk '/^build_qualcomm_uki_in\(\) \{$/,/^build_qualcomm_prebuilt_uki\(\) \{$/ { if (/^build_qualcomm_prebuilt_uki/) exit; print }' "$builder")"
 n1x_merged="$work/n1x-merged"
 n1x_out="$work/n1x-out"
-mkdir -p "$n1x_merged/etc/modprobe.d" "$n1x_merged/var/lib/omarchy-iso" "$n1x_out"
+mkdir -p "$n1x_merged/etc/modprobe.d" "$n1x_merged/usr/lib/modprobe.d" "$n1x_merged/var/lib/omarchy-iso" "$n1x_out"
+printf 'blacklist  nouveau\noptions nvidia_drm modeset=1\n' >"$n1x_merged/usr/lib/modprobe.d/nvidia-utils.conf"
 cat >"$n1x_merged/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
 MODULES=(thunderbolt)
 HOOKS=(base udev omarchy-splash encrypt)
@@ -336,6 +338,8 @@ grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/n1x-chroot.log" ||
   fail "build_n1x_uki_stage did not invoke mkinitcpio with LOCALE=en_US.UTF-8: $(cat "$work/n1x-chroot.log")"
 grep -Fq "MODULES+=(nvidia)" "$n1x_merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" ||
   fail "build_n1x_uki_stage did not append RTX Spark modules"
+[[ $(cat "$n1x_out/prebuilt-uki-n1x.modprobe") == "blacklist nouveau" ]] ||
+  fail "build_n1x_uki_stage did not record RTX Spark modprobe blacklists"
 
 run_qcom_in_fixture() {
   local name=$1 hooks_line=$2
@@ -385,6 +389,8 @@ grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/qcom-base-first-chroot.log" ||
   fail "build_qualcomm_uki_in did not invoke mkinitcpio with LOCALE=en_US.UTF-8"
 grep -Fq "early_derived" "$work/qcom-base-first-o/prebuilt-uki-qualcomm.modules" ||
   fail "build_qualcomm_uki_in dropped derived splash module"
+[[ -f "$work/qcom-base-first-o/prebuilt-uki-qualcomm.modprobe" ]] ||
+  fail "build_qualcomm_uki_in did not record prebuilt-uki-qualcomm.modprobe"
 run_qcom_in_fixture "base-later" "HOOKS=(early base udev omarchy-splash encrypt)" ||
   fail "build_qualcomm_uki_in failed when base is not first"
 grep -Fq "HOOKS=(early base omarchy-quiet-efivars udev omarchy-splash encrypt)" "$work/qcom-base-later-m/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" ||

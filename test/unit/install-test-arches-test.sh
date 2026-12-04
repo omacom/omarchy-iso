@@ -34,7 +34,8 @@ expect "the aarch64 install test (omarchy-iso#523)" "$arm" test/arm64-install
 expect "an aarch64 channel's mirrors" "$arm" configs/pacman-online-aarch64-edge.conf
 expect "x86_64's aarch64-only exclusions are x86_64's" "$x86" builder/aarch64-only.packages
 expect "an x86_64 channel's mirrors" "$x86" configs/pacman-online-edge.conf
-expect "the x86_64 install scenarios" "$x86" test/integration.d/pxe-test.sh test/integration
+expect "the x86_64-only install scenarios" "$x86" test/integration.d/pxe-test.sh
+expect "the shared integration runner and scenarios" "$both" test/integration test/integration.d/snapshot-test.sh
 expect "the scenario helpers the aarch64 install test borrows" "$both" test/integration.d/base-test.sh
 expect "the shared ISO builder (omarchy-iso#522)" "$both" builder/build-iso.sh bin/omarchy-iso-make
 expect "the installer" "$both" configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py

@@ -39,9 +39,32 @@ SCENARIO="${SCENARIO:-$(basename "${0%-test.sh}")}"
 # BIOS exercises the Limine MBR boot path that only real hardware covered; set
 # it with OMARCHY_INTEGRATION_FIRMWARE=bios or the runner's --bios flag. The
 # base image and its caches are kept per-firmware so the two never collide.
+HOST_ARCH="${OMARCHY_INTEGRATION_ARCH:-$(uname -m)}"
 FIRMWARE="${OMARCHY_INTEGRATION_FIRMWARE:-uefi}"
-OVMF_CODE="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
-OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+if [[ $HOST_ARCH == aarch64 ]]; then
+  # shellcheck source=../../bin/lib/aarch64-firmware.sh
+  source "$ROOT/bin/lib/aarch64-firmware.sh"
+  aarch64_uefi_firmware || { echo "No aarch64 UEFI firmware found" >&2; exit 1; }
+  OVMF_CODE="$AARCH64_UEFI_CODE"
+  OVMF_VARS_TEMPLATE="$AARCH64_UEFI_VARS"
+  # shellcheck disable=SC2034 # read by scenarios that source this file
+  EFI_ARCH="aa64"
+  # shellcheck disable=SC2034
+  EFI_ARCH_UPPER="AA64"
+  # shellcheck disable=SC2034
+  SERIAL_DEV="/dev/ttyAMA0"
+  CDROM_DEVICE_ARGS=(-device virtio-scsi-pci -device "scsi-cd,drive=cdrom0,bootindex=2")
+else
+  OVMF_CODE="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+  OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+  # shellcheck disable=SC2034
+  EFI_ARCH="x64"
+  # shellcheck disable=SC2034
+  EFI_ARCH_UPPER="X64"
+  # shellcheck disable=SC2034
+  SERIAL_DEV="/dev/ttyS0"
+  CDROM_DEVICE_ARGS=(-device "ide-cd,drive=cdrom0,bootindex=2")
+fi
 
 # Variant knobs. One ISO can be installed several different ways, and each
 # way is a configuration users actually run; keeping them here means a variant
@@ -319,16 +342,23 @@ start_vm() {
     )
   fi
 
-  qemu-system-x86_64 \
-    -cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine q35,accel=kvm \
+  local qemu_bin=qemu-system-x86_64
+  local machine_args=(-cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine "q35,accel=kvm")
+  local input_gpu_args=(-device virtio-vga -display none -usb -device usb-tablet)
+  if [[ ${HOST_ARCH:-$(uname -m)} == aarch64 ]]; then
+    qemu_bin=qemu-system-aarch64
+    machine_args=(-cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -accel kvm -machine "${OMARCHY_INTEGRATION_MACHINE:-virt,gic-version=3,msi=gicv2m,acpi=on}")
+    input_gpu_args=(-device virtio-gpu-pci -display none -device qemu-xhci -device usb-kbd -device usb-tablet)
+  fi
+
+  "$qemu_bin" \
+    "${machine_args[@]}" \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
     -drive "file=$disk,format=qcow2,if=none,id=drive0${DISK_CACHE:+,cache=$DISK_CACHE}${OMARCHY_DISK_DRIVE_OPTS:+,$OMARCHY_DISK_DRIVE_OPTS}" \
     -device virtio-blk-pci,drive=drive0,bootindex=1 \
-    -device virtio-vga \
-    -display none \
-    -usb -device usb-tablet \
+    "${input_gpu_args[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22$NETDEV_EXTRA" \
     -device "virtio-net-pci,netdev=net0$NIC_EXTRA" \
     -qmp "unix:$QMP_SOCK,server,nowait" \
@@ -871,6 +901,16 @@ $credentials_encryption
 }
 EOF
 
+  local efi_arch="x64" mirror_servers
+  if [[ ${HOST_ARCH:-$(uname -m)} == aarch64 ]]; then
+    efi_arch="aa64"
+    mirror_servers='            {"url": "https://arm-mirror.omarchy.org/$arch/$repo"}'
+  else
+    mirror_servers='            {"url": "https://mirror.omarchy.org/$repo/os/$arch"},
+            {"url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch"},
+            {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
+  fi
+
   cat >"$dir/user_configuration.json" <<EOF
 {
     "app_config": null,
@@ -886,7 +926,7 @@ EOF
         "boot": {
             "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
-            "efi_binary": "limine_x64.efi",
+            "efi_binary": "limine_${efi_arch}.efi",
             "enable_fallback": true$([[ $BOOT_LOADER == limine ]] && printf ',\n            "loader": "limine"')
         },
         "storage": { "kernel": "$INSTALL_KERNEL" }
@@ -946,9 +986,7 @@ EOF
     "mirror_config": {
         "custom_repositories": [],
         "custom_servers": [
-            {"url": "https://mirror.omarchy.org/\$repo/os/\$arch"},
-            {"url": "https://mirror.rackspace.com/archlinux/\$repo/os/\$arch"},
-            {"url": "https://geo.mirror.pkgbuild.com/\$repo/os/\$arch"}
+$mirror_servers
         ],
         "mirror_regions": {},
         "optional_repositories": []
@@ -1208,7 +1246,7 @@ install_unattended() {
 
   start_vm "$disk" "$serial" \
     -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
-    -device ide-cd,drive=cdrom0,bootindex=2 \
+    "${CDROM_DEVICE_ARGS[@]}" \
     -drive "file=$CIDATA_IMG,format=raw,if=none,id=cidata" \
     -device usb-storage,drive=cidata
 
@@ -1251,7 +1289,7 @@ install_phase() {
   # worth the flakiness. The copytoram-off / USB path is covered by unit tests.
   start_vm "$BASE_DISK.building" "$RUN_DIR/install-serial.log" \
     -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0${OMARCHY_ISO_THROTTLE_BPS:+,throttling.bps-read=$OMARCHY_ISO_THROTTLE_BPS}" \
-    -device ide-cd,drive=cdrom0,bootindex=2 \
+    "${CDROM_DEVICE_ARGS[@]}" \
     -drive "file=$CIDATA_IMG,format=raw,if=none,id=cidata" \
     -device usb-storage,drive=cidata
 

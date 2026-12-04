@@ -22,8 +22,9 @@ qemu-img create -f qcow2 "$USED_DISK" 40G >/dev/null
 cp "$OVMF_VARS_TEMPLATE" "$RUN_DIR/OVMF_VARS.4m.fd"
 ACTIVE_OVMF="$RUN_DIR/OVMF_VARS.4m.fd"
 
-cat >"$RUN_DIR/old-install" <<'EOF'
-exec >/dev/ttyS0 2>&1
+{
+  printf 'exec >%s 2>&1\n' "$SERIAL_DEV"
+  cat <<'EOF'
 set -ex
 disk=/dev/vda
 sgdisk --zap-all $disk
@@ -45,11 +46,12 @@ echo "old-install:"; lsblk -rno NAME,TYPE $disk
 sync
 poweroff
 EOF
+} >"$RUN_DIR/old-install"
 
 log "Boot 1: leaving an old RAID and LVM install on the disk"
 start_vm "$USED_DISK" "$RUN_DIR/old-install-serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
-  -device ide-cd,drive=cdrom0,bootindex=2
+  "${CDROM_DEVICE_ARGS[@]}"
 
 # Over SSH, not typed on a console: the live boot can take the VT back for
 # the installer on tty1, and the keystrokes then go into its wizard.

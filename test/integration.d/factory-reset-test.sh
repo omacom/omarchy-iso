@@ -111,7 +111,7 @@ check_systemd_boot_esp() {
       ssh_sudo "ls /boot/EFI/Linux/omarchy-*.efi | grep -v -e '-${OLD_ID:0:8}-' -e '-${FOREIGN_ID:0:8}-' | grep -q ."
   fi
   check "systemd-boot stays on the ESP $when" \
-    ssh_sudo "test -s /boot/EFI/systemd/systemd-bootx64.efi -a -f /boot/loader/loader.conf"
+    ssh_sudo "test -s /boot/EFI/systemd/systemd-boot${EFI_ARCH}.efi -a -f /boot/loader/loader.conf"
   ssh_sudo "ls -l /boot/EFI/Linux" >"$RUN_DIR/esp-linux.${when// /-}" || true
 }
 

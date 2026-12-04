@@ -723,3 +723,55 @@ run check_first_boot_update_units "$units"
 ((status == 0)) || fail "a release ISO that ran the update units failed the install: $(cat "$work/out")"
 grep -q "First boot ran the ConditionNeedsUpdate= units" "$work/out" || fail "the release's first boot was not noted: $(cat "$work/out")"
 echo "ok - only an install from this tree fails for running the first boot's update units"
+
+# ------------------------------------------ aarch64 host support in base-test.sh
+#
+# When run on an aarch64 host, base-test.sh must configure AAVMF firmware,
+# aa64 EFI names, the ARM mirror, virtio-scsi CD-ROM, and ttyAMA0 serial
+# without breaking x86_64 defaults.
+
+take cidata_cloud_init
+eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$harness"; echo '}')"
+HOST_ARCH=aarch64
+DISK_GB=40 UKI=false BOOT_LOADER="" INSTALL_KERNEL=linux-omarchy KB_LAYOUT=us
+GUEST_HOSTNAME=omarchy-test SETTINGS_PACKAGE=omarchy-settings RUNTIME_PACKAGE=omarchy
+CIDATA_IMG="$work/cidata-arm64.img"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mkfs.vfat"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mcopy"
+chmod +x "$work/bin/mkfs.vfat" "$work/bin/mcopy"
+build_cidata
+arm_cfg="$BASE_DIR/cidata/user_configuration.json"
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_aa64.efi ]] \
+  || fail "aarch64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *"arm-mirror.omarchy.org"* ]] \
+  || fail "aarch64 build_cidata did not use arm-mirror.omarchy.org"
+echo "ok - build_cidata uses aa64 EFI binary and arm-mirror on aarch64"
+
+HOST_ARCH=x86_64
+build_cidata
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_x64.efi ]] \
+  || fail "x86_64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *'mirror.omarchy.org/$repo/os/$arch'* ]] \
+  || fail "x86_64 build_cidata lost x86 mirror URL"
+echo "ok - build_cidata keeps x64 EFI binary and x86 mirror on x86_64"
+
+take start_vm
+for bin in qemu-system-aarch64 qemu-system-x86_64; do
+  printf '#!/bin/sh\nprintf "%%s\\n" "$0" "$@" >"%s/%s.args"\n' "$work" "$bin" >"$work/bin/$bin"
+  chmod +x "$work/bin/$bin"
+done
+FIRMWARE=uefi OVMF_CODE="$work/code.fd" ACTIVE_OVMF="$work/vars.fd"
+MEMORY=8192 DISK_CACHE="" OMARCHY_DISK_DRIVE_OPTS="" CPU_FLAGS=""
+SSH_PORT=2322 NETDEV_EXTRA="" NIC_EXTRA="" QMP_SOCK="$work/qmp.sock" PIDFILE="$work/qemu.pid"
+
+HOST_ARCH=aarch64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-aarch64" "$work/qemu-system-aarch64.args" || fail "start_vm did not invoke qemu-system-aarch64"
+grep -qxF "virtio-gpu-pci" "$work/qemu-system-aarch64.args" || fail "start_vm missing virtio-gpu-pci on aarch64"
+grep -qxF "qemu-xhci" "$work/qemu-system-aarch64.args" || fail "start_vm missing qemu-xhci on aarch64"
+grep -qxF "usb-kbd" "$work/qemu-system-aarch64.args" || fail "start_vm missing usb-kbd on aarch64"
+echo "ok - start_vm launches qemu-system-aarch64 with virt/xhci/virtio-gpu on aarch64"
+
+HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail "start_vm did not invoke qemu-system-x86_64"
+grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
+echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Prekinuto: na ovom disku uključen je BitLocker.",
   "bitlocker.quit": "Izađi iz instalacijskog programa",
   "esp.checking": "Provjera postojećih EFI particija na %1",
-  "esp.found": "Pronađena Windows ESP particija na %1 — ostaje netaknuta.",
-  "esp.own": "Omarchy će u slobodnom prostoru stvoriti vlastitu EFI particiju.",
   "esp.new": "U slobodnom prostoru stvorit će se nova EFI particija.",
   "space.analyzing": "Analiza slobodnog prostora na %1",
   "freeSpace.title": "Instaliraj Omarchy u %1 slobodnog prostora.",

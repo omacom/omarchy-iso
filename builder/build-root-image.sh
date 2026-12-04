@@ -24,7 +24,7 @@
 # Environment:
 #   OMARCHY_FAST_COMPRESSION    When 1, build with minimal zstd compression
 #                               (btrfs compress-force=zstd:1 directly without staging,
-#                               N1x layer zstd -1) for faster test builds.
+#                               RTX Spark layer zstd -1) for faster test builds.
 #   OMARCHY_IMAGE_LOCALDB_COPY  Directory to copy the image's pacman local db
 #                               into, so the caller can resolve the per-machine
 #                               delta against what the image already holds.
@@ -48,7 +48,7 @@ BUILDER_DIR=$(dirname -- "${BASH_SOURCE[0]}")
 # The pre-built UKI boots every install that keeps the defaults, so it has to
 # fit where the boot loader can place it (see the kms note at its config).
 # x86_64 keeps the 128 MiB Limine ceiling (omacom/omarchy#5980); aarch64
-# (generic, N1x, and Qualcomm, whose arm64 kernel alone is ~63 MiB
+# (generic, RTX Spark, and Qualcomm, whose arm64 kernel alone is ~63 MiB
 # uncompressed) uses 256 MiB.
 prebuilt_uki_size_ok() {
   local file=$1 label=${2:-pre-built UKI} limit_mib=128 ref=" (omacom/omarchy#5980)" bytes limit
@@ -64,7 +64,7 @@ prebuilt_uki_size_ok() {
   fi
 }
 
-# The MODULES+= lines n1x.sh writes on an N1x whose GPU drives the panel,
+# The MODULES+= lines n1x.sh writes on an RTX Spark whose GPU drives the panel,
 # normalized the way the installer reads them (_initramfs_module_lines).
 n1x_module_lines() {
   grep -hE '^\s*MODULES\s*\+?=' "$1" | sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u
@@ -182,7 +182,7 @@ build_generic_uki_in() {
 
 # Layers: what one kind of machine adds to the image on disk, packed next to
 # the image for the installer to extract (phases_impl._apply_platform_layer).
-# Installing the NVIDIA stack at install time took 22.6s on an N1x, 16s of it
+# Installing the NVIDIA stack at install time took 22.6s on an RTX Spark, 16s of it
 # depmod and ldconfig reading the freshly written disk cold; extracting the
 # same files takes a second or two. The image itself stays generic. A layer is
 # named for a platform (aarch64-n1x) or for a hardware layer file (below).
@@ -302,7 +302,7 @@ with_image_overlay() {
 }
 
 # Hardware layers: what Omarchy's hardware scripts install on one kind of
-# machine, packed like the N1x layer, and extracted only where the layer's own
+# machine, packed like the RTX Spark layer, and extracted only where the layer's own
 # check passes (phases_impl._hardware_layer). Each <name>.layer in
 # $OMARCHY_HARDWARE_LAYERS sets layer_arch and layer_packages and defines
 # layer_matches, which only the installer runs.
@@ -390,7 +390,7 @@ build_hardware_layers() {
 }
 
 # Build prebuilt-uki-n1x.efi inside an overlay whose lower layer already holds
-# the N1x packages (from install_layer_packages), writing outputs to $2.
+# the RTX Spark packages (from install_layer_packages), writing outputs to $2.
 build_n1x_uki_stage() {
   local merged=$1 out_dir=${2:-$root/var/lib/omarchy-iso} line
   local -a modules=() line_modules
@@ -399,7 +399,7 @@ build_n1x_uki_stage() {
     install_uki_tmp_files "$merged" || return 1
   fi
 
-  # As n1x.sh sets up an N1x whose GPU drives the panel: nvidia-drm's fbdev
+  # As n1x.sh sets up an RTX Spark whose GPU drives the panel: nvidia-drm's fbdev
   # draws the console and the boot splash's LUKS prompt.
   printf '%s\n' 'options nvidia_drm modeset=1 fbdev=1' >"$merged/etc/modprobe.d/nvidia.conf" || return 1
 
@@ -417,12 +417,12 @@ build() {
 }
 help() {
     cat <<HELPEOF
-Light the NVIDIA N1x panel for the LUKS unlock prompt.
+Light the NVIDIA RTX Spark panel for the LUKS unlock prompt.
 HELPEOF
 }
 INSTALL
 
-  # The generic UKI's config, with the N1x modules appended and the brightness hook.
+  # The generic UKI's config, with the RTX Spark modules appended and the brightness hook.
   for line in "${n1x_lines[@]}"; do
     eval "line_modules=${line#*=}"
     modules+=("${line_modules[@]}")
@@ -435,7 +435,7 @@ INSTALL
 
   local -a mkinitcpio_env=()
   (( ${splash_uki:-0} )) && mkinitcpio_env+=(LOCALE=en_US.UTF-8)
-  echo "Pre-building the N1x UKI (modules: ${modules[*]})"
+  echo "Pre-building the RTX Spark UKI (modules: ${modules[*]})"
   arch-chroot "$merged" env "${mkinitcpio_env[@]}" mkinitcpio \
     -k "/usr/lib/modules/${image_kver}/vmlinuz" \
     -c /etc/mkinitcpio-prebuilt-uki-n1x.conf \
@@ -443,16 +443,16 @@ INSTALL
     -U /var/lib/omarchy-iso/prebuilt-uki-n1x.efi \
     -S autodetect 2>&1 | tail -25 || return 1
   [[ -f "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" ]] || return 1
-  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "N1x pre-built UKI" || return 1
+  prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "RTX Spark pre-built UKI" || return 1
   install -m 0644 "$merged/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.efi" || return 1
-  echo "Pre-built N1x UKI: $(du -h "$out_dir/prebuilt-uki-n1x.efi" | cut -f1)"
-  # The lines an N1x install will have: the image's own and n1x.sh's.
+  echo "Pre-built RTX Spark UKI: $(du -h "$out_dir/prebuilt-uki-n1x.efi" | cut -f1)"
+  # The lines an RTX Spark install will have: the image's own and n1x.sh's.
   { cat "$root/var/lib/omarchy-iso/prebuilt-uki.modules"; printf '%s\n' "${n1x_lines[@]}"; } |
     sort -u >"$out_dir/prebuilt-uki-n1x.modules"
 }
 
-# Set up N1x's packages in a throwaway overlay of $root, freeze its upper
-# directory read-only, then pack the N1x layer tarball concurrently with
+# Set up RTX Spark's packages in a throwaway overlay of $root, freeze its upper
+# directory read-only, then pack the RTX Spark layer tarball concurrently with
 # building prebuilt-uki-n1x.efi, where the image gets pre-built UKIs, in a
 # second overlay stacked over it.
 _build_n1x_stacked_overlay() {
@@ -496,8 +496,8 @@ _build_n1x_stacked_overlay() {
   umount -R "$overlay/merged" || status=1
   (( status == 0 )) || exit "$status"
 
-  # $overlay/rw/upper is now unmounted and read-only: pack the N1x layer
-  # concurrently with building the N1x UKI on a stacked overlay over it.
+  # $overlay/rw/upper is now unmounted and read-only: pack the RTX Spark layer
+  # concurrently with building the RTX Spark UKI on a stacked overlay over it.
   write_layer "$overlay/rw/upper" aarch64-n1x >"$overlay/layer.log" 2>&1 &
   layer_pid=$!
 
@@ -532,7 +532,7 @@ _build_n1x_stacked_overlay() {
   fi
   umount "$overlay/rw" || status=1
   if (( uki_rc != 0 )); then
-    echo "WARNING: no N1x pre-built UKI; N1x installs will build their own" >&2
+    echo "WARNING: no RTX Spark pre-built UKI; RTX Spark installs will build their own" >&2
     rm -f "$out_dir/prebuilt-uki-n1x.efi" "$out_dir/prebuilt-uki-n1x.modules"
   fi
   (( layer_rc == 0 )) || status=1
@@ -1266,10 +1266,10 @@ else
   if (( splash_uki )); then
     # zstd -19 keeps the x86_64 busybox + sway/Quickshell splash UKI ~121 MiB
     # (under the 128 MiB Limine ceiling); aarch64 (256 MiB ceiling, including
-    # N1x and Qualcomm) keeps default zstd compression for faster ISO builds.
+    # RTX Spark and Qualcomm) keeps default zstd compression for faster ISO builds.
     # Generic splash UKIs omit kms and pass OMARCHY_SPLASH_NO_KMS=1 so
     # omarchy's install/omarchy-splash hook emits no-kms and session draws on
-    # simpledrm immediately (N1x and Qualcomm bundle GPU drivers and leave it unset).
+    # simpledrm immediately (RTX Spark and Qualcomm bundle GPU drivers and leave it unset).
     splash_zstd_opts="-T0"
     [[ $(uname -m) == x86_64 ]] && splash_zstd_opts="-T0 -19"
     cat >"$root/etc/mkinitcpio-prebuilt-uki.conf" <<CONF
@@ -1372,7 +1372,7 @@ CONF
     # Bundle the mount-event burst override into the pre-built systemd initramfs:
     # mkinitcpio's systemd hook does not copy /etc/systemd/system.conf.d/, so PID 1
     # in the initrd otherwise hits the default 5/s mount-monitor-dispatch rate
-    # limit and stalls sysroot.mount for 1.0 s (systemd/systemd#28264). The N1x
+    # limit and stalls sysroot.mount for 1.0 s (systemd/systemd#28264). The RTX Spark
     # UKI derives its config from this file and inherits FILES automatically.
     if [[ -f $root/etc/systemd/system.conf.d/20-mount-events.conf ]]; then
       echo 'FILES+=(/etc/systemd/system.conf.d/20-mount-events.conf)' >>"$root/etc/mkinitcpio-prebuilt-uki.conf"
@@ -1403,7 +1403,7 @@ CONF
       stage_async=1
     fi
     # Require >= 16 GiB free on top of $stage + mirror recompression before
-    # launching concurrent UKI/N1x overlays so 32 GiB runners never
+    # launching concurrent UKI/RTX Spark overlays so 32 GiB runners never
     # approach OOM, while 64 GiB hosts overlap the full ~210 s UKI chain.
     if (( stage_mem_avail_kb >= 16 * 1024 * 1024 )); then
       prebuilt_async=1
@@ -1496,21 +1496,21 @@ CONF
       fi
     fi
   fi
-  # N1x: its layer, and a second pre-built UKI when pre-built UKIs are enabled.
+  # RTX Spark: its layer, and a second pre-built UKI when pre-built UKIs are enabled.
   # Its hardware setup always adds the same early-loading modules, the NVIDIA
   # stack for early KMS and the I2C keyboard for the LUKS prompt, so the
-  # generic UKI never fits it and every N1x built its own at install, about
+  # generic UKI never fits it and every RTX Spark built its own at install, about
   # 20s. This one is built with them, read from the image's own n1x.sh so the
   # two cannot drift, and recorded the same way; the installer copies it where
   # the machine's lines match (_n1x_prebuilt_uki).
   # The NVIDIA packages go into a throwaway overlay of the image, never into
-  # the image itself. What they add is packed from that overlay as the N1x
-  # layer, which the installer extracts on an N1x, so the driver in the UKI is
+  # the image itself. What they add is packed from that overlay as the RTX Spark
+  # layer, which the installer extracts on an RTX Spark, so the driver in the UKI is
   # the one on disk.
   n1x_script="$root/usr/share/omarchy/install/hardware/n1x.sh"
   if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]]; then
     build_n1x_prebuilt_uki "$n1x_script" || {
-      echo "WARNING: no N1x layer; N1x installs pacstrap the NVIDIA stack and build their own UKI"
+      echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
       rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.efi" "$root/var/lib/omarchy-iso/prebuilt-uki-n1x.modules" \
         "$(layer_path aarch64-n1x)"
     }
@@ -1614,7 +1614,7 @@ join_prebuilt_boot_images() {
     [[ -f $n1x_uki_log ]] && cat "$n1x_uki_log"
     rm -f "$n1x_uki_log"
     if (( n1x_status != 0 )); then
-      echo "WARNING: no N1x layer; N1x installs pacstrap the NVIDIA stack and build their own UKI"
+      echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
       rm -f "$prebuilt_out/prebuilt-uki-n1x.efi" "$prebuilt_out/prebuilt-uki-n1x.modules" \
         "$(layer_path aarch64-n1x)"
     fi

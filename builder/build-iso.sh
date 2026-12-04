@@ -302,6 +302,14 @@ rm -rf "$build_cache_dir/airootfs/etc/xdg/reflector"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/iwd.service"
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/ModemManager.service"
 
+# The live ISO's /etc/pacman.conf only enables the bundled [offline] repo with
+# SigLevel = Never, and both the installed system (omarchy-target-keyring-early)
+# and Try Omarchy build their own keyrings. Drop archiso's pacman-init.service
+# from live boot so gpg key generation and --populate never burn CPU beside
+# omarchy-luks-calibrate.service or an uncached luksFormat. Leave the unit file
+# unmasked so `systemctl start pacman-init` still works on demand.
+rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/pacman-init.service"
+
 # Bring in our archiso profile additions.
 cp -r /configs/* "$build_cache_dir/"
 install -Dm755 /usr/local/bin/omarchy-image-write "$build_cache_dir/airootfs/usr/local/bin/omarchy-image-write"
@@ -356,7 +364,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # the Qualcomm firmware staging before media discovery was proven with.
   rm -f "$build_cache_dir/airootfs/etc/initcpio/hooks/udev"
   boot_splash_kernel_options="quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0 disablehooks=plymouth plymouth.enable=0 "
-  # The N1x firmware's SPCR serial console would take the console from the
+  # The RTX Spark firmware's SPCR serial console would take the console from the
   # panel, hence console=tty0 acpi=nospcr.
   kernel_options="console=tty0 acpi=nospcr initramfs_async=0"
   if [[ -n $OMARCHY_SNAPDRAGON ]]; then
@@ -622,7 +630,7 @@ fi
 # them apart and carry each one's setup and packages. Refuse a runtime from
 # before the platform detector, the Snapdragon setup or a platform's package
 # list: a Snapdragon laptop installed from it would have no device tree to boot
-# with, and a GB10 or an N1x would get none of its own packages.
+# with, and a GB10 or an RTX Spark would get none of its own packages.
 platform_lists=()
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   required_platform_files=(bin/omarchy-hw-platform install/omarchy-aarch64-n1x.packages install/omarchy-aarch64-gb10.packages)
@@ -652,7 +660,7 @@ fi
 
 # aarch64 takes the runtime's own default sets, as omarchy-pkg-defaults composes
 # them: the base list, then the aarch64 additions (zram-generator, rtkit) and a
-# platform's own (the N1x kernel and NVIDIA stack, say), minus the base packages
+# platform's own (the RTX Spark kernel and NVIDIA stack, say), minus the base packages
 # with no aarch64 build anywhere (its x86_64-only list). The installer asks the
 # machine which platform it is on and installs that platform's set, so the image
 # carries one list per platform and the plain aarch64 one for every other
@@ -902,14 +910,20 @@ fi
 # omarchy-security-functions): asked for by name, pacman would fetch the
 # published provider on top of the local build.
 if [[ -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
-  local_pkginfo=$(
-    for pkg in "${local_packages[@]}"; do
+  pkginfo_of() {
+    local pkg archive
+    for pkg; do
       for archive in "$offline_mirror_dir/$pkg"-[0-9]*.pkg.tar.*; do
         [[ $archive == *.sig ]] || bsdtar -xOf "$archive" .PKGINFO
       done
     done
-  )
-  mapfile -t local_provides < <(sed -n 's/^\(pkgname\|provides\) = //p' <<<"$local_pkginfo" | sed 's/[<>=].*//')
+  }
+  local_pkginfo=$(pkginfo_of "${local_packages[@]}")
+  # The boot swap package never goes into the image, so what it provides
+  # (omarchy-boot) still comes from the channel; the image would otherwise
+  # take it as omarchy's boot stack, and it conflicts with limine.
+  mapfile -t image_local_packages < <(printf '%s\n' "${local_packages[@]}" | grep -vx omarchy-boot-systemd || true)
+  mapfile -t local_provides < <(pkginfo_of "${image_local_packages[@]}" | sed -n 's/^\(pkgname\|provides\) = //p' | sed 's/[<>=].*//')
   mapfile -t local_depends < <(
     sed -n 's/^depend = //p' <<<"$local_pkginfo" | sed 's/[<>=].*//' |
       grep -Fxv -f <(printf '%s\n' "${local_provides[@]}") || true
@@ -1058,20 +1072,29 @@ if ! resolved_package_files="$(
 fi
 mapfile -t required_package_files <<< "$resolved_package_files"
 
-# Fresh UEFI installs keep Limine by default in 4.6 (users can switch via
-# omarchy-boot-switch); set OMARCHY_ISO_BOOT_LOADER=systemd-boot to ship
-# omarchy-boot-systemd in the offline mirror so UEFI installs swap Limine's
-# stack for it. Because omarchy-boot-systemd conflicts with omarchy-boot, it is
-# resolved in a transaction of its own and kept in the mirror next to it. Built
-# locally, it is kept with the other local builds below and its dependencies
-# came in with theirs. The installer finishes the swap with the runtime's
-# omarchy-boot-switch, so a runtime built from an Omarchy checkout without it
-# keeps Limine whatever the channel offers.
+# Fresh UEFI installs boot systemd-boot: the offline mirror ships
+# omarchy-boot-systemd, and the installer swaps Limine's stack for it (BIOS,
+# Intel Macs and installs into existing partitions keep Limine; see _boot_loader).
+# OMARCHY_ISO_BOOT_LOADER=limine keeps every install on Limine. Because
+# omarchy-boot-systemd conflicts with omarchy-boot, it is resolved in a
+# transaction of its own and kept in the mirror next to it. Built locally, it
+# is kept with the other local builds below and its dependencies came in with
+# theirs. The installer finishes the swap with the runtime's
+# omarchy-boot-switch. Asked for by name, systemd-boot that can't be had stops
+# the build; by default, a channel or checkout without it (stable before 4.6)
+# builds Limine and says so.
 boot_swap_package=""
-if [[ ${OMARCHY_ISO_BOOT_LOADER:-limine} != "systemd-boot" ]]; then
-  echo "$OMARCHY_ARCH: OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-limine}; UEFI installs will boot Limine" >&2
+without_swap() {
+  if [[ -n ${OMARCHY_ISO_BOOT_LOADER:-} ]]; then
+    echo "ERROR: $OMARCHY_ARCH: $1, so OMARCHY_ISO_BOOT_LOADER=systemd-boot can't be met" >&2
+    exit 1
+  fi
+  echo "WARNING: $OMARCHY_ARCH: $1; UEFI installs will boot Limine" >&2
+}
+if [[ ${OMARCHY_ISO_BOOT_LOADER:-systemd-boot} != "systemd-boot" ]]; then
+  echo "$OMARCHY_ARCH: OMARCHY_ISO_BOOT_LOADER=$OMARCHY_ISO_BOOT_LOADER; UEFI installs will boot Limine" >&2
 elif [[ -d /omarchy-source && ! -f /omarchy-source/bin/omarchy-boot-switch ]]; then
-  echo "$OMARCHY_ARCH: the Omarchy checkout has no omarchy-boot-switch; UEFI installs will boot Limine" >&2
+  without_swap "the Omarchy checkout has no omarchy-boot-switch"
 elif [[ " ${local_packages[*]} " == *" omarchy-boot-systemd "* && -n ${LOCAL_OMARCHY_BUILD:-} ]]; then
   boot_swap_package=omarchy-boot-systemd
 elif pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Sp omarchy-boot-systemd >/dev/null 2>&1; then
@@ -1085,7 +1108,7 @@ elif pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Sp omarchy-b
   fi
   mapfile -t -O "${#required_package_files[@]}" required_package_files <<<"$swap_package_files"
 else
-  echo "$OMARCHY_ARCH: no repository offers omarchy-boot-systemd; UEFI installs will boot Limine" >&2
+  without_swap "no repository offers omarchy-boot-systemd"
 fi
 
 # The online transaction intentionally excludes packages built from the local
@@ -1449,7 +1472,7 @@ write_root_image_sha256() {
   # (orchestrator prepare_install_target), so a truncated copy on a badly
   # flashed USB fails the install while it is still free to fail. Next to the
   # image, so it ships on the ISO beside it. A platform layer next to the image
-  # (the N1x's, build-root-image.sh) is listed in the same file, so the same
+  # (the RTX Spark's, build-root-image.sh) is listed in the same file, so the same
   # boot-time `sha256sum --check` covers it.
   (
     cd "$root_image_dir"

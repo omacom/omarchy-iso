@@ -311,9 +311,20 @@ step() {
   echo
 }
 
-# Padded body text to line up with the logo and gum widgets.
+# Padded body text to line up with the logo and gum widgets, wrapped inside the
+# logo column (or terminal width on narrow consoles) so long lines never spill
+# back to column 0.
 say() {
-  gum style --padding "0 0 0 $PADDING_LEFT" "$@"
+  local pad=${PADDING_LEFT:-0} term=${TERM_WIDTH:-0}
+  local width=$((pad + ${LOGO_WIDTH:-0}))
+  if (( term > 0 && (width <= pad || width > term) )); then
+    width=$term
+  fi
+  if (( width > pad )); then
+    gum style --padding "0 0 0 $pad" --width "$width" "$@"
+  else
+    gum style --padding "0 0 0 $pad" "$@"
+  fi
 }
 
 notice() {
@@ -1015,14 +1026,21 @@ largest_free_region() {
 # with nobody there turns on Passwordless Login (Setup > Security) instead.
 # Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
 confirm_install() {
-  local heading="$1" prompt="$2" notice="${3:-}" confirm_status
+  local heading="$1" prompt="$2" notice="${3:-}" warning_heading="${4:-}" warning_detail="${5:-}" confirm_status
+  local -a confirm_args=(--affirmative "$(t install.yes)" --negative "$(t common.change)")
 
   clear_logo
   echo
   [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  if [[ -n $warning_heading ]]; then
+    say --foreground 1 "$warning_heading"
+    [[ -n $warning_detail ]] && say "$warning_detail"
+    echo
+    confirm_args+=(--default=false)
+  fi
   say "$heading"
   echo
-  gum confirm --affirmative "$(t install.yes)" --negative "$(t common.change)" "$prompt"
+  gum confirm "${confirm_args[@]}" "$prompt"
   confirm_status=$?
 
   case $confirm_status in
@@ -1051,21 +1069,16 @@ run_partition_decide() {
     return 1
   fi
 
-  # Omarchy always creates its own dedicated ESP in free space and never
-  # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
-  # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, which an
-  # encrypted install boots from. A separate Linux ESP keeps Windows and
-  # Omarchy fully isolated.
+  # Omarchy always creates a boot partition of its own in free space: the
+  # typical 100-260MiB Windows ESP is far too small for our Unified Kernel
+  # Images, which an encrypted install boots from. Where the runtime boots
+  # that way, the orchestrator turns it into an XBOOTLDR partition and puts
+  # only systemd-boot and loader.conf on Windows' ESP, which systemd-boot then
+  # lists Windows from (free_space.boot_beside_windows); otherwise it stays an
+  # ESP of its own that Limine boots from.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
-  if [[ -n "$detected_win_esp" ]]; then
-    say "$(t esp.found "$detected_win_esp")"
-    say "$(t esp.own)"
-  else
-    say "$(t esp.new)"
-  fi
 
   step "$(t space.analyzing "$disk")"
   partprobe "$disk" 2>/dev/null || true
@@ -1119,8 +1132,16 @@ run_partition_decide() {
     return $?
   fi
 
+  local free_space_heading
+  free_space_heading="$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")"
+  if [[ -n "$detected_win_esp" ]]; then
+    free_space_heading+=$'\n\n'"$(t esp.windows "$detected_win_esp")"$'\n'"$(t esp.shared)"$'\n'"$(t esp.otherwise)"
+  else
+    free_space_heading+=$'\n\n'"$(t esp.new)"
+  fi
+
   confirm_install \
-    "$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")" \
+    "$free_space_heading" \
     "$(t freeSpace.prompt "$disk")" || return 1
 
   kernel_choice=$(detect_kernel)
@@ -1334,13 +1355,30 @@ install_mode_form() {
 }
 
 confirm_disk_overwrite() {
-  local disk_details
+  local disk_details probe_script probe_out part systems warning_heading="" warning_detail=""
+
+  if ! $only_disk; then
+    probe_script="${SHARED_ESP_PROBE:-/usr/share/omarchy-iso/shared-esp.py}"
+    [[ -r $probe_script ]] ||
+      probe_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/shared-esp.py"
+
+    if probe_out=$(python3 "$probe_script" "$disk" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"); then
+      if [[ -n $probe_out ]]; then
+        IFS=$'\t' read -r part systems <<<"$probe_out"
+        warning_heading=$(t sharedEsp.found "$part" "$systems")
+        warning_detail=$(t sharedEsp.consequence)
+      fi
+    else
+      warning_heading=$(t sharedEsp.unreadable "$disk")
+      warning_detail=$(t sharedEsp.consequence)
+    fi
+  fi
 
   # The disk as the disk list describes it (size, model, partitions), which a
   # machine with one disk now reaches without seeing that list. It is what the
   # confirmation names.
   disk_details=$(get_disk_info "$disk")
-  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
 }
 
 # Decide what and how to install: sets install_target (full_disk|free_space).

@@ -1,10 +1,12 @@
 #!/bin/bash
 #
 # UEFI installs swap the image's Limine stack for omarchy-boot-systemd from the
-# offline mirror. The build ships it only with a runtime that can finish the
-# swap (omarchy-boot-switch), stops when pacman can't resolve it, ships what a
-# local build of it depends on, and a release rehearsal builds it with the
-# omarchy it is released in lockstep with.
+# offline mirror, by default. The build ships it only with a runtime that can
+# finish the swap (omarchy-boot-switch), stops when pacman can't resolve it or
+# when systemd-boot was asked for and can't be had, ships what a local build of
+# it depends on without letting it stand in for omarchy-boot in the image, and
+# a release rehearsal builds it with the omarchy it is released in lockstep
+# with.
 
 # shellcheck disable=SC2034 # the variables are read by the builder lines run through eval
 
@@ -26,7 +28,7 @@ choose() { # resolvable: yes or no [boot-loader] [local_packages...]
   shift 2 || shift 1
   pacman() {
     case " $* " in
-      *" -Sp "*) return 0 ;;
+      *" -Sp "*) [[ $resolvable != absent ]] ;;
       *" -Sw "*) return 0 ;;
       *" --print "*) [[ $resolvable == yes ]] && echo omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst ;;
     esac
@@ -40,23 +42,51 @@ choose() { # resolvable: yes or no [boot-loader] [local_packages...]
 }
 
 mkdir -p "$work/src/bin"
-[[ $(choose yes systemd-boot 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
-  fail "a runtime without omarchy-boot-switch gets the channel's omarchy-boot-systemd"
-[[ $(choose yes systemd-boot omarchy-settings omarchy omarchy-boot-systemd 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
-  fail "a runtime without omarchy-boot-switch gets a local omarchy-boot-systemd"
-touch "$work/src/bin/omarchy-boot-switch"
 [[ $(choose yes "" 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
-  fail "the default build should keep Limine without shipping omarchy-boot-systemd"
-[[ $(choose yes "" omarchy-settings omarchy omarchy-boot-systemd 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
-  fail "the default rehearsal build should keep Limine even when omarchy-boot-systemd was built locally"
+  fail "a default build from a runtime without omarchy-boot-switch should fall back to Limine"
+if (choose yes systemd-boot) >/dev/null 2>&1; then fail "systemd-boot asked for by name builds without omarchy-boot-switch"; fi
+if (choose yes systemd-boot omarchy-settings omarchy omarchy-boot-systemd) >/dev/null 2>&1; then
+  fail "systemd-boot asked for by name builds a local omarchy-boot-systemd without omarchy-boot-switch"
+fi
+touch "$work/src/bin/omarchy-boot-switch"
+[[ $(choose yes "") == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst" ]] ||
+  fail "the default build does not ship omarchy-boot-systemd: $(choose yes "")"
+[[ $(choose no "" omarchy-settings omarchy omarchy-boot-systemd) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst" ]] ||
+  fail "a local omarchy-boot-systemd should not query pacman"
 [[ $(choose yes limine 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
   fail "OMARCHY_ISO_BOOT_LOADER=limine should not ship omarchy-boot-systemd"
 [[ $(choose yes systemd-boot) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst" ]] ||
-  fail "OMARCHY_ISO_BOOT_LOADER=systemd-boot with omarchy-boot-switch does not get omarchy-boot-systemd: $(choose yes systemd-boot)"
-[[ $(choose no systemd-boot omarchy-settings omarchy omarchy-boot-systemd) == "omarchy-boot-systemd base-1-1-any.pkg.tar.zst" ]] ||
-  fail "OMARCHY_ISO_BOOT_LOADER=systemd-boot with a local omarchy-boot-systemd should not query pacman"
-if (choose no systemd-boot) >/dev/null 2>&1; then fail "an omarchy-boot-systemd pacman can't resolve is shipped anyway"; fi
-echo "ok - default builds keep Limine; OMARCHY_ISO_BOOT_LOADER=systemd-boot ships omarchy-boot-systemd resolved"
+  fail "OMARCHY_ISO_BOOT_LOADER=systemd-boot does not get omarchy-boot-systemd: $(choose yes systemd-boot)"
+[[ $(choose absent "" 2>/dev/null) == "none base-1-1-any.pkg.tar.zst" ]] ||
+  fail "a default build from a channel without omarchy-boot-systemd should fall back to Limine"
+if (choose absent systemd-boot) >/dev/null 2>&1; then fail "systemd-boot asked for by name builds from a channel without it"; fi
+if (choose no "") >/dev/null 2>&1; then fail "an omarchy-boot-systemd pacman can't resolve is shipped anyway"; fi
+echo "ok - builds ship omarchy-boot-systemd by default, fall back only when not asked for it by name, and keep Limine on request"
+
+# ------------------------------------ what the image takes from local builds
+# omarchy depends on omarchy-boot; a local omarchy-boot-systemd provides it but
+# never goes into the image, so the channel's omarchy-boot must still be fetched.
+naming=$(sed -n '/^# Leaving the local builds out of the download also leaves out what they$/,/^fi$/p' "$builder")
+[[ -n $naming ]] || fail "the builder does not name what the local builds depend on"
+mkdir -p "$work/local"
+for spec in "omarchy:depend = omarchy-boot|depend = omarchy-themes-intros" \
+  "omarchy-settings:provides = omarchy-security-functions" \
+  "omarchy-boot-systemd:provides = omarchy-boot|depend = systemd|depend = systemd-ukify"; do
+  name=${spec%%:*}
+  rm -rf "$work/pkg" && mkdir -p "$work/pkg"
+  { echo "pkgname = $name"; tr '|' '\n' <<<"${spec#*:}"; echo "depend = omarchy-security-functions"; } >"$work/pkg/.PKGINFO"
+  bsdtar -C "$work/pkg" --zstd -cf "$work/local/$name-1-1-x86_64.pkg.tar.zst" .PKGINFO
+done
+LOCAL_OMARCHY_BUILD=1 offline_mirror_dir=$work/local local_packages=(omarchy-settings omarchy omarchy-boot-systemd)
+all_packages=(base) target_packages=(base)
+eval "$naming"
+for want in omarchy-boot omarchy-themes-intros systemd systemd-ukify; do
+  printf '%s\n' "${all_packages[@]}" | grep -qx "$want" || fail "the download leaves out $want: ${all_packages[*]}"
+done
+if printf '%s\n' "${all_packages[@]}" | grep -qx omarchy-security-functions; then
+  fail "what a local build provides is fetched on top of it: ${all_packages[*]}"
+fi
+echo "ok - a local omarchy-boot-systemd doesn't stand in for the omarchy-boot the image needs"
 
 # ----------------------------------------------- what a local build ships with
 shipping=$(sed -n '/^# The boot swap package is never in the image/,/^fi$/p' "$builder")
@@ -95,10 +125,10 @@ rehearsal_packages() {
 }
 [[ $(rehearsal_packages) == "omarchy-settings omarchy" ]] || fail "a rehearsal without omarchy-boot-systemd: $(rehearsal_packages)"
 mkdir -p "$work/pkgs/pkgbuilds/omarchy-boot-systemd"
-[[ $(rehearsal_packages) == "omarchy-settings omarchy" ]] ||
-  fail "a Limine rehearsal builds omarchy-boot-systemd, which conflicts with limine: $(rehearsal_packages)"
-[[ $(OMARCHY_ISO_BOOT_LOADER=systemd-boot rehearsal_packages) == "omarchy-settings omarchy omarchy-boot-systemd" ]] ||
-  fail "a systemd-boot rehearsal does not build omarchy-boot-systemd with omarchy: $(OMARCHY_ISO_BOOT_LOADER=systemd-boot rehearsal_packages)"
+[[ $(OMARCHY_ISO_BOOT_LOADER=limine rehearsal_packages) == "omarchy-settings omarchy" ]] ||
+  fail "a Limine rehearsal builds omarchy-boot-systemd: $(OMARCHY_ISO_BOOT_LOADER=limine rehearsal_packages)"
+[[ $(rehearsal_packages) == "omarchy-settings omarchy omarchy-boot-systemd" ]] ||
+  fail "a rehearsal does not build omarchy-boot-systemd with omarchy: $(rehearsal_packages)"
 echo "ok - a systemd-boot rehearsal builds omarchy-boot-systemd with the omarchy it is released with"
 
 : >"$TEST_DOCKER_LOG"

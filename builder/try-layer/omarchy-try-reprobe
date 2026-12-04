@@ -8,7 +8,7 @@
 # drivers and leaves systemd-udev-trigger.service active (exited) from the live
 # boot, so udev coldplug does not run again after the soft reboot. Any module
 # blacklisted only in the live installer (such as Intel SOF audio in
-# blacklist-panther-lake-audio.conf, USB Bluetooth in blacklist-bluetooth.conf,
+# blacklist-panther-lake-audio.conf, Bluetooth in blacklist-bluetooth.conf,
 # or qcom_iris in blacklist-qcom-iris.conf) is therefore never loaded by udev,
 # and writing to drivers_probe only matches drivers already loaded.
 #
@@ -51,6 +51,17 @@ for device in "$sysfs"/bus/platform/devices/*; do
     *sndcard*|*sound*|*video-codec*)
       reprobe_device "$device" "$modalias"
       ;;
+  esac
+done
+
+# The live installer blacklists applesmc because linux-t2's copy oopses on
+# pre-T2 Macs. applesmc binds via DMI rather than PCI, so udev never loads it
+# after soft-reboot; load it here on T2 Macs so t2fanrd finds the fans.
+for device in "$sysfs"/bus/pci/devices/*; do
+  [[ -r $device/vendor && -r $device/device ]] || continue
+  [[ $(<"$device/vendor") == "0x106b" ]] || continue
+  case $(<"$device/device") in
+    0x1801 | 0x1802) modprobe -qb applesmc 2>/dev/null || true; break ;;
   esac
 done
 exit 0

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Imesitishwa: BitLocker imewashwa kwenye diski hii.",
   "bitlocker.quit": "Funga kisakinishi",
   "esp.checking": "Inakagua vizigeu vya EFI vilivyopo kwenye %1",
-  "esp.found": "ESP ya Windows imepatikana kwenye %1 — haitaguswa.",
-  "esp.own": "Omarchy itaunda kizigeu chake cha EFI kwenye nafasi wazi.",
   "esp.new": "Kizigeu kipya cha EFI kitaundwa kwenye nafasi wazi.",
   "space.analyzing": "Inachambua nafasi wazi kwenye %1",
   "freeSpace.title": "Sakinisha Omarchy kwenye %1 za nafasi wazi.",

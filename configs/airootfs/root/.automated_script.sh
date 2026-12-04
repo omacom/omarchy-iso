@@ -26,7 +26,7 @@ signal_greeter_ready() {
   cut -d' ' -f1 /proc/uptime >"$marker" 2>/dev/null || : >"$marker" 2>/dev/null || true
 }
 
-# The N1x recovery boot entry is a diagnostic shell, never the installer: record
+# The RTX Spark recovery boot entry is a diagnostic shell, never the installer: record
 # the hardware probe, show how to reach the machine, and leave tty1 at a prompt.
 if grep -qw 'omarchy.n1x_recovery=1' /proc/cmdline; then
   signal_greeter_ready

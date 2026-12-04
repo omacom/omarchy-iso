@@ -76,18 +76,13 @@ mount_at() {
   mount "$@"
 }
 
-# Which driver layer this machine takes: Omarchy's own NVIDIA detector, which
-# the live system has from the image, or the T2 bridge by the IDs
-# install/hardware/apple/fix-t2.sh checks. The NVIDIA layers hold modules for
-# the image's kernel only; a Mac boots linux-t2.
+# Which driver layer this machine takes: the T2 bridge by the IDs
+# install/hardware/apple/fix-t2.sh checks, or Omarchy's own NVIDIA detector,
+# which the live system has from the image. The NVIDIA layer holds modules for
+# the image's kernel only, while a T2 Mac needs its layer whether it boots
+# linux-t2 or the image's kernel.
 machine_driver() {
   local device
-  if [[ -d $image/usr/lib/modules/$(uname -r) ]]; then
-    if OMARCHY_PCI_DEVICES_PATH=$pci_devices "$omarchy_path/bin/omarchy-hw-nvidia-gsp"; then
-      echo nvidia-open
-    fi
-    return 0
-  fi
   for device in "$pci_devices"/*; do
     [[ -r $device/vendor && -r $device/device ]] || continue
     [[ $(<"$device/vendor") == "0x106b" ]] || continue
@@ -95,6 +90,11 @@ machine_driver() {
       0x1801 | 0x1802) echo t2; return 0 ;;
     esac
   done
+  if [[ -d $image/usr/lib/modules/$(uname -r) ]]; then
+    if OMARCHY_PCI_DEVICES_PATH=$pci_devices "$omarchy_path/bin/omarchy-hw-nvidia-gsp"; then
+      echo nvidia-open
+    fi
+  fi
 }
 
 [[ -f $medium/omarchy-try.sfs ]] || fail "this medium has no Try layer ($medium/omarchy-try.sfs)"
@@ -144,7 +144,7 @@ fi
 if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
   mount_at --bind -o ro "$offline_mirror" "$nextroot$offline_mirror" ||
     fail "could not give the session the offline repository"
-  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
+  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nCacheDir = /var/cache/pacman/pkg/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
 fi
 

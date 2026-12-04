@@ -116,6 +116,10 @@ check_firmware_boot() {
       ssh_guest "test -d /sys/firmware/efi"
     local loader
     loader=$(installed_boot_loader)
+    if [[ -n $EXPECTED_LOADER ]]; then
+      check "the install boots $EXPECTED_LOADER, the loader it was meant to (it boots $loader)" \
+        test "$loader" == "$EXPECTED_LOADER"
+    fi
     if [[ $loader == "limine" ]]; then
       check "a Limine EFI binary is on the ESP" \
         ssh_sudo "test -e /boot/EFI/limine/limine_x64.efi -o -e /boot/EFI/BOOT/BOOTX64.EFI"

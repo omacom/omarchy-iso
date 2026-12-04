@@ -38,8 +38,6 @@
   "bitlocker.abort": "Bekor qilindi: bu diskda BitLocker yoqilgan.",
   "bitlocker.quit": "Oʻrnatuvchidan chiqish",
   "esp.checking": "%1 dagi mavjud EFI boʻlimlari tekshirilmoqda",
-  "esp.found": "%1 da Windows ESP topildi — u oʻzgartirilmaydi.",
-  "esp.own": "Omarchy boʻsh joyda oʻzining EFI boʻlimini yaratadi.",
   "esp.new": "Boʻsh joyda yangi EFI boʻlimi yaratiladi.",
   "space.analyzing": "%1 dagi boʻsh joy tahlil qilinmoqda",
   "freeSpace.title": "Omarchy %1 boʻsh joyga oʻrnatilsin.",

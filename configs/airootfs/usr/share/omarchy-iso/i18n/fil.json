@@ -38,8 +38,6 @@
   "bitlocker.abort": "Itinigil: naka-on ang BitLocker sa disk na ito.",
   "bitlocker.quit": "Umalis sa installer",
   "esp.checking": "Sinusuri ang mga EFI partition sa %1",
-  "esp.found": "May nakitang Windows ESP sa %1 — hindi ito gagalawin.",
-  "esp.own": "Gagawa ang Omarchy ng sarili nitong EFI partition sa libreng espasyo.",
   "esp.new": "Gagawa ng bagong EFI partition sa libreng espasyo.",
   "space.analyzing": "Sinusuri ang libreng espasyo sa %1",
   "freeSpace.title": "I-install ang Omarchy sa %1 na libreng espasyo.",

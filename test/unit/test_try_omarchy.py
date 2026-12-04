@@ -184,6 +184,12 @@ class BuildTryLayerTest(unittest.TestCase):
         self.assertIn('printf \'#!/bin/sh\\nexit 0\\n\' >"$stubs/systemctl"', self.text)
         self.assertIn('rm -f "$stubs/systemctl"', self.text)
 
+    def test_driver_layer_isolates_overlay_in_private_mount_and_pid_namespaces(self):
+        driver_section = self.text.split("driver_layer_populate()", 1)[1].split("driver_pids=()", 1)[0]
+        self.assertIn("unshare --mount --propagation private --fork --pid --mount-proc --kill-child", driver_section)
+        self.assertIn('trap "exit 143" TERM INT', driver_section)
+        self.assertNotIn('umount -R "$root"', driver_section)
+
     def test_the_bar_does_not_read_trys_sudo_as_a_warning(self):
         # omarchy-sudo-passwordless --active asks sudo for its own __status;
         # the last matching rule needs a password, every other command none.
@@ -327,6 +333,18 @@ class LiveSystemLeavesTheMachineTest(unittest.TestCase):
         self.assertIn("ln -sf /dev/null /etc/udev/rules.d/64-md-raid-assembly.rules", text)
         # Before anything that can end the script early.
         self.assertLess(text.index("LOCAL"), text.index("fw=/usr/lib/firmware"))
+
+    def test_live_blacklists_bluetooth_drivers_whose_firmware_is_stripped(self):
+        customize = (ROOT / "configs/airootfs/root/customize_airootfs.sh").read_text()
+        self.assertIn('"$fw"/intel/ibt-*', customize)
+        conf = (ROOT / "configs/airootfs/etc/modprobe.d/blacklist-bluetooth.conf").read_text()
+        directives = {
+            " ".join(line.split())
+            for line in conf.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertIn("blacklist btusb", directives)
+        self.assertIn("blacklist btintel_pcie", directives)
 
 
 class DedupAndBuildIsoTest(unittest.TestCase):

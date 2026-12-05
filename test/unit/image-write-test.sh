@@ -679,22 +679,140 @@ FAULT="pwrite 0 ENOSPC" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/full.s
   fail "a seal that cannot be written fails" "status $status: $(cat "$work/stderr")"
 pass "a seal that cannot be written fails"
 
+# Full fault-injection matrix on OBLKSUM2 ($disk/skip.sfs: frame 4 is an
+# allocated sparse zero block, frame 5 is skipped sparse, frame 6 is skipped
+# compressed).
+faulted_v2() {
+  cache "$2" "$disk/skip.sfs"
+  target "$work/target" "${3:-170}"
+  status=0
+  FAULT="$1" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/skip.sfs" "$work/target" "${4:-3}" \
+    2>"$work/stderr" || status=$?
+}
+
+for state in none all; do
+  for fault in "pread 1 EINTR" "pread 1 short" "pwrite 1 EINTR" "pwrite 1 short"; do
+    faulted_v2 "$fault" "$state"
+    [[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
+      fail "OBLKSUM2 '$fault' with $state cached is retried" "status $status: $(cat "$work/stderr")"
+  done
+  pass "OBLKSUM2 retries interrupted and short reads and writes with $state cached"
+
+  while IFS='|' read -r fault message; do
+    faulted_v2 "$fault" "$state"
+    [[ $status == 1 ]] && grep -q "$message" "$work/stderr" && [[ $(wc -l <"$work/stderr") == 1 ]] ||
+      fail "OBLKSUM2 '$fault' with $state cached fails with one message: $message" "status $status: $(cat "$work/stderr")"
+  done <<'FAULTS_V2'
+pread 1 EIO|frame [0-9]*: read at byte [0-9]*: Input/output error
+pread 1 zero|frame [0-9]*: read at byte [0-9]*: Input/output error
+pwrite 1 EIO|write at byte [0-9]*: Input/output error
+pwrite 1 ENOSPC|write at byte [0-9]*: No space left on device
+pwrite 1 zero|write at byte [0-9]*: Input/output error
+fsync 0 EIO|Input/output error
+pthread_create 0 EAGAIN|cannot start a thread
+FAULTS_V2
+  pass "OBLKSUM2 fails cleanly on read, write, sync, or thread errors with $state cached"
+done
+
+# Hit the allocated sparse-zero frame 4 (csize==0, skip==0) directly with 1
+# thread so pwrite #4 writes frame 4 at byte 1048576.
+for fault in "pwrite 4 EINTR" "pwrite 4 short"; do
+  faulted_v2 "$fault" all 170 1
+  [[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
+    fail "OBLKSUM2 allocated sparse-zero '$fault' is retried" "status $status: $(cat "$work/stderr")"
+done
+for fault in "pwrite 4 EIO" "pwrite 4 ENOSPC" "pwrite 4 zero"; do
+  faulted_v2 "$fault" all 170 1
+  [[ $status == 1 ]] && grep -q "write at byte $((4 * frame)):" "$work/stderr" && [[ $(wc -l <"$work/stderr") == 1 ]] ||
+    fail "OBLKSUM2 allocated sparse-zero '$fault' fails with one message" "status $status: $(cat "$work/stderr")"
+done
+pass "OBLKSUM2 retries or fails cleanly on allocated sparse-zero frame writes"
+
+# SIGBUS on an OBLKSUM2 mapped image leaves the target untouched with status 2.
+faulted_v2 "fstat 0 grow" all 170
+grep -q "read error on the image" "$work/stderr" || fail "OBLKSUM2 reports SIGBUS read error" "$(cat "$work/stderr")"
+untouched 2 "OBLKSUM2 SIGBUS on the mapped image leaves the target untouched" "$work/target"
+
+faulted_v2 "mincore 0 ENOMEM" all 170
+[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" && grep -q " 0 cached," "$work/stderr" ||
+  fail "OBLKSUM2 writes when mincore fails" "status $status: $(cat "$work/stderr")"
+pass "OBLKSUM2 writes when mincore fails"
+
+# Every allocation fails once under OBLKSUM2 (1 thread, 0xAA target).
+declare -A ends_v2=([0]=0 [1]=0 [2]=0)
+for ((i = 0; i < 30; i++)); do
+  faulted_v2 "alloc $i" all 170 1
+  case $status in
+    0) cmp -s "$work/target" "$work/expected-skip" ||
+      fail "OBLKSUM2 write without allocation $i matches expected-skip" ;;
+    1 | 2) [[ $(wc -l <"$work/stderr") == 1 ]] ||
+      fail "OBLKSUM2 says once that allocation $i failed" "$(cat "$work/stderr")" ;;
+    *) fail "OBLKSUM2 ends cleanly without allocation $i" "status $status: $(cat "$work/stderr")" ;;
+  esac
+  ((ends_v2[$status] += 1))
+  if ((status == 2)); then
+    ((ends_v2[1] == 0)) || fail "OBLKSUM2 refuses only before it starts to write" "allocation $i: $(cat "$work/stderr")"
+    untouched 2 "OBLKSUM2 writes nothing without allocation $i" "$work/target" >/dev/null
+  fi
+done
+((status == 0 && ends_v2[1] > 0 && ends_v2[2] > 0)) ||
+  fail "OBLKSUM2 every allocation failed once" "statuses: 0 ${ends_v2[0]}, 1 ${ends_v2[1]}, 2 ${ends_v2[2]}; last $status"
+pass "OBLKSUM2 handles every failed allocation (${ends_v2[2]} refused, ${ends_v2[1]} failed)"
+
+# Skipped frames (including csize > 0 compressed/stored blocks) perform zero preads.
+printf '\xff\x07' >"$work/all-skip.map"
+cp "$work/unsealed.sfs" "$disk/all-skip.sfs"
+"$plain" seal "$disk/all-skip.sfs" --skip-map "$work/all-skip.map" 2>"$work/stderr" ||
+  fail "seals all-skip.sfs" "$(cat "$work/stderr")"
+cache none "$disk/all-skip.sfs"
+target "$work/target" 170
+status=0
+FAULT="pread 0 EIO" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/all-skip.sfs" "$work/target" 3 \
+  2>"$work/stderr" || status=$?
+untouched 0 "OBLKSUM2 performs zero pread calls for skipped frames" "$work/target"
+
+# Partly cached OBLKSUM2 drops the image from the page cache cleanly.
+FAULT_LOG="$work/half-drops-v2" faulted_v2 "" half 170
+[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" &&
+  [[ $(tail -n +2 "$work/half-drops-v2" | uniq) == $'pwrite\ndrop 0 0\npwrite\ndrop 0 0\nfsync' ]] ||
+  fail "OBLKSUM2 partly cached write drops page cache cleanly" "status $status: $(uniq "$work/half-drops-v2")"
+pass "OBLKSUM2 partly cached write drops the image from the cache"
+
+# Fault injection on seal --skip-map (pread retries/errors, pwrite ENOSPC, alloc failures).
+for fault in "pread 0 EINTR" "pread 0 short"; do
+  cp "$work/unsealed.sfs" "$work/retry-seal-v2.sfs"
+  status=0
+  FAULT="$fault" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/retry-seal-v2.sfs" --skip-map "$work/skip.map" \
+    2>"$work/stderr" || status=$?
+  [[ $status == 0 ]] && cmp -s "$work/retry-seal-v2.sfs" "$work/skip.sfs" ||
+    fail "seal --skip-map retries '$fault'" "status $status: $(cat "$work/stderr")"
+done
+for fault in "pread 0 EIO" "pread 0 zero"; do
+  cp "$work/unsealed.sfs" "$work/bad-pread-v2.sfs"
+  status=0
+  FAULT="$fault" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/bad-pread-v2.sfs" --skip-map "$work/skip.map" \
+    2>"$work/stderr" || status=$?
+  [[ $status == 2 ]] && cmp -s "$work/bad-pread-v2.sfs" "$work/unsealed.sfs" ||
+    fail "seal --skip-map refuses on '$fault' without touching image" "status $status: $(cat "$work/stderr")"
+done
 cp "$work/unsealed.sfs" "$work/full-v2.sfs"
 status=0
 FAULT="pwrite 0 ENOSPC" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/full-v2.sfs" --skip-map "$work/skip.map" \
   2>"$work/stderr" || status=$?
 [[ $status == 1 ]] && grep -q "No space left on device" "$work/stderr" && cmp -s "$work/full-v2.sfs" "$work/unsealed.sfs" ||
   fail "a skip-map seal that cannot be written fails" "status $status: $(cat "$work/stderr")"
-pass "a skip-map seal that cannot be written fails"
-
-cache all "$disk/skip.sfs"
-target "$work/target" 170
-status=0
-FAULT="mincore 0 ENOMEM" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/skip.sfs" "$work/target" 3 \
-  2>"$work/stderr" || status=$?
-[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
-  fail "OBLKSUM2 writes when mincore fails" "status $status: $(cat "$work/stderr")"
-pass "OBLKSUM2 writes when mincore fails"
+for ((i = 0; i < 10; i++)); do
+  cp "$work/unsealed.sfs" "$work/oom-seal-v2.sfs"
+  status=0
+  FAULT="alloc $i" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/oom-seal-v2.sfs" --skip-map "$work/skip.map" \
+    2>"$work/stderr" || status=$?
+  case $status in
+    0) cmp -s "$work/oom-seal-v2.sfs" "$work/skip.sfs" || fail "seal --skip-map without alloc $i matches" ;;
+    1 | 2) cmp -s "$work/oom-seal-v2.sfs" "$work/unsealed.sfs" || fail "failed seal --skip-map alloc $i leaves image untouched" ;;
+    *) fail "seal --skip-map handles alloc $i cleanly" "status $status: $(cat "$work/stderr")" ;;
+  esac
+done
+pass "seal --skip-map handles pread, ENOSPC, and allocation faults cleanly"
 
 # The uncached reads drop the pages behind them every 16 MiB, and never a page
 # still to be read, so a machine that cannot hold the image does not fill its

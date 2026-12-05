@@ -434,5 +434,252 @@ class DirtyLuksBtrfsEndToEndTest(unittest.TestCase):
                 self._verify_btrfs_dirty_luks(img, name)
 
 
+
+class FuzzAndPropertyOracleTest(unittest.TestCase):
+    """Randomized property-oracle and adversarial mutation fuzzer for btrfs-skip-map.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def _gen_valid_case(self, rng: random.Random):
+        sectorsize = rng.choice((4096, 16384))
+        nodesize = rng.choice((4096, 16384, 65536))
+        if nodesize < sectorsize:
+            nodesize = sectorsize
+        block_size = rng.choice((4096, 8192, 16384, 65536, 262144, 1048576))
+        # Mix sizes below and above 64 MiB (superblock mirror 1), plus unaligned tails
+        if rng.random() < 0.35:
+            img_size = 64 * 1024 * 1024 + rng.randint(1, 200) * 4096
+        else:
+            img_size = rng.randint(64, 4096) * 4096
+
+        # Build 1..6 non-overlapping logical chunks with SINGLE, DUP, or mixed profiles
+        n_chunks = rng.randint(1, 6)
+        chunks = []
+        logical_cursor = rng.randint(1, 16) * sectorsize
+        for _ in range(n_chunks):
+            max_len = min(img_size, 64 * nodesize)
+            c_len = rng.randint(2, max(2, max_len // nodesize)) * nodesize
+            if c_len > img_size:
+                c_len = (img_size // sectorsize) * sectorsize
+            if c_len <= 0:
+                continue
+            profile = rng.choice(("DATA|single", "DATA", "METADATA|DUP", "SYSTEM|DUP", "DATA|METADATA|single"))
+            n_stripes = 2 if "DUP" in profile else 1
+            max_off = (img_size - c_len) // sectorsize
+            stripes = tuple(rng.randint(0, max_off) * sectorsize for _ in range(n_stripes))
+            chunks.append((logical_cursor, c_len, profile, stripes))
+            logical_cursor += c_len + rng.randint(0, 8) * sectorsize
+
+        # Build non-overlapping extents inside those chunks + noise items/nodes
+        extents = []  # (logical_start, kind, val, byte_len, stripes, c_start)
+        for c_start, c_len, profile, stripes in chunks:
+            pos = c_start
+            c_end = c_start + c_len
+            for ext_i in range(rng.randint(1, 8)):
+                if pos >= c_end:
+                    break
+                gap = 0 if ext_i == 0 else rng.randint(0, 3) * sectorsize
+                pos += gap
+                if pos >= c_end:
+                    break
+                if "METADATA" in profile and pos + nodesize <= c_end and rng.random() < 0.6:
+                    level = rng.randint(0, 7)
+                    extents.append((pos, "METADATA_ITEM", level, nodesize, stripes, c_start))
+                    pos += nodesize
+                else:
+                    max_sec = min(16, (c_end - pos) // sectorsize)
+                    if max_sec <= 0:
+                        break
+                    elen = rng.randint(1, max_sec) * sectorsize
+                    extents.append((pos, "EXTENT_ITEM", elen, elen, stripes, c_start))
+                    pos += elen
+
+        bytes_used = sum(e[3] for e in extents)
+        if bytes_used > img_size:
+            img_size = ((bytes_used + 4095) // 4096) * 4096
+        total_bytes = rng.randint(bytes_used, img_size)
+        incompat = rng.choice((0x361, 0x161, 0x371, 0x1077F))
+
+        super_text = (
+            "superblock: bytenr=65536, device=/tmp/fuzz.img\n"
+            "csum\t\t\t0x12345678 [match]\n"
+            "magic\t\t\t_BHRfS_M [match]\n"
+            "log_root\t\t0\n"
+            f"total_bytes\t\t{total_bytes}\n"
+            f"bytes_used\t\t{bytes_used}\n"
+            f"sectorsize\t\t{sectorsize}\n"
+            f"nodesize\t\t{nodesize}\n"
+            "num_devices\t\t1\n"
+            f"incompat_flags\t\t{hex(incompat)}\n"
+            "dev_item.devid\t\t1\n"
+        )
+
+        # Render chunk tree (randomly split across 1..2 leaves, with a decoy node header)
+        chunk_lines = [
+            "chunk tree",
+            "node 100 level 1 items 1",
+            "\tkey (FIRST_CHUNK_TREE CHUNK_ITEM 999999999) block 200 gen 1",
+            "leaf 200 items 10",
+            "\titem 0 key (DEV_ITEMS DEV_ITEM 1) itemoff 100 itemsize 98",
+        ]
+        # Shuffle chunk emission order to verify _parse_chunks sorts cleanly
+        emitted_chunks = list(chunks)
+        rng.shuffle(emitted_chunks)
+        for idx, (c_start, c_len, profile, stripes) in enumerate(emitted_chunks, 1):
+            if idx == 3:
+                chunk_lines.append("leaf 201 items 10")
+            chunk_lines.append(f"\titem {idx} key (FIRST_CHUNK_TREE CHUNK_ITEM {c_start}) itemoff 0 itemsize 80")
+            chunk_lines.append(f"\t\tlength {c_len} owner 2 stripe_len 65536 type {profile}")
+            chunk_lines.append(f"\t\tnum_stripes {len(stripes)} sub_stripes 1")
+            for s_idx, s_off in enumerate(stripes):
+                chunk_lines.append(f"\t\t\tstripe {s_idx} devid 1 offset {s_off}")
+
+        # Render extent tree with decoy interior node lines + backref/block-group noise
+        ext_lines = [
+            "extent tree",
+            "node 300 level 1 items 2",
+            "\tkey (0 EXTENT_ITEM 4096) block 301 gen 1",
+            "\titem 99 key (0 EXTENT_ITEM 4096) itemoff 0 itemsize 53",  # decoy inside node, MUST be ignored
+            "leaf 301 items 50",
+        ]
+        for idx, (e_start, kind, val, _elen, _stripes, _c_start) in enumerate(extents):
+            if idx > 0 and idx % 7 == 0:
+                ext_lines.append(f"leaf {301 + idx} items 50")
+            if idx % 3 == 0:
+                ext_lines.append(f"\titem {idx} key ({e_start} BLOCK_GROUP_ITEM 8388608) itemoff 0 itemsize 24")
+            ext_lines.append(f"\titem {idx} key ({e_start} {kind} {val}) itemoff 0 itemsize 53")
+            ext_lines.append("\t\trefs 1 gen 6 flags DATA")
+            if idx % 2 == 0:
+                ext_lines.append(f"\titem {idx} key ({e_start} EXTENT_DATA_REF 12345) itemoff 0 itemsize 28")
+
+        return img_size, block_size, super_text, "\n".join(chunk_lines) + "\n", ext_lines, extents
+
+    def test_randomized_valid_trees_match_bruteforce_oracle(self):
+        iters = int(os.environ.get("BTRFS_SKIP_MAP_FUZZ_ITERS", "500"))
+        rng = random.Random(20261205)
+        for _ in range(iters):
+            img_size, block_size, super_text, chunk_text, ext_lines, extents = self._gen_valid_case(rng)
+            bm = self.mod.build_skip_bitmap_from_streams(
+                img_size=img_size,
+                block_size=block_size,
+                super_text=super_text,
+                chunk_text=chunk_text,
+                extent_lines=ext_lines,
+            )
+            nframes = (img_size + block_size - 1) // block_size
+            self.assertEqual(len(bm), (nframes + 7) // 8)
+            if nframes & 7:
+                mask = (~((1 << (nframes & 7)) - 1)) & 0xFF
+                self.assertEqual(bm[-1] & mask, 0)
+
+            # Independent brute-force frame oracle: every superblock copy + every stripe of every extent
+            used_oracle = set()
+            for sb_off in (65536, 64 * 1024 * 1024, 256 * 1024 * 1024 * 1024):
+                if sb_off < img_size:
+                    sb_end = min(sb_off + 4096, img_size)
+                    for f in range(sb_off // block_size, (sb_end - 1) // block_size + 1):
+                        used_oracle.add(f)
+            for e_start, _kind, _val, elen, stripes, c_start in extents:
+                rel = e_start - c_start
+                for s_off in stripes:
+                    p0 = s_off + rel
+                    p1 = p0 + elen
+                    for f in range(p0 // block_size, (p1 - 1) // block_size + 1):
+                        used_oracle.add(f)
+
+            for k in range(nframes):
+                got_skip = bool((bm[k >> 3] >> (k & 7)) & 1)
+                self.assertEqual(got_skip, k not in used_oracle)
+
+    def test_adversarial_mutation_fuzzer_never_crashes_or_silently_skips(self):
+        iters = int(os.environ.get("BTRFS_SKIP_MAP_FUZZ_ITERS", "1000"))
+        rng = random.Random(987654321)
+        rejected = 0
+        accepted = 0
+        for _ in range(iters):
+            img_size, block_size, super_text, chunk_text, ext_lines, _extents = self._gen_valid_case(rng)
+            s_lines = super_text.splitlines()
+            c_lines = chunk_text.splitlines()
+            e_lines = list(ext_lines)
+
+            kind = rng.randrange(12)
+            if kind == 0:  # drop a random superblock line
+                if s_lines:
+                    s_lines.pop(rng.randrange(len(s_lines)))
+            elif kind == 1:  # mutate incompat_flags with random bits
+                bad_bit = 1 << rng.choice((7, 11, 12, 13, 14, 15, 17, 20, 31))
+                s_lines = [
+                    f"incompat_flags\t\t{hex(0x361 | bad_bit)}" if l.startswith("incompat_flags") else l
+                    for l in s_lines
+                ]
+            elif kind == 2:  # perturb bytes_used
+                delta = rng.choice((-4096, 4096, 1, 999999))
+                s_lines = [
+                    f"bytes_used\t\t{max(0, int(l.split()[1]) + delta)}" if l.startswith("bytes_used") else l
+                    for l in s_lines
+                ]
+            elif kind == 3:  # corrupt chunk profile
+                bad_prof = rng.choice(("RAID0", "RAID1", "RAID5", "RAID6", "RAID10", "RAID1C3", "DUP|single", "BOGUS"))
+                c_lines = [l.replace("type DATA|single", f"type DATA|{bad_prof}").replace("type METADATA|DUP", f"type METADATA|{bad_prof}") for l in c_lines]
+            elif kind == 4:  # drop or truncate chunk/extent stream
+                if rng.random() < 0.5 and c_lines:
+                    c_lines = c_lines[: rng.randrange(len(c_lines))]
+                elif e_lines:
+                    e_lines = e_lines[: rng.randrange(len(e_lines))]
+            elif kind == 5:  # inject garbage lines into all three streams
+                s_lines.insert(rng.randrange(len(s_lines) + 1), "\titem 0 key (abc) ???")
+                c_lines.insert(rng.randrange(len(c_lines) + 1), "garbled chunk line 12345")
+                e_lines.insert(rng.randrange(len(e_lines) + 1), "\titem 0 key (999999999 EXTENT_ITEM 4096) itemoff 0")
+            elif kind == 6:  # corrupt METADATA_ITEM level > 7
+                e_lines = [l.replace("METADATA_ITEM 0", "METADATA_ITEM 8").replace("METADATA_ITEM 1", "METADATA_ITEM 99") for l in e_lines]
+            elif kind == 7:  # duplicate an extent line
+                item_idxs = [i for i, l in enumerate(e_lines) if "EXTENT_ITEM" in l or "METADATA_ITEM" in l]
+                if item_idxs:
+                    i = rng.choice(item_idxs)
+                    e_lines.insert(i + 1, e_lines[i])
+            elif kind == 8:  # push stripe offset past img_size
+                c_lines = [
+                    l.replace("offset 0", f"offset {img_size}") if "stripe " in l else l
+                    for l in c_lines
+                ]
+            elif kind == 9:  # set log_root or num_devices non-standard
+                if rng.random() < 0.5:
+                    s_lines = ["log_root\t\t65536" if l.startswith("log_root") else l for l in s_lines]
+                else:
+                    s_lines = ["num_devices\t\t2" if l.startswith("num_devices") else l for l in s_lines]
+            elif kind == 10:  # bad img_size or block_size
+                if rng.random() < 0.5:
+                    img_size += rng.choice((-1, 1, 512, -img_size))
+                else:
+                    block_size = rng.choice((0, -4096, 2048, 12288, 32 << 20))
+            else:  # non-integer value in superblock
+                s_lines = ["bytes_used\t\tnotanumber" if l.startswith("bytes_used") else l for l in s_lines]
+
+            try:
+                bm = self.mod.build_skip_bitmap_from_streams(
+                    img_size=img_size,
+                    block_size=block_size,
+                    super_text="\n".join(s_lines) + "\n",
+                    chunk_text="\n".join(c_lines) + "\n",
+                    extent_lines=e_lines,
+                )
+            except ValueError:
+                rejected += 1
+                continue
+
+            accepted += 1
+            nframes = (img_size + block_size - 1) // block_size
+            self.assertEqual(len(bm), (nframes + 7) // 8)
+            if nframes & 7:
+                mask = (~((1 << (nframes & 7)) - 1)) & 0xFF
+                self.assertEqual(bm[-1] & mask, 0)
+            # Even when an innocuous mutation is accepted, every superblock frame MUST remain unskipped
+            for sb_f in self.mod.superblock_frames(img_size, block_size):
+                self.assertEqual((bm[sb_f >> 3] >> (sb_f & 7)) & 1, 0)
+
+        self.assertGreater(rejected, iters // 2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -3882,6 +3882,31 @@ def _run_target_setup_command(ctx: InstallContext, cmd: list[str], *, user: str 
                 pass
 
 
+_XPADNEO_PREBUILT_PACKAGES = ("xpadneo", "linux-omarchy-xpadneo")
+
+
+def _prune_xpadneo_for_other_kernels(ctx: InstallContext) -> None:
+    """Remove the pre-installed xpadneo pair when another kernel is installed.
+
+    The root image bakes linux-omarchy-xpadneo and xpadneo in so single-kernel
+    linux-omarchy installs skip pacman in flush-packages.sh. Matches
+    xbox-controllers.sh: any install carrying another kernel (such as linux-t2
+    on a T2 Mac) drops the pair so xpadneo's udev rules never claim controllers
+    on a kernel without the module.
+    """
+    installed = _installed_kernels(ctx)
+    if not installed or installed == ["linux-omarchy"]:
+        return
+    present = [pkg for pkg in _XPADNEO_PREBUILT_PACKAGES if _target_has_installed_package(ctx.target, pkg)]
+    if not present:
+        return
+    info(f"› removing {', '.join(present)} (another kernel is installed beside or instead of linux-omarchy)")
+    subprocess.run(
+        ["arch-chroot", str(ctx.target), "pacman", "-R", "--noconfirm", "--", *present],
+        check=True,
+    )
+
+
 def run_system_finalizer(ctx: InstallContext) -> None:
     if ctx.defer_provisioning:
         cmd = ["/usr/bin/omarchy-apply-system", "--defer-provisioning", "--first-install"]
@@ -3900,6 +3925,7 @@ def run_system_finalizer(ctx: InstallContext) -> None:
     _mask_mkinitcpio_pacman_hooks(ctx, ctx.target, deferred)
     try:
         _run_target_setup_command(ctx, cmd)
+        _prune_xpadneo_for_other_kernels(ctx)
     finally:
         _unmask_mkinitcpio_pacman_hooks(ctx, ctx.target, deferred)
 

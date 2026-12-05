@@ -1,7 +1,7 @@
 # shellcheck shell=bash disable=SC2034
 #
-# Intel Panther Lake laptops with the IPU7 camera, such as the 2026 Dell XPS
-# 13, 14 and 16: what Omarchy's hardware scripts install on them. The ISO
+# Intel Panther Lake laptops with the IPU7 camera and a speaker tuning, such
+# as the 2026 Dell XPS 14 and 16: what Omarchy's hardware scripts install on them. The ISO
 # build packs these packages as a layer over the root image
 # (builder/build-root-image.sh), and the installer extracts it after the image
 # write where layer_matches passes (phases_impl._hardware_layer). The scripts
@@ -21,6 +21,7 @@ layer_packages=(
   thermald                                                         # intel/thermald.sh
   sof-firmware                                                     # intel/sof-firmware.sh
   linux-omarchy-ipu7 linux-omarchy-v4l2loopback intel-ipu7-camera  # intel/ipu7-camera.sh
+  lsp-plugins-lv2                                                  # speaker-tuning.sh
 )
 
 # The installer sets OMARCHY_INSTALL_KERNELS to the kernels the install
@@ -43,6 +44,12 @@ layer_matches() {
 
   # sof-firmware.sh: Intel audio that needs SOF firmware.
   omarchy-hw-intel-sof || return 1
+
+  # speaker-tuning.sh: only installs lsp-plugins-lv2 where a tuning matches.
+  # Pass OMARCHY_PATH/HOME explicitly because _hardware_layer runs outside
+  # run_omarchy_setup's environment.
+  OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy} HOME=${HOME:-/root} \
+    omarchy-audio-tuning match >/dev/null || return 1
 
   # ipu7-camera.sh: the OmniVision OV08F4 sensor, with linux-omarchy as the
   # only kernel. With any other it installs the DKMS drivers instead.

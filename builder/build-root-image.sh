@@ -906,6 +906,33 @@ fi
 # write (phases_impl.ROOT_IMAGE_SUBVOLUME).
 IMAGE_SUBVOLUME="omarchy-root"
 
+# Arch's gtk-update-icon-cache alpm hook runs without -f, so if a package
+# scriptlet writes icon-theme.cache mid-transaction in the same second later
+# icons unpack, the hook skips rebuilding and leaves a stale, nondeterministic
+# cache. Force-rebuild every theme with an index.theme once pacstrap finishes.
+rebuild_icon_caches() {
+  local target_root=$1 theme_index theme_dir
+  [[ -x $target_root/usr/bin/gtk-update-icon-cache ]] || return 0
+  for theme_index in "$target_root"/usr/share/icons/*/index.theme; do
+    [[ -f $theme_index ]] || continue
+    theme_dir=${theme_index%/index.theme}
+    arch-chroot "$target_root" gtk-update-icon-cache -q -f "/usr/share/icons/${theme_dir##*/}"
+  done
+}
+
+# Clamp entries created or modified during this build to SOURCE_DATE_EPOCH
+# before shrinking so build-time files and directories carry deterministic
+# mtimes without altering packaged files' .MTREE mtimes (pacman -Qkk).
+clamp_root_mtimes() {
+  local target_root=$1 build_start=${2:-}
+  [[ -n ${SOURCE_DATE_EPOCH:-} ]] || return 0
+  local cutoff=$SOURCE_DATE_EPOCH
+  if [[ -n $build_start ]] && (( build_start > cutoff )); then
+    cutoff=$build_start
+  fi
+  find "$target_root" -depth -newermt "@$cutoff" -exec touch -h -m -d "@$SOURCE_DATE_EPOCH" {} +
+}
+
 mount_root_btrfs() {
   truncate -s "${OMARCHY_IMAGE_SIZE:-24G}" "$backing"
   # Docker fills the container's /dev once, at start. A loop device the kernel
@@ -1066,6 +1093,7 @@ echo "Building root image with ${#packages[@]} packages"
 #     packages' scriptlets did when the target was pacstrapped directly.
 # -M: the builder's mirrorlist means nothing to an installed system; the
 #     installer writes the target's own.
+build_start_epoch=$(( $(date +%s) - 1 ))
 pacstrap -C "$effective_pacman_conf" -c -G -M "$root" "${packages[@]}"
 stop_image_gpg_agents
 # The keyring packages' scriptlets only populate an existing keyring, so with
@@ -1091,6 +1119,8 @@ fi
 # Nothing downloaded, nothing to keep; no build-host resolv.conf or ldconfig
 # aux-cache (its inode/timestamp entries vary across builds).
 rm -rf "$root/var/cache/pacman/pkg"/* "$root/etc/resolv.conf" "$root/var/cache/ldconfig/aux-cache"
+
+rebuild_icon_caches "$root"
 
 if [[ -n ${OMARCHY_IMAGE_LOCALDB_COPY:-} ]]; then
   rm -rf "$OMARCHY_IMAGE_LOCALDB_COPY"
@@ -1681,6 +1711,8 @@ else
   join_stage_consumers
   join_prebuilt_boot_images "$mnt/$IMAGE_SUBVOLUME"
 fi
+
+clamp_root_mtimes "$mnt/$IMAGE_SUBVOLUME" "$build_start_epoch"
 
 # The image is the loop backing file itself: the same on-disk bytes, written
 # to the target partition as they are.

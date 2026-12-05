@@ -1775,6 +1775,7 @@ sfs_zstd_level=19
 mkdir -p "$work/sfs"
 ln "$backing" "$work/sfs/omarchy-root.img"
 mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b 256K -no-fragments -noappend -no-xattrs -quiet
-omarchy-image-write seal "$output"
-rm -f "$work/sfs/omarchy-root.img"
+python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" 262144 "$work/skip.map"
+omarchy-image-write seal "$output" --skip-map "$work/skip.map"
+rm -f "$work/sfs/omarchy-root.img" "$work/skip.map"
 echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${shrink_mb}M apparent input)"

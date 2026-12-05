@@ -48,6 +48,7 @@ matches() {
     omarchy-hw-intel() { [[ ${NO_INTEL:-} != 1 ]]; }
     omarchy-battery-present() { [[ ${NO_BATTERY:-} != 1 ]]; }
     omarchy-hw-intel-sof() { [[ ${NO_SOF:-} != 1 ]]; }
+    omarchy-audio-tuning() { [[ $# == 1 && $1 == match && ${NO_TUNING:-} != 1 ]] && echo dell-xps-2026; }
     source "$1"
     layer_matches' _ "$layers/intel-ptl-ipu7.layer"
 }
@@ -62,6 +63,10 @@ KERNELS="linux-omarchy linux-lts" matches && fail "it matched with a second kern
 KERNELS="" matches && fail "it matched without being told the kernels"
 NO_BATTERY=1 matches && fail "it matched without a battery"
 NO_SOF=1 matches && fail "it matched without SOF audio"
+NO_TUNING=1 matches && fail "it matched without a speaker tuning"
+# shellcheck disable=SC2016 # expanded by the inner shell
+bash -c 'source "$1" && printf "%s\n" "${layer_packages[@]}"' _ "$layers/intel-ptl-ipu7.layer" | grep -qxF lsp-plugins-lv2 ||
+  fail "intel-ptl-ipu7.layer does not pre-pack lsp-plugins-lv2"
 sed -i 's/^model\t\t: 204/model\t\t: 189/' "$work/proc/cpuinfo"
 matches && fail "it matched a CPU model other than Panther Lake's"
 fixture

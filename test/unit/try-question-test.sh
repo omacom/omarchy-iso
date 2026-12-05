@@ -271,7 +271,8 @@ grep -Fq "lowerdir=$work/t/run/driver:$work/t/run/layer:$work/t/image," "$work/t
 pass "a card Omarchy's detector gives nvidia-open gets that layer on top"
 
 setup_try
-mkdir -p "$work/t/pci/0000:00:00.0"
+mkdir -p "$work/t/pci/0000:00:00.0" "$work/t/nextroot/usr/lib/udev/rules.d"
+: >"$work/t/nextroot/usr/lib/udev/rules.d/60-xpadneo.rules"
 echo 0x106b >"$work/t/pci/0000:00:00.0/vendor"
 echo 0x1801 >"$work/t/pci/0000:00:00.0/device"
 run_try KVER=7.2.15-t2
@@ -280,8 +281,10 @@ status=$?
 grep -Fq "$work/t/medium/omarchy-try-t2.sfs $work/t/run/driver" "$work/t/calls" || fail "the T2 layer was not mounted: $(cat "$work/t/calls")"
 grep -Fq "mount --bind $work/t/live-modules/7.2.15-t2 $work/t/nextroot/usr/lib/modules/7.2.15-t2" "$work/t/calls" ||
   fail "linux-t2's modules were not given to the session: $(cat "$work/t/calls")"
+[[ $(readlink "$work/t/nextroot/etc/udev/rules.d/60-xpadneo.rules" 2>/dev/null) == /dev/null ]] ||
+  fail "omarchy-try did not mask xpadneo udev rules for linux-t2"
 [[ $(tail -1 "$work/t/calls") == "systemctl --no-wall soft-reboot" ]] || fail "the soft reboot is not the last step"
-pass "a T2 Mac gets its layer and the live kernel's modules"
+pass "a T2 Mac gets its layer, the live kernel's modules, and masked xpadneo udev rules"
 
 setup_try
 mkdir -p "$work/t/pci/0000:00:00.0"

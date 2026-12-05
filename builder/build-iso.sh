@@ -1203,6 +1203,17 @@ image_package_list() {
       grep -Fxv -f <(printf '%s\n' "${per_machine_packages[@]}") || true
     grep -hv '^#\|^$' /builder/image.packages
     ((${#image_arch_packages[@]} == 0)) || printf '%s\n' "${image_arch_packages[@]}"
+    # xbox-controllers.sh installs linux-omarchy-xpadneo and xpadneo on every
+    # install whose only kernel is linux-omarchy (x86_64 and aarch64). Bake
+    # them into the image (80 KiB) so flush-packages.sh does not run pacman on
+    # every default install; phases_impl.py removes them when another kernel
+    # (such as linux-t2) is also installed.
+    if [[ -n ${all_packages[*]:-} ]] &&
+      grep -qxF linux-omarchy "$archinstall_packages_file" &&
+      printf '%s\n' "${all_packages[@]}" | grep -qxF linux-omarchy-xpadneo &&
+      printf '%s\n' "${all_packages[@]}" | grep -qxF xpadneo; then
+      printf '%s\n' linux-omarchy-xpadneo xpadneo
+    fi
     # The shipped copy, which is what the install reads too. A Snapdragon ISO
     # installs Snapdragon laptops only, so baking its platform set into the
     # root image avoids pacstrapping ~600 MiB of firmware and tools at install

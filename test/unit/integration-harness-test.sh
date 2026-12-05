@@ -724,6 +724,123 @@ run check_first_boot_update_units "$units"
 grep -q "First boot ran the ConditionNeedsUpdate= units" "$work/out" || fail "the release's first boot was not noted: $(cat "$work/out")"
 echo "ok - only an install from this tree fails for running the first boot's update units"
 
+# ------------------------------------------ install fast-path regression guards
+#
+# Default UEFI installs from this tree must reuse the pre-built initramfs/UKI,
+# install zero deferred packages in helpers/flush-packages.sh, and stay within
+# the Configuring system and Finalize boot budgets.
+
+take check_install_fast_path
+inst_log="$work/omarchy-install.log"
+inst_timing="$work/omarchy-install-timing.json"
+
+write_clean_install() {
+  local boot_line="${1:-    › using pre-built initramfs for linux-omarchy (92 MiB)}"
+  local flush_extra="${2:-}"
+  local cfg_s="${3:-0.67}"
+  local boot_s="${4:-1.63}"
+  cat >"$inst_log" <<LOG
+[2026-12-05 20:00:00] Starting: /usr/share/omarchy/install/helpers/flush-packages.sh
+${flush_extra}[2026-12-05 20:00:00] Completed: /usr/share/omarchy/install/helpers/flush-packages.sh
+${boot_line}
+LOG
+  cat >"$inst_timing" <<JSON
+{
+  "duration": 21.4,
+  "phases": [
+    {"name": "Configuring system", "elapsed": ${cfg_s}},
+    {"name": "Finalizing boot and user", "elapsed": ${boot_s}, "steps": [
+      {"name": "Finalize boot", "elapsed": ${boot_s}}
+    ]}
+  ]
+}
+JSON
+}
+
+RELEASE_ISO=false FIRMWARE=uefi KB_LAYOUT=us INSTALL_KERNEL=linux-omarchy VARIANT=default PLATFORM="" OMARCHY_ISO_THROTTLE_BPS="" CPU_FLAGS=""
+write_clean_install
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "clean systemd-boot fast-path install failed: $(cat "$work/out")"
+
+write_clean_install "    › deployed pre-built UKI (112 MiB)"
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "clean Limine pre-built UKI install failed: $(cat "$work/out")"
+
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s"
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "install that rebuilt boot images locally passed (status $status)"
+grep -q "did not reuse the pre-built initramfs/UKI" "$work/out" || fail "missing pre-built message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" $'Packages (2) linux-omarchy-xpadneo-1:7.3.6-11  xpadneo-0.10.5-2\n'
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "install with deferred flush-packages.sh pacman passed (status $status)"
+grep -q "deferred pacman packages" "$work/out" || fail "missing flush-packages message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 3.10 1.63
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "slow Configuring system passed (status $status)"
+grep -q "Configuring system took 3.10s" "$work/out" || fail "missing config budget message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 0.67 6.58
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "slow Finalize boot passed (status $status)"
+grep -q "Finalize boot took 6.58s" "$work/out" || fail "missing boot budget message: $(cat "$work/out")"
+
+# Non-default layouts, BIOS, and synthetic platforms may rebuild the UKI and
+# skip timing budgets, but still must not run deferred flush-packages.sh pacman.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s" "" 0.80 6.58
+KB_LAYOUT=de run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "kb-de rebuild was rejected: $(cat "$work/out")"
+FIRMWARE=bios run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "BIOS rebuild was rejected: $(cat "$work/out")"
+PLATFORM=aarch64-n1x run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "aarch64-n1x rebuild was rejected: $(cat "$work/out")"
+
+# Non-default variants skip timing ceilings while keeping the pre-built check.
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 4.00 7.00
+VARIANT=usb2-4g run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "non-default variant was failed by default timing budgets: $(cat "$work/out")"
+
+# Snapdragon ISOs skip the generic pre-built UKI (generic QEMU cannot use the
+# Qualcomm UKI), so only deferred flush-packages.sh installs fail them.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 97.9s" "" 0.80 97.9
+ISO=/tmp/omarchy-2026-12-05-snapdragon-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "Snapdragon ISO was failed on generic QEMU rebuild: $(cat "$work/out")"
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 97.9s" $'Packages (2) linux-omarchy-xpadneo-1:7.3.6-11  xpadneo-0.10.5-2\n' 0.80 97.9
+ISO=/tmp/omarchy-2026-12-05-snapdragon-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "Snapdragon ISO with deferred flush-packages.sh passed (status $status)"
+
+# Binary/NUL bytes in the install log must not break pre-built log detection.
+write_clean_install
+printf '\0' >>"$inst_log"
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "install log with NUL byte failed pre-built check: $(cat "$work/out")"
+
+# Non-numeric, negative, and corrupt timing JSON must fail, never coerce to 0.
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" '"bad"' 1.63
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "non-numeric timing passed (status $status)"
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" -1 1.63
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "negative timing passed (status $status)"
+printf '{not json' >"$inst_timing"
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "corrupt timing JSON passed (status $status)"
+
+# Released, stable, and rc ISOs are noted, not failed; edge and rehearsal fail.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s" "" 4.00 7.00
+ISO=/tmp/omarchy-2026-12-05-fast-rehearsal.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "rehearsal ISO did not fail fast-path guard (status $status)"
+ISO=/tmp/omarchy-2026-12-05-fast-quattro.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "stable ISO failed fast-path guard: $(cat "$work/out")"
+ISO=/tmp/omarchy-2026-12-05-fast-rc.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "rc ISO failed fast-path guard: $(cat "$work/out")"
+RELEASE_ISO=true ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "release ISO failed fast-path guard: $(cat "$work/out")"
+RELEASE_ISO=false ISO=""
+echo "ok - check_install_fast_path catches local UKI rebuilds, deferred pacman, and phase regressions"
+
+
 # ------------------------------------------ aarch64 host support in base-test.sh
 #
 # When run on an aarch64 host, base-test.sh must configure AAVMF firmware,

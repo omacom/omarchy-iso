@@ -74,6 +74,8 @@ echo "ok - the RTX Spark UKI takes its modules from n1x.sh, as the installer wil
 eval "$(sed -n '/^derive_splash_uki_config() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^run_generic_uki_mkinitcpio() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^record_uki_initrd_mods() {$/,/^}$/p' "$builder")"
+eval "$(sed -n '/^_write_overlay_env() {$/,/^}$/p' "$builder")"
+eval "$(sed -n '/^_run_in_image_overlay() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^_with_image_overlay() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^with_image_overlay() {$/,/^}$/p' "$builder")"
 declare -F derive_splash_uki_config >/dev/null || fail "the builder has no derive_splash_uki_config"
@@ -291,22 +293,36 @@ if run_derive_in_fixture "$hooks_root" >/dev/null 2>&1; then
   fail "derive_splash_uki_config must fail closed on syntax error in a drop-in"
 fi
 rm -f "$hooks_root/etc/mkinitcpio.conf.d/60-broken.conf"
-# Verify with_image_overlay preserves exit status 2 (fatal size gate) even if umount fails.
+# Verify with_image_overlay runs in private mount/PID namespaces (never calling
+# umount in the shared namespace), passes arrays through _write_overlay_env, and
+# preserves exit status 2 (fatal size gate).
 overlay_rc=0
+: >"$work/unshare.log"
 (
   root="$work/overlay-root"
+  # shellcheck disable=SC2034 # serialized by _write_overlay_env
+  qcom_modules=(alpha beta)
   mkdir -p "$root"
   # shellcheck disable=SC2329 # stubs for with_image_overlay
+  unshare() {
+    printf '%s\n' "$*" >>"$work/unshare.log"
+    while [[ $# -gt 0 && $1 == -* ]]; do
+      [[ $1 == --propagation ]] && shift
+      shift
+    done
+    "$@"
+  }
+  # shellcheck disable=SC2329
   mount() { return 0; }
   # shellcheck disable=SC2329
-  umount() { return 1; }
+  umount() { echo "unexpected umount" >&2; return 99; }
   # shellcheck disable=SC2329
-  mountpoint() { return 1; }
-  # shellcheck disable=SC2329
-  fail_oversize() { return 2; }
-  with_image_overlay fail_oversize
+  check_env() { [[ ${qcom_modules[1]} == beta ]] || return 1; return 2; }
+  with_image_overlay check_env
 ) >/dev/null 2>&1 || overlay_rc=$?
-(( overlay_rc == 2 )) || fail "with_image_overlay lost fatal exit status 2 on umount failure (got $overlay_rc)"
+(( overlay_rc == 2 )) || fail "with_image_overlay lost fatal exit status 2 or array env (got $overlay_rc)"
+grep -Fq -- "--mount --propagation private --fork --pid --mount-proc --kill-child" "$work/unshare.log" ||
+  fail "with_image_overlay did not isolate mounts/PIDs via unshare: $(cat "$work/unshare.log")"
 # Verify RTX Spark and Qualcomm splash builds actually invoke mkinitcpio with
 # LOCALE=en_US.UTF-8, and verify Qualcomm quiet-efivars insertion with base
 # first, later, and absent.

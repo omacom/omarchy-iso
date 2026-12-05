@@ -777,13 +777,29 @@ detect_bitlocker() {
   return 1
 }
 
-# The firmware files the device tree names that the live system lacks, less
-# those a maker's package in the offline mirror installs: a package providing
-# qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
+# customize_airootfs.sh strips Qualcomm DSP blobs from live /usr/lib/firmware,
+# leaving whiteouts over the unstripped root image already mounted read-only
+# under /run/omarchy-root/image. Point qcom-firmware-extract at the image's
+# firmware tree so files shipped by linux-firmware-qcom are not reported as
+# missing from Windows.
+qualcomm_firmware_root() {
+  if [[ -n ${QCOM_FW_FIRMWARE_ROOT:-} ]]; then
+    printf '%s\n' "$QCOM_FW_FIRMWARE_ROOT"
+  elif [[ -d /run/omarchy-root/image/usr/lib/firmware ]]; then
+    printf '%s\n' /run/omarchy-root/image/usr/lib/firmware
+  else
+    printf '%s\n' /usr/lib/firmware
+  fi
+}
+
+# The firmware files the device tree names that the target root image lacks,
+# less those a maker's package in the offline mirror installs: a package
+# providing qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
 # install/hardware/qualcomm/oem-firmware.sh uses to install it.
 qualcomm_firmware_uncovered() {
-  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name
+  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name fw_root
   local -A provided=()
+  fw_root=$(qualcomm_firmware_root)
   if [[ -r $db ]]; then
     while IFS= read -r name; do
       provided[$name]=1
@@ -799,7 +815,7 @@ qualcomm_firmware_uncovered() {
     name=${name//\//-}
     name=${name,,}
     [[ -n ${provided[$name]:-} ]] || printf '%s\n' "$file"
-  done < <(qcom-firmware-extract --list-missing 2>/dev/null)
+  done < <(QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --list-missing 2>/dev/null)
 }
 
 # Save vendor-signed Qualcomm firmware before a full-disk install removes Windows.
@@ -816,10 +832,11 @@ stage_qualcomm_firmware() {
   command -v qcom-firmware-extract >/dev/null 2>&1 || return 0
   [[ -d /sys/firmware/devicetree/base ]] || return 0
 
-  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log
+  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log fw_root
   local missing saved=0 name
   local -a uncovered=()
   local -A staged=()
+  fw_root=$(qualcomm_firmware_root)
   mapfile -t uncovered < <(qualcomm_firmware_uncovered)
   missing=${#uncovered[@]}
   ((missing > 0)) || return 0
@@ -827,7 +844,7 @@ stage_qualcomm_firmware() {
   # The redirection needs /run/omarchy; without it the shell never ran the
   # staging and every machine read "No Windows firmware found".
   mkdir -p "${log%/*}"
-  qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
+  QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
   # Count only the uncovered files Windows supplied. The manifest also lists
   # files a package covers, and those would make missing firmware look saved.
   if [[ -r $stage/manifest ]]; then

@@ -79,6 +79,21 @@ record_modprobe_blocks() {
     sed -E 's/\s+/ /g; s/^ //; s/ $//' | sort -u >"$out"
 }
 
+# Normalized loadable module names (.ko*) inside a pre-built UKI's initrd,
+# so the installer ignores modprobe.d blacklists for modules this initrd does
+# not carry (_prebuilt_uki_missing_blacklists).
+record_uki_initrd_mods() {
+  local target_root=$1 uki=$2 out=$3 listing
+  listing=$(arch-chroot "$target_root" lsinitcpio "$uki") || return 1
+  printf '%s\n' "$listing" |
+    sed -nE 's|^(.*/)?([^/]+)\.ko(\.[^/]+)?$|\2|p' |
+    tr '-' '_' | LC_ALL=C sort -u >"$out" || { rm -f "$out"; return 1; }
+  if [[ ! -s $out ]]; then
+    rm -f "$out"
+    return 1
+  fi
+}
+
 install_uki_tmp_files() {
   local dst=$1
   if (( ! ${splash_uki:-0} )); then
@@ -179,6 +194,10 @@ build_generic_uki_in() {
       echo "Pre-built UKI: $(du -h "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
       prebuilt_uki_size_ok "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" || return 2
       cp -p "$merged/var/lib/omarchy-iso/prebuilt-uki.efi" "$out_dir/prebuilt-uki.efi" || return 1
+      if ! record_uki_initrd_mods "$merged" /var/lib/omarchy-iso/prebuilt-uki.efi "$out_dir/prebuilt-uki.initrd-mods"; then
+        echo "WARNING: could not list modules in prebuilt-uki.efi; the installer will build the UKI"
+        return 1
+      fi
     else
       echo "WARNING: mkinitcpio ran but left no UKI; the installer will build one"
       return 3
@@ -462,6 +481,7 @@ INSTALL
   { cat "$root/var/lib/omarchy-iso/prebuilt-uki.modules"; printf '%s\n' "${n1x_lines[@]}"; } |
     sort -u >"$out_dir/prebuilt-uki-n1x.modules" || return 1
   record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki-n1x.modprobe" || return 1
+  record_uki_initrd_mods "$merged" /var/lib/omarchy-iso/prebuilt-uki-n1x.efi "$out_dir/prebuilt-uki-n1x.initrd-mods" || return 1
 }
 
 # Set up RTX Spark's packages in a throwaway overlay of $root, freeze its upper
@@ -546,7 +566,7 @@ _build_n1x_stacked_overlay() {
   umount "$overlay/rw" || status=1
   if (( uki_rc != 0 )); then
     echo "WARNING: no RTX Spark pre-built UKI; RTX Spark installs will build their own" >&2
-    rm -f "$out_dir/prebuilt-uki-n1x".{efi,modules,modprobe}
+    rm -f "$out_dir/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods}
   fi
   (( layer_rc == 0 )) || status=1
   exit "$status"
@@ -840,6 +860,7 @@ build_qualcomm_uki_in() {
   qualcomm_dtb_compatibles "${dtb_paths[@]}" >"$out_dir/prebuilt-uki-qualcomm.compatibles" || return 1
   qualcomm_initramfs_inputs "$root" >"$out_dir/prebuilt-uki-qualcomm.inputs" || return 1
   record_modprobe_blocks "$merged" "$out_dir/prebuilt-uki-qualcomm.modprobe" || return 1
+  record_uki_initrd_mods "$merged" /var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi "$out_dir/prebuilt-uki-qualcomm.initrd-mods" || return 1
 }
 
 build_qualcomm_prebuilt_uki() {
@@ -1479,9 +1500,9 @@ CONF
     cp -p "$root/etc/kernel/cmdline.prebuilt-uki" "$uki_tmp/cmdline.prebuilt-uki"
     rm -f "$root/etc/mkinitcpio-prebuilt-uki.conf" "$root/etc/kernel/cmdline.prebuilt-uki" \
       "$root/etc/vconsole.conf.prebuilt-uki" "$root/usr/lib/initcpio/install/omarchy-vconsole-room" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
+      "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods}
     if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
       btrfs filesystem sync "$mnt"
     fi
@@ -1507,9 +1528,9 @@ CONF
   fi
 
   if (( ! ${prebuilt_async:-0} && ! prebuilt_ukis )); then
-    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs} \
-      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe}
+    rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs} \
+      "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods}
   fi
 
   if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
@@ -1519,11 +1540,11 @@ CONF
       # DeviceTreeAuto + HWIDs + shared Qualcomm early modules + Adreno microcode)
       # so standard Snapdragon installs copy it in place instead of spending ~7s
       # running mkinitcpio + ukify on the target.
-      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" \
-        "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
+      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods} \
+        "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs}
       if [[ $(uname -m) == aarch64 ]] && ! build_qualcomm_prebuilt_uki; then
         echo "WARNING: no Qualcomm pre-built UKI; Snapdragon installs will build their own"
-        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
+        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs}
       fi
     fi
   else
@@ -1534,13 +1555,19 @@ CONF
         if [[ -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi" ]]; then
           echo "Pre-built UKI: $(du -h "$root/var/lib/omarchy-iso/prebuilt-uki.efi" | cut -f1)"
           prebuilt_uki_size_ok "$root/var/lib/omarchy-iso/prebuilt-uki.efi" || exit 1
+          if ! record_uki_initrd_mods "$root" /var/lib/omarchy-iso/prebuilt-uki.efi \
+              "$root/var/lib/omarchy-iso/prebuilt-uki.initrd-mods"; then
+            echo "WARNING: could not list modules in prebuilt-uki.efi; the installer will build the UKI"
+            rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods}
+          fi
         else
           echo "WARNING: mkinitcpio ran but left no UKI; the installer will build one"
+          rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.initrd-mods"
         fi
       else
         echo "WARNING: mkinitcpio failed; the installer will build the UKI"
         # Clean up any partial output that would upset btrfs shrink downstream.
-        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki.efi"
+        rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods}
       fi
     fi
   fi
@@ -1559,7 +1586,7 @@ CONF
   if (( ! prebuilt_async )) && [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -f $n1x_script ]]; then
     build_n1x_prebuilt_uki "$n1x_script" || {
       echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
-      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe} \
+      rm -f "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods} \
         "$(layer_path aarch64-n1x)"
     }
   fi
@@ -1642,7 +1669,7 @@ join_prebuilt_boot_images() {
     rm -f "$qcom_uki_log"
     if (( qcom_status != 0 )); then
       echo "WARNING: no Qualcomm pre-built UKI; Snapdragon installs will build their own"
-      rm -f "$prebuilt_out/prebuilt-uki-qualcomm".{efi,modules,modprobe,files,dropins,compatibles,inputs}
+      rm -f "$prebuilt_out/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs}
     fi
   fi
 
@@ -1653,7 +1680,7 @@ join_prebuilt_boot_images() {
     if (( generic_status == 2 )); then
       exit 1
     elif (( generic_status != 0 )); then
-      rm -f "$prebuilt_out/prebuilt-uki.efi"
+      rm -f "$prebuilt_out/prebuilt-uki".{efi,initrd-mods}
     fi
   fi
 
@@ -1663,7 +1690,7 @@ join_prebuilt_boot_images() {
     rm -f "$n1x_uki_log"
     if (( n1x_status != 0 )); then
       echo "WARNING: no RTX Spark layer; RTX Spark installs pacstrap the NVIDIA stack and build their own UKI"
-      rm -f "$prebuilt_out/prebuilt-uki-n1x".{efi,modules,modprobe} \
+      rm -f "$prebuilt_out/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods} \
         "$(layer_path aarch64-n1x)"
     fi
   fi

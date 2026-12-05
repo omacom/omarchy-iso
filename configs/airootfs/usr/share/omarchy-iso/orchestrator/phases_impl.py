@@ -1260,7 +1260,7 @@ def _write_root_image_parallel(container: Path, device: str,
     """Write the image with omarchy-image-write write-squashfs
     (builder/omarchy-image-write.c), straight from the squashfs without
     mounting it: N threads each decode the next 256 KiB block with libzstd and
-    pwrite it with O_DIRECT, skipping zero blocks, so the drive sees N
+    pwrite it with O_DIRECT, skipping unallocated frames from the skip map, so the drive sees N
     requests in flight where dd gives it one. False when the tool is not on
     the ISO or refuses the image (exit 2, nothing written), so the caller can
     use dd instead. Exit 1 is an error: the target could not be used (in use,
@@ -1312,11 +1312,12 @@ def _write_root_image_dd(image: Path, device: str) -> None:
         # bytes at a time on a LUKS mapper with 512-byte sectors (87 s for
         # this image on a 980 PRO against 2.7 s); iflag=fullblock so a short
         # read never makes dd drop O_DIRECT for that block. bs: 1M-4M measure
-        # the same within noise, 2M best. conv=sparse leaves zero blocks
-        # unwritten; status=noxfer keeps dd's record counts for the check.
+        # the same within noise, 2M best. Write zero blocks too (no conv=sparse)
+        # so an emergency fallback onto a LUKS target overwrites ciphertext in
+        # allocated zero extents; status=noxfer keeps dd's record counts.
         dd = subprocess.run(
             ["dd", f"if={image}", f"of={device}", "bs=2M", "iflag=fullblock",
-             "conv=sparse,fsync", "oflag=direct", "status=noxfer"],
+             "conv=fsync", "oflag=direct", "status=noxfer"],
             stderr=subprocess.PIPE, text=True, check=False,
         )
         if dd.returncode != 0:

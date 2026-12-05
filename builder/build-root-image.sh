@@ -892,12 +892,10 @@ fi
 # CPU. Under OMARCHY_FAST_COMPRESSION=1 (omarchy-iso-make --fast), mount btrfs
 # at compress-force=zstd:1 up front and pacstrap directly into it.
 #
-# Forced in both modes for correctness, not just size: omarchy-image-write
-# (and the dd fallback's conv=sparse) skips every all-zero frame, leaving
-# whatever the target's LUKS volume held there. Only forced compression
-# guarantees no file data is stored as a raw run of zeros. Without it, a file
-# btrfs's heuristic marks incompressible keeps its zero padding raw, and the
-# installed copy fails its checksum (EIO reading prebuilt-uki-n1x.efi).
+# Forced in both modes for size: omarchy-image-write seals the image with a
+# Btrfs skip map (OBLKSUM2) so only unallocated frames are skipped and every
+# allocated frame is written (including raw zero runs in NOCOW or fallback
+# extents), and the dd fallback writes all blocks without conv=sparse.
 IMAGE_COMPRESS="compress-force=zstd:15"
 if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
   IMAGE_COMPRESS="compress-force=zstd:1"
@@ -1774,8 +1772,9 @@ sfs_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && sfs_zstd_level=1
 mkdir -p "$work/sfs"
 ln "$backing" "$work/sfs/omarchy-root.img"
-mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b 256K -no-fragments -noappend -no-xattrs -quiet
-python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" 262144 "$work/skip.map"
+sfs_block_bytes=262144
+mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b "$sfs_block_bytes" -no-fragments -noappend -no-xattrs -quiet
+python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" "$sfs_block_bytes" "$work/skip.map"
 omarchy-image-write seal "$output" --skip-map "$work/skip.map"
 rm -f "$work/sfs/omarchy-root.img" "$work/skip.map"
 echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${shrink_mb}M apparent input)"

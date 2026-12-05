@@ -167,7 +167,8 @@ class WriteRootImageDdTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # 5 MiB: two full 2 MiB dd blocks (the second all zeros) and a partial
-        # one, onto a dirty 0xAA target so a sparse dd would leave 0xAA behind.
+        # one. Checking SEEK_HOLE catches conv=sparse on regular files, where
+        # O_TRUNC would otherwise mask skipped blocks as readable zeros.
         self.raw = os.urandom(2 << 20) + bytes(2 << 20) + os.urandom(1 << 20)
         self.image = self.tmp / "omarchy-root.img"
         self.image.write_bytes(self.raw)
@@ -177,6 +178,8 @@ class WriteRootImageDdTest(unittest.TestCase):
     def test_writes_the_image(self):
         phases_impl._write_root_image_dd(self.image, str(self.target))
         self.assertEqual(self.target.read_bytes(), self.raw)
+        with open(self.target, "rb") as f:
+            self.assertEqual(os.lseek(f.fileno(), 0, os.SEEK_HOLE), len(self.raw))
 
     def test_unreadable_image_is_an_error(self):
         with self.assertRaises(subprocess.CalledProcessError) as caught:

@@ -552,7 +552,7 @@ run seal "$work/bad-seal.sfs" --bogus "$work/skip.map"
 pass "seal --skip-map refuses bad maps, trailing bits, and double-sealing"
 
 # Corrupted OBLKSUM2 skip-map checksums must fail (exit 1, not REFUSED/2, so
-# the installer does not fall back to dd conv=sparse) before touching target.
+# the installer does not fall back to dd) before touching target.
 # Layout from EOF: [bm: 2B][bm_sum: 8B][sums: 11*8B][magic: 8B] = 106 bytes.
 skip_size=$(stat -c %s "$work/skip.sfs")
 cp "$work/skip.sfs" "$work/bad-bm.sfs"
@@ -573,12 +573,8 @@ untouched 1 "fails on a corrupted skip map checksum before touching target" "$wo
 cp "$work/skip.sfs" "$work/bad-trail.sfs"
 printf '\x60\x80' | dd of="$work/bad-trail.sfs" bs=1 seek=$((skip_size - 106)) conv=notrunc status=none
 trail_sum=$(printf '\x60\x80' | xxhsum -H64 | cut -d' ' -f1)
-python3 - "$work/bad-trail.sfs" "$((skip_size - 104))" "$trail_sum" <<'EOF_TRAIL'
-import sys
-with open(sys.argv[1], "r+b") as f:
-    f.seek(int(sys.argv[2]))
-    f.write(int(sys.argv[3], 16).to_bytes(8, "little"))
-EOF_TRAIL
+python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(int(sys.argv[2])); f.write(int(sys.argv[3], 16).to_bytes(8, "little")); f.close()' \
+  "$work/bad-trail.sfs" "$((skip_size - 104))" "$trail_sum"
 target "$work/target" 170
 run write-squashfs "$work/bad-trail.sfs" "$work/target" 1
 grep -q "unused trailing bits" "$work/stderr" || fail "reports unused trailing bits" "$(cat "$work/stderr")"

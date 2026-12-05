@@ -1260,7 +1260,7 @@ def _write_root_image_parallel(container: Path, device: str,
     """Write the image with omarchy-image-write write-squashfs
     (builder/omarchy-image-write.c), straight from the squashfs without
     mounting it: N threads each decode the next 256 KiB block with libzstd and
-    pwrite it with O_DIRECT, skipping zero blocks, so the drive sees N
+    pwrite it with O_DIRECT, skipping unallocated frames from the skip map, so the drive sees N
     requests in flight where dd gives it one. False when the tool is not on
     the ISO or refuses the image (exit 2, nothing written), so the caller can
     use dd instead. Exit 1 is an error: the target could not be used (in use,
@@ -1317,7 +1317,7 @@ def _write_root_image_dd(image: Path, device: str) -> None:
         # allocated zero extents; status=noxfer keeps dd's record counts.
         dd = subprocess.run(
             ["dd", f"if={image}", f"of={device}", "bs=2M", "iflag=fullblock",
-             "conv=notrunc,fsync", "oflag=direct", "status=noxfer"],
+             "conv=fsync", "oflag=direct", "status=noxfer"],
             stderr=subprocess.PIPE, text=True, check=False,
         )
         if dd.returncode != 0:

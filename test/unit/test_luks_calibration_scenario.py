@@ -122,7 +122,7 @@ class FormatCoverage(unittest.TestCase):
             # A format that runs its own benchmark may choose a different
             # memory cap, cache or not.
             cached = self.has_cache and mode in ('cached', 'archinstall')
-            memory = 1048576 if cached else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
+            memory = self.cost['memory'] if cached else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
             kdf = dict(type='argon2id', time=self.iterations.get(mode, 13), memory=memory, cpus=4, salt=mode)
             return types.SimpleNamespace(stdout=json.dumps({'keyslots': {'0': {'key_size': 64, 'kdf': kdf}}})), 0
         self.assertEqual(argv[1], 'open')
@@ -178,6 +178,32 @@ class FormatCoverage(unittest.TestCase):
     def test_a_keyslot_that_does_not_carry_the_cached_cost_fails(self):
         with self.assertRaises(AssertionError):
             self.format_with_cache(dict(cached=13, absent=13, malformed=13, archinstall=4))
+
+    def test_a_slow_cpu_cache_records_its_cost_at_four_iterations(self):
+        # The ThinkPad X200 (Core 2 Duo P8400) settled at 178572 KiB; the
+        # ordinary formats here searched 96082 and 131072 KiB.
+        self.cost.update(memory=178572)
+        self.format_with_cache(dict(cached=4, absent=4, malformed=4, archinstall=4))
+        self.assertEqual([r['kdf']['memory'] for r in self.report['runs']], [178572, 96082, 131072, 178572])
+        self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], 1.0)
+        self.assertAlmostEqual(self.report['cached_to_ordinary_cost_ratio'], 178572 / 131072)
+
+    def test_slow_cpu_expectation_needs_a_reduced_cache_at_four_iterations(self):
+        self.has_cache = True
+        for cost in (None, dict(iterations=13, memory=1048576, parallel=4),
+                     dict(iterations=5, memory=178572, parallel=4)):
+            with self.subTest(cost=cost):
+                self.state.unlink(missing_ok=True)
+                if cost is not None:
+                    self.state.write_text(json.dumps(cost))
+                with self.assertRaises(AssertionError):
+                    guest.exercise_formats(self.calibration, self.Luks2, {'runs': []}, expect_slow_cpu=True)
+        self.assertEqual(self.calls, [])
+        self.state.write_text(json.dumps(dict(iterations=4, memory=178572, parallel=4)))
+        self.cost.update(iterations=4, memory=178572)
+        self.iterations = dict(cached=4, absent=4, malformed=4, archinstall=4)
+        guest.exercise_formats(self.calibration, self.Luks2, self.report, expect_slow_cpu=True)
+        self.assertEqual(self.report['cache_status'], 'ready')
 
     def test_small_memory_expectation_still_rejects_an_unexpected_cache(self):
         self.has_cache = True

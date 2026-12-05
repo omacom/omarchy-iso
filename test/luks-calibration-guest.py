@@ -74,7 +74,12 @@ def check_ran_alone(calibration, report):
         assert started == 0 or started >= finished, f'{unit} started beside the LUKS calibration'
 
 
-def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
+def kdf_cost(kdf):
+    """Argon2id's cost to a guesser: passes times memory."""
+    return kdf['time'] * kdf['memory']
+
+
+def exercise_formats(calibration, Luks2, report, expect_no_cache=False, expect_slow_cpu=False):
     state = calibration.STATE
     saved = state.read_bytes() if state.exists() else None
     cache = json.loads(saved) if saved is not None else None
@@ -82,6 +87,11 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
     report['cache_status'] = 'ready' if cache is not None else 'skipped'
     if expect_no_cache:
         assert saved is None, 'small-memory guest unexpectedly cached calibration'
+    if expect_slow_cpu:
+        # A CPU that cannot run 4 passes over 1 GiB in 2 s keeps cryptsetup's
+        # floor of 4 iterations at less memory, and that cost is cached too.
+        assert cache is not None, 'slow-CPU guest left no calibration'
+        assert cache['iterations'] == 4 and cache['memory'] < calibration.MAX_MEMORY, cache
     if saved is not None:
         assert calibration.cached_options(2000, 512), 'boot service produced unusable calibration'
     else:
@@ -147,6 +157,10 @@ def exercise_formats(calibration, Luks2, report, expect_no_cache=False):
                 # A shift shows over many reports, never in one.
                 ordinary = max(runs['absent']['kdf']['time'], runs['malformed']['kdf']['time'])
                 report['cached_to_ordinary_iterations_ratio'] = runs['cached']['kdf']['time'] / ordinary
+                # A slow CPU's cache holds 4 iterations, and only the memory
+                # moves between benchmarks: record passes times memory as well.
+                ordinary = max(kdf_cost(runs['absent']['kdf']), kdf_cost(runs['malformed']['kdf']))
+                report['cached_to_ordinary_cost_ratio'] = kdf_cost(runs['cached']['kdf']) / ordinary
             assert len({row['kdf']['salt'] for row in report['runs']}) == len(modes)
     finally:
         if saved is None:
@@ -215,19 +229,23 @@ def exercise_volume_key(calibration, Luks2, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--expect-no-cache', action='store_true')
+    parser.add_argument('--expect-slow-cpu', action='store_true')
     args = parser.parse_args()
     sys.path.insert(0, '/usr/share/omarchy-iso')
     from orchestrator import luks_calibration as calibration
     report = {'memory_kib': calibration.memory_available(), 'runs': []}
     try:
         report['service'] = wait_for_calibration(calibration.UNIT)
-        check_ran_alone(calibration, report)
+        # The slow-CPU guest restarts the calibration under a CPU quota after
+        # the boot's jobs ran, so only the boot's own run is checked for this.
+        if not args.expect_slow_cpu:
+            check_ran_alone(calibration, report)
         # archinstall parses argv on import; use the real dependency on the ISO.
         sys.argv = sys.argv[:1]
         from archinstall.lib.disk.luks import Luks2
         from orchestrator import luks_tuning
         luks_tuning.apply()
-        exercise_formats(calibration, Luks2, report, args.expect_no_cache)
+        exercise_formats(calibration, Luks2, report, args.expect_no_cache, args.expect_slow_cpu)
         exercise_volume_key(calibration, Luks2, report)
     finally:
         print(json.dumps(report, indent=2))

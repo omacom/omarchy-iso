@@ -1312,11 +1312,12 @@ def _write_root_image_dd(image: Path, device: str) -> None:
         # bytes at a time on a LUKS mapper with 512-byte sectors (87 s for
         # this image on a 980 PRO against 2.7 s); iflag=fullblock so a short
         # read never makes dd drop O_DIRECT for that block. bs: 1M-4M measure
-        # the same within noise, 2M best. conv=sparse leaves zero blocks
-        # unwritten; status=noxfer keeps dd's record counts for the check.
+        # the same within noise, 2M best. Write zero blocks too (no conv=sparse)
+        # so an emergency fallback onto a LUKS target overwrites ciphertext in
+        # allocated zero extents; status=noxfer keeps dd's record counts.
         dd = subprocess.run(
             ["dd", f"if={image}", f"of={device}", "bs=2M", "iflag=fullblock",
-             "conv=sparse,fsync", "oflag=direct", "status=noxfer"],
+             "conv=notrunc,fsync", "oflag=direct", "status=noxfer"],
             stderr=subprocess.PIPE, text=True, check=False,
         )
         if dd.returncode != 0:

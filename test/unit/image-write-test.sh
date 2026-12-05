@@ -459,6 +459,131 @@ zeros|Unknown frame descriptor
 short|decoded to the wrong size
 BAD
 
+# --- skip map (OBLKSUM2) -----------------------------------------------------
+# With --skip-map, write-squashfs skips only frames marked in the bitmap and
+# writes every other frame, including allocated all-zero frames (both sparse
+# csize==0 and compressed all-zero frames).
+
+# 11 frames -> 2 bitmap bytes: skip frame 5 (sparse zero) and frame 6 (compressed
+# text), but keep frame 4 (sparse zero, allocated) and all other frames.
+# Bitmask: (1 << 5) | (1 << 6) = 0x60 in byte 0, 0x00 in byte 1.
+printf '\x60\x00' >"$work/skip.map"
+cp "$work/unsealed.sfs" "$work/skip.sfs"
+run seal "$work/skip.sfs" --skip-map "$work/skip.map"
+[[ $status == 0 ]] || fail "seals an image with --skip-map" "$(cat "$work/stderr")"
+(( $(stat -c %s "$work/skip.sfs") % 4096 == 0 )) || fail "an OBLKSUM2 image is whole 4096-byte sectors"
+unsquashfs -quiet -no-progress -dest "$work/unsquashed-v2" "$work/skip.sfs" >/dev/null &&
+  cmp -s "$work/unsquashed-v2/omarchy-root.img" "$raw" ||
+  fail "an OBLKSUM2 image is still a squashfs"
+
+# Build the expected target image: raw everywhere except frames 5 and 6 remain 0xAA.
+cp "$raw" "$work/expected-skip"
+python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(5 * int(sys.argv[2])); f.write(b"\xaa" * 2 * int(sys.argv[2]))' \
+  "$work/expected-skip" "$frame"
+
+for threads in 1 3 8; do
+  target "$work/target" 170
+  run write-squashfs "$work/skip.sfs" "$work/target" "$threads"
+  [[ $status == 0 ]] || fail "OBLKSUM2 write with $threads threads succeeds" "$(cat "$work/stderr")"
+  cmp -s "$work/target" "$work/expected-skip" ||
+    fail "OBLKSUM2 write with $threads threads writes allocated zeros and skips mapped frames"
+done
+grep -q "(11 frames, 2 zero, 11 cached, 8 threads)" "$work/stderr" ||
+  fail "OBLKSUM2 reports skipped frames" "$(cat "$work/stderr")"
+pass "OBLKSUM2 writes allocated sparse zero frames and leaves skipped frames untouched"
+
+# Cold (uncached) path with OBLKSUM2: serialize_reads=1 still skips frame 6
+# without reading or dropping past it, and writes allocated sparse zero frame 4.
+cp "$work/skip.sfs" "$disk/skip.sfs"
+cache none "$disk/skip.sfs"
+target "$work/target" 170
+run write-squashfs "$disk/skip.sfs" "$work/target" 3
+[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
+  fail "OBLKSUM2 cold write honors the skip map" "status $status: $(cat "$work/stderr")"
+pass "OBLKSUM2 cold write honors the skip map"
+
+# Compressed all-zero frame (csize > 0 via -no-sparse) with skip=0 MUST overwrite
+# 0xAA on target (proving the all_zero() heuristic is disabled under OBLKSUM2).
+squashfs "$work/nosparse-skip.sfs" -comp zstd -b 256K -no-fragments -no-sparse
+run seal "$work/nosparse-skip.sfs" --skip-map "$work/skip.map"
+[[ $status == 0 ]] || fail "seals a -no-sparse image with --skip-map" "$(cat "$work/stderr")"
+target "$work/target" 170
+run write-squashfs "$work/nosparse-skip.sfs" "$work/target" 3
+[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
+  fail "OBLKSUM2 writes allocated compressed all-zero frames onto a dirty target" "status $status: $(cat "$work/stderr")"
+pass "OBLKSUM2 writes allocated compressed all-zero frames onto a dirty target"
+
+# Seal refusals for --skip-map (all exit 2, leaving image untouched).
+before=$(sha256sum <"$work/skip.sfs")
+run seal "$work/skip.sfs"
+[[ $status == 2 && $(sha256sum <"$work/skip.sfs") == "$before" ]] ||
+  fail "refuses to re-seal an OBLKSUM2 image" "status $status"
+run seal "$work/skip.sfs" --skip-map "$work/skip.map"
+[[ $status == 2 && $(sha256sum <"$work/skip.sfs") == "$before" ]] ||
+  fail "refuses to re-seal an OBLKSUM2 image with --skip-map" "status $status"
+before_v1=$(sha256sum <"$image")
+run seal "$image" --skip-map "$work/skip.map"
+[[ $status == 2 && $(sha256sum <"$image") == "$before_v1" ]] ||
+  fail "refuses to re-seal an OBLKSUM1 image with --skip-map" "status $status"
+
+cp "$work/unsealed.sfs" "$work/bad-seal.sfs"
+before_unsealed=$(sha256sum <"$work/bad-seal.sfs")
+run seal "$work/bad-seal.sfs" --skip-map "$work/no-such-map"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses missing skip map" "status $status"
+run seal "$work/bad-seal.sfs" --skip-map "$work"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses non-regular skip map" "status $status"
+printf '\x00' >"$work/short.map"
+run seal "$work/bad-seal.sfs" --skip-map "$work/short.map"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses short skip map" "status $status"
+printf '\x00\x00\x00' >"$work/long.map"
+run seal "$work/bad-seal.sfs" --skip-map "$work/long.map"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses oversized skip map" "status $status"
+printf '\x60\x80' >"$work/trailing.map"
+run seal "$work/bad-seal.sfs" --skip-map "$work/trailing.map"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses skip map with non-zero trailing bits" "status $status"
+run seal "$work/bad-seal.sfs" --bogus "$work/skip.map"
+[[ $status == 2 && $(sha256sum <"$work/bad-seal.sfs") == "$before_unsealed" ]] ||
+  fail "refuses unknown seal flag" "status $status"
+pass "seal --skip-map refuses bad maps, trailing bits, and double-sealing"
+
+# Corrupted OBLKSUM2 skip-map checksums must fail (exit 1, not REFUSED/2, so
+# the installer does not fall back to dd conv=sparse) before touching target.
+# Layout from EOF: [bm: 2B][bm_sum: 8B][sums: 11*8B][magic: 8B] = 106 bytes.
+skip_size=$(stat -c %s "$work/skip.sfs")
+cp "$work/skip.sfs" "$work/bad-bm.sfs"
+printf '\x61' | dd of="$work/bad-bm.sfs" bs=1 seek=$((skip_size - 106)) conv=notrunc status=none
+target "$work/target" 170
+run write-squashfs "$work/bad-bm.sfs" "$work/target" 1
+grep -q "skip map checksum mismatch" "$work/stderr" || fail "reports skip map checksum mismatch" "$(cat "$work/stderr")"
+untouched 1 "fails on a corrupted skip bitmap before touching target" "$work/target"
+
+cp "$work/skip.sfs" "$work/bad-bmsum.sfs"
+printf '\xff' | dd of="$work/bad-bmsum.sfs" bs=1 seek=$((skip_size - 104)) conv=notrunc status=none
+target "$work/target" 170
+run write-squashfs "$work/bad-bmsum.sfs" "$work/target" 1
+grep -q "skip map checksum mismatch" "$work/stderr" || fail "reports bm_sum mismatch" "$(cat "$work/stderr")"
+untouched 1 "fails on a corrupted skip map checksum before touching target" "$work/target"
+
+# Valid XXH64 over a bitmap that has an unused trailing bit set must still be refused.
+cp "$work/skip.sfs" "$work/bad-trail.sfs"
+printf '\x60\x80' | dd of="$work/bad-trail.sfs" bs=1 seek=$((skip_size - 106)) conv=notrunc status=none
+trail_sum=$(printf '\x60\x80' | xxhsum -H64 | cut -d' ' -f1)
+python3 - "$work/bad-trail.sfs" "$((skip_size - 104))" "$trail_sum" <<'EOF_TRAIL'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(int(sys.argv[2]))
+    f.write(int(sys.argv[3], 16).to_bytes(8, "little"))
+EOF_TRAIL
+target "$work/target" 170
+run write-squashfs "$work/bad-trail.sfs" "$work/target" 1
+grep -q "unused trailing bits" "$work/stderr" || fail "reports unused trailing bits" "$(cat "$work/stderr")"
+untouched 2 "refuses an OBLKSUM2 image with unused trailing bits set" "$work/target"
+
 # --- faults ------------------------------------------------------------------
 # What a bad drive or stick does to the tool, injected by a preloaded library
 # (image-write-faults.c). Built without the sanitizers, whose own preload does
@@ -554,6 +679,23 @@ FAULT="pwrite 0 ENOSPC" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/full.s
   fail "a seal that cannot be written fails" "status $status: $(cat "$work/stderr")"
 pass "a seal that cannot be written fails"
 
+cp "$work/unsealed.sfs" "$work/full-v2.sfs"
+status=0
+FAULT="pwrite 0 ENOSPC" LD_PRELOAD="$work/faults.so" "$plain" seal "$work/full-v2.sfs" --skip-map "$work/skip.map" \
+  2>"$work/stderr" || status=$?
+[[ $status == 1 ]] && grep -q "No space left on device" "$work/stderr" && cmp -s "$work/full-v2.sfs" "$work/unsealed.sfs" ||
+  fail "a skip-map seal that cannot be written fails" "status $status: $(cat "$work/stderr")"
+pass "a skip-map seal that cannot be written fails"
+
+cache all "$disk/skip.sfs"
+target "$work/target" 170
+status=0
+FAULT="mincore 0 ENOMEM" LD_PRELOAD="$work/faults.so" timeout 30 "$plain" write-squashfs "$disk/skip.sfs" "$work/target" 3 \
+  2>"$work/stderr" || status=$?
+[[ $status == 0 ]] && cmp -s "$work/target" "$work/expected-skip" ||
+  fail "OBLKSUM2 writes when mincore fails" "status $status: $(cat "$work/stderr")"
+pass "OBLKSUM2 writes when mincore fails"
+
 # The uncached reads drop the pages behind them every 16 MiB, and never a page
 # still to be read, so a machine that cannot hold the image does not fill its
 # memory.
@@ -614,8 +756,15 @@ fuzz_image() { # output, mksquashfs options; no times or owners, so every run mu
 }
 fuzz_image "$work/fuzz-a.sfs"
 fuzz_image "$work/fuzz-b.sfs" -noI -no-sparse
+cp "$work/fuzz-a.sfs" "$work/fuzz-c.sfs"
+cp "$work/fuzz-b.sfs" "$work/fuzz-d.sfs"
 seal "$work/fuzz-a.sfs"
 seal "$work/fuzz-b.sfs"
-fuzzed=$(timeout 120 "$work/fuzz" 100000 "$work/fuzz-a.sfs" "$work/fuzz-b.sfs" 2>&1) ||
+printf '\x60\x00' >"$work/fuzz-skip.map"
+"$tool" seal "$work/fuzz-c.sfs" --skip-map "$work/fuzz-skip.map" 2>"$work/stderr" ||
+  fail "seals fuzz-c.sfs with --skip-map" "$(cat "$work/stderr")"
+"$tool" seal "$work/fuzz-d.sfs" --skip-map "$work/fuzz-skip.map" 2>"$work/stderr" ||
+  fail "seals fuzz-d.sfs with --skip-map" "$(cat "$work/stderr")"
+fuzzed=$(timeout 120 "$work/fuzz" 100000 "$work/fuzz-a.sfs" "$work/fuzz-b.sfs" "$work/fuzz-c.sfs" "$work/fuzz-d.sfs" 2>&1) ||
   fail "the parser refuses or places every mutated squashfs" "$fuzzed"
 pass "the parser refuses or places 100,000 mutated squashfs images ($fuzzed)"

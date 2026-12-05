@@ -19,11 +19,28 @@ qcom_oem_firmware_packages() {
   ' | sort -u
 }
 
+# The Qualcomm board-support packages in the given sync databases: every
+# package in the omarchy-platform-qualcomm group, printed as its archive
+# filename. Intersected with offline-mirror.shipped by build-iso.sh so only
+# packages the install itself can bring contribute provided.d lists.
+qcom_platform_package_files() {
+  local db
+  for db in "$@"; do
+    bsdtar -xOf "$db" '*/desc'
+  done | awk '
+    /^%FILENAME%$/ { getline file }
+    /^%GROUPS%$/ {
+      while ((getline line) > 0 && line != "")
+        if (line == "omarchy-platform-qualcomm" && file != "") print file
+    }
+  ' | LC_ALL=C sort -u
+}
+
 # Copy any qcom-firmware-extract/provided.d/*.list files shipped by the
-# resolved Snapdragon OEM firmware packages into the live ISO. Only packages
-# the install itself will bring are passed here, so provided.d cannot hide
-# firmware for a package the install omits and huge linux-firmware-* archives
-# are never scanned.
+# resolved Snapdragon OEM firmware and board-support packages into the live
+# ISO. Only packages the install itself will bring are passed here, so
+# provided.d cannot hide firmware for a package the install omits and huge
+# linux-firmware-* archives are never scanned.
 stage_live_qcom_provided_lists() {
   local target_airootfs=$1 here
   shift

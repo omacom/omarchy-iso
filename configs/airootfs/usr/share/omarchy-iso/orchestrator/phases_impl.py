@@ -269,6 +269,7 @@ def _root_image_required_packages() -> list[str]:
 
 # Stage vendor-signed Qualcomm firmware before the Windows partition is removed.
 LIVE_FIRMWARE_STAGE = Path("/run/omarchy/firmware")
+LIVE_ROOT_IMAGE_FIRMWARE = Path("/run/omarchy-root/image/usr/lib/firmware")
 TARGET_FIRMWARE_STAGE = Path("var/lib/omarchy/firmware-stage")
 
 
@@ -277,8 +278,11 @@ def _stage_qualcomm_firmware() -> None:
     if not tool:
         return
     info("› saving Qualcomm firmware from Windows before the disk is written")
+    env = None
+    if "QCOM_FW_FIRMWARE_ROOT" not in os.environ and LIVE_ROOT_IMAGE_FIRMWARE.is_dir():
+        env = {**os.environ, "QCOM_FW_FIRMWARE_ROOT": str(LIVE_ROOT_IMAGE_FIRMWARE)}
     # Firmware extraction is idempotent and optional.
-    subprocess.run([tool, "--stage", str(LIVE_FIRMWARE_STAGE)], check=False)
+    subprocess.run([tool, "--stage", str(LIVE_FIRMWARE_STAGE)], env=env, check=False)
 
 
 def _copy_firmware_stage_into_target(ctx: InstallContext) -> None:

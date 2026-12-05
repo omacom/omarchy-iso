@@ -11,6 +11,7 @@ runs.
 """
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -39,7 +40,7 @@ FULL_DISK = {
 }
 
 
-class InstallDiskReleaseTest(unittest.TestCase):
+class ReleaseCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -55,6 +56,8 @@ class InstallDiskReleaseTest(unittest.TestCase):
             mock.patch.object(phases_impl, "_start_target_keyring_init"),
             mock.patch.object(phases_impl, "verify_install_medium", self.verify),
             mock.patch.object(phases_impl, "verify_root_image_layout"),
+            # No disk here carries an Amlogic bootloader (test_amlogic_boot).
+            mock.patch.object(phases_impl.amlogic_boot, "detect", return_value=None),
         ]
         for patch in patches:
             patch.start()
@@ -76,11 +79,14 @@ class InstallDiskReleaseTest(unittest.TestCase):
             state={},
         )
 
-    def prepare(self):
-        ctx = self.ctx()
+    def prepare(self, ctx=None):
+        ctx = ctx or self.ctx()
         phases_impl.prepare_live(ctx)
         phases_impl.prepare_install_target(ctx)
+        return ctx
 
+
+class InstallDiskReleaseTest(ReleaseCase):
     def test_bad_media_stops_before_wiping_existing_signatures(self):
         marker = self.bin_dir / "cleanup-ran"
         self.cleanup_script(f'touch "{marker}"')
@@ -137,6 +143,73 @@ class InstallDiskReleaseTest(unittest.TestCase):
         self.prepare()
 
         self.assertEqual(marker.read_text(), "/dev/vda\n")
+
+
+class AmlogicBootloaderTest(ReleaseCase):
+    """A disk whose start holds an Amlogic bootloader is found before the
+    cleanup writes anything, the cleanup is told to keep its bytes, and a
+    layout that starts too early moves behind it."""
+
+    def area(self, reserve=1024 * 1024):
+        return phases_impl.amlogic_boot.BootArea("/dev/vda", reserve, b"", "sector 1")
+
+    def ctx_with_layout(self, start):
+        config_dir = Path(self.tmp.name)
+        def size(value):
+            return {"unit": "B", "value": value, "sector_size": {"unit": "B", "value": 512}}
+        disk_config = {"device_modifications": [{
+            "device": "/dev/vda", "wipe": True,
+            "partitions": [
+                {"status": "create", "start": size(start), "size": size(2 << 30)},
+                {"status": "create", "start": size(start + (2 << 30)), "size": size(10 << 30)},
+            ],
+        }]}
+        arch_config_path = config_dir / "archinstall-user_configuration.json"
+        arch_config_path.write_text(json.dumps({"disk_config": disk_config}))
+        return types.SimpleNamespace(
+            is_protected=False,
+            user_configuration={"disk_config": json.loads(json.dumps(disk_config))},
+            arch_config_path=arch_config_path,
+            creds_path=config_dir / "user_credentials.json",
+            state={},
+        )
+
+    def test_the_cleanup_keeps_the_bootloaders_bytes(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'echo "$*" >>"{marker}"')
+        area = self.area()
+        with mock.patch.object(phases_impl.amlogic_boot, "detect", return_value=area):
+            ctx = self.prepare()
+        self.assertIs(ctx.state["amlogic_boot_area"], area)
+        self.assertEqual(marker.read_text(), "--keep-head 1048576 /dev/vda\n")
+
+    def test_it_is_found_before_anything_can_refuse_the_install(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'touch "{marker}"')
+        self.verify.side_effect = RuntimeError("corrupt install medium")
+        detect = mock.Mock(return_value=self.area())
+        with mock.patch.object(phases_impl.amlogic_boot, "detect", detect), \
+                self.assertRaisesRegex(RuntimeError, "corrupt"):
+            self.prepare()
+        detect.assert_called_once_with("/dev/vda")
+        self.assertFalse(marker.exists())
+
+    def test_the_layout_moves_behind_a_4_mib_bootloader(self):
+        self.cleanup_script("exit 0")
+        ctx = self.ctx_with_layout(1024 * 1024)
+        with mock.patch.object(phases_impl.amlogic_boot, "detect", return_value=self.area(4 << 20)):
+            phases_impl.prepare_live(ctx)
+        for config in (ctx.user_configuration, json.loads(ctx.arch_config_path.read_text())):
+            starts = [p["start"]["value"] for p in config["disk_config"]["device_modifications"][0]["partitions"]]
+            self.assertEqual(starts, [4 << 20, (4 << 20) + (2 << 30)])
+
+    def test_a_bios_install_would_overwrite_it(self):
+        self.cleanup_script("echo ran >\"$0.ran\"")
+        self.arch.has_uefi.return_value = False
+        with mock.patch.object(phases_impl.amlogic_boot, "detect", return_value=self.area()), \
+                self.assertRaisesRegex(RuntimeError, "BIOS install would overwrite"):
+            self.prepare()
+        self.assertFalse((self.bin_dir / "omarchy-iso-cleanup-disk.ran").exists(), "nothing was cleaned up")
 
 
 if __name__ == "__main__":

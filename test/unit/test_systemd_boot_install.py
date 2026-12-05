@@ -171,6 +171,14 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.ctx.omarchy_install["boot"] = {"loader": "systemd-boot"}
         self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
 
+    def test_a_disk_with_an_amlogic_bootloader_keeps_limine(self):
+        # U-Boot's UEFI starting Limine from the MBR's ESP is what was tested.
+        self.ctx.state["amlogic_boot_area"] = object()
+        self.assertEqual(phases._boot_loader(self.ctx), "limine")
+        self.ctx.state.pop("boot_loader")
+        self.ctx.omarchy_install["boot"] = {"loader": "systemd-boot"}
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
     def test_intel_macs_keep_limine_as_omarchy_boot_switch_keeps_them(self):
         for setup in (
             lambda: setattr(self, "apple", True),

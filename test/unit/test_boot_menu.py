@@ -75,7 +75,7 @@ class MenuEntries(unittest.TestCase):
 
     def test_aarch64_keeps_its_own_entries(self):
         config = configured("grub.cfg", "aarch64")
-        self.assertIn("N1x recovery shell (hardware probe, no installer)", entries(config))
+        self.assertIn("RTX Spark recovery shell (hardware probe, no installer)", entries(config))
         self.assertIn("Omarchy (aarch64, ${archiso_platform}, device tree)",
                       [e.replace("%ARCH%", "aarch64") for e in entries(config)])
 

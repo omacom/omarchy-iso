@@ -9,15 +9,9 @@
 # installer by itself, whose welcome takes Space for Just try and Return for
 # Start Install. Space is pressed there and the desktop waited for. A terminal there fetches a
 # bootstrap that authorizes the harness's key and starts sshd, and the rest
-# is checked over SSH. Runs on the default variant only: Try boots the ISO,
-# which no install variant changes.
+# is checked over SSH. Boots the ISO alone, which no install variant changes.
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
-
-if [[ ${VARIANT:-default} != default ]]; then
-  log "Try Omarchy runs on the default variant only; skipping for ${VARIANT:-default}"
-  exit 0
-fi
 
 # The installer's welcome, reached with no key pressed since the VM started.
 # GRUB draws a menu it shows on the serial console too, under a "GNU GRUB"
@@ -38,9 +32,22 @@ welcome_waits() {
 
 # Space on the welcome, as a key through QEMU: Linux reads it, where the
 # firmware could not read every keyboard.
+# The NIC's link up ($1 true) or down (false). qmp() sends qmp_capabilities
+# first, so both its replies must be returns.
+nic_link() {
+  local reply
+  reply=$(qmp "\"set_link\", \"arguments\": {\"name\": \"nic0\", \"up\": $1}")
+  [[ $(grep -c '"return"' <<<"$reply") == 2 ]] && ! grep -q '"error"' <<<"$reply"
+}
+
 pick_try() {
   capture_console "success-try-welcome"
   press spc
+}
+
+# The network comes up only once Try runs (see start_vm below).
+network_up() {
+  nic_link true
 }
 
 # Omarchy's first-login notifications: any of them is the desktop. They are
@@ -59,8 +66,8 @@ wait_for_desktop() {
   done
 }
 
-# The Try user's graphical session on the seat, if any. SDDM's greeter has a
-# seat session too, of class greeter, under its own user.
+# The Try user's graphical session on the seat, if any. The login screen has
+# a seat session too, of class greeter, under its own user.
 seat_session() {
   ssh_guest 'for s in $(loginctl list-sessions --no-legend | awk "\$4 == \"seat0\" { print \$1 }"); do
       [ "$(loginctl show-session "$s" -p Class --value)" = user ] &&
@@ -68,11 +75,10 @@ seat_session() {
     done' </dev/null
 }
 
-# End the desktop session with $1, as Omarchy's Logout does (uwsm stop). SDDM
-# must log the session in again rather than stop at its greeter. Two stand-ins
-# do not reach SDDM: loginctl terminate-session kills sddm-helper too, which
-# SDDM reads as a failed login and so shows nothing, and a killed Hyprland is
-# restarted inside the same session in Hyprland's crash recovery.
+# End the desktop session with $1, as Omarchy's Logout does (uwsm stop). The
+# login screen follows, and Enter logs the Try user, who has no password, in
+# again. A killed Hyprland would not reach it: Hyprland's crash recovery
+# restarts it inside the same session.
 relogin_after() {
   local old new
   old=$(seat_session)
@@ -81,12 +87,14 @@ relogin_after() {
   for _ in $(seq 1 30); do
     sleep 2
     new=$(seat_session)
-    if [[ -n $new && $new != "$old" ]] && try_ssh 'pgrep -u "$(id -u)" -x Hyprland >/dev/null && pgrep -u "$(id -u)" -x quickshell >/dev/null'; then
+    if [[ -z $new ]] && ssh_guest 'pgrep -u greeter -x quickshell >/dev/null' </dev/null; then
+      press ret
+    elif [[ -n $new && $new != "$old" ]] && try_ssh 'pgrep -u "$(id -u)" -x Hyprland >/dev/null && pgrep -u "$(id -u)" -x quickshell >/dev/null'; then
       return 0
     fi
   done
   capture_console "failure-try-relogin"
-  { echo "== after: $1"; ssh_guest 'loginctl list-sessions; echo; journalctl -b -o short-monotonic -u sddm --no-pager | tail -60' </dev/null; } \
+  { echo "== after: $1"; ssh_guest 'loginctl list-sessions; echo; journalctl -b -o short-monotonic -u greetd --no-pager | tail -60' </dev/null; } \
     >>"$RUN_DIR/failure-try-relogin.txt" 2>&1 || true
   return 1
 }
@@ -119,14 +127,23 @@ if [[ $FIRMWARE == uefi ]]; then
 fi
 
 log "Booting the ISO alone and picking Try in the installer"
+# The live system runs with no network, as on a laptop whose Wi-Fi it has no
+# firmware for, and Try gets one: the NIC's link stays down until Try's
+# desktop shows. The live system's network state must not reach Try, whose
+# clock then never synchronized. The NIC has
+# an id because set_link on the netdev does not tell the guest.
+NIC_EXTRA=",id=nic0"
 start_vm "$disk" "$RUN_DIR/serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
   -device ide-cd,drive=cdrom0,bootindex=2 \
   -device intel-hda -device hda-duplex,audiodev=noaudio -audiodev none,id=noaudio
+nic_link false ||
+  { echo "Could not take the NIC's link down" >&2; exit 1; }
 check "GRUB shows no menu, and the installer greets with no key pressed" installer_greets_without_a_key
 check "the welcome waits for a key" welcome_waits
-pick_try
+check "Space picks Just try" pick_try
 check "Try Omarchy reaches the desktop" wait_for_desktop
+check "the network comes up in Try" network_up
 capture_console "success-try-desktop"
 
 mkdir -p "$BASE_DIR/www"
@@ -163,6 +180,36 @@ check "the session probed again the devices left without a driver" try_ssh \
 check "systemd-gpt-auto-generator is off" try_ssh \
   '[ "$(readlink /etc/systemd/system-generators/systemd-gpt-auto-generator)" = /dev/null ]'
 check "no unit failed" no_unit_failed
+# The soft reboot's transaction stops every unit at once, and a cycle among
+# their orderings makes systemd drop one of the stops, the starting screen's
+# among them.
+check "the soft reboot found no ordering cycle" try_ssh \
+  'log=$(sudo journalctl -b -o cat) && [ -n "$log" ] && ! grep -q "Found ordering cycle" <<<"$log"'
+# The soft reboot ends on tty1 (systemd's reduce_vt()), where omarchy-try
+# leaves the starting screen, and Hyprland adopts the picture it finds lit
+# (AQ_SPLASH_ADOPT) rather than starting on black. The flag that offers it is
+# gone once the desktop is up.
+check "the starting screen was kept on tty1 through the soft reboot" try_ssh \
+  'sudo journalctl -b -u omarchy-try-screen -o cat | grep -qx "Kept the starting screen on /dev/tty1"'
+check "the desktop adopted the starting screen" try_ssh \
+  'grep -q "adopts the picture" "$(ls -t /run/user/$(id -u)/hypr/*/hyprland.log | head -1)"'
+check "the starting screen is offered to no later compositor" try_ssh \
+  'timeout 60 bash -c "while [ -e /run/omarchy-splash-hold/adopt ]; do sleep 1; done"'
+# The hardware setup an install runs for this machine ran in the session
+# (omarchy-try-hardware), from the stick's offline repository.
+# The system part runs beside the desktop's start, so it may still run here.
+check "Try ran this machine's hardware setup" try_ssh \
+  'for u in omarchy-try-hardware.service omarchy-try-hardware-user.service; do
+     timeout 600 bash -c "until [ \"\$(systemctl show -p ExecMainExitTimestampMonotonic --value $u)\" != 0 ]; do sleep 2; done" &&
+       [ "$(systemctl show -p Result --value "$u")" = success ] || exit 1
+   done'
+# --active exits 1 for no grant; a missing or broken helper exits otherwise.
+check "the bar shows no passwordless sudo warning" try_ssh 'omarchy-sudo-passwordless --active; [ $? = 1 ]'
+check "Try idles as an install does" try_ssh '[ "$(omarchy-toggle-idle status | jq -r .enabled)" = false ]'
+check "a reboot from Try arms no watchdog" try_ssh '[ "$(systemctl show -p RebootWatchdogUSec --value)" = 0 ]'
+# The welcome waits up to 120 s for the shell (omarchy-try-welcome).
+check "Try says once what the session is" try_ssh \
+  'timeout 150 bash -c "until [ -e ~/.local/state/omarchy/try-welcomed ]; do sleep 2; done"'
 # The layers are stamped as updated (build-try-layer.sh), so the boot redid
 # none of pacman's work: ldconfig alone is seconds from a USB stick.
 check "the boot skipped the ConditionNeedsUpdate= units" try_ssh \
@@ -192,9 +239,7 @@ check "the timezone is the one geo.omarchy.org gives" try_ssh \
   'for i in 1 2 3 4 5; do geo=$(curl -fsS --max-time 10 https://geo.omarchy.org/ | jq -r ".timezone // empty") && [ -n "$geo" ] && break; sleep 3; done; [ -n "$geo" ] && timeout 90 bash -c "until [ \"\$(readlink -f /etc/localtime)\" = \"/usr/share/zoneinfo/\$1\" ]; do sleep 2; done" _ "$geo"'
 check "no lock is asked for before a suspend" try_ssh \
   '[ "$(systemctl --user show -p ConditionResult --value omarchy-sleep-lock.service)" = no ]'
-check "a logout logs straight back in" relogin_after 'uwsm stop'
-check "SDDM state and passwordless Try theme are installed" try_ssh \
-  'sudo grep -qx "User=omarchy" /var/lib/sddm/state.conf && grep -qx "Current=omarchy-try" /etc/sddm.conf.d/99-omarchy-login.conf && [ -x /usr/local/bin/omarchy-try-session ]'
+check "a logout comes back at the login screen, and Enter logs in again" relogin_after 'uwsm stop'
 # Nothing waits for the keyring at boot; wait for it here.
 check "the session made its own pacman keyring" try_ssh \
   'timeout 120 bash -c "while systemctl is-active -q omarchy-try-keyring; do sleep 1; done" && [ "$(systemctl show -p Result --value omarchy-try-keyring)" = success ]'

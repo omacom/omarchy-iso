@@ -2,13 +2,13 @@ name: Install test
 
 # Builds the ISO a pull request produces once per architecture, then tests it
 # in KVM guests, in parallel jobs that each fetch that ISO. On x86_64, the
-# default install and the encrypted one run the scenarios in
+# default install (encrypted, as every install is) runs the scenarios in
 # test/integration.d/ that boot the installed system; the scenarios that
 # reinstall, and the ones that only boot the live ISO, run in jobs of their
 # own; the other variants install a machine the default does not cover
 # (another keyboard, a small disk, little memory, BIOS firmware, a slow
 # medium) and run the scenarios that concern it. On aarch64, the live ISO,
-# the install, and the install as an N1x, each in its own job. The default
+# the install, and the install as an RTX Spark, each in its own job. The default
 # variant's build, install and boot times are what every later change is
 # measured against in its own PR.
 #
@@ -52,63 +52,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Our Namespace runners are for people we trust, by the rule omarchy-pkgs
-  # builds by: a collaborator with write access, or someone in
-  # .github/VOUCHED.td (read from the default branch, so a pull request cannot
-  # vouch for itself). Whether the pull request comes from a fork does not
-  # matter. Anyone else gets GitHub's runner.
-  #
-  # This chooses the runner for an honest pull request. It does not stop a
-  # dishonest one: GitHub runs a pull request's own copy of this file, which
-  # can ask for any runner. What stops that is the repository holding outside
-  # contributors' workflow runs until a maintainer approves them (Settings,
-  # Actions, "Approval for running fork pull request workflows").
-  trust:
-    name: "Is the author trusted to use our runners"
+  # Trusted runs (pushes to quattro, rehearsals, manual dispatches, and
+  # same-repo PRs) run on our standard Namespace profiles so the ~7 GiB ISO
+  # stays in Namespace artifact storage instead of timing out on GitHub's
+  # Azure blob store. Fork PRs run on the matching Restricted profiles (same
+  # vCPU/RAM/OS shape so timings still compare; no Namespace API token or
+  # cache) and fall back to GitHub's artifact actions. GitHub holds outside
+  # contributors' workflow runs until a maintainer approves them, so any edit
+  # to runs-on here is reviewed before approval.
+  arches:
+    name: "Which architectures need testing"
     runs-on: ubuntu-26.04
     # pull-requests: read is for listing the files a pull request changes.
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      trusted: ${{ steps.gate.outputs.trusted }}
       x86_64: ${{ steps.arches.outputs.x86_64 }}
       aarch64: ${{ steps.arches.outputs.aarch64 }}
     steps:
-      # A lookup that fails must not stop the test: the author is then
-      # untrusted and the test runs on GitHub's runner.
-      - id: vouch
-        if: github.event_name == 'pull_request'
-        continue-on-error: true
-        uses: mitchellh/vouch/action/check-user@d66fa29a64600490892131ad87597c30c91fcac4 # v1
-        with:
-          user: ${{ github.event.pull_request.user.login }}
-          allow-fail: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - id: gate
-        env:
-          # A push to quattro or a manual run is ours already.
-          STATUS: ${{ github.event_name != 'pull_request' && 'ours' || steps.vouch.outputs.status }}
-          AUTHOR: ${{ github.event.pull_request.user.login || github.actor }}
-        run: |
-          case "$STATUS" in
-            ours | collaborator | vouched) trusted=true ;;
-            # Any GitHub App's account counts as a bot, so only the ones that
-            # work in this repository are trusted.
-            bot) case "$AUTHOR" in 'dependabot[bot]' | 'github-actions[bot]') trusted=true ;; *) trusted=false ;; esac ;;
-            *) trusted=false ;;
-          esac
-          echo "trusted=$trusted" >>"$GITHUB_OUTPUT"
-          echo "$AUTHOR: $STATUS, trusted=$trusted" | tee -a "$GITHUB_STEP_SUMMARY"
-
       # A pull request tests the architectures its paths build
       # (test/install-test-arches): a change to the Snapdragon live startup
       # does not need the x86_64 matrix, nor documentation either. A push to
       # quattro, the rehearsal and a manual run test both, as does a pull
       # request whose files cannot be listed. A renamed file counts by its old
       # path too: moving the ISO builder into plans/ still changes the ISO.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         if: github.event_name == 'pull_request'
         with:
           sparse-checkout: test/install-test-arches
@@ -129,18 +98,17 @@ jobs:
   # One build job per architecture, both with the same steps, so that each
   # architecture's install jobs wait for their own ISO only: a job that needs
   # a matrix job waits for every leg, and one architecture's failed build
-  # would skip the other's installs. No cache of build output on either
-  # runner: what one pull request leaves the next run would trust.
+  # would skip the other's installs.
   build-x86_64:
     name: "x86_64: build the ISO"
-    needs: trust
-    if: needs.trust.outputs.x86_64 == 'true'
-    runs-on: ${{ needs.trust.outputs.trusted != 'true' && 'ubuntu-26.04' || 'namespace-profile-linux-amd64-16x32' }}
+    needs: arches
+    if: needs.arches.outputs.x86_64 == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 60
     env:
       ARCH: x86_64
     steps: &build-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
@@ -152,7 +120,7 @@ jobs:
           avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
           [ "$avail_gb" -ge 40 ] || { echo "::error::only ${avail_gb} GB free, the ISO build and install test need ~40 GB"; exit 1; }
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-buildx-action@v4.4.1
         if: env.ARCH == 'x86_64'
 
       # A pull request's or merge's ISO installs what the edge channel serves,
@@ -183,47 +151,45 @@ jobs:
             NO_BOOT_OFFER=1 ./bin/omarchy-iso-make "${flag[@]}"
           fi
           mkdir -p test-runs && echo $(( $(date +%s) - start )) >test-runs/build-seconds
+          shopt -s nullglob
+          isos=(release/*.iso)
+          shopt -u nullglob
+          if [ "${#isos[@]}" -eq 1 ] && [ -f "${isos[0]}" ]; then
+            stat -c%s "${isos[0]}" >test-runs/iso-bytes
+          else
+            echo "::warning::expected one ISO in release/ for iso-bytes, found ${#isos[@]}"
+          fi
 
       # Already compressed, and only the jobs below read it. Named without
       # the attempt: "Re-run failed jobs" does not run a passed build again,
       # and the install jobs it does rerun fetch the ISO the earlier attempt
       # uploaded. A build that runs again replaces its ISO, as a name is
-      # unique within a run. On Namespace's runners it stays in Namespace's
-      # artifact storage, next to the install jobs that read it; Namespace's
-      # actions only work there, so GitHub's runner keeps GitHub's.
-      - name: Hand the ISO to the install jobs
-        if: needs.trust.outputs.trusted == 'true'
-        uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3
+      # unique within a run. Trusted runs stay in Namespace's artifact storage;
+      # fork PRs on Restricted runners use GitHub's.
+      - name: Hand the ISO to the install jobs (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        run: ./test/nsc-iso-artifact upload "iso-${{ github.run_id }}-${{ env.ARCH }}"
+
+      - name: Hand the ISO to the install jobs (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: iso-${{ github.run_id }}-${{ env.ARCH }}
           overwrite: true
           path: |
             release/*.iso
             test-runs/build-seconds
-          compression-level: 0
-          # A week lets "Re-run failed jobs" find the ISO a successful build
-          # left.
-          retention-days: 7
-
-      - name: Hand the ISO to the install jobs (GitHub's runner)
-        if: needs.trust.outputs.trusted != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: iso-${{ github.run_id }}-${{ env.ARCH }}
-          overwrite: true
-          path: |
-            release/*.iso
-            test-runs/build-seconds
+            test-runs/iso-bytes
           compression-level: 0
           retention-days: 7
 
-  # A trusted author gets aarch64 too, on Linux on Apple Silicon: the ARM
-  # runners that have KVM. Anyone else gets x86_64 only, on GitHub's runner.
+  # aarch64 on Linux on Apple Silicon: the ARM runners that have KVM.
   build-aarch64:
     name: "aarch64: build the ISO"
-    needs: trust
-    if: needs.trust.outputs.trusted == 'true' && needs.trust.outputs.aarch64 == 'true'
-    runs-on: namespace-profile-arm64-linux-apple-12x32
+    needs: arches
+    if: needs.arches.outputs.aarch64 == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-untrusted-arm64-apple-12x32' }}
     timeout-minutes: 60
     env:
       ARCH: aarch64
@@ -231,8 +197,8 @@ jobs:
 
   install:
     name: "x86_64: ${{ matrix.variant }}"
-    needs: [trust, build-x86_64]
-    runs-on: ${{ needs.trust.outputs.trusted != 'true' && 'ubuntu-26.04' || 'namespace-profile-linux-amd64-16x32' }}
+    needs: build-x86_64
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -243,93 +209,126 @@ jobs:
         # ISO themselves. options go to test/integration, env to the harness
         # (OMARCHY_INTEGRATION_*, base-test.sh).
         #
-        # default and encrypted run every scenario no other job runs, so a
+        # default runs every scenario no other job runs, so a
         # new scenario runs there until it is given a job; except lists the
         # ones that have one. A scenario that boots only the live ISO runs
         # once, as the variant changes nothing it does before it stops.
         include:
           - variant: default
-            except: &elsewhere used-disk full-nvram live-lowmem pxe slow-medium corrupt-image luks-calibration
-          - variant: encrypted
-            except: *elsewhere
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
+            except: factory-reset hibernate used-disk full-nvram live-lowmem keymap-locale pxe slow-medium corrupt-image luks-calibration live-fontconfig try ventoy discard snapshot boot-switch secure-boot
+          # Heavy default-install scenarios in isolated jobs so default stays
+          # fast and its timing numbers have no concurrent VM contention.
+          - variant: default-factory-reset
+            scenarios: factory-reset
+          - variant: default-hibernate
+            scenarios: hibernate
+          - variant: default-snapshot
+            scenarios: snapshot
+          - variant: default-secure-boot
+            scenarios: secure-boot
           # Reinstalls over a disk the base install has used, and over
           # firmware with a full NVRAM. live-lowmem boots the live ISO with
           # the UEFI variables the shared install leaves, so it runs after
-          # one. used-disk and full-nvram also install with LUKS, as the
-          # encrypted job did.
+          # one.
           - variant: default-reinstall
             scenarios: used-disk full-nvram live-lowmem
-          - variant: encrypted-reinstall
-            scenarios: used-disk full-nvram
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
-          # The live ISO, without the shared install: pxe installs over the
-          # network itself, the others stop before any disk is formatted.
-          # pxe runs encrypted only: the plain install's path is a subset of
-          # it, and the default job covers that path on local media.
-          - variant: live-pxe-encrypted
+          # The live ISO, without the shared install: pxe and discard install
+          # themselves, the others stop before any disk is formatted.
+          - variant: live-pxe
             scenarios: pxe
             live: true
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
           - variant: live-media
             scenarios: slow-medium corrupt-image
             live: true
           - variant: live-misc
-            scenarios: luks-calibration
+            scenarios: luks-calibration live-fontconfig
             live: true
-          # One keyboard variant, the harder case: encrypted, and de, not uk:
+          - variant: live-boot
+            scenarios: try ventoy
+            live: true
+            ventoy: true
+          - variant: live-discard
+            scenarios: discard
+            live: true
+          # One keyboard variant, the harder case: de, not uk:
           # its y and z are swapped, so the passphrase omarchy only unlocks at
           # boot if the LUKS prompt has the install's layout. keymap-locale
           # checks the desktop's layout in the same install.
-          - variant: encrypted-kb-de
+          - variant: kb-de
             scenarios: boot keymap-locale
-            env: OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_INTEGRATION_KB_LAYOUT=de
+            env: OMARCHY_INTEGRATION_KB_LAYOUT=de
+          # A CPU without AES-NI: the installer must format LUKS with Adiantum
+          # (256-bit key) instead of software AES-XTS, and the installed system
+          # must unlock and boot from it.
+          - variant: no-aes
+            scenarios: boot
+            env: OMARCHY_INTEGRATION_CPU_FLAGS=-aes
           - variant: small-disk
             scenarios: boot
             env: OMARCHY_INTEGRATION_DISK_GB=24
-          # One low-memory variant, the harder case: 2 GiB, with LUKS, whose
-          # key derivation needs memory of its own. usb2-4g installs in 4 GiB.
-          - variant: low-memory-encrypted
+          # One low-memory variant: 2 GiB, where LUKS's key derivation needs
+          # memory of its own. usb2-4g installs in 4 GiB.
+          - variant: low-memory
             scenarios: boot
             memory: 2048
-            env: OMARCHY_INTEGRATION_ENCRYPT=true
           - variant: bios
-            scenarios: boot firmware-boot
+            scenarios: boot snapshot
             options: --bios
+          # Limine on UEFI, with its pre-built UKI: free-space installs beside
+          # anything but Windows, or with a runtime that can't boot from
+          # Windows' ESP, and Intel Macs keep Limine while every other UEFI
+          # install moves to systemd-boot, so its UEFI path keeps a job of its own.
           - variant: uki
-            scenarios: boot
-            env: OMARCHY_INTEGRATION_UKI=true
+            scenarios: boot snapshot
+            env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
+          - variant: uki-boot-switch
+            scenarios: boot-switch
+            env: OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine
           # A 30 MiB/s medium, a USB 2 stick: the install is read-bound and
           # the image does not stay cached between the verify and the write.
           - variant: usb2-4g
             scenarios: noop
             memory: 4096
-            env: OMARCHY_INTEGRATION_ENCRYPT=true OMARCHY_ISO_THROTTLE_BPS=31457280
+            env: OMARCHY_ISO_THROTTLE_BPS=31457280
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
 
-      - name: Fetch the ISO
-        if: needs.trust.outputs.trusted == 'true'
-        uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      # GitHub's artifact download can stall on its blob storage and never
+      # end (actions/toolkit#2575), and pulling a ~7 GiB ISO can push slow
+      # Azure shards past 5 minutes. A fetch gets 10 minutes, and a failed
+      # one a second try.
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        run: |
+          command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
+          ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
+
+      - name: Fetch the ISO (GitHub)
+        id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
-      - name: Fetch the ISO (GitHub's runner)
-        if: needs.trust.outputs.trusted != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
       # The ventoy scenario boots the ISO from a real Ventoy stick. Making
       # one takes loop devices and a mount: the runner's own container has
       # no loop devices, so a privileged container with the host's /dev
-      # makes it, as the ISO build does, for the jobs that run every
-      # scenario.
+      # makes it, as the ISO build does, for the job that runs ventoy.
       - name: Make a Ventoy stick with the ISO
-        if: matrix.scenarios == ''
+        if: matrix.ventoy
         run: |
           mkdir -p ventoy
           docker run --rm --privileged -v /dev:/dev -v "$PWD:/w" -w /w \
@@ -360,8 +359,9 @@ jobs:
           if [[ -n $EXCEPT ]]; then
             # Each scenario left to another job must have one, or it would
             # run nowhere.
+            install_job=$(awk '/^  [A-Za-z0-9_-]+:/ { keep = ($0 == "  install:") } keep' .github/workflows/install-test.yml)
             for name in $EXCEPT; do
-              grep -Eq "^ +scenarios: (.* )?$name( |$)" .github/workflows/install-test.yml ||
+              grep -Eq "^ +scenarios: (.* )?$name( |$)" <<<"$install_job" ||
                 { echo "::error::$name is left out of the $VARIANT job, and no other job runs it"; exit 1; }
             done
             SCENARIOS=
@@ -373,6 +373,12 @@ jobs:
           fi
           variant_env=()
           for setting in $VARIANT_ENV; do variant_env+=(-e "$setting"); done
+          # Edge and the rehearsal always ship omarchy-boot-systemd, so a UEFI
+          # install that lands on Limine there is a regression; stable and rc
+          # may predate it.
+          if [[ $CHANNEL == edge || $CHANNEL == rehearsal ]]; then
+            variant_env+=(-e OMARCHY_INTEGRATION_EXPECTED_LOADER=systemd-boot)
+          fi
           if [[ -f ventoy/ventoy.img ]]; then
             variant_env+=(-e OMARCHY_INTEGRATION_VENTOY_DISK=/w/ventoy/ventoy.img)
           fi
@@ -392,7 +398,7 @@ jobs:
               # try again.
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
-                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
+                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios swtpm socat \
                   imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
@@ -438,14 +444,15 @@ jobs:
           # The variant's own install folder, named the way base-test.sh
           # names it. A job running every scenario also leaves pxe-test.sh's
           # -bios one, which can sort first and holds no install numbers.
-          firmware=uefi kb=us encrypt=false uki=false disk_gb=40
+          firmware=uefi kb=us uki=false disk_gb=40 cpu_flags= boot_loader=
           for setting in $VARIANT_ENV; do
             case $setting in
               OMARCHY_INTEGRATION_FIRMWARE=*) firmware=${setting#*=} ;;
               OMARCHY_INTEGRATION_KB_LAYOUT=*) kb=${setting#*=} ;;
-              OMARCHY_INTEGRATION_ENCRYPT=*) encrypt=${setting#*=} ;;
               OMARCHY_INTEGRATION_UKI=*) uki=${setting#*=} ;;
               OMARCHY_INTEGRATION_DISK_GB=*) disk_gb=${setting#*=} ;;
+              OMARCHY_INTEGRATION_CPU_FLAGS=*) cpu_flags=${setting#*=} ;;
+              OMARCHY_INTEGRATION_BOOT_LOADER=*) boot_loader=${setting#*=} ;;
             esac
           done
           for option in $OPTIONS; do [ "$option" != --bios ] || firmware=bios; done
@@ -453,9 +460,11 @@ jobs:
           [ "$firmware" != bios ] || suffix+=-bios
           [ "$VARIANT" = default ] || suffix+="-$VARIANT"
           [ "$kb" = us ] || suffix+="-kb$kb"
-          [ "$encrypt" != true ] || suffix+=-luks
+          suffix+=-luks
           [ "$uki" != true ] || suffix+=-uki
+          [ "$boot_loader" != limine ] || suffix+=-limine
           [ "$disk_gb" = 40 ] || suffix+="-${disk_gb}g"
+          [ -z "$cpu_flags" ] || suffix+="-cpu${cpu_flags//[^a-zA-Z0-9_-]/}"
           base=$(ls -d test-runs/*-integration"$suffix" 2>/dev/null | head -1)
           boot() { head -1 "$1" | sed -E 's/in [^+]*\(firmware\) \+ /in /; s/ *=.*//'; }
           [ -n "$base" ] || { echo "No test run to report" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
@@ -464,27 +473,38 @@ jobs:
             echo
             echo "Channel: \`${{ env.CHANNEL }}\`"
             echo
+            if [ -f test-runs/iso-bytes ]; then
+              awk '{printf "**ISO size:** %.2f GiB\n\n", $1 / 1073741824}' test-runs/iso-bytes
+            fi
+            if [ -f "$base/medium-read-bytes.txt" ]; then
+              awk '$1 > 0 {printf "**Medium read:** %.2f GiB\n\n", $1 / 1073741824}' "$base/medium-read-bytes.txt"
+            fi
             if [ -f "$base/omarchy-install-timing.json" ]; then
-              jq -r '"**Install:** \((.finished_at - .started_at) * 10 | round / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
+              jq -r '"**Install:** \(((.duration // (.finished_at - .started_at)) * 10 | round) / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
               echo
               echo "| Phase | Seconds |"
               echo "| --- | ---: |"
-              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |"' "$base/omarchy-install-timing.json"
+              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |", ((.steps // [])[] | "| ↳ \(.name)\(if .parallel then " (parallel)" else "" end) | \(.elapsed * 10 | round / 10) |")' "$base/omarchy-install-timing.json"
               echo
             fi
             if [ -f "$base/first-boot-systemd-analyze.txt" ]; then
               echo "**First boot:** $(boot "$base/first-boot-systemd-analyze.txt")"
               echo
             fi
-            boot_dir=$(ls -d "$base"/runs/*-boot 2>/dev/null | tail -1 || true)
+            boot_dir=$(ls -d "$base"/runs/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-boot 2>/dev/null | tail -1 || true)
             if [ -n "$boot_dir" ] && [ -f "$boot_dir/systemd-analyze.txt" ]; then
               echo "**Everyday boot:** $(boot "$boot_dir/systemd-analyze.txt")"
               echo
               echo "System state: $(jq -r .system_state "$boot_dir/boot-timing.json" 2>/dev/null)"
+              echo
+            fi
+            desk_dir=$(ls -d "$base"/runs/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-desktop 2>/dev/null | tail -1 || true)
+            if [ -n "$desk_dir" ] && [ -f "$desk_dir/desktop-timing.json" ]; then
+              jq -r 'def fmt: if . == null then "–" else "\(.) s" end; "**Desktop startup:** hyprland=\(.login_to_hyprland_s | fmt), desktop=\(.login_to_desktop_s | fmt), settled=\(.login_to_settled_s | fmt)"' "$desk_dir/desktop-timing.json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The comment workflow runs from quattro and reads only this artifact;
+      # The comment workflow runs from quattro and reads these result artifacts;
       # it needs the PR number, which a workflow_run event omits for forks.
       - name: Record the pull request
         if: always() && github.event_name == 'pull_request' && matrix.variant == 'default'
@@ -492,15 +512,17 @@ jobs:
 
       - name: Upload test artifacts
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
-          # The comment workflow reads install-test-<run>-<attempt>*: the default
-          # variant's and the aarch64 job's artifacts.
+          # The comment workflow reads the x86_64 and aarch64 default
+          # artifacts.
           name: install-test-${{ matrix.variant != 'default' && format('{0}-', matrix.variant) || '' }}${{ github.run_id }}-${{ github.run_attempt }}-x86_64
           path: |
             test-runs/pr-number
             test-runs/status
             test-runs/build-seconds
+            test-runs/iso-bytes
+            test-runs/*/medium-read-bytes.txt
             test-runs/*/checks
             test-runs/*/*.png
             test-runs/*/serial.log
@@ -521,26 +543,42 @@ jobs:
   # synthetic Windows-style disk (an ESP and an ext4 data partition with a
   # marker file), and checks the pre-existing partitions survive. --install-only
   # still runs those checks and the LUKS-sector check before it stops.
+  # On edge and rehearsal the runtime always ships omarchy-boot-partitions, so
+  # systemd-boot on Windows' ESP with an XBOOTLDR partition is required; stable
+  # and rc may predate it and then keep Limine on an EFI partition of its own.
   free-space:
     name: "x86_64: free-space install"
-    needs: [trust, build-x86_64]
-    runs-on: ${{ needs.trust.outputs.trusted != 'true' && 'ubuntu-26.04' || 'namespace-profile-linux-amd64-16x32' }}
+    needs: build-x86_64
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
 
-      - name: Fetch the ISO
-        if: needs.trust.outputs.trusted == 'true'
-        uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
+      # 10 minutes + one retry on GitHub's artifact download.
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        run: |
+          command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
+          ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
+
+      - name: Fetch the ISO (GitHub)
+        id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
-      - name: Fetch the ISO (GitHub's runner)
-        if: needs.trust.outputs.trusted != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-x86_64
 
@@ -549,7 +587,7 @@ jobs:
       - name: Install into the free space of a Windows-style disk
         run: |
           sudo chmod 0666 /dev/kvm
-          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w -e CHANNEL \
             ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
               # pacman 7 fails every sync on a kernel without Landlock, which
               # these runners have; builder/build-iso.sh does the same.
@@ -563,7 +601,7 @@ jobs:
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
                 pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
-                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                  imagemagick tesseract tesseract-data-eng mtools edk2-shell dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
               done
@@ -572,7 +610,11 @@ jobs:
               printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
               chmod 0755 /usr/local/bin/omarchy-pkg-add
               qemu-system-x86_64 --version | head -1
-              ./bin/omarchy-iso-test release/*.iso --free-space --encrypt --install-only \
+              flags=()
+              if [[ $CHANNEL == edge || $CHANNEL == rehearsal ]]; then
+                flags+=(--require-boot-beside-windows)
+              fi
+              ./bin/omarchy-iso-test release/*.iso --free-space "${flags[@]}" --install-only \
                 --no-preview --memory 8192 --timeout 1800
             '
 
@@ -587,9 +629,9 @@ jobs:
 
       - name: Upload test artifacts
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
-          # Not install-test-*: that prefix is the comment workflow's two
+          # Not install-test-*: that prefix is the comment workflow's
           # per-architecture result artifacts, and install-test-artifacts-test.sh
           # holds that contract.
           name: free-space-test-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
@@ -602,18 +644,100 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Deferred owner provisioning: installs without creating an owner account,
+  # reboots into first-boot setup (omarchy-provision-owner), drives that setup,
+  # and verifies the LUKS sector size and hostname take effect.
+  provision:
+    name: "x86_64: deferred provisioning"
+    needs: build-x86_64
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
+      # 10 minutes + one retry on GitHub's artifact download.
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        run: |
+          command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
+          ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-x86_64"
+
+      - name: Fetch the ISO (GitHub)
+        id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: iso-${{ github.run_id }}-x86_64
+
+      - name: Install with deferred provisioning and complete first-boot setup
+        run: |
+          sudo chmod 0666 /dev/kvm
+          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+            ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+              if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                chmod 0755 /usr/local/bin/pacman
+              fi
+              sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+              for attempt in 1 2 3; do
+                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios socat \
+                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
+                echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
+              done
+              printf "#!/bin/sh\nexit 0\n" >/usr/local/bin/omarchy-pkg-add
+              chmod 0755 /usr/local/bin/omarchy-pkg-add
+              qemu-system-x86_64 --version | head -1
+              ./bin/omarchy-iso-test release/*.iso --provision --install-only \
+                --no-preview --memory 8192 --timeout 1800
+            '
+
+      - name: Hand the results to the runner's user
+        if: always()
+        run: |
+          mkdir -p test-runs
+          sudo chown -R "$(id -u):$(id -g)" test-runs
+          echo "${{ job.status }}" >test-runs/status
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: provision-test-${{ github.run_id }}-${{ github.run_attempt }}-x86_64
+          path: |
+            test-runs/status
+            test-runs/*/runs/*/*.png
+            test-runs/*/runs/*/*.txt
+            test-runs/*/runs/*/*.log
+            test-runs/*/runs/*/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   install-aarch64:
     name: "aarch64: ${{ matrix.name }}"
-    # Skipped with its build, which runs for a trusted author only.
     needs: build-aarch64
-    runs-on: namespace-profile-arm64-linux-apple-12x32
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-untrusted-arm64-apple-12x32' }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         # The same on aarch64, by its own tests, in the image the ISO is
         # built in: the live ISO to its installer, the install, and the
-        # install as an N1x (the default set and the NVIDIA module that the
+        # install as an RTX Spark (the default set and the NVIDIA module that the
         # installer gives that laptop). artifact: the prefix of the job's
         # artifact; the install's has none, as the comment workflow reads it.
         include:
@@ -624,19 +748,62 @@ jobs:
             test: arm64-live-boot
             results: aarch64-live
             artifact: live-
-          - name: install it as an N1x, boot the result
+          - name: install it as an RTX Spark, boot the result
             test: arm64-install
             results: aarch64-n1x
             platform: aarch64-n1x
             artifact: n1x-
+          - name: boot and desktop
+            scenarios: boot desktop
+            artifact: desktop-
+          - name: snapshot
+            scenarios: snapshot
+            artifact: snapshot-
+          - name: factory-reset
+            scenarios: factory-reset
+            artifact: factory-reset-
+          - name: hibernate
+            scenarios: hibernate
+            artifact: hibernate-
+          - name: kb-de
+            scenarios: boot keymap-locale
+            env: OMARCHY_INTEGRATION_KB_LAYOUT=de
+            artifact: kb-de-
+          - name: used-disk
+            scenarios: used-disk
+            artifact: used-disk-
+          - name: discard
+            scenarios: discard
+            live: true
+            artifact: discard-
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
 
-      - name: Fetch the ISO
-        uses: namespace-actions/download-artifact@7cbad919e4b0e09f17e9d6311a444ff002992b5b # v2.0.1
+      # Trusted runs pull the raw ISO over 8 aria2c Range streams; fork PRs get
+      # 10 minutes + one retry on GitHub's artifact download.
+      - name: Fetch the ISO (Namespace)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        timeout-minutes: 10
+        run: |
+          command -v aria2c >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 >/dev/null; }
+          ./test/nsc-iso-artifact fetch "iso-${{ github.run_id }}-aarch64"
+
+      - name: Fetch the ISO (GitHub)
+        id: fetch-iso
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: iso-${{ github.run_id }}-aarch64
+
+      - name: Fetch the ISO again (GitHub)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && steps.fetch-iso.outcome != 'success'
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8.0.2
         with:
           name: iso-${{ github.run_id }}-aarch64
 
@@ -645,9 +812,36 @@ jobs:
           TEST: ${{ matrix.test }}
           RESULTS: ${{ matrix.results }}
           PLATFORM: ${{ matrix.platform }}
+          SCENARIOS: ${{ matrix.scenarios }}
+          LIVE: ${{ matrix.live && 'true' || '' }}
+          VARIANT_ENV: ${{ matrix.env }}
+          # As on x86_64: edge and the rehearsal always ship omarchy-boot-systemd.
+          EXPECTED_LOADER: ${{ (env.CHANNEL == 'edge' || env.CHANNEL == 'rehearsal') && 'systemd-boot' || '' }}
         run: |
           sudo chmod 0666 /dev/kvm
-          ./test/arm64-container "./test/$TEST" release/*.iso "test-runs/$RESULTS"
+          if [ -n "$SCENARIOS" ]; then
+            export OMARCHY_INTEGRATION_DISK_CACHE=none OMARCHY_INTEGRATION_DISCARD_DISKS=1
+            export OMARCHY_INTEGRATION_EXPECTED_LOADER="$EXPECTED_LOADER"
+            for setting in $VARIANT_ENV; do export "$setting"; done
+            if [ -n "$LIVE" ]; then
+              ./test/arm64-container bash -euo pipefail -c '
+                export OMARCHY_INTEGRATION_ISO OMARCHY_INTEGRATION_MEMORY=8192 \
+                  OMARCHY_INTEGRATION_INSTALL_TIMEOUT=1800 OMARCHY_INTEGRATION_NO_PREVIEW=true
+                OMARCHY_INTEGRATION_ISO=$(realpath release/*.iso)
+                status=0
+                for name in $1; do
+                  printf "\033[1;35m==> %s\033[0m\n" "test/integration.d/$name-test.sh"
+                  env -u SCENARIO bash "test/integration.d/$name-test.sh" || status=1
+                done
+                exit "$status"
+              ' _ "$SCENARIOS"
+            else
+              # shellcheck disable=SC2086 # scenario names are separate words
+              ./test/arm64-container ./test/integration release/*.iso $SCENARIOS --no-preview --memory 8192 --timeout 1800
+            fi
+          else
+            ./test/arm64-container "./test/$TEST" release/*.iso "test-runs/$RESULTS"
+          fi
 
       # The harness ran as root in its container: test-runs and what QEMU
       # wrote there (the serial logs) belong to root until this step.
@@ -671,27 +865,28 @@ jobs:
             echo
             echo "Channel: \`${{ env.CHANNEL }}\`"
             echo
+            if [ -f test-runs/iso-bytes ]; then
+              awk '{printf "**ISO size:** %.2f GiB\n\n", $1 / 1073741824}' test-runs/iso-bytes
+            fi
             if [ -f "$base/omarchy-install-timing.json" ]; then
-              jq -r '"**Install:** \((.finished_at - .started_at) * 10 | round / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
+              jq -r '"**Install:** \(((.duration // (.finished_at - .started_at)) * 10 | round) / 10) s across \(.phases | length) phases"' "$base/omarchy-install-timing.json"
               echo
               echo "| Phase | Seconds |"
               echo "| --- | ---: |"
-              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |"' "$base/omarchy-install-timing.json"
+              jq -r '.phases[] | "| \(.name) | \(.elapsed * 10 | round / 10) |", ((.steps // [])[] | "| ↳ \(.name)\(if .parallel then " (parallel)" else "" end) | \(.elapsed * 10 | round / 10) |")' "$base/omarchy-install-timing.json"
               echo
             fi
             if [ -f "$base/first-boot-systemd-analyze.txt" ]; then
               echo "**First boot:** $(boot "$base/first-boot-systemd-analyze.txt")"
               echo
             fi
-            boot_dir=$(ls -d "$base"/runs/*-boot 2>/dev/null | tail -1 || true)
-            if [ -n "$boot_dir" ] && [ -f "$boot_dir/systemd-analyze.txt" ]; then
+            boot_dir="$base/runs/everyday-boot"
+            if [ -f "$boot_dir/systemd-analyze.txt" ]; then
               echo "**Everyday boot:** $(boot "$boot_dir/systemd-analyze.txt")"
-              echo
-              echo "System state: $(jq -r .system_state "$boot_dir/boot-timing.json" 2>/dev/null)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The comment workflow runs from quattro and reads only this artifact;
+      # The comment workflow runs from quattro and reads these result artifacts;
       # it needs the PR number, which a workflow_run event omits for forks.
       - name: Record the pull request
         if: always() && github.event_name == 'pull_request' && !matrix.artifact
@@ -699,13 +894,15 @@ jobs:
 
       - name: Upload test artifacts
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: install-test-${{ matrix.artifact }}${{ github.run_id }}-${{ github.run_attempt }}-aarch64
           path: |
             test-runs/pr-number
             test-runs/status
             test-runs/build-seconds
+            test-runs/iso-bytes
+            # test/arm64-install does not collect medium-read-bytes.txt (x86_64 only).
             test-runs/*/checks
             test-runs/*/*.png
             test-runs/*/serial.log

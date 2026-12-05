@@ -226,6 +226,7 @@ class InstallTest(unittest.TestCase):
             "boot/limine.conf": "/+Omarchy\n",
             "var/lib/omarchy-iso/prebuilt-uki.kernel": "linux-omarchy\n",
             "var/lib/omarchy-iso/prebuilt-uki.keymap": "\n",
+            "usr/lib/modules/7.3.6-omarchy/pkgbase": "linux-omarchy\n",
             "etc/vconsole.conf": vconsole,
         }.items():
             (target / path).parent.mkdir(parents=True, exist_ok=True)

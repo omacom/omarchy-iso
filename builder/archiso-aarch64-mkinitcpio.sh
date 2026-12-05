@@ -42,6 +42,16 @@ configure_archiso_aarch64_mkinitcpio() {
     # driver, UCSI retries for 10 s, resetting the port controller each time.
     gpio-sbu-mux?
   )
+  # Every USB port, the Ethernet and the GPIO bank of a Raspberry Pi 5 sit
+  # behind the RP1, a chip on the BCM2712's PCIe bus. rp1_pci binds the PCI
+  # device and loads the RP1's own device tree; its clock and pin drivers come
+  # before the USB controllers (dwc3, already in the block hook) can probe.
+  # None of the three is a block or USB host driver, so the hooks leave them
+  # out, and without them the image never finds the stick it started from.
+  # The SD card's controller is the SoC's own.
+  local -a raspberry_pi_5_platform_modules=(
+    rp1_pci? clk-rp1? pinctrl-rp1? sdhci-brcmstb?
+  )
   local -i memdisk_count=0 microcode_count=0 plymouth_count=0
 
   mapfile -t hook_lines < <(grep -E '^HOOKS=\([^)]*\)$' "$config")
@@ -90,12 +100,12 @@ configure_archiso_aarch64_mkinitcpio() {
   printf -v replacement 'HOOKS=(%s)' "${filtered_hooks[*]}"
   sed -i "s|^HOOKS=.*$|$replacement|" "$config"
 
-  # N1x firmware exposes the built-in keyboard to Limine, but Linux needs the
-  # I2C controller (MediaTek MT8901 IP on the N1x, ACPI NVDA0200; Tegra on
+  # RTX Spark firmware exposes the built-in keyboard to Limine, but Linux needs the
+  # I2C controller (MediaTek MT8901 IP on the RTX Spark, ACPI NVDA0200; Tegra on
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.
-  modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}")
+  modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}" "${raspberry_pi_5_platform_modules[@]}")
   printf -v modules_line 'MODULES=(%s)' "${modules[*]}"
   printf '%s\n' "$modules_line" >>"$config"
 

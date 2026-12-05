@@ -7,7 +7,9 @@ if [[ -n ${OMARCHY_ROOT_IMAGE:-} && ${1:-} == */airootfs && -d $1 ]]; then
   pseudo=$(mktemp /tmp/omarchy-airootfs.XXXXXX.pseudo)
   trap 'rm -f "$pseudo"' EXIT
   bash /builder/dedup-airootfs.sh "$OMARCHY_ROOT_IMAGE" "$1" "$pseudo" || exit 1
-  /usr/bin/mksquashfs "$@" -pf "$pseudo"
+  # squashfs holds no POSIX ACLs (/var/log/journal's, for wheel and adm): left
+  # in, mksquashfs drops them with a warning for each.
+  /usr/bin/mksquashfs "$@" -pf "$pseudo" -xattrs-exclude '^system\.posix_acl_'
   exit $?
 fi
 exec /usr/bin/mksquashfs "$@"

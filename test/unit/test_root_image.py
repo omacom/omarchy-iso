@@ -274,6 +274,88 @@ class PublishVerifyProgressTest(unittest.TestCase):
             phases_impl._publish_verify_progress(ctx=None)
         show.assert_not_called()
 
+    def test_helper_done_wakes_progress_wait_immediately(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = (Path(tmp) / "omarchy-root.sfs").resolve()
+            stream.write_bytes(b"\0" * 4096)
+            entered = threading.Event()
+            done = threading.Event()
+
+            with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                 mock.patch.object(phases_impl, "_mirror_files", return_value=[]), \
+                 mock.patch.object(phases_impl, "_verify_unit_property", return_value="activating"), \
+                 mock.patch.object(phases_impl, "_hasher_read_pos", return_value=1024), \
+                 mock.patch.object(phases_impl, "_write_phase_progress", side_effect=lambda *_: entered.set()):
+                thread = threading.Thread(
+                    target=phases_impl._publish_verify_progress, args=(None, done), daemon=True,
+                )
+                thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                t0 = time.monotonic()
+                done.set()
+                thread.join(timeout=2)
+                elapsed = time.monotonic() - t0
+            self.assertFalse(thread.is_alive())
+            self.assertLess(elapsed, 0.2)
+
+    def test_helper_done_wakes_mirror_and_startup_waits_immediately(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = (Path(tmp) / "omarchy-root.sfs").resolve()
+            stream.write_bytes(b"\0" * 4096)
+            pkg = (Path(tmp) / "a.pkg.tar.zst").resolve()
+            pkg.write_bytes(b"\1" * 1024)
+
+            # Mirror loop wakeup
+            entered = threading.Event()
+            done = threading.Event()
+            with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                 mock.patch.object(phases_impl, "_mirror_files", return_value=[(pkg, 1024)]), \
+                 mock.patch.object(phases_impl, "_verify_unit_property", return_value="activating"), \
+                 mock.patch.object(phases_impl, "_mirror_bytes_hashed", return_value=512), \
+                 mock.patch.object(phases_impl, "_write_phase_progress", side_effect=lambda *_: entered.set()):
+                thread = threading.Thread(
+                    target=phases_impl._publish_verify_progress, args=(None, done), daemon=True,
+                )
+                thread.start()
+                self.assertTrue(entered.wait(timeout=2))
+                t0 = time.monotonic()
+                done.set()
+                thread.join(timeout=2)
+                self.assertLess(time.monotonic() - t0, 0.2)
+
+            # _verify_state_when_started retry loop wakeup + short-circuit
+            probed = threading.Event()
+            done2 = threading.Event()
+
+            def fake_prop(*_args):
+                probed.set()
+                return "inactive"
+
+            with mock.patch.object(phases_impl, "_verify_unit_property", side_effect=fake_prop) as show:
+                thread = threading.Thread(
+                    target=phases_impl._verify_state_when_started,
+                    args=(phases_impl.MIRROR_VERIFY_UNIT, done2),
+                    daemon=True,
+                )
+                thread.start()
+                self.assertTrue(probed.wait(timeout=2))
+                t0 = time.monotonic()
+                done2.set()
+                thread.join(timeout=2)
+                self.assertLess(time.monotonic() - t0, 0.15)
+                self.assertEqual(show.call_count, 1)
+
+            # Already-set event makes _publish_verify_progress skip systemctl entirely
+            done3 = threading.Event()
+            done3.set()
+            with mock.patch.object(phases_impl, "_verify_unit_property") as show:
+                phases_impl._publish_verify_progress(None, done3)
+            show.assert_not_called()
+
 
 class PrepareInstallTargetTest(unittest.TestCase):
     """prepare_install_target wires the checks together per install mode."""
@@ -281,7 +363,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         for name in ("verify_protected_mounts", "verify_install_medium",
-                     "verify_root_image_layout", "verify_pre_mounted_root_empty"):
+                     "verify_root_image_layout", "verify_pre_mounted_root_empty", "_release_install_disk"):
             patch = mock.patch.object(
                 phases_impl, name, side_effect=lambda *a, _n=name, **k: self.calls.append(_n)
             )
@@ -294,17 +376,41 @@ class PrepareInstallTargetTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_full_disk_checks_json_layout_then_image(self):
-        ctx = types.SimpleNamespace(
-            is_protected=False, target=Path("/mnt"),
-            user_configuration={"disk_config": btrfs_root_layout()},
+    def full_disk(self, disk_encryption, user_credentials):
+        return types.SimpleNamespace(
+            is_protected=False, target=Path("/mnt"), omarchy_install={},
+            user_configuration={"disk_config": {**btrfs_root_layout(), "disk_encryption": disk_encryption}},
+            user_credentials=user_credentials,
         )
+
+    def test_full_disk_checks_json_layout_then_image(self):
+        ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
         phases_impl.prepare_install_target(ctx)
-        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium"])
+        self.assertEqual(self.calls, ["verify_root_image_layout", "verify_install_medium", "_release_install_disk"])
+
+    def test_an_install_that_would_not_be_encrypted_fails_before_the_disk(self):
+        # Every install is encrypted: an autoinstall configuration that asks
+        # for none, or gives archinstall no passphrase to format with, stops.
+        for disk_encryption, credentials in (
+            (None, {"encryption_password": "pw"}),
+            ({"encryption_type": "no_encryption", "partitions": ["root"]}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": []}, {"encryption_password": "pw"}),
+            ({"encryption_type": "luks", "partitions": ["root"]}, {}),
+        ):
+            with self.subTest(disk_encryption=disk_encryption, credentials=credentials):
+                with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+                    phases_impl.prepare_install_target(self.full_disk(disk_encryption, credentials))
+        protected = types.SimpleNamespace(
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": None}},
+            user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
+            phases_impl.prepare_install_target(protected)
+        self.assertEqual(self.calls, ["verify_root_image_layout"] * 4)
 
     def test_protected_checks_real_mounts_then_image(self):
         ctx = types.SimpleNamespace(
-            is_protected=True, target=Path("/mnt"),
+            is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         phases_impl.prepare_install_target(ctx)
@@ -327,6 +433,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.ctx = types.SimpleNamespace(
             is_protected=True, target=Path("/mnt"), state_dir=Path(tmp.name) / "state",
+            omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
         )
         self.calls = []
@@ -525,7 +632,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         phases_impl._start_target_keyring_init(self.ctx)
         self.assertEqual(len(self.popens), 1)
 
-    def test_prepare_live_starts_keyring_before_disk_cleanup_when_live_keyrings_exist(self):
+    def test_prepare_live_starts_keyring_when_live_keyrings_exist(self):
         live_keyrings = Path(self.tmp.name) / "live-keyrings"
         live_keyrings.mkdir()
         (live_keyrings / "archlinux.gpg").write_bytes(b"a")
@@ -557,8 +664,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(events[0], ("keyring", live_keyrings))
-        self.assertEqual(events[1][0], "cleanup")
+        self.assertEqual(events, [("keyring", live_keyrings)])
 
     def test_prepare_live_skips_keyring_when_live_keyrings_are_missing(self):
         missing_keyrings = Path(self.tmp.name) / "empty-keyrings"
@@ -590,8 +696,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         ):
             phases_impl.prepare_live(ctx)
 
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0][0], "cleanup")
+        self.assertEqual(events, [])
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"
@@ -714,6 +819,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     ):
                         stack.enter_context(mock.patch.object(phases_impl, name))
                     stack.enter_context(mock.patch.object(phases_impl, "_platform_delta_packages", return_value=[]))
+                    stack.enter_context(mock.patch.object(phases_impl, "_sync_offline_target_db", side_effect=lambda *a: events.append("sync_offline_db")))
                     stack.enter_context(mock.patch.object(phases_impl, "_configure_limine_boot", side_effect=lambda *a: events.append("limine")))
                     stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", return_value=True))
                     stack.enter_context(mock.patch.object(phases_impl, "_start_target_keyring_init", side_effect=lambda c: events.append("start_keyring")))
@@ -730,6 +836,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     phases_impl.arch_install_system(ctx)
 
                 self.assertLess(events.index("start_keyring"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("create_users"))
                 self.assertNotIn("join_keyring", events)

@@ -169,9 +169,9 @@
         "gid": 0,
         "group": "root",
         "mode": "0o644",
-        "sha256": "e2ccf99aa04ff56bb729a7893334034e6fe4c8e75c16aa9da3b43816ba91ee01",
-        "size": 873,
-        "text": "# Static information about the filesystems.\n# See fstab(5) for details.\n\n# <file system> <dir> <type> <options> <dump> <pass>\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/         \tbtrfs     \trw,relatime,compress=zstd:3,space_cache=v2,subvol=/@\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/home     \tbtrfs     \trw,relatime,compress=zstd:3,space_cache=v2,subvol=/@home\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/var/cache/pacman/pkg\tbtrfs     \trw,relatime,compress=zstd:3,space_cache=v2,subvol=/@pkg\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/var/log  \tbtrfs     \trw,relatime,compress=zstd:3,space_cache=v2,subvol=/@log\t0 0\n\n# /dev/vda1\nUUID=41CB-390D      \t/boot     \tvfat      \trw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro\t0 2\n\n",
+        "sha256": "303f8abe34b1970582b0aa476ec9020435f095f7f849510e283030273c7346f7",
+        "size": 869,
+        "text": "# Static information about the filesystems.\n# See fstab(5) for details.\n\n# <file system> <dir> <type> <options> <dump> <pass>\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/         \tbtrfs     \trw,noatime,compress=zstd:1,space_cache=v2,subvol=/@\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/home     \tbtrfs     \trw,noatime,compress=zstd:1,space_cache=v2,subvol=/@home\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/var/cache/pacman/pkg\tbtrfs     \trw,noatime,compress=zstd:1,space_cache=v2,subvol=/@pkg\t0 0\n\n# /dev/mapper/root\nUUID=571d777d-0a7a-41cf-9c5f-3b8a0f04afb3\t/var/log  \tbtrfs     \trw,noatime,compress=zstd:1,space_cache=v2,subvol=/@log\t0 0\n\n# /dev/vda1\nUUID=41CB-390D      \t/boot     \tvfat      \trw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro\t0 2\n\n",
         "type": "file",
         "uid": 0,
         "user": "root"

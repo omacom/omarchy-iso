@@ -111,7 +111,7 @@ check_systemd_boot_esp() {
       ssh_sudo "ls /boot/EFI/Linux/omarchy-*.efi | grep -v -e '-${OLD_ID:0:8}-' -e '-${FOREIGN_ID:0:8}-' | grep -q ."
   fi
   check "systemd-boot stays on the ESP $when" \
-    ssh_sudo "test -s /boot/EFI/systemd/systemd-bootx64.efi -a -f /boot/loader/loader.conf"
+    ssh_sudo "test -s /boot/EFI/systemd/systemd-boot${EFI_ARCH}.efi -a -f /boot/loader/loader.conf"
   ssh_sudo "ls -l /boot/EFI/Linux" >"$RUN_DIR/esp-linux.${when// /-}" || true
 }
 
@@ -169,16 +169,13 @@ reset_phase() {
   start_vm_from_base "${authorize_ssh[@]}"
   wait_for_ssh "$BOOT_TIMEOUT"
 
-  # The encrypted variant only reaches here because the boot passphrase was
-  # typed and SSH then answered -- but prove the disk is genuinely encrypted at
-  # rest and unlocked, not just that a prompt appeared. A plain install has no
-  # LUKS volume, so these run only for the encrypted variant.
-  if [[ ${ENCRYPT:-false} == true ]]; then
-    check "disk carries a LUKS volume at rest" \
-      ssh_sudo 'blkid | grep -q crypto_LUKS'
-    check "root runs on an unlocked dm-crypt device" \
-      ssh_sudo 'lsblk -no TYPE | grep -qx crypt'
-  fi
+  # The install only reaches here because the boot passphrase was typed and
+  # SSH then answered -- but prove the disk is genuinely encrypted at rest and
+  # unlocked, not just that a prompt appeared.
+  check "disk carries a LUKS volume at rest" \
+    ssh_sudo 'blkid | grep -q crypto_LUKS'
+  check "root runs on an unlocked dm-crypt device" \
+    ssh_sudo 'lsblk -no TYPE | grep -qx crypt'
 
   fixture_shared_esp
 
@@ -188,14 +185,11 @@ reset_phase() {
   capture_console "success-reset-confirm"
   ssh_guest "printf 'reset\r' >/tmp/reset.in"
 
-  # An encrypted install re-keys its LUKS volume during staging, and asks for
-  # the current passphrase before it will (stage_luks_rekey). Nothing else
-  # answers that prompt, so the reset would sit at it until the timeout below;
-  # a plain install never shows it.
-  if [[ ${ENCRYPT:-false} == true ]]; then
-    wait_for_reset_output "encryption passphrase" 120
-    ssh_guest "printf '%s\r' '$GUEST_PASSWORD' >/tmp/reset.in"
-  fi
+  # The reset re-keys the LUKS volume during staging, and asks for the current
+  # passphrase before it will (stage_luks_rekey). Nothing else answers that
+  # prompt, so the reset would sit at it until the timeout below.
+  wait_for_reset_output "encryption passphrase" 120
+  ssh_guest "printf '%s\r' '$GUEST_PASSWORD' >/tmp/reset.in"
 
   # Staging clones @factory, rebuilds the UKI in a chroot, and reworks the
   # ESP; only then does the reboot prompt appear.

@@ -37,7 +37,7 @@ from archinstall.lib.log import debug
 # here: in the install VM the image write onto the virtio disk takes
 # 6.7-7.5 s with it and 5.0 s without, although a plain dd of zeros is
 # faster with it (2.3 s against 3.4 s).
-OPEN_FLAGS = ["--persistent", "--allow-discards", "--perf-no_read_workqueue"]
+from .luks_calibration import OPEN_FLAGS
 # The same options as the busybox encrypt hook and crypttab spell them.
 CMDLINE_OPTIONS = "allow-discards,no-read-workqueue"
 
@@ -151,17 +151,22 @@ def _run_command(self, cmd: str, peek_output: bool = False):
 
 
 _deferred_keyslots: list | None = None
+_staged_keyslot: bool = False
 
 
 @contextmanager
-def defer_argon2_keyslot() -> Iterator[list]:
+def defer_argon2_keyslot(*, staged_keyslot: bool = False) -> Iterator[list]:
     """Allow Luks2.encrypt inside this block to defer Argon2id slot-0
     enrollment so the orchestrator can overlap it with post-image-write setup.
+    When staged_keyslot is True (deferred provisioning), format the throwaway
+    keyslot synchronously with minimal PBKDF2 instead.
     Standalone callers outside this block stay synchronous."""
-    global _deferred_keyslots
+    global _deferred_keyslots, _staged_keyslot
     previous = _deferred_keyslots
+    previous_staged = _staged_keyslot
     collected: list = []
     _deferred_keyslots = collected
+    _staged_keyslot = staged_keyslot
     try:
         yield collected
     except BaseException:
@@ -170,6 +175,7 @@ def defer_argon2_keyslot() -> Iterator[list]:
         raise
     finally:
         _deferred_keyslots = previous
+        _staged_keyslot = previous_staged
 
 
 def _with_calibration(original_encrypt):
@@ -177,59 +183,50 @@ def _with_calibration(original_encrypt):
         from archinstall.lib.disk import luks
         from .luks_calibration import (
             DeferredKeyslot,
-            can_defer_keyslot,
-            deferred_format_command,
-            format_command,
             new_volume_key,
-            stop_calibration,
+            run_luks_format,
         )
-        # When deferring Argon2id enrollment, stop any in-flight calibration
-        # immediately rather than waiting ~2-3s for it: fast_cmd uses minimal
-        # PBKDF2, and the background enrollment after image-write uses either
-        # the cached result (if calibration already finished) or --iter-time.
-        if _deferred_keyslots is not None and can_defer_keyslot():
-            stop_calibration(wait=0)
-        else:
-            stop_calibration()
         original_run = luks.run
         volume_key = new_volume_key()
-        temp_keyfile: Path | None = None
         deferred_entry: DeferredKeyslot | None = None
+        calibration_stopped = False
 
         # Keep archinstall's passphrase/key-file handling, return value and
         # error handling intact. Only adjust its format argv, for this call.
         def calibrated_run(command, *run_args, **run_kwargs):
-            nonlocal temp_keyfile, deferred_entry
+            nonlocal deferred_entry, calibration_stopped
             input_data = run_kwargs.get("input_data")
-            if (_deferred_keyslots is not None and deferred_entry is None
-                    and isinstance(input_data, (bytes, bytearray)) and input_data):
-                candidate_temp = new_volume_key(256)
-                split = deferred_format_command(command, volume_key, candidate_temp)
-                if split is not None:
-                    fast_cmd, enroll_cmd, kill_cmd = split
-                    temp_keyfile = candidate_temp
-                    device = command[command.index("luksFormat") + 1]
-                    no_input_kwargs = {k: v for k, v in run_kwargs.items() if k != "input_data"}
-                    result = original_run(fast_cmd, *run_args, **no_input_kwargs)
-                    deferred_entry = DeferredKeyslot(
-                        device=device,
-                        volume_key=volume_key,
-                        temp_keyfile=temp_keyfile,
-                        enroll_cmd=enroll_cmd,
-                        kill_cmd=kill_cmd,
-                        passphrase=bytes(input_data),
-                    )
-                    return result
-                candidate_temp.unlink(missing_ok=True)
-            return original_run(format_command(command, volume_key), *run_args, **run_kwargs)
+
+            def run_deferred(cmd: list[str]):
+                no_input_kwargs = {k: v for k, v in run_kwargs.items() if k != "input_data"}
+                return original_run(cmd, *run_args, **no_input_kwargs)
+
+            def run_sync(cmd: list[str]):
+                return original_run(cmd, *run_args, **run_kwargs)
+
+            result, entry = run_luks_format(
+                command,
+                volume_key=volume_key,
+                passphrase=input_data if isinstance(input_data, (bytes, bytearray)) else None,
+                run_deferred=run_deferred,
+                run_sync=run_sync,
+                allow_defer=_deferred_keyslots is not None and deferred_entry is None,
+                staged_keyslot=_staged_keyslot,
+                stop_calibration_first=not calibration_stopped,
+            )
+            calibration_stopped = True
+            if entry is not None:
+                deferred_entry = entry
+            return result
 
         luks.run = calibrated_run
         try:
             result = original_encrypt(self, *args, **kwargs)
         except BaseException:
-            volume_key.unlink(missing_ok=True)
-            if temp_keyfile is not None:
-                temp_keyfile.unlink(missing_ok=True)
+            if deferred_entry is not None:
+                deferred_entry.abort()
+            else:
+                volume_key.unlink(missing_ok=True)
             raise
         finally:
             luks.run = original_run
@@ -375,12 +372,11 @@ def with_cmdline_options(cmdline: str) -> str:
     (rd.luks.name= / rd.luks.options=), leaving anything else untouched.
 
     Limine boots the pre-built UKI with this cmdline (limine-entry-tool
-    writes it into the entry, overriding the UKI's embedded one). That
-    initramfs has the systemd hooks, which ignore cryptdevice= and would wait
-    on root=/dev/mapper/root forever; the rd.luks.* parameters make it
-    unlock the same partition under the same mapper name. A later
-    limine-mkinitcpio rebuild from the busybox drop-ins reads cryptdevice=
-    and ignores rd.luks.*, so one cmdline serves both initramfs flavours."""
+    writes it into the entry, overriding the UKI's embedded one). Legacy
+    Plymouth pre-built UKIs use systemd hooks, which ignore cryptdevice= and
+    need rd.luks.* to unlock the partition, whereas busybox omarchy-splash
+    UKIs and later limine-mkinitcpio rebuilds read cryptdevice= and ignore
+    rd.luks.*, so one cmdline serves both initramfs flavours."""
     out = []
     extra = []
     tokens = cmdline.split()

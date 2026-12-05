@@ -107,7 +107,8 @@ bash -n "$ROOT/builder/build-root-image.sh" || fail "build-root-image.sh has a s
 (
   eval "$(sed -n '/^layer_path() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")"
   eval "$(sed -n '/^write_layer() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")"
-  output="$work/iso/omarchy-root.img.zst"
+  # shellcheck disable=SC2034 # read by layer_path, taken out of the builder
+  output="$work/iso/omarchy-root.sfs"
   mkdir -p "$work/iso" "$work/upper/etc"
   echo fast >"$work/upper/etc/test"
   OMARCHY_FAST_COMPRESSION=1 write_layer "$work/upper" aarch64-n1x >/dev/null

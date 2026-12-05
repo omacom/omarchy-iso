@@ -19,12 +19,6 @@ bash -n "$layout"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-
-# bash -n accepts a script whose quotes end in the wrong place if the result
-# still parses. An apostrophe in a comment once ended vm-seal's guest script,
-# and the runner ran the rest itself. shellcheck reports where that happens.
-command -v shellcheck >/dev/null || fail "shellcheck is not installed"
-shellcheck -S warning "$ROOT"/test/vm-image/* || fail "shellcheck found problems in test/vm-image"
 equal() { [[ $2 == "$3" ]] || fail "$1: got '$2', expected '$3'"; }
 refused() { # description, command...: it has to fail and say why
   local what=$1; shift
@@ -95,6 +89,7 @@ equal "edge: files published" "$(cd "$tmp/out" && find . -type f | sort | paste 
 equal "edge: the ISO and the image each have a checksum file" "$(cd "$dir" && ls ./*.sha256 | wc -l)" "2"
 equal "edge: the image is the sealed disk" "$(cat "$dir/omarchy-edge-2026.10.09.431.qcow2")" "base.qcow2 of sealed-edge"
 (cd "$dir/unpacked" && sha256sum -c --quiet SHA256SUMS) || fail "edge: SHA256SUMS does not match the unpacked files"
+# shellcheck disable=SC2010 # names nightly-layout wrote
 equal "edge: SHA256SUMS covers every file beside it" \
   "$(awk '{ print $2 }' "$dir/unpacked/SHA256SUMS" | sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | grep -v SHA256SUMS | sort | paste -sd' ')"
 cmp -s "$dir/unpacked/vm-boot" "$ROOT/test/vm-image/vm-boot" || fail "edge: the published vm-boot is not the repository's"
@@ -241,6 +236,7 @@ STUB
   fetched "$fetch" omacom/omarchy-iso 7 nightly-edge-7 "$tmp/fetched" >/dev/null
   equal "fetch: the files of the artifact" "$(cd "$tmp/fetched" && find . -type f | sort | paste -sd' ')" "./edge/1/omarchy-edge-1.qcow2 ./edge/latest.json"
   grep -q "/artifacts/12/zip" "$tmp/fetch.log" || fail "fetch: of two artifacts with one name, the newer was not the one fetched"
+  # shellcheck disable=SC2010 # names mktemp made
   equal "fetch: nothing left behind" "$(ls "$tmp" | grep -c 'nightly-fetch\.')" "0"
 
   : >"$tmp/fetch.log"; rm -f "$tmp/failed"
@@ -264,21 +260,56 @@ bash -n "$named"
 mkdir -p "$tmp/iso-curl"
 cat >"$tmp/iso-curl/curl" <<'STUB'
 #!/bin/bash
-echo "${@: -1}" >>"$ISO_LOG"
+url=${@: -1}
+echo "$url" >>"$ISO_LOG"
 [[ $ISO_STATUS == down ]] && { printf 000; echo "curl: (6) Could not resolve host" >&2; exit 6; }
-printf '%s' "$ISO_STATUS"
+if [[ -n ${ISO_FOUND:-} ]]; then
+  [[ ${url##*/} == "$ISO_FOUND" ]] && printf 200 || printf 404
+else
+  printf '%s' "$ISO_STATUS"
+fi
 STUB
 chmod +x "$tmp/iso-curl/curl"
-iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" "$named" "$2"; }
+iso_name() { env PATH="$tmp/iso-curl:$PATH" ISO_LOG="$tmp/iso.log" ISO_STATUS="$1" ISO_FOUND="${3:-}" "$named" "$2"; }
 
 : >"$tmp/iso.log"
 equal "iso name: a release published with its architecture" "$(iso_name 200 4.5.0)" "omarchy-4.5.0-x86.iso"
 equal "iso name: the -x86 name is the one asked for" "$(cat "$tmp/iso.log")" "https://iso.example/omarchy-4.5.0-x86.iso"
 equal "iso name: a release from before 4.5.0" "$(iso_name 404 4.0.6)" "omarchy-4.0.6.iso"
+equal "iso name: a hyphenated RC published with -x86" "$(iso_name "" 4.6.0-rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: an unhyphenated RC input finds the hyphenated -x86 ISO" "$(iso_name "" 4.6.0rc1 omarchy-4.6.0-rc1-x86.iso)" "omarchy-4.6.0-rc1-x86.iso"
+equal "iso name: a hyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0-rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
+equal "iso name: an unhyphenated RC input finds an older unhyphenated ISO" "$(iso_name "" 4.5.0rc1 omarchy-4.5.0rc1.iso)" "omarchy-4.5.0rc1.iso"
 refused "iso name: another answer than 200 or 404" iso_name 503 4.5.0
 grep -q 'answered 503' "$tmp/refused.err" || fail "iso name: the answer was not named"
 refused "iso name: a network error" iso_name down 4.5.0
 grep -q 'could not reach' "$tmp/refused.err" || fail "iso name: a network error was not reported as one"
+
+# upgrade-test.yml's version regex accepts stable releases and both RC spellings.
+upgrade_re=$(sed -nE 's/.*\[\[ \$version =~ ([^ ]+) \]\].*/\1/p' "$ROOT/.github/workflows/upgrade-test.yml")
+[[ -n $upgrade_re ]] || fail "upgrade-test: version regex not found"
+for v in 4.5.0 4.0.6 4.6.0-rc1 4.5.0rc1; do
+  [[ $v =~ $upgrade_re ]] || fail "upgrade-test: version regex rejected $v"
+done
+for v in 4.6.0--rc1 4.6.0-rc 4.6.0rc 4.6.0-beta1 ../4.6.0; do
+  [[ ! $v =~ $upgrade_re ]] || fail "upgrade-test: version regex accepted $v"
+done
+
+# ------------------------------------------------------------- release-kernel
+# upgrade-test.yml installs a release with the kernel it shipped.
+kernel="$ROOT/test/vm-image/release-kernel"
+bash -n "$kernel"
+equal "kernel: a release before 4.0.4 installed linux" "$("$kernel" 4.0.3)" "linux"
+equal "kernel: 4.0.4 moved to linux-omarchy" "$("$kernel" 4.0.4)" "linux-omarchy"
+equal "kernel: a later release" "$("$kernel" 4.5.0)" "linux-omarchy"
+equal "kernel: a hyphenated RC counts as its release" "$("$kernel" 4.5.0-rc2)" "linux-omarchy"
+equal "kernel: an unhyphenated RC counts as its release" "$("$kernel" 4.6.0rc1)" "linux-omarchy"
+equal "kernel: an RC of a release before 4.0.4" "$("$kernel" 4.0.3rc1)" "linux"
+"$kernel" 4.0.3 >/dev/null || fail "kernel: a release before 4.0.4 is not answered successfully"
+refused "kernel: something other than a version" "$kernel" ../4.0.4
+refused "kernel: a suffix other than an RC" "$kernel" 4.0.4-beta1
+grep -qE '^ +kernel=\$\(\./test/vm-image/release-kernel "\$version"\)$' "$ROOT/.github/workflows/upgrade-test.yml" ||
+  fail "upgrade-test: the install no longer takes its kernel from release-kernel"
 
 # -------------------------------------------------------------- nightly-rclone
 wrapped="$ROOT/test/vm-image/nightly-rclone"
@@ -326,6 +357,7 @@ head -c 300000 /dev/urandom >"$cdn/built/unpacked/vmlinuz"
 cp -r "$cdn/built" "$cdn/served"
 cat >"$cdn/bin/curl" <<'STUB'
 #!/bin/bash
+printf '%s\n' "$@" >"$CDN/args"
 file=${*: -1}
 file=${file#https://cdn.test/1/}
 count=$CDN/count/${file//\//_}
@@ -338,12 +370,18 @@ fi
 cat "$CDN/served/$file"
 STUB
 chmod +x "$cdn/bin/curl"
-checked() { rm -f "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
+checked() { rm -f "$cdn/args" "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
 fetches() { cat "$cdn/count/${1//\//_}"; }
+
+curl_opt() { awk -v opt="$1" '$0 == opt { if (getline > 0) print; exit }' "$cdn/args"; }
 
 out=$(checked)
 [[ $out == *"2 files published and checked"* ]] || fail "cdn: a clean publish did not pass: $out"
 [[ $out != *::warning::* ]] || fail "cdn: a clean publish was reported as a retry"
+equal "cdn: curl bounds connect time" "$(curl_opt --connect-timeout)" "30"
+equal "cdn: curl bounds total transfer time" "$(curl_opt --max-time)" "600"
+equal "cdn: curl keeps stall speed limit" "$(curl_opt --speed-limit)" "1024"
+equal "cdn: curl keeps stall speed time" "$(curl_opt --speed-time)" "60"
 
 out=$(checked CDN_BROKEN=unpacked/vmlinuz) || fail "cdn: a transfer that broke once failed the check"
 [[ $out == *"::warning::the CDN check needed a retry for 1 file(s): unpacked/vmlinuz"* ]] ||
@@ -362,12 +400,26 @@ cp "$cdn/built/a.iso" "$cdn/served/a.iso"
 
 refused "cdn: nothing to check" env PATH="$cdn/bin:$PATH" CDN="$cdn" "$checker" "$tmp/no-such-dir" https://cdn.test/1
 
+# publish runs on the amd64 Namespace runner: GitHub hosted runners crawl
+# fetching multi-gigabyte files back from Cloudflare's CDN.
+publish_runner=$(awk '
+  /^jobs:$/ { jobs = 1; next }
+  /^[^ #]/ { jobs = 0; in_publish = 0 }
+  jobs && /^  [A-Za-z0-9_-]+: *(#.*)?$/ { job = $1; sub(/:.*/, "", job); in_publish = (job == "publish") }
+  in_publish && /^    runs-on:/ {
+    sub(/^    runs-on: */, ""); sub(/ +#.*$/, ""); gsub(/["\047]/, "")
+    print; exit
+  }
+' "$ROOT/.github/workflows/nightly-build.yml")
+equal "publish runs on the amd64 Namespace runner" "$publish_runner" "namespace-profile-linux-amd64-16x32"
+
 # ------------------------------------------------------------ the install test
 # The harness is a script that starts a VM when it is read; take the two
 # functions out of it.
 eval "$(sed -n '/^detect_packages() {$/,/^}$/p; /^installed_system_started() {$/,/^}$/p' "$harness")"
 declare -F detect_packages installed_system_started >/dev/null || fail "the harness no longer has detect_packages and installed_system_started"
 
+# shellcheck disable=SC2034,SC2154 # detect_packages reads ISO and sets the package names
 packages_of() { ISO=$1; detect_packages; echo "$RUNTIME_PACKAGE $SETTINGS_PACKAGE"; }
 equal "an edge ISO installs the -dev packages" "$(packages_of release/omarchy-2026.10.09-x86_64-edge.iso)" "omarchy-dev omarchy-settings-dev"
 equal "a dev ISO installs the -dev packages" "$(packages_of release/omarchy-2026.10.09-x86_64-dev.iso)" "omarchy-dev omarchy-settings-dev"
@@ -385,5 +437,55 @@ if installed_system_started "$tmp/serial"; then fail "loading Limine counts as h
 printf '%s\r\n' 'BdsDxe: starting Boot0005 "Limine" from HD(1,GPT,774175D2,0x800,0x400000)/\EFI\limine\limine_x64.efi' >>"$tmp/serial"
 installed_system_started "$tmp/serial" || fail "the installed system's Limine starting is not noticed"
 if installed_system_started "$tmp/no-such-log"; then fail "a missing serial log counts as a started system"; fi
+
+
+# ------------------------------------------------------------ vm-seal autologin
+# vm-seal seals both edge (omarchy-system-login / greetd) and older stable
+# releases (4.5.0, SDDM without omarchy-system-login).
+seal_autologin=$(awk '
+  /^  if command -v omarchy-system-login / { in_block = 1 }
+  in_block { print; if (/^  fi$/) exit }
+' "$ROOT/test/vm-image/vm-seal")
+[[ $seal_autologin == *omarchy-system-login* && $seal_autologin == *autologin.conf* ]] ||
+  fail "could not extract vm-seal autologin block"
+
+run_seal_autologin() {
+  local mode=$1 dir="$tmp/seal-$1" body
+  mkdir -p "$dir/bin"
+  ln -sf "$(command -v install)" "$dir/bin/install"
+  case $mode in
+    greetd)
+      cat >"$dir/bin/omarchy-system-login" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >"$SEAL_LOG"
+STUB
+      chmod +x "$dir/bin/omarchy-system-login"
+      ;;
+    sddm)
+      printf '#!/bin/bash\nexit 0\n' >"$dir/bin/sddm"
+      chmod +x "$dir/bin/sddm"
+      ;;
+    none) ;;
+  esac
+  # Quote the rewritten path via SEAL_ROOT so TMPDIR values with spaces work,
+  # and keep PATH strictly to $dir/bin so real host binaries never leak in.
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${seal_autologin//\/etc\/sddm.conf.d\/autologin.conf/'"$SEAL_ROOT/etc/sddm.conf.d/autologin.conf"'}
+  # shellcheck disable=SC2016 # $SEAL_ROOT expands inside the subshell below
+  body=${body//install -d \/etc\/sddm.conf.d/'install -d "$SEAL_ROOT/etc/sddm.conf.d"'}
+  env -i PATH="$dir/bin" SEAL_ROOT="$dir" SEAL_LOG="$dir/calls" "$BASH" -ec "$body"
+}
+
+run_seal_autologin greetd || fail "vm-seal autologin failed with omarchy-system-login"
+equal "vm-seal uses omarchy-system-login when present" "$(cat "$tmp/seal-greetd/calls")" "omarchy --autologin"
+
+run_seal_autologin sddm || fail "vm-seal autologin failed on SDDM release without omarchy-system-login"
+equal "vm-seal writes SDDM autologin.conf when omarchy-system-login is absent" \
+  "$(tr '\n' '|' <"$tmp/seal-sddm/etc/sddm.conf.d/autologin.conf")" \
+  "[Autologin]|User=omarchy|Session=omarchy.desktop|"
+
+refused "vm-seal fails when neither omarchy-system-login nor sddm exists" run_seal_autologin none
+grep -Fxq "vm-seal: neither omarchy-system-login nor sddm found" "$tmp/refused.err" ||
+  fail "vm-seal missing-login diagnostic mismatch: $(cat "$tmp/refused.err")"
 
 echo "nightly tests passed"

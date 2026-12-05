@@ -4,7 +4,7 @@
 # drives the real interactive install flow the way a user would — reading
 # each screen through QMP screendumps + OCR, and answering with virtual
 # keystrokes. Nothing in the product is bypassed or stubbed: the configurator
-# wizard, install dashboard, reboot prompt, and SDDM login are all exercised.
+# wizard, install dashboard, reboot prompt, and login screen are all exercised.
 #
 # After first boot it logs into a console TTY (typed, like everything else)
 # to authorize an SSH key, snapshots the installed disk, then boots a
@@ -16,7 +16,6 @@
 #   --keyboard LABEL   English (US/UK), Japanese, Japanese (US keyboard), Korean,
 #                      or Chinese (Simplified, Pinyin), Taiwan (Zhuyin) or Hong Kong (Cangjie).
 #                      OMARCHY_PATH must be the source tree used to build the ISO.
-#   --encrypt          Drive the encrypted install flow (default: unencrypted)
 #   --provision              Drive the deferred-provisioning install flow: no user during install, the
 #                      first boot runs omarchy-provision-owner and creates it there
 #   --oem              Test an OEM ISO: it installs onto the VM's one disk with
@@ -26,8 +25,12 @@
 #                      --oem-config): first boot is then expected to carry its
 #                      branding, and to end on its agreement where it has one
 #   --free-space       Install into the free space of a synthetic Windows-style
-#                      disk (existing ESP + data partition kept) and verify the
-#                      existing partitions survive
+#                      disk (existing ESP + data partition kept, a Windows Boot
+#                      Manager entry in the firmware) and verify the existing
+#                      partitions survive
+#   --require-boot-beside-windows
+#                      With --free-space: fail unless the installed runtime boots
+#                      systemd-boot from Windows' ESP (omarchy-boot-partitions)
 #   --reuse-base       Skip the install phase if a base image already exists
 #   --install-only     Stop after producing the installed base image
 #   --sync-omarchy DIR Push DIR's test suite into the guest before running
@@ -50,11 +53,15 @@ SSH_PORT=2222
 MEMORY=8192
 INSTALL_TIMEOUT=2400
 BOOT_TIMEOUT=600
-ENCRYPT=false
 PROVISION=false
 OEM=false
 OEM_CONFIG=""
 FREE_SPACE=false
+REQUIRE_BESIDE_WINDOWS=false
+# The disk's PCI address, fixed where the firmware holds a boot entry for it
+# (--free-space): OVMF keeps an entry in BootOrder only while its device path
+# matches a device QEMU boots from.
+DISK_ADDR=""
 REUSE_BASE=false
 INSTALL_ONLY=false
 KEEP_RUNNING=false
@@ -102,13 +109,13 @@ GUEST_HOSTNAME="omarchy-vm"
 while (($#)); do
   case "$1" in
     --keyboard) KEYBOARD_LABEL="$2"; shift ;;
-    --encrypt) ENCRYPT=true ;;
     --provision) PROVISION=true ;;
     # An OEM install is a deferred-provisioning install nobody answers for:
     # always full-disk and encrypted (the configurator's --oem path).
-    --oem) OEM=true; PROVISION=true; ENCRYPT=true ;;
+    --oem) OEM=true; PROVISION=true ;;
     --oem-config) OEM_CONFIG="$2"; shift ;;
-    --free-space) FREE_SPACE=true ;;
+    --free-space) FREE_SPACE=true; DISK_ADDR=0x10 ;;
+    --require-boot-beside-windows) REQUIRE_BESIDE_WINDOWS=true ;;
     --reuse-base) REUSE_BASE=true ;;
     --install-only) INSTALL_ONLY=true ;;
     --keep-running) KEEP_RUNNING=true ;;
@@ -166,6 +173,11 @@ if [[ -n $OEM_CONFIG ]]; then
 fi
 
 omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng
+# --free-space writes a stand-in Windows Boot Manager onto its disk's ESP, and
+# its firmware entry with EDK2's shell.
+if $FREE_SPACE; then
+  omarchy-pkg-add mtools edk2-shell
+fi
 # --battery and --acpi-hid compile their SSDT with iasl.
 if $BATTERY || ((${#ACPI_HIDS[@]})); then
   omarchy-pkg-add acpica
@@ -178,7 +190,9 @@ BASE_NAME="$(basename "$ISO" .iso)"
 if [[ $KEYBOARD_LABEL != "English (US)" ]]; then
   BASE_NAME+="-$(printf '%s' "$KEYBOARD_LABEL" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')"
 fi
-$ENCRYPT && BASE_NAME+="-encrypted"
+# Every install is encrypted; the name still says so, so a saved guest from
+# before, unencrypted, is never reused as one.
+BASE_NAME+="-encrypted"
 $PROVISION && BASE_NAME+="-provision"
 $FREE_SPACE && BASE_NAME+="-free-space"
 $NO_NETWORK && BASE_NAME+="-no-network"
@@ -371,11 +385,11 @@ DSL
   [[ -n $CPU_ID ]] && log "Fake CPU identity: $CPU_ID"
   ((${#SMBIOS[@]})) && log "Fake DMI identity: ${SMBIOS[*]}"
   if ((${#FAKE_PCI[@]})); then
-    fake_args+=(-object "memory-backend-memfd,id=fakepcimem,size=${MEMORY}M,share=on" -numa node,memdev=fakepcimem)
+    fake_args+=(-object "memory-backend-memfd,id=fakepcimem,size=${MEMORY}M,share=on" -numa "node,memdev=fakepcimem")
     log "Fake PCI hardware: ${FAKE_PCI[*]}"
   fi
 
-  local net_args=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-net-pci,netdev=net0)
+  local net_args=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device "virtio-net-pci,netdev=net0")
   $NO_NETWORK && net_args=(-nic none)
 
   qemu-system-x86_64 \
@@ -386,7 +400,7 @@ DSL
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$BASE_OVMF" \
     -drive file="$disk",format=qcow2,if=none,id=drive0 \
-    -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    -device "virtio-blk-pci,drive=drive0,bootindex=1${DISK_ADDR:+,addr=$DISK_ADDR}" \
     -device virtio-vga \
     -display none \
     -vnc 127.0.0.1:5 \
@@ -407,9 +421,12 @@ DSL
 
 ocr_screen() {
   local shot="$RUN_DIR/.screen.ppm" prepped="$RUN_DIR/.screen.png"
+  local fail_rc=0
+  [[ ${OCR_STRICT:-0} == 1 ]] && fail_rc=1
 
+  rm -f "$shot" "$prepped"
   screendump "$shot"
-  [[ -s $shot ]] || return 0
+  [[ -s $shot ]] || return "$fail_rc"
   # Black on white: the negated grays alone read the focused button on the
   # finished install, dark text on a light bar, as "Reboot Nou".
   # Gray by the brightest channel, not by luminance: kmscon draws the form's
@@ -417,8 +434,8 @@ ocr_screen() {
   # brightened them to its palette, and by luminance they fall with the dim
   # hints the harness must not read. --psm 4, a column of lines: as one block
   # of text (6) a lone thin prompt under the logo is dropped.
-  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return 0
-  tesseract "$prepped" - --psm 4 2>/dev/null || true
+  magick "$shot" -grayscale Brightness -negate -resize 150% -threshold "${OCR_THRESHOLD:-50}%" "$prepped" 2>/dev/null || return "$fail_rc"
+  tesseract "$prepped" - --psm 4 2>/dev/null || return "$fail_rc"
 }
 
 # Wait until the console shows the given text. Saves the offending screen as
@@ -733,9 +750,10 @@ verify_desktop_shortcuts() {
 }
 
 verify_universal_clipboard_shortcuts() {
-  local copy_token="OmarchyUniversalCopy$(date +%s)"
-  local paste_token="OmarchyUniversalPaste$(date +%s)"
-  local terminal_token="OmarchyTerminalPaste$(date +%s)"
+  local copy_token paste_token terminal_token
+  copy_token="OmarchyUniversalCopy$(date +%s)"
+  paste_token="OmarchyUniversalPaste$(date +%s)"
+  terminal_token="OmarchyTerminalPaste$(date +%s)"
   local terminal_result="/tmp/omarchy-universal-terminal-paste"
 
   cleanup_shortcut_state
@@ -912,16 +930,7 @@ drive_configurator() {
       press ret
     fi
     wait_for_screen "recovery possible" 60
-    capture_console "success-installer-04-prepare-disk-warning-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c
-      # The toggled confirm ("Yes, install without encryption") is a highlighted
-      # button OCR cannot read, so don't wait for it. A failed toggle still
-      # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-      # and SSH never comes up.
-      sleep 2
-      capture_console "success-installer-05-prepare-disk-warning-unencrypted"
-    fi
+    capture_console "success-installer-04-prepare-disk-warning"
     press ret
     sleep 2
     capture_console "success-installer-13-install-started"
@@ -986,13 +995,7 @@ drive_configurator() {
     press ret
     # BitLocker/ESP checks and the free-space analysis run, then the confirm.
     wait_for_screen "of free space" 120
-    capture_console "success-installer-12-free-space-confirm-encrypted"
-    if ! $ENCRYPT; then
-      press ctrl-c # toggles the confirm to the unencrypted flow
-      # Same highlighted button OCR cannot read as the full-disk confirm below.
-      sleep 2
-      capture_console "success-installer-13-free-space-confirm-unencrypted"
-    fi
+    capture_console "success-installer-12-free-space-confirm"
     press ret
     sleep 2
     capture_console "success-installer-14-install-started"
@@ -1005,16 +1008,7 @@ drive_configurator() {
   fi
 
   wait_for_screen "recovery possible" 60
-  capture_console "success-installer-12-disk-warning-encrypted"
-  if ! $ENCRYPT; then
-    press ctrl-c # toggles the confirm to the unencrypted flow
-    # The toggled confirm ("Yes, install without encryption") is a highlighted
-    # button OCR cannot read, so don't wait for it. A failed toggle still
-    # surfaces: the encrypted install stalls at the LUKS prompt on first boot
-    # and SSH never comes up.
-    sleep 2
-    capture_console "success-installer-13-disk-warning-unencrypted"
-  fi
+  capture_console "success-installer-12-disk-warning"
   press ret
 
   sleep 2
@@ -1084,8 +1078,8 @@ verify_oem_setup() {
 }
 
 # The deferred-provisioning first boot runs the user form on tty1 (omarchy-provision-owner) before
-# SDDM. Encrypted deferred-provisioning installs auto-unlock from the staged keyfile, so there
-# is no LUKS prompt to answer here either way.
+# the login screen. Encrypted deferred-provisioning installs auto-unlock from the staged keyfile,
+# so there is no LUKS prompt to answer here either way.
 drive_provision_owner() {
   log "Driving the deferred-provisioning first-boot setup"
 
@@ -1214,11 +1208,37 @@ wait_for_install() {
     text=$(ocr_screen)
 
     # The button, or the line above it: dark on its light bar, the button is
-    # the one thing on the screen OCR drops in some fonts.
+    # the one thing on the screen OCR drops in some fonts. "Installed Omarchy in"
+    # renders before ttfx finishes and gum draws Reboot Now, so keep pressing
+    # Enter until the finish screen clears on two consecutive reads.
     if grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
       log "Install finished. Confirming the reboot prompt."
       capture_console "success-installer-15-reboot"
+      local confirm_waited=0 cleared=0
       press ret
+      while ((cleared < 2)); do
+        if ((confirm_waited >= 20)); then
+          capture_console "failure-installer-reboot-stuck"
+          echo "Timed out waiting for the reboot prompt to clear" >&2
+          return 1
+        fi
+        sleep 2
+        ((confirm_waited += 2))
+        local ocr_ok=0
+        text=$(OCR_STRICT=1 ocr_screen) || ocr_ok=$?
+        if ! vm_running; then
+          echo "VM exited while confirming the reboot prompt" >&2
+          return 1
+        fi
+        if ((ocr_ok != 0)); then
+          cleared=0
+        elif grep -qi "Reboot Now\|Installed Omarchy in" <<<"$text"; then
+          cleared=0
+          press ret
+        else
+          ((cleared += 1))
+        fi
+      done
       return 0
     fi
 
@@ -1259,7 +1279,7 @@ wait_for_install() {
   done
 }
 
-# Encrypted boots stop at the LUKS passphrase prompt. Plymouth's prompt isn't
+# Encrypted boots stop at the LUKS passphrase prompt. The unlock prompt isn't
 # reliably OCR-able, so type the passphrase on an interval until a console
 # login becomes reachable; early keystrokes are harmlessly discarded.
 unlock_luks() {
@@ -1371,46 +1391,30 @@ EOF
 }
 
 # Get a freshly booted system to a running Hyprland session, typing at the
-# LUKS prompt and/or SDDM greeter exactly like a user would.
+# LUKS prompt exactly like a user would.
 establish_session() {
-  if $ENCRYPT; then
-    local waited=0
-    sleep 10
-    capture_console "success-session-01-luks-prompt"
-    until ssh_guest true 2>/dev/null; do
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-luks-passphrase"
-      fi
-      press ret
-      sleep 15
-      ((waited += 16))
-
-      if ((waited >= BOOT_TIMEOUT)); then
-        capture_console "failure-session-luks-timeout"
-        echo "Timed out unlocking LUKS" >&2
-        return 1
-      fi
-    done
-    # Encrypted installs autologin once the disk is unlocked
-  else
-    wait_for_ssh "$BOOT_TIMEOUT" "failure-session-ssh-timeout"
-    sleep 5
-  fi
-
   local waited=0
-  until session_started; do
-    if ! $ENCRYPT; then
-      # SDDM remembers the user and focuses the password field
-      if ((waited == 0)); then
-        capture_console "success-session-01-login"
-      fi
-      type_text "$GUEST_PASSWORD"
-      if ((waited == 0)); then
-        capture_console "success-session-02-password"
-      fi
-      press ret
+  sleep 10
+  capture_console "success-session-01-luks-prompt"
+  until ssh_guest true 2>/dev/null; do
+    type_text "$GUEST_PASSWORD"
+    if ((waited == 0)); then
+      capture_console "success-session-02-luks-passphrase"
     fi
+    press ret
+    sleep 15
+    ((waited += 16))
+
+    if ((waited >= BOOT_TIMEOUT)); then
+      capture_console "failure-session-luks-timeout"
+      echo "Timed out unlocking LUKS" >&2
+      return 1
+    fi
+  done
+  # Installs autologin once the disk is unlocked
+
+  waited=0
+  until session_started; do
     sleep 10
     ((waited += 11))
 
@@ -1429,10 +1433,10 @@ establish_session() {
 # A synthetic Windows-style disk for the free-space install: a FAT32 ESP and
 # an ext4 data partition carrying a marker file, followed by ~76GiB of
 # unallocated space. Built without root: parted partitions the raw file, the
-# filesystems are made straight into it at their offsets. Unlike
-# omarchy-iso-test-windows-disk it has no EFI/Microsoft directory (that needs
-# mtools or a mount), so the configurator reports no Windows ESP; the
-# free-space mechanics it exercises are the same either way.
+# filesystems are made straight into it at their offsets. Its ESP holds a
+# stand-in Windows Boot Manager and fallback loader, written with mtools, so
+# systemd-boot has a Windows to list; their hashes are kept to show the install
+# left them alone.
 create_free_space_disk() {
   local disk="$1" raw="$1.raw" populate="$RUN_DIR/.preserve"
   local esp_start_mib=1 esp_size_mib=512 data_end_mib=$((20 * 1024))
@@ -1446,6 +1450,16 @@ create_free_space_disk() {
     mkpart WINDOWS_DATA ext4 "$((esp_start_mib + esp_size_mib))MiB" "${data_end_mib}MiB"
 
   mkfs.fat -F32 -n WINDOWS_ESP -C "$RUN_DIR/.esp.img" $((esp_size_mib * 1024)) >/dev/null
+  echo "Windows Boot Manager stand-in" >"$RUN_DIR/.bootmgfw.efi"
+  echo "Windows fallback loader stand-in" >"$RUN_DIR/.bootx64.efi"
+  mmd -i "$RUN_DIR/.esp.img" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot ::/EFI/BOOT
+  mcopy -i "$RUN_DIR/.esp.img" "$RUN_DIR/.bootmgfw.efi" ::/EFI/Microsoft/Boot/bootmgfw.efi
+  mcopy -i "$RUN_DIR/.esp.img" "$RUN_DIR/.bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+  # Every file on Windows' ESP, as sha256sum lists it from the ESP's root.
+  printf '%s  ./EFI/BOOT/BOOTX64.EFI\n%s  ./EFI/Microsoft/Boot/bootmgfw.efi\n' \
+    "$(sha256sum <"$RUN_DIR/.bootx64.efi" | cut -d' ' -f1)" "$(sha256sum <"$RUN_DIR/.bootmgfw.efi" | cut -d' ' -f1)" \
+    >"$RUN_DIR/windows-esp.sha256"
+  rm -f "$RUN_DIR/.bootmgfw.efi" "$RUN_DIR/.bootx64.efi"
   dd if="$RUN_DIR/.esp.img" of="$raw" bs=1M seek="$esp_start_mib" conv=notrunc,sparse status=none
   rm -f "$RUN_DIR/.esp.img"
 
@@ -1459,6 +1473,55 @@ create_free_space_disk() {
 
   qemu-img convert -f raw -O qcow2 "$raw" "$disk"
   rm -f "$raw"
+}
+
+# The firmware gets a "Windows Boot Manager" entry for the stand-in, as a
+# machine with Windows has: the installer picks Windows' ESP by that entry's
+# partition. EDK2's shell adds it with bcfg, device path and all, booted once
+# from a scratch disk ahead of the free-space disk, and powers off.
+seed_windows_boot_entry() {
+  local shell=/usr/share/edk2-shell/x64/Shell.efi seed="$RUN_DIR/.seed.img" kvm=()
+  [[ -f $shell ]] || { echo "--free-space needs EDK2's shell ($shell, edk2-shell)" >&2; return 1; }
+  [[ -w /dev/kvm ]] && kvm=(-enable-kvm)
+  cat >"$RUN_DIR/.startup.nsh" <<'NSH'
+@echo -off
+connect -r
+map -r
+for %a in 0 1 2 3 4 5 6 7
+  if exist fs%a:\EFI\Microsoft\Boot\bootmgfw.efi then
+    bcfg boot add 0 fs%a:\EFI\Microsoft\Boot\bootmgfw.efi "Windows Boot Manager"
+    bcfg boot dump
+    reset -s
+  endif
+endfor
+echo "no Windows Boot Manager to add"
+reset -s
+NSH
+  rm -f "$seed"
+  mkfs.fat -C -n SEED "$seed" 8192 >/dev/null
+  mmd -i "$seed" ::/EFI ::/EFI/BOOT
+  mcopy -i "$seed" "$shell" ::/EFI/BOOT/BOOTX64.EFI
+  mcopy -i "$seed" "$RUN_DIR/.startup.nsh" ::/startup.nsh
+  mcopy -i "$seed" "$RUN_DIR/.startup.nsh" ::/EFI/BOOT/startup.nsh
+  local qemu_rc=0
+  if ! timeout 300 qemu-system-x86_64 "${kvm[@]}" -machine q35 -m 512 -no-reboot -display none -monitor none \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+    -drive if=pflash,format=raw,file="$BASE_OVMF" \
+    -drive file="$seed",format=raw,if=none,id=seed -device virtio-blk-pci,drive=seed,bootindex=0 \
+    -drive file="$BASE_DISK",format=qcow2,if=none,id=windows -device "virtio-blk-pci,drive=windows,bootindex=1,addr=$DISK_ADDR" \
+    -serial "file:$RUN_DIR/seed-windows-entry.log"; then
+    qemu_rc=$?
+  fi
+  rm -f "$seed" "$RUN_DIR/.startup.nsh"
+  if (( qemu_rc != 0 )); then
+    echo "Seeding the Windows Boot Manager entry failed (exit $qemu_rc); see $RUN_DIR/seed-windows-entry.log" >&2
+    return 1
+  fi
+  if ! grep -q 'Windows Boot Manager' "$RUN_DIR/seed-windows-entry.log" || grep -q 'no Windows Boot Manager to add' "$RUN_DIR/seed-windows-entry.log"; then
+    echo "Couldn't give the firmware a Windows Boot Manager entry; see $RUN_DIR/seed-windows-entry.log" >&2
+    return 1
+  fi
+  log "The firmware has a Windows Boot Manager entry for the stand-in Windows"
 }
 
 # The partitions the free-space install had to leave alone, checked from
@@ -1479,19 +1542,112 @@ verify_preserved_partitions() {
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
 }
 
-# The installer trims the new root once the install timer has stopped
-# (phases_impl.trim_target). The configurator mounts and opens this target
-# itself, so only this job sees the trim reach a free-space root through its
-# mapping; the install log has the outcome.
-verify_root_trimmed() {
-  local report="$RUN_DIR/root-trim.txt"
-  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' grep -a 'trim: ' /var/log/omarchy-install.log" \
-    >"$report" 2>&1 || true
-  if ! grep -q 'trimmed in ' "$report"; then
-    echo "The free-space install did not trim its new root; see $report" >&2
+# A systemd-boot install beside Windows puts systemd-boot on Windows' own ESP
+# at /efi and its boot images on an XBOOTLDR partition at /boot. Windows' files
+# there are unchanged, nothing but systemd-boot and loader.conf was added
+# (systemd-boot keeps its random seed beside them), the stand-in Windows is in
+# systemd-boot's menu from the first boot (LoaderEntries), and Windows Boot
+# Manager's firmware entry is still in BootOrder. A Limine install (an older
+# runtime without omarchy-boot-partitions, or OMARCHY_ISO_BOOT_LOADER=limine)
+# keeps Limine on an ESP of its own, and Windows' ESP must hold only what it
+# did; --require-boot-beside-windows fails that case instead.
+verify_boot_beside_windows() {
+  local report="$RUN_DIR/boot-beside-windows.txt" loader problems=""
+  # Asked so that only the guest saying limine/systemd-boot counts, never a dropped connection.
+  loader=$(ssh_guest "if command -v omarchy-boot-backend >/dev/null; then omarchy-boot-backend; else echo limine; fi" | tr -d '\r\n')
+  if [[ $loader != systemd-boot && $loader != limine ]]; then
+    echo "Couldn't read the installed boot loader (got '${loader:-empty}')" >&2
     return 1
   fi
-  log "The new root was trimmed: $(head -n 1 "$report")"
+  if [[ $loader != systemd-boot ]] && $REQUIRE_BESIDE_WINDOWS; then
+    echo "The installed system boots $loader, though this run requires systemd-boot beside Windows" >&2
+    return 1
+  fi
+  ssh_guest "cat >/tmp/omarchy-boot-beside-windows.sh" <<'GUEST'
+problem() { echo "PROBLEM: $*"; }
+esp=/efi
+if [[ $1 == limine ]]; then
+  # Limine's layout: Windows' ESP isn't mounted, and stays as it was.
+  esp=/run/windows-esp
+  mkdir -p "$esp" && mount -o ro LABEL=WINDOWS_ESP "$esp" || problem "Windows' ESP won't mount"
+else
+  echo "partitions: $(omarchy-boot-partitions | tr '\t' ' ')"
+  [[ $(omarchy-boot-partitions) == $'/efi\t/boot' ]] || problem "omarchy-boot-partitions doesn't name /efi and /boot"
+  [[ $(lsblk -no LABEL "$(findmnt -no SOURCE /efi)") == WINDOWS_ESP ]] || problem "/efi isn't Windows' ESP"
+  [[ $(lsblk -no PARTTYPE "$(findmnt -no SOURCE /boot)") == bc13c2ff-59e6-4262-a352-b275fd6f7172 ]] || problem "/boot isn't an XBOOTLDR partition"
+  grep -E '[[:space:]]/(efi|boot)[[:space:]]' /etc/fstab
+  [[ $(awk '$2 == "/efi" { print $6 }' /etc/fstab) == 0 ]] || problem "fsck may repair Windows' ESP (fstab pass isn't 0)"
+  [[ -s /efi/EFI/systemd/systemd-bootx64.efi ]] || problem "systemd-boot isn't on Windows' ESP"
+  [[ -f /efi/loader/loader.conf ]] || problem "loader.conf isn't on Windows' ESP"
+  compgen -G "/boot/EFI/Linux/omarchy-*.efi" >/dev/null || problem "no boot image on the XBOOTLDR partition"
+  ! compgen -G "/efi/EFI/Linux/*" >/dev/null || problem "boot images went onto Windows' ESP"
+  echo "LoaderEntries:"
+  tail -c +5 /sys/firmware/efi/efivars/LoaderEntries-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f | iconv -f UTF-16LE -t UTF-8 | tr '\0' '\n'
+  echo
+  grep -E '^(timeout|reboot-for-bitlocker)' /efi/loader/loader.conf
+fi
+echo "Windows' ESP holds:"
+(cd "$esp" && find . -type f | sort) | while read -r file; do
+  case $file in
+  ./EFI/Microsoft/* | ./EFI/BOOT/BOOTX64.EFI) ;;
+  # On a 2-ESP Limine disk, systemd-stub/bootctl random-seed refreshes
+  # loader/random-seed on the first ESP (systemd/systemd#43818).
+  ./loader/random-seed) ;;
+  ./EFI/systemd/systemd-bootx64.efi | ./loader/loader.conf) [[ $1 == systemd-boot ]] || problem "Limine's install wrote $file on Windows' ESP" ;;
+  *) problem "the install wrote $file on Windows' ESP" ;;
+  esac
+done
+(cd "$esp" && find ./EFI/Microsoft ./EFI/BOOT -type f -print0 | sort -z | xargs -0 sha256sum)
+efibootmgr | tee /tmp/efibootmgr.txt
+windows=$(awk '/^Boot[0-9A-F]{4}\*? Windows Boot Manager(\t|$)/ { print substr($1, 5, 4); exit }' /tmp/efibootmgr.txt)
+[[ -n $windows ]] || problem "Windows Boot Manager's firmware entry is gone"
+[[ -z $windows ]] || grep -q "^BootOrder:.*$windows" /tmp/efibootmgr.txt || problem "Windows Boot Manager left BootOrder"
+[[ $1 == systemd-boot ]] || umount "$esp"
+# Only a check that got this far counts: a dropped connection stops short of it.
+echo "BOOT-BESIDE-WINDOWS-CHECKED"
+GUEST
+  local status=0
+  # || keeps the report of a check that failed or was cut short; its status
+  # and the closing line say whether it ran to the end.
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' bash /tmp/omarchy-boot-beside-windows.sh $loader" >"$report" 2>&1 || status=$?
+  problems=$(grep '^PROBLEM: ' "$report" || true)
+  ((status == 0)) || problems+=$'\n'"the check in the installed system exited $status"
+  grep -qx 'BOOT-BESIDE-WINDOWS-CHECKED' "$report" || problems+=$'\n'"the check in the installed system didn't run to the end"
+  if [[ $loader == systemd-boot ]]; then
+    grep -qx auto-windows "$report" || problems+=$'\n'"systemd-boot did not offer the existing Windows in its menu"
+  fi
+  if (($(grep -cxFf "$RUN_DIR/windows-esp.sha256" "$report" || true) != $(wc -l <"$RUN_DIR/windows-esp.sha256"))); then
+    problems+=$'\n'"Windows' boot manager or fallback loader changed"
+  fi
+  if [[ -n ${problems//$'\n'/} ]]; then
+    capture_console "failure-free-space-boot-beside-windows"
+    echo "The boot beside Windows is wrong; see $report:${problems//PROBLEM: /}" >&2
+    return 1
+  fi
+  if [[ $loader == systemd-boot ]]; then
+    log "systemd-boot boots from Windows' ESP with its images on the XBOOTLDR partition, Windows' files unchanged and its firmware entry kept, and offered Windows Boot Manager"
+  else
+    log "This install keeps Limine on an EFI partition of its own, and Windows' ESP and firmware entry are as they were"
+  fi
+}
+
+# The installer enables Arch's built-in fstrim.timer with an overdue stamp file
+# (phases_impl.stage_first_boot_trim). Verify the timer is enabled, run
+# fstrim.service now, and check its journal output so we know discards reach a
+# free-space root through its mapping.
+verify_root_trimmed() {
+  local report="$RUN_DIR/root-trim.txt"
+  ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
+    systemctl is-enabled -q fstrim.timer &&
+    test -f /var/lib/systemd/timers/stamp-fstrim.timer &&
+    systemctl start fstrim.service &&
+    journalctl -u fstrim.service --no-pager -o cat'" \
+    >"$report" 2>&1 || true
+  if ! grep -qE '^/: .* trimmed( |$)' "$report"; then
+    echo "The free-space install did not trim its new root via fstrim.service; see $report" >&2
+    return 1
+  fi
+  log "The new root was trimmed via fstrim.service: $(grep -E '^/: .* trimmed( |$)' "$report" | head -n 1)"
 }
 
 # The installer encrypts in 4096-byte sectors, which cryptsetup refuses on a
@@ -1518,11 +1674,13 @@ install_phase() {
   if $FREE_SPACE; then
     log "Building the synthetic Windows-style disk"
     create_free_space_disk "$BASE_DISK"
+    cp "$OVMF_VARS_TEMPLATE" "$BASE_OVMF"
+    seed_windows_boot_entry
   else
     rm -f "$BASE_DISK"
     qemu-img create -f qcow2 "$BASE_DISK" 40G >/dev/null
+    cp "$OVMF_VARS_TEMPLATE" "$BASE_OVMF"
   fi
-  cp "$OVMF_VARS_TEMPLATE" "$BASE_OVMF"
 
   start_vm "$BASE_DISK" "$RUN_DIR/install-serial.log" \
     -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
@@ -1533,7 +1691,7 @@ install_phase() {
 
   if $PROVISION; then
     drive_provision_owner
-  elif $ENCRYPT; then
+  else
     unlock_luks
   fi
   if $NO_NETWORK; then
@@ -1547,8 +1705,9 @@ install_phase() {
   fi
   bootstrap_ssh
   $FREE_SPACE && verify_preserved_partitions
+  $FREE_SPACE && verify_boot_beside_windows
   $FREE_SPACE && verify_root_trimmed
-  $ENCRYPT && verify_luks_sector_size
+  verify_luks_sector_size
 
   # SSH can come up (console bootstrap logs in on a spare TTY) while
   # omarchy-provision-owner is still finalizing the user and re-keying LUKS. Saving
@@ -1598,8 +1757,9 @@ install_phase() {
       echo "WARN: timezone is '${got_tz:-<empty>}' (expected the owner's choice, not UTC)" >&2
     fi
 
-    # Deferred first-boot setup hands straight off to SDDM once the oneshot
-    # service exits — no celebration screen, no Start Omarchy button to confirm.
+    # Deferred first-boot setup hands straight off to the login screen once
+    # the oneshot service exits — no celebration screen, no Start Omarchy
+    # button to confirm.
     capture_console "success-provision-09-handoff"
   fi
 

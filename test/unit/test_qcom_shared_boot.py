@@ -18,8 +18,9 @@ firmware = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firmware)
 
 
-def dtb(compatible='qcom,x1e80100-adsp-pas', name='qcom/vendor/adsp.mbn'):
-    strings = b'model\0compatible\0firmware-name\0'
+def dtb(compatible='qcom,x1e80100-adsp-pas', name='qcom/vendor/adsp.mbn',
+        zap=None, zap_status='okay', gpu_status='okay'):
+    strings = b'model\0compatible\0firmware-name\0status\0'
     data = bytearray()
     def word(n): data.extend(struct.pack('>I', n))
     def text(value):
@@ -29,7 +30,15 @@ def dtb(compatible='qcom,x1e80100-adsp-pas', name='qcom/vendor/adsp.mbn'):
     word(1); text(b'\0'); prop(0, b'Test board\0')
     word(1); text(b'remoteproc@1000\0')
     prop(6, compatible.encode()+b'\0'); prop(17, name.encode()+b'\0')
-    word(2); word(2); word(9)
+    word(2)
+    if zap is not None:
+        word(1); text(b'gpu@3d00000\0')
+        prop(31, gpu_status.encode()+b'\0')
+        word(1); text(b'zap-shader\0')
+        prop(17, zap.encode()+b'\0')
+        prop(31, zap_status.encode()+b'\0')
+        word(2); word(2)
+    word(2); word(9)
     return struct.pack('>10I', 0xd00dfeed,56+len(data)+len(strings),56,56+len(data),40,17,16,0,len(strings),len(data))+bytes(16)+data+strings
 
 
@@ -69,6 +78,22 @@ class FirmwareTests(unittest.TestCase):
             result=subprocess.run(['python3',script,'--required',str(manifest)],capture_output=True,text=True)
             self.assertEqual(result.stdout,'qcom/vendor/adsp.mbn\n',result.stderr)
 
+    def test_zap_shaders_lists_only_enabled_gpu_zap_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / 'a.dtb'
+            b = root / 'b.dtb'
+            c = root / 'c.dtb'
+            a.write_bytes(dtb(name='qcom/vendor/adsp.mbn', zap='qcom/x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn'))
+            b.write_bytes(dtb(name='qcom/other/adsp.mbn', zap='qcom/disabled/qcdxkmsuc.mbn', zap_status='disabled'))
+            c.write_bytes(dtb(name='qcom/other2/adsp.mbn', zap='qcom/disabled-parent/qcdxkmsuc.mbn', gpu_status='disabled'))
+            manifest = root / 'dtbs.list'
+            manifest.write_text(f'{a}\n{b}\n{c}\n')
+            script = str(ROOT / 'builder/qualcomm/early-firmware.py')
+            result = subprocess.run(['python3', script, '--zap-shaders', str(manifest)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, 'qcom/x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn\n')
+
 
 class StageMediumFirmwareTests(unittest.TestCase):
     """Run the real medium-firmware staging against synthetic packages."""
@@ -90,8 +115,12 @@ class StageMediumFirmwareTests(unittest.TestCase):
                 info=tarfile.TarInfo(member); info.type=tarfile.SYMTYPE; info.linkname=target; tar.addfile(info)
         return str(path)
 
-    def stage(self,kernel,*packages,trees=()):
+    def stage(self,kernel,*packages,trees=(),zap_out=None,zap_manifest=None):
         flags=[arg for package in trees for arg in ('--trees',package)]
+        if zap_out is not None:
+            flags.extend(['--zap-out',str(zap_out)])
+        if zap_manifest is not None:
+            flags.extend(['--zap-manifest',str(zap_manifest)])
         return subprocess.run(['bash',str(self.SCRIPT),*flags,kernel,str(self.out),*packages],capture_output=True,text=True)
 
     def staged(self):
@@ -114,6 +143,32 @@ class StageMediumFirmwareTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.staged(),['SHA256SUMS','qcom/other/audio-dsp.mbn.zst','qcom/vendor/qcadsp8380.mbn.xz'])
         self.assertIn('2 files',result.stdout)
+
+    def test_zap_out_stages_oem_gpu_zap_shaders_separately_from_medium_adsp(self):
+        kernel=self.package('kernel.pkg.tar',{
+            self.DTBS+'x1p42100-asus-zenbook-14-ux3480qa.dtb':dtb(
+                name='qcom/x1p42100/ASUSTeK/zenbook/qcadsp8380.mbn',
+                zap='qcom/x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn',
+            ),
+        })
+        oem=self.package('oem.pkg.tar',{
+            self.FW+'x1p42100/ASUSTeK/zenbook/qcadsp8380.mbn.xz':b'adsp',
+            self.FW+'x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn.xz':b'zap',
+            self.FW+'x1p42100/ASUSTeK/zenbook/qcvss8380.mbn.xz':b'vpu',
+        })
+        zap_out=self.root/'live-fw'
+        (zap_out/'preexisting.bin').parent.mkdir(parents=True,exist_ok=True)
+        (zap_out/'preexisting.bin').write_bytes(b'keep')
+        zap_manifest=self.root/'qcom-live-zap.list'
+        result=self.stage(kernel,oem,zap_out=zap_out,zap_manifest=zap_manifest)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('1 GPU zap-shader files staged',result.stdout)
+        # Medium ADSP directory has only the required ADSP blob and its SHA256SUMS.
+        self.assertEqual(self.staged(),['SHA256SUMS','qcom/x1p42100/ASUSTeK/zenbook/qcadsp8380.mbn.xz'])
+        # Live firmware directory receives only the tiny GPU zap shader, not ADSP or VPU.
+        zap_files=sorted(str(p.relative_to(zap_out)) for p in zap_out.rglob('*') if p.is_file())
+        self.assertEqual(zap_files,['preexisting.bin','qcom/x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn.xz'])
+        self.assertEqual(zap_manifest.read_text(),'qcom/x1p42100/ASUSTeK/zenbook/qcdxkmsucpurwa.mbn.xz\n')
 
     def test_sha256sums_is_what_the_boot_hook_reads(self):
         kernel=self.package('kernel.pkg.tar',{self.DTBS+'x1e80100-vendor-laptop.dtb':dtb(name='qcom/vendor/adsp.mbn')})
@@ -139,6 +194,64 @@ class StageMediumFirmwareTests(unittest.TestCase):
         result=self.stage(kernel,vendor)
         self.assertNotEqual(result.returncode,0)
         self.assertIn('symlink',result.stderr)
+
+    def test_stream_tar_drains_trailing_padding_beyond_pipe_buffer(self):
+        ext_spec = importlib.util.spec_from_file_location(
+            'extract_firmware', ROOT / 'builder/qualcomm/extract-firmware.py'
+        )
+        ext = importlib.util.module_from_spec(ext_spec)
+        ext_spec.loader.exec_module(ext)
+
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir()
+        fake_bsdtar = fake_bin / 'bsdtar'
+        fake_bsdtar.write_text(
+            "#!/usr/bin/env python3\n"
+            "import io, sys, tarfile\n"
+            "buf = io.BytesIO()\n"
+            "with tarfile.open(fileobj=buf, mode='w') as tf:\n"
+            "    info = tarfile.TarInfo('usr/lib/firmware/qcom/test.mbn')\n"
+            "    payload = b'ok'\n"
+            "    info.size = len(payload)\n"
+            "    tf.addfile(info, io.BytesIO(payload))\n"
+            "try:\n"
+            "    sys.stdout.buffer.write(buf.getvalue())\n"
+            "    # Write >64 KiB of trailing padding after the tar EOF blocks so a\n"
+            "    # reader that closes stdout early triggers BrokenPipeError.\n"
+            "    sys.stdout.buffer.write(b'\\0' * (256 * 1024))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "except BrokenPipeError:\n"
+            "    sys.stderr.write('bsdtar: Write error\\n')\n"
+            "    sys.exit(1)\n"
+        )
+        fake_bsdtar.chmod(0o755)
+
+        seen = []
+        old_path = os.environ.get('PATH', '')
+        os.environ['PATH'] = f"{fake_bin}:{old_path}"
+        try:
+            ext._stream_tar('dummy.pkg', lambda _tf, m: seen.append(m.name))
+        finally:
+            os.environ['PATH'] = old_path
+        self.assertEqual(seen, ['usr/lib/firmware/qcom/test.mbn'])
+
+    def test_symlink_followed_by_regular_file_cannot_overwrite_outside_file(self):
+        sentinel=self.root/'outside-sentinel.txt'
+        sentinel.write_bytes(b'intact')
+        kernel=self.package('kernel.pkg.tar',{self.DTBS+'x1e80100-vendor-laptop.dtb':dtb(name='qcom/vendor/adsp.mbn')})
+        vendor=self.root/'evil-vendor.pkg.tar'
+        with tarfile.open(vendor,'w') as archive:
+            link=tarfile.TarInfo(self.FW+'vendor/adsp.mbn.xz')
+            link.type=tarfile.SYMTYPE; link.linkname=str(sentinel)
+            archive.addfile(link)
+            info=tarfile.TarInfo(self.FW+'vendor/adsp.mbn.xz')
+            payload=b'overwritten'
+            info.size=len(payload)
+            archive.addfile(info,io.BytesIO(payload))
+        result=self.stage(kernel,vendor)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn('symlink',result.stderr)
+        self.assertEqual(sentinel.read_bytes(),b'intact')
 
     def test_nothing_to_stage_fails_the_build(self):
         kernel=self.package('kernel.pkg.tar',{self.DTBS+'x1e80100-vendor-laptop.dtb':dtb(name='qcom/vendor/adsp.mbn')})
@@ -185,13 +298,13 @@ class BuildTests(unittest.TestCase):
 
     def builder(self):
         code=(ROOT/'builder/qualcomm/live-uki.sh').read_text()
-        for old,new in (('/usr/lib/systemd/boot/hwids/aa64',str(self.root/'hwids')),('/usr/lib/systemd-stub-omarchy',str(self.root/'stub')),('/boot/',str(self.root/'boot')+'/'),('/etc/mkinitcpio.conf.d/archiso.conf',str(self.config))):
+        for old,new in (('/usr/lib/systemd/boot/hwids/aa64',str(self.root/'hwids')),('/usr/lib/systemd-stub-omarchy',str(self.root/'stub')),('/boot/',str(self.root/'boot')+'/'),('/etc/mkinitcpio.conf.d/archiso.conf',str(self.config)),('/usr/lib/modules',str(self.root/'modules'))):
             code=code.replace(old,new)
         self.executable('builder',code)
         self.executable('mkinitcpio','''#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['TEST_ROOT']); args=sys.argv[1:]
-(root/'mkinitcpio-call.json').write_text(json.dumps({'args':args,'dtbs':pathlib.Path(os.environ['OMARCHY_QCOM_DTBS_FILE']).read_text()}))
+(root/'mkinitcpio-call.json').write_text(json.dumps({'args':args,'dtbs':pathlib.Path(os.environ['OMARCHY_QCOM_DTBS_FILE']).read_text(),'conf':pathlib.Path(args[args.index('-c')+1]).read_text()}))
 if os.environ.get('FAIL_MKINITCPIO'): sys.exit(23)
 pathlib.Path(args[args.index('-g')+1]).write_bytes(b'Qualcomm initramfs')
 ''')
@@ -199,8 +312,7 @@ pathlib.Path(args[args.index('-g')+1]).write_bytes(b'Qualcomm initramfs')
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['TEST_ROOT']); args=sys.argv[1:]
 if args[0]=='build':
- initrd=next(x.split('=',1)[1] for x in args if x.startswith('--initrd='))
- assert pathlib.Path(initrd).read_bytes()==b'Qualcomm initramfs'
+ assert not any(x.startswith('--initrd=') for x in args), f'unexpected --initrd in {args}'
  (root/'ukify-call.json').write_text(json.dumps(args))
  output=pathlib.Path(next(x.split('=',1)[1] for x in args if x.startswith('--output=')))
  output.write_bytes(b'UKI')
@@ -208,6 +320,7 @@ if args[0]=='build':
   with open(output,'r+b') as f: f.truncate(int(os.environ['UKI_BYTES']))
 else:
  args=json.loads((root/'ukify-call.json').read_text()); print('.hwids:')
+ if os.environ.get('FAKE_INITRD_SECTION'): print('.initrd:')
  for arg in args:
   if arg.startswith('--devicetree-auto='): print('.dtbauto:')
 ''')
@@ -219,9 +332,14 @@ else:
             (dtb_root/name).write_bytes(b'dtb')
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.initrd.read_bytes(),b'original initramfs')
+        self.assertEqual((self.root/'boot/initramfs-test-qcom.img').read_bytes(),b'Qualcomm initramfs')
+        self.assertEqual((self.root/'boot/omarchy-live.efi').read_bytes(),b'UKI')
         call=json.loads((self.root/'mkinitcpio-call.json').read_text())
         self.assertIn('qcom_early_startup',call['args'])
-        self.assertEqual(call['args'][call['args'].index('-c')+1],str(self.config))
+        self.assertNotEqual(call['args'][call['args'].index('-c')+1],str(self.config))
+        self.assertIn('COMPRESSION_OPTIONS=(-T0 -19)',call['conf'])
+        self.assertNotIn('plymouth',call['conf'])
+        self.assertNotIn('archiso_pxe_',call['conf'])
         self.assertIn('x1-test.dtb',call['dtbs']); self.assertIn('glymur-test.dtb',call['dtbs']); self.assertIn('mahua-test.dtb',call['dtbs']); self.assertIn('kalambo-test.dtb',call['dtbs']); self.assertIn('purwa-test.dtb',call['dtbs']); self.assertIn('sc8180x-test.dtb',call['dtbs']); self.assertIn('sdm850-test.dtb',call['dtbs']); self.assertIn('msm8998-lenovo-test.dtb',call['dtbs']); self.assertIn('sc7180-acer-test.dtb',call['dtbs']); self.assertIn('sc7180-samsung-test.dtb',call['dtbs']); self.assertIn('sc7180-tcl-test.dtb',call['dtbs']); self.assertNotIn('sc7180-trogdor-test.dtb',call['dtbs']); self.assertIn('sc7280-hp-test.dtb',call['dtbs']); self.assertIn('sc7280-samsung-test.dtb',call['dtbs'])
         self.assertNotIn('el2',call['dtbs']); self.assertNotIn('sm8550',call['dtbs'])
         self.assertFalse(Path(call['args'][call['args'].index('-g')+1]).exists())
@@ -234,20 +352,43 @@ else:
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('--stub='+str(self.root/'stub/linuxaa64.efi.stub'),json.loads((self.root/'ukify-call.json').read_text()))
 
+    def test_uki_prefers_zboot_vmlinuz_efi_when_present(self):
+        (self.root/'boot/dtbs/test/qcom/x1-test.dtb').write_bytes(b'dtb')
+        self.config.write_text('HOOKS=(base udev archiso archiso_pxe_common plymouth block filesystems)\nCOMPRESSION_OPTIONS=(-T0)\n')
+        mod_dir=self.root/'modules/7.3.6-test'; mod_dir.mkdir(parents=True)
+        (mod_dir/'pkgbase').write_text('test\n')
+        zboot=mod_dir/'vmlinuz.efi'; zboot.write_bytes(b'MZzboot')
+        result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
+        ukify_args=json.loads((self.root/'ukify-call.json').read_text())
+        self.assertIn('--linux='+str(zboot),ukify_args)
+        mk_call=json.loads((self.root/'mkinitcpio-call.json').read_text())
+        self.assertIn('HOOKS=(base udev archiso block filesystems)',mk_call['conf'])
+        self.assertIn('COMPRESSION_OPTIONS=(-T0 -19)',mk_call['conf'])
+
     def test_failed_initramfs_cannot_produce_uki(self):
         (self.root/'boot/dtbs/test/qcom/x1-test.dtb').touch()
         self.env['FAIL_MKINITCPIO']='1'
         result=self.builder(); self.assertNotEqual(result.returncode,0)
         self.assertFalse((self.root/'ukify-call.json').exists())
+        self.assertFalse((self.root/'boot/omarchy-live.efi').exists())
+        self.assertFalse((self.root/'boot/initramfs-test-qcom.img').exists())
         self.assertEqual(self.initrd.read_bytes(),b'original initramfs')
+
+    def test_embedded_initrd_section_fails_the_build(self):
+        (self.root/'boot/dtbs/test/qcom/x1-test.dtb').write_bytes(b'dtb')
+        self.env['FAKE_INITRD_SECTION']='1'
+        result=self.builder(); self.assertNotEqual(result.returncode,0)
+        self.assertIn('must not embed .initrd',result.stderr)
+        self.assertFalse((self.root/'boot/omarchy-live.efi').exists())
+        self.assertFalse((self.root/'boot/initramfs-test-qcom.img').exists())
 
     def test_oversized_uki_fails_the_build(self):
         (self.root/'boot/dtbs/test/qcom/x1-test.dtb').write_bytes(b'dtb')
-        self.env['UKI_BYTES']=str(256*1024*1024)
+        self.env['UKI_BYTES']=str(128*1024*1024)
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
-        self.env['UKI_BYTES']=str(256*1024*1024+1)
+        self.env['UKI_BYTES']=str(128*1024*1024+1)
         result=self.builder(); self.assertNotEqual(result.returncode,0)
-        self.assertIn('over the 268435456 limit',result.stderr)
+        self.assertIn('over the 134217728 limit',result.stderr)
 
     def test_no_qualcomm_trees_does_not_rebuild_anything(self):
         result=self.builder(); self.assertEqual(result.returncode,0,result.stderr)
@@ -273,7 +414,7 @@ else:
 
     def test_install_hook_dependencies_and_failures(self):
         hook=(ROOT/'builder/qualcomm/early-startup-install').read_text()
-        helper=self.root/'firmware.py'; helper.write_text("print('qcom/test/adsp.mbn')\n")
+        helper=self.root/'firmware.py'; helper.write_text("import sys; assert sys.argv[1] == '--required', sys.argv; print('qcom/test/adsp.mbn')\n")
         hook=hook.replace('/usr/lib/initcpio/qcom-early-firmware.py',str(helper))
         script=self.root/'install'; script.write_text(hook)
         manifest=self.root/'dtbs'; manifest.write_text('test.dtb\n')
@@ -293,6 +434,10 @@ build
         for module in ('qrtr','qrtr_smd','qcom_pd_mapper','qcom_q6v5_pas','pmic_glink','pmic_glink_altmode','ucsi_glink'):
             self.assertIn('module '+module+'\n',result.stdout)
         self.assertIn('firmware qcom/test/adsp.mbn',result.stdout)
+        for gpu_fw in ('qcom/gen70500_sqe.fw','qcom/gen70500_gmu.bin',
+                       'qcom/gen71500_sqe.fw','qcom/gen71500_gmu.bin',
+                       'qcom/gen80100_sqe.fw','qcom/gen80100_gmu.bin'):
+            self.assertIn('firmware '+gpu_fw+'\n',result.stdout)
         self.assertIn('RUNSCRIPT',result.stdout)
         for module in ('qrtr','qrtr_smd','qcom_pd_mapper','qcom_q6v5_pas','pmic_glink','pmic_glink_altmode','ucsi_glink'):
             env['FAIL_MODULE']=module
@@ -326,9 +471,14 @@ class ConfiguratorFirmwareTests(unittest.TestCase):
         # Two missing files: one in a folder a maker's package provides, one not.
         self.executable('qcom-firmware-extract','''#!/bin/bash
 if [[ $1 == --list-missing ]]; then
-  printf '%s\\n' qcom/x1p42100/ASUSTeK/zenbook-14-ux3480qa/qcadsp8380.mbn qcom/x1e80100/VENDOR/laptop/qcadsp8380.mbn
+  if [[ -n ${MISSING_LIST:-} ]]; then
+    printf '%s\\n' $MISSING_LIST
+  else
+    printf '%s\\n' qcom/x1p42100/ASUSTeK/zenbook-14-ux3480qa/qcadsp8380.mbn qcom/x1e80100/VENDOR/laptop/qcadsp8380.mbn
+  fi
 elif [[ $1 == --stage ]]; then
   mkdir -p "$2"; echo staged >"$TEST_ROOT/stage-ran"; : >"$2/manifest"
+  [[ -n ${STAGE_OUTPUT:-} ]] && printf '%s\\n' "$STAGE_OUTPUT"
   for name in ${STAGED:-}; do printf '%s windows\\n' "$name" >>"$2/manifest"; done
 fi
 ''')
@@ -338,7 +488,7 @@ fi
             tar.addfile(info,io.BytesIO(desc))
         code=(ROOT/'configs/airootfs/root/configurator').read_text()
         functions=''.join(re.search(r'^'+name+r'\(\) \{\n.*?^\}\n', code, re.S|re.M).group(0)
-                          for name in ('qualcomm_firmware_uncovered','stage_qualcomm_firmware'))
+                          for name in ('qualcomm_firmware_uncovered','stage_qualcomm_firmware','render_firmware_notice','confirm_install'))
         for old,new in (('/var/cache/omarchy/mirror/offline',str(self.root/'mirror')),('/run/omarchy',str(self.root/'run/omarchy')),
                         ('/sys/firmware/devicetree/base',str(self.root/'dt'))):
             functions=functions.replace(old,new)
@@ -349,7 +499,7 @@ fi
         path=self.root/'bin'/name; path.write_text(text); path.chmod(0o755)
 
     def run_bash(self,call):
-        stubs='step() { echo "step $*"; }\nsay() { echo "say $*"; }\nt() { echo "$*"; }\n'
+        stubs='clear_logo() { echo "clear_logo"; }\nstep() { echo "step $*"; }\nsay() { echo "say $*"; }\nt() { echo "$*"; }\nabort() { exit 99; }\n'
         return subprocess.run(['bash','-c',stubs+self.functions+call],env=self.env,capture_output=True,text=True)
 
     def test_firmware_a_package_covers_is_not_missing(self):
@@ -357,30 +507,138 @@ fi
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(result.stdout,'qcom/x1e80100/VENDOR/laptop/qcadsp8380.mbn\n')
 
-    def test_staging_runs_before_run_omarchy_exists(self):
+    def test_staging_runs_silently_before_run_omarchy_exists(self):
         self.assertFalse((self.root/'run/omarchy').exists())
         result=self.run_bash('stage_qualcomm_firmware')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertNotIn('No such file',result.stderr)
+        self.assertEqual(result.stdout,'','stage_qualcomm_firmware must not draw or flash a transient screen')
         self.assertTrue((self.root/'stage-ran').exists())
-        self.assertTrue((self.root/'run/omarchy/firmware-stage.log').exists())
+        log=(self.root/'run/omarchy/firmware-stage.log').read_text()
+        self.assertIn('firmware.none',log)
 
     def test_only_uncovered_firmware_from_windows_counts_as_saved(self):
         covered='qcom/x1p42100/ASUSTeK/zenbook-14-ux3480qa/qcadsp8380.mbn'
         uncovered='qcom/x1e80100/VENDOR/laptop/qcadsp8380.mbn'
-        # Windows supplied only the file a package covers: still missing.
+        # Windows supplied only the file a package covers: still missing, queued for overwrite confirm.
         self.env['STAGED']=covered
-        result=self.run_bash('stage_qualcomm_firmware')
+        result=self.run_bash('stage_qualcomm_firmware; render_firmware_notice')
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertIn('firmware.none',result.stdout)
-        self.assertNotIn('firmware.saved',result.stdout)
-        # Windows supplied the uncovered file: saved.
-        (self.root/'run/omarchy/firmware/manifest').unlink()
-        self.env['STAGED']=uncovered
-        result=self.run_bash('stage_qualcomm_firmware')
+        self.assertIn('say --foreground 1 firmware.none',result.stdout)
+        self.assertIn('say firmware.degraded',result.stdout)
+        self.assertIn('say firmware.extract',result.stdout)
+        # Windows supplied the uncovered file: notice resets cleanly and renders nothing.
+        result=self.run_bash(
+            f'STAGED="{covered}" stage_qualcomm_firmware; '
+            f'STAGED="{uncovered}" stage_qualcomm_firmware; '
+            'render_firmware_notice'
+        )
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertIn('firmware.saved 1',result.stdout)
-        self.assertNotIn('firmware.none',result.stdout)
+        self.assertEqual(result.stdout,'')
+
+    def test_partial_and_bitlocker_firmware_notices(self):
+        first='qcom/x1e80100/VENDOR/laptop/qcadsp8380.mbn'
+        second='qcom/x1e80100/VENDOR/laptop/qccdsp8380.mbn'
+        self.env['MISSING_LIST']=f'{first} {second}'
+        self.env['STAGED']=first
+        partial=self.run_bash('stage_qualcomm_firmware; render_firmware_notice')
+        self.assertEqual(partial.returncode,0,partial.stderr)
+        self.assertEqual(
+            partial.stdout.splitlines(),
+            [
+                'say --foreground 1 firmware.partial 1 2',
+                'say firmware.degraded',
+                'say firmware.extract `sudo qcom-firmware-extract`',
+                '',
+            ],
+        )
+        self.env['STAGED']=''
+        self.env['STAGE_OUTPUT']='Skipping BitLocker-encrypted partition'
+        bitlocker=self.run_bash('stage_qualcomm_firmware; render_firmware_notice')
+        self.assertEqual(bitlocker.returncode,0,bitlocker.stderr)
+        self.assertEqual(
+            bitlocker.stdout.splitlines(),
+            [
+                'say --foreground 1 firmware.none',
+                'say firmware.bitlocker',
+                'say firmware.bitlockerHint',
+                'say firmware.degraded',
+                'say firmware.extract `sudo qcom-firmware-extract`',
+                '',
+            ],
+        )
+
+    def test_confirm_install_renders_firmware_notice_inline(self):
+        # confirm_disk_overwrite passes with-firmware-notice to confirm_install.
+        code=(ROOT/'configs/airootfs/root/configurator').read_text()
+        overwrite_fn=re.search(r'^confirm_disk_overwrite\(\) \{\n.*?^\}\n', code, re.S|re.M).group(0)
+        self.assertIn('with-firmware-notice',overwrite_fn)
+        # The firmware notice is drawn above the heading.
+        with_notice=self.run_bash('''
+          stage_qualcomm_firmware
+          gum() { return 0; }
+          confirm_install "OVERWRITE_HEADING" "PROMPT" with-firmware-notice
+        ''')
+        self.assertEqual(with_notice.returncode,0,with_notice.stderr)
+        lines=with_notice.stdout.splitlines()
+        self.assertEqual(lines.count('say --foreground 1 firmware.none'),1)
+        self.assertLess(lines.index('say --foreground 1 firmware.none'),lines.index('say OVERWRITE_HEADING'))
+        # Ctrl+C (130), which once switched to an unencrypted install, aborts.
+        cancelled=self.run_bash('''
+          gum() { return 130; }
+          confirm_install "OVERWRITE_HEADING" "PROMPT"
+          echo "went on"
+        ''')
+        self.assertEqual(cancelled.returncode,99,cancelled.stderr)
+        self.assertNotIn('went on',cancelled.stdout)
+        # Without with-firmware-notice (e.g. free-space install), the notice is omitted.
+        without_notice=self.run_bash('''
+          stage_qualcomm_firmware
+          gum() { return 0; }
+          confirm_install "FREESPACE_HEADING" "PROMPT"
+        ''')
+        self.assertEqual(without_notice.returncode,0,without_notice.stderr)
+        self.assertNotIn('firmware.none',without_notice.stdout)
+        self.assertIn('say FREESPACE_HEADING',without_notice.stdout)
+
+    def test_stage_live_qcom_provided_lists_extracts_only_passed_packages(self):
+        mirror=self.root/'pkg-mirror'; mirror.mkdir()
+        airootfs=self.root/'live-airootfs'; airootfs.mkdir()
+        oem_pkg=mirror/'asus-zenbook-a16-firmware-1-3-aarch64.pkg.tar.gz'
+        with tarfile.open(oem_pkg,'w:gz') as tar:
+            body=b'qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn\n'
+            info=tarfile.TarInfo('usr/share/qcom-firmware-extract/provided.d/asus,zenbook-a16-ux3607oa.list')
+            info.size=len(body); tar.addfile(info,io.BytesIO(body))
+            other=b'binary'
+            info=tarfile.TarInfo('usr/lib/firmware/qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn.xz')
+            info.size=len(other); tar.addfile(info,io.BytesIO(other))
+        # A second resolved OEM package without provided.d must succeed cleanly.
+        other_oem=mirror/'other-qcom-firmware-1-1-aarch64.pkg.tar.gz'
+        with tarfile.open(other_oem,'w:gz') as tar:
+            other=b'fw'
+            info=tarfile.TarInfo('usr/lib/firmware/other.bin'); info.size=len(other); tar.addfile(info,io.BytesIO(other))
+        # An unrelated linux-firmware-* package in the mirror must not be scanned.
+        with tarfile.open(mirror/'linux-firmware-qcom-1-1-any.pkg.tar.gz','w:gz') as tar:
+            body=b'should-not-be-extracted\n'
+            info=tarfile.TarInfo('usr/share/qcom-firmware-extract/provided.d/unrelated.list')
+            info.size=len(body); tar.addfile(info,io.BytesIO(body))
+        script=(f'set -euo pipefail\nsource "{ROOT/"builder/qcom-oem-firmware.sh"}"\n'
+                f'stage_live_qcom_provided_lists "{airootfs}" "{oem_pkg}" "{other_oem}"\n')
+        result=subprocess.run(['bash','-c',script],capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        extracted=airootfs/'usr/share/qcom-firmware-extract/provided.d/asus,zenbook-a16-ux3607oa.list'
+        self.assertTrue(extracted.is_file())
+        self.assertEqual(extracted.read_text(),'qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn\n')
+        self.assertFalse((airootfs/'usr/share/qcom-firmware-extract/provided.d/unrelated.list').exists())
+        self.assertFalse((airootfs/'usr/lib/firmware').exists())
+        # A corrupt/unreadable package fails loudly instead of being silently ignored.
+        bad_pkg=mirror/'corrupt-firmware-1-1-aarch64.pkg.tar.gz'
+        bad_pkg.write_bytes(b'not-a-tarball')
+        bad_script=(f'set -euo pipefail\nsource "{ROOT/"builder/qcom-oem-firmware.sh"}"\n'
+                    f'stage_live_qcom_provided_lists "{airootfs}" "{bad_pkg}"\n')
+        bad_result=subprocess.run(['bash','-c',bad_script],capture_output=True,text=True)
+        self.assertNotEqual(bad_result.returncode,0)
+
 
 
 if __name__=='__main__': unittest.main()

@@ -26,7 +26,8 @@ build_grub_theme() {
   # GRUB's gui_image.c reports raw_bitmap dimensions as its minimum size, so a
   # smaller source lets width=50% / height=20% scale cleanly on every display
   # from 800x600 up to 3840x2400 / 6K HiDPI panels.
-  magick "$raw_logo" -filter point -resize 50% PNG32:"$theme_dir/logo.png"
+  local -a png_opts=(-strip +set date:create +set date:modify +set date:timestamp -define 'png:exclude-chunk=date,time')
+  magick "$raw_logo" "${png_opts[@]}" -filter point -resize 50% PNG32:"$theme_dir/logo.png"
   local logo_status=$?
   rm -f "$raw_logo"
   ((logo_status == 0)) || return 1
@@ -56,18 +57,18 @@ build_grub_theme() {
   # PNG32: ImageMagick writes a one-colour image as a 1-bit colormap, which
   # GRUB's PNG reader rejects, and the menu loses its selection bar.
   for part in n ne e se s c; do
-    magick -size 1x1 xc:'#292e42' PNG32:"$theme_dir/select_$part.png" || return 1
+    magick -size 1x1 xc:'#292e42' "${png_opts[@]}" PNG32:"$theme_dir/select_$part.png" || return 1
   done
   for part in w nw sw; do
-    magick -size 4x1 xc:'#a8cd76' PNG32:"$theme_dir/select_$part.png" || return 1
+    magick -size 4x1 xc:'#a8cd76' "${png_opts[@]}" PNG32:"$theme_dir/select_$part.png" || return 1
   done
-  magick -size 1x1 xc:'#1a1b26' PNG32:"$theme_dir/scroll_frame_c.png" || return 1
-  magick -size 1x1 xc:'#414868' PNG32:"$theme_dir/scroll_thumb_c.png" || return 1
+  magick -size 1x1 xc:'#1a1b26' "${png_opts[@]}" PNG32:"$theme_dir/scroll_frame_c.png" || return 1
+  magick -size 1x1 xc:'#414868' "${png_opts[@]}" PNG32:"$theme_dir/scroll_thumb_c.png" || return 1
   # The console and editor ('c', 'e') in a box of the selection colour.
   for part in n ne e se s sw w nw; do
-    magick -size 2x2 xc:'#292e42' PNG32:"$theme_dir/terminal_box_$part.png" || return 1
+    magick -size 2x2 xc:'#292e42' "${png_opts[@]}" PNG32:"$theme_dir/terminal_box_$part.png" || return 1
   done
-  magick -size 1x1 xc:'#1a1b26' PNG32:"$theme_dir/terminal_box_c.png" || return 1
+  magick -size 1x1 xc:'#1a1b26' "${png_opts[@]}" PNG32:"$theme_dir/terminal_box_c.png" || return 1
 }
 
 # The BIOS menu (configs/syslinux/archiso_head.cfg) draws on a 640x480
@@ -83,7 +84,7 @@ build_syslinux_splash() {
     rm -f "$logo"
     return 1
   fi
-  magick -size 640x480 xc:'#1a1b26' \( "$logo" -filter point -resize 50% \) -gravity north -geometry +0+150 -composite PNG24:"$splash"
+  magick -size 640x480 xc:'#1a1b26' \( "$logo" -filter point -resize 50% \) -gravity north -geometry +0+150 -composite -strip +set date:create +set date:modify +set date:timestamp -define png:exclude-chunk=date,time PNG24:"$splash"
   local status=$?
   rm -f "$logo"
   return $status

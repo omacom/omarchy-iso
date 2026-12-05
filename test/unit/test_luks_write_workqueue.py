@@ -171,7 +171,6 @@ class WriteWorkqueueTest(unittest.TestCase):
 
     def test_pre_mounted_writers_carry_write_workqueue_option(self):
         uuid = "00000000-1111-2222-3333-444444444444"
-        btrfs_uuid = "11111111-2222-3333-4444-555555555555"
         os.environ[self.t.WRITE_WORKQUEUE_ENV] = "bypass"
         with orchestrator_module("phases_impl", {"archinstall.lib.command": {"run": run}}) as phases:
             target = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -186,7 +185,7 @@ class WriteWorkqueueTest(unittest.TestCase):
             self.assertIn(f"UUID={uuid}", crypttab)
             self.assertIn("luks,discard,no-read-workqueue,no-write-workqueue", crypttab)
 
-            cmdline = phases._build_pre_mounted_cmdline(ctx, btrfs_uuid)
+            cmdline = phases._build_pre_mounted_cmdline(ctx)
             self.assertIn(
                 f"cryptdevice=UUID={uuid}:omarchy_root:allow-discards,no-read-workqueue,no-write-workqueue",
                 cmdline,

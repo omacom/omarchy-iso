@@ -1,6 +1,6 @@
-# Omarchy on the NVIDIA N1x laptop
+# Omarchy on the NVIDIA RTX Spark laptop
 
-The NVIDIA N1x is an aarch64 laptop platform with an on-package Blackwell GPU. Omarchy runs on it with its own kernel and a few platform settings. It is validated on the ASUS ProArt P14 (H7407BA); the Dell XPS 16 (DX16263), the first N1x laptop, uses the same image.
+The NVIDIA RTX Spark is an aarch64 laptop platform with an on-package Blackwell GPU. Omarchy runs on it with its own kernel and a few platform settings. It is validated on the ASUS ProArt P14 (H7407BA); the Dell XPS 16 (DX16263), the first RTX Spark laptop, uses the same image.
 
 There are two images:
 
@@ -13,10 +13,10 @@ Both install the same Omarchy. Only the dev image opens remote access, so do not
 
 ## What is different from stock Omarchy
 
-- **Kernel:** `linux-omarchy`, the `linux-omarchy` kernel with NVIDIA's N1x platform support and Omarchy's N1x patches (see `pkgbuilds/linux-omarchy` in omarchy-pkgs).
+- **Kernel:** `linux-omarchy`, the `linux-omarchy` kernel with NVIDIA's RTX Spark platform support and Omarchy's RTX Spark patches (see `pkgbuilds/linux-omarchy` in omarchy-pkgs).
 - **GPU:** the NVIDIA open driver from Omarchy's aarch64 repository, loaded early so the disk passphrase prompt and the desktop are drawn by the GPU. On the Dell's pre-release firmware (0.x) the driver stays unloaded and the desktop renders in software.
 - **Console:** every boot entry carries `console=tty0 acpi=nospcr`. Without it the firmware's serial console takes over and the screen stays black, the disk passphrase prompt included.
-- **Boot splash:** Plymouth, as on every Omarchy machine, with the panel lit for the passphrase prompt.
+- **Boot splash:** Omarchy's own, as on every machine but Apple Silicon, with the panel lit for the passphrase prompt.
 - **Sleep:** suspend to idle. The firmware's deep sleep returns at once.
 - **USB4:** docks, displays and PCIe devices such as 10 GbE adapters work through the USB4 ports. A dock or adapter plugged in while you are logged in and unlocked is approved once, with a notification, and connects on every plug after that. One plugged in at the lock screen, or already connected at boot the first time, stays without its PCIe devices (a dock's Ethernet, for one) until it is plugged in again after unlocking. A dock's monitors light up again by themselves when the dock is plugged back in or a monitor drops out as it wakes from standby. On the ProArt P14 the three USB4 PCIe ports are kept out of runtime suspend, because a dock that comes up behind a suspended port never shows its PCIe devices; a kernel fix that wakes the port instead would give back their idle power.
 - **RAM:** most of the memory the firmware reserves for Windows' GPU is given to Linux, about 119 GiB of 128 on the ProArt P14. The 3.9 GiB next to the GPU firmware's own memory stay reserved, because the firmware writes into them when it drives a large external display.
@@ -35,7 +35,7 @@ Both install the same Omarchy. Only the dev image opens remote access, so do not
    ```
 
 2. Plug the stick into the laptop, power it on, open the firmware's boot menu and pick the stick. It boots straight into the installer; the internal keyboard works there.
-3. Install as usual. Disk encryption is supported; you then type the passphrase at every boot.
+3. Install as usual. The disk is encrypted, as every install is, so you type the passphrase at every boot.
 4. Remove the stick when asked and reboot.
 
 The first boot lands on the Omarchy login screen, drawn by the NVIDIA GPU.
@@ -44,12 +44,15 @@ The first boot lands on the Omarchy login screen, drawn by the NVIDIA GPU.
 
 The **USB stick** boots the installer without showing a menu. Press Esc while it starts for:
 
-- **N1x recovery shell (hardware probe, no installer)**. Records the GPU, display, input and network state to `/var/log/omarchy-n1x-live-probe.log` and leaves you at a root prompt, without touching the disk.
+- **RTX Spark recovery shell (hardware probe, no installer)**. Records the GPU, display, input and network state to `/var/log/omarchy-n1x-live-probe.log` and leaves you at a root prompt, without touching the disk.
 
-The **installed system** (Limine) offers:
+The **installed system** boots systemd-boot, straight into the desktop. Hold Space while it starts for its menu:
 
-- **linux-omarchy**, the normal desktop. It boots by default.
-- **Snapshots**, once Omarchy has taken some.
+- **Omarchy**, the normal desktop. It boots by default.
+- **Snapshots**, once Omarchy has taken some, each its own entry.
+- **Reboot Into Firmware Interface**, for the firmware setup.
+
+An install into existing partitions, or from an image built with `OMARCHY_ISO_BOOT_LOADER=limine`, boots Limine instead, which shows its menu (the normal desktop and **Snapshots**) at every start.
 
 `sudo omarchy-n1x-probe` records hardware and boot details to `/var/log/omarchy-n1x-probe.log` on demand.
 
@@ -57,11 +60,11 @@ The **installed system** (Limine) offers:
 
 The dev image carries the public key passed to `--dev-ssh` when it was built. Password and keyboard-interactive logins are refused everywhere; only that key works.
 
-**On the live USB**, sshd starts on boot and root accepts the key. Find the address on the laptop with `ip -4 -brief address` or from your router's DHCP leases. The live system is called `omarchy-n1x-rescue`, so this also works where mDNS reaches:
+**On the live USB**, sshd starts on boot and root accepts the key. Find the address on the laptop with `ip -4 -brief address` or from your router's DHCP leases. The live system is called `archiso`, so this also works where mDNS reaches:
 
 ```bash
 ssh root@<address>
-ssh root@omarchy-n1x-rescue.local
+ssh root@archiso.local
 ```
 
 **On a system installed from the dev image**, sshd is enabled, port 22 is open in the firewall, and both root and the user you created accept the key.
@@ -83,7 +86,7 @@ sudo ufw delete allow ssh
 
 ## Building the images
 
-Builds run natively on an aarch64 host with Docker, from sibling checkouts of omarchy, omarchy-pkgs and this repository. The kernel and the N1x packages come from the edge aarch64 repository.
+Builds run natively on an aarch64 host with Docker, from sibling checkouts of omarchy, omarchy-pkgs and this repository. The kernel and the RTX Spark packages come from the edge aarch64 repository.
 
 ```bash
 # Normal image
@@ -96,4 +99,4 @@ bin/omarchy-iso-make --arch aarch64 --dev-ssh ~/.ssh/id_ed25519.pub --debug \
 
 To build on packages the repository doesn't have yet, such as a kernel under test, put them in a directory with a `SHA256SUMS` covering them and add `--package-dir <dir>`. They take precedence over the repositories.
 
-The images land in `release/`. On an aarch64 host, `bin/omarchy-iso-boot` boots them in a KVM virtual machine. The VM installs Omarchy like any aarch64 machine; the N1x-specific setup only runs on N1x hardware.
+The images land in `release/`. On an aarch64 host, `bin/omarchy-iso-boot` boots them in a KVM virtual machine. The VM installs Omarchy like any aarch64 machine; the RTX Spark-specific setup only runs on RTX Spark hardware.

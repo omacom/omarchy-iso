@@ -4194,8 +4194,40 @@ def _prebuilt_module_lines(target: Path) -> set[str]:
 _MODPROBE_BLOCK = re.compile(r"\s*(blacklist|install)\s")
 
 
+def _prebuilt_uki_initrd_mods(uki: Path) -> set[str] | None:
+    """Normalized loadable module names carried by this pre-built UKI's initrd,
+    or None when the record is absent, unreadable, or empty."""
+    record = uki.with_suffix(".initrd-mods")
+    if not record.is_file():
+        return None
+    try:
+        mods = {
+            line.strip().replace("-", "_")
+            for line in record.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+    except (OSError, UnicodeDecodeError):
+        return None
+    return mods or None
+
+
+def _modprobe_block_targets_initrd(line: str, initrd_mods: set[str]) -> bool:
+    """True unless a blacklist directive names a module absent from initrd_mods.
+
+    modprobe.d(5) blacklist applies only to canonical module names, so a
+    blacklist for a module not packed into the initrd takes effect after
+    switch_root without rebuilding the UKI. install directives can match
+    aliases and always trigger a rebuild.
+    """
+    parts = line.split()
+    if len(parts) < 2 or parts[0] != "blacklist" or line.endswith("\\"):
+        return True
+    return parts[1].replace("-", "_") in initrd_mods
+
+
 def _prebuilt_uki_missing_blacklists(target: Path, uki: Path) -> list[str]:
-    """Target modprobe.d blacklist/install lines absent from this UKI's record.
+    """Target modprobe.d blacklist/install lines absent from this UKI's record
+    that can affect modules carried inside its initrd.
 
     options lines are skipped because fix-fkeys.sh writes one on nearly every
     install.
@@ -4214,7 +4246,13 @@ def _prebuilt_uki_missing_blacklists(target: Path, uki: Path) -> list[str]:
             for line in conf.read_text(encoding="utf-8", errors="backslashreplace").splitlines():
                 if _MODPROBE_BLOCK.match(line):
                     current.add(" ".join(line.split()))
-    return sorted(current - recorded)
+    missing = sorted(current - recorded)
+    if not missing:
+        return []
+    initrd_mods = _prebuilt_uki_initrd_mods(uki)
+    if initrd_mods is None:
+        return missing
+    return [line for line in missing if _modprobe_block_targets_initrd(line, initrd_mods)]
 
 
 _N1X_GENERATED_DROPINS = frozenset({

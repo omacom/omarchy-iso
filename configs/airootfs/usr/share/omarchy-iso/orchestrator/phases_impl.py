@@ -4351,6 +4351,27 @@ def _strip_shell_comments(text: str) -> str:
 
 _N1X_MODULE_ONLY_RE = re.compile(r"^\s*MODULES\s*\+=\([A-Za-z0-9_\s?-]*\)\s*$")
 
+_N1X_FIRMWARE_LINES = (
+    "if declare -F add_firmware >/dev/null && ! declare -F _omarchy_n1x_add_firmware >/dev/null; then",
+    'eval "_omarchy_n1x_$(declare -f add_firmware)"',
+    "add_firmware() {",
+    "local fw",
+    "local -a kept=()",
+    "local -i status=0",
+    "for fw; do",
+    "case $fw in",
+    "nvidia/*/gsp_tu10x.bin | nvidia/*/ucodes_tu10x.bin) ;;",
+    '*) kept+=("$fw") ;;',
+    "esac",
+    "done",
+    "if ((${#kept[@]})); then",
+    '_omarchy_n1x_add_firmware "${kept[@]}" || status=$?',
+    "fi",
+    'return "$status"',
+    "}",
+    "fi",
+)
+
 _N1X_BRIGHTNESS_LINES = (
     "_omarchy_n1x_hooks=()",
     'for _omarchy_n1x_hook in "${HOOKS[@]}"; do',
@@ -4366,14 +4387,15 @@ def _n1x_body_matches_builder_contract(name: str, body: str) -> bool:
     """Confirm that an n1x.sh heredoc body only configures what build_n1x_uki_stage
     actually bakes, so a future upstream n1x.sh adding a hook or file rebuilds."""
     uncommented = _strip_shell_comments(body)
+    if name == "omarchy-n1x-nvidia-firmware.conf":
+        lines = tuple(line.strip() for line in uncommented.splitlines() if line.strip())
+        return lines == _N1X_FIRMWARE_LINES
     if _SHELL_INDIRECTION_RE.search(uncommented):
         return False
     if name in ("nvidia.conf", "omarchy-n1x-input.conf"):
         return bool(uncommented.strip()) and all(
             _N1X_MODULE_ONLY_RE.match(line) for line in uncommented.splitlines() if line.strip()
         )
-    if name == "omarchy-n1x-nvidia-firmware.conf":
-        return not re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", uncommented)
     if name == "zz-omarchy-n1x-boot-brightness.conf":
         lines = tuple(line.strip() for line in uncommented.splitlines() if line.strip())
         return lines in (

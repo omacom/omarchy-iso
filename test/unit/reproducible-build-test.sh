@@ -99,6 +99,8 @@ SOURCE_DATE_EPOCH="$EPOCH" bash "$ROOT/builder/index-offline-mirror.sh" "$work/m
 for kind in db files; do
   cmp -s "$work/m1/offline.$kind.tar.gz" "$work/m2/offline.$kind.tar.gz" ||
     fail "index-offline-mirror.sh offline.$kind.tar.gz differed across runs"
+  [[ $(stat -c %Y "$work/m1/offline.$kind.tar.gz") == "$EPOCH" ]] ||
+    fail "index-offline-mirror.sh did not clamp offline.$kind.tar.gz mtime to $EPOCH"
   python3 - "$work/m1/offline.$kind.tar.gz" "$EPOCH" <<'PY'
 import sys, tarfile
 path, epoch = sys.argv[1], int(sys.argv[2])
@@ -141,7 +143,9 @@ SOURCE_DATE_EPOCH="$EPOCH" OMARCHY_FAST_COMPRESSION=0 \
 python3 - "$work/m1/offline.db.tar.gz" "$work/m1/offline.files.tar.gz" "$EPOCH" <<'PY'
 import sys, tarfile
 epoch = int(sys.argv[3])
+import os
 for path in sys.argv[1:3]:
+    assert int(os.stat(path).st_mtime) == epoch, f"unclamped file mtime on {path}"
     with open(path, "rb") as f:
         assert f.read(10)[4:8] == b"\x00\x00\x00\x00", f"non-zero gzip mtime in {path}"
     with tarfile.open(path, "r:gz") as tf:
@@ -212,3 +216,66 @@ grep -qF 'mkfs.btrfs -q -L omarchy-root-image "$loop"' "$ROOT/builder/build-root
 ! grep -qE '(mkfs\.btrfs|btrfstune).*[[:space:]]-U[[:space:]]' "$ROOT/builder/build-root-image.sh" ||
   fail "build-root-image.sh must not assign a shared Btrfs UUID across concurrent builds"
 echo "ok - build-root-image.sh keeps a unique Btrfs UUID for concurrent builds"
+
+# 9. builder/build-root-image.sh rebuild_icon_caches() force-rebuilds every
+# icon theme cache with index.theme and skips directories without one.
+grep -qF 'rebuild_icon_caches "$root"' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must call rebuild_icon_caches on \$root"
+mkdir -p "$work/ic-root/usr/bin" \
+  "$work/ic-root/usr/share/icons/hicolor" \
+  "$work/ic-root/usr/share/icons/Adwaita" \
+  "$work/ic-root/usr/share/icons/empty-no-index"
+printf '#!/bin/bash\n' >"$work/ic-root/usr/bin/gtk-update-icon-cache"
+chmod +x "$work/ic-root/usr/bin/gtk-update-icon-cache"
+printf '[Icon Theme]\nName=Hicolor\n' >"$work/ic-root/usr/share/icons/hicolor/index.theme"
+printf '[Icon Theme]\nName=Adwaita\n' >"$work/ic-root/usr/share/icons/Adwaita/index.theme"
+cat >"$work/stubs/arch-chroot" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"$TEST_ICON_LOG"
+STUB
+chmod +x "$work/stubs/arch-chroot"
+export TEST_ICON_LOG="$work/icon-cache.log"
+: >"$TEST_ICON_LOG"
+(
+  fn_body=$(sed -n '/^rebuild_icon_caches() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")
+  [[ -n $fn_body ]] || exit 1
+  eval "$fn_body"
+  PATH="$work/stubs:$PATH" rebuild_icon_caches "$work/ic-root"
+) || fail "rebuild_icon_caches failed or is missing"
+grep -qxF "$work/ic-root gtk-update-icon-cache -q -f /usr/share/icons/hicolor" "$TEST_ICON_LOG" ||
+  fail "rebuild_icon_caches did not force-rebuild hicolor"
+grep -qxF "$work/ic-root gtk-update-icon-cache -q -f /usr/share/icons/Adwaita" "$TEST_ICON_LOG" ||
+  fail "rebuild_icon_caches did not force-rebuild Adwaita"
+! grep -q 'empty-no-index' "$TEST_ICON_LOG" ||
+  fail "rebuild_icon_caches should skip directories without index.theme"
+echo "ok - rebuild_icon_caches force-rebuilds icon theme caches"
+
+# 10. builder/build-root-image.sh clamp_root_mtimes() clamps entries written
+# during the build to SOURCE_DATE_EPOCH while preserving packaged file mtimes.
+grep -qF 'clamp_root_mtimes "$mnt/$IMAGE_SUBVOLUME" "$build_start_epoch"' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must call clamp_root_mtimes with build_start_epoch before shrinking"
+mkdir -p "$work/clamp/sub"
+printf 'old\n' >"$work/clamp/old.txt"
+printf 'pkg\n' >"$work/clamp/pkg.txt"
+printf 'new\n' >"$work/clamp/sub/new.txt"
+ln -s new.txt "$work/clamp/sub/link"
+touch -h -m -d '@1600000000' "$work/clamp/old.txt"
+touch -h -m -d '@1750000000' "$work/clamp/pkg.txt"
+touch -h -m -d '@1800000000' "$work/clamp/sub/new.txt" "$work/clamp/sub/link" "$work/clamp/sub" "$work/clamp"
+(
+  fn_body=$(sed -n '/^clamp_root_mtimes() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")
+  [[ -n $fn_body ]] || exit 1
+  eval "$fn_body"
+  (unset SOURCE_DATE_EPOCH; clamp_root_mtimes "$work/clamp" 1790000000)
+  [[ $(stat -c %Y "$work/clamp/sub/new.txt") == 1800000000 ]] || exit 2
+  SOURCE_DATE_EPOCH="$EPOCH" clamp_root_mtimes "$work/clamp" 1790000000
+) || fail "clamp_root_mtimes failed or is missing"
+[[ $(stat -c %Y "$work/clamp/old.txt") == 1600000000 ]] ||
+  fail "clamp_root_mtimes altered mtime older than SOURCE_DATE_EPOCH"
+[[ $(stat -c %Y "$work/clamp/pkg.txt") == 1750000000 ]] ||
+  fail "clamp_root_mtimes altered packaged mtime older than build_start"
+for p in "$work/clamp" "$work/clamp/sub" "$work/clamp/sub/new.txt" "$work/clamp/sub/link"; do
+  [[ $(stat -c %Y "$p") == "$EPOCH" ]] ||
+    fail "clamp_root_mtimes did not clamp $p to $EPOCH (got $(stat -c %Y "$p"))"
+done
+echo "ok - clamp_root_mtimes clamps build-time root mtimes without altering packaged files"

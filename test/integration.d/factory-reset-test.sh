@@ -142,8 +142,8 @@ reset_output() {
 wait_for_reset_output() {
   local text="$1" timeout="$2" waited=0
 
-  until reset_output | grep -qi "$text"; do
-    if reset_output | grep -qE "^Error:|COMMAND_EXIT_CODE"; then
+  until grep -qi "$text" <<<"$(reset_output)"; do
+    if grep -qE "^Error:|COMMAND_EXIT_CODE" <<<"$(reset_output)"; then
       reset_output >"$RUN_DIR/reset.out"
       echo "The factory reset failed before reaching: $text" >&2
       reset_output | grep -E "^Error:" >&2 || true
@@ -254,7 +254,7 @@ drive_first_boot() {
   if OCR_KMSCON=1 wait_for_screen "Linux by DHH" 120 2>/dev/null; then
     printf 'ok - %s\n' "the machine boots into first-boot setup unattended"
   else
-    if ocr_screen | grep -qi "Omarchy Bootloader"; then
+    if grep -qi "Omarchy Bootloader" <<<"$(ocr_screen)"; then
       printf 'not ok - %s\n' "the machine boots into first-boot setup unattended (parked at the Limine menu)"
       ((FAILURES += 1))
       capture_console "failure-firstboot-parked-at-menu"

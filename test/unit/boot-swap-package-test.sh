@@ -81,9 +81,9 @@ LOCAL_OMARCHY_BUILD=1 offline_mirror_dir=$work/local local_packages=(omarchy-set
 all_packages=(base) target_packages=(base)
 eval "$naming"
 for want in omarchy-boot omarchy-themes-intros systemd systemd-ukify; do
-  printf '%s\n' "${all_packages[@]}" | grep -qx "$want" || fail "the download leaves out $want: ${all_packages[*]}"
+  grep -qx "$want" < <(printf '%s\n' "${all_packages[@]}") || fail "the download leaves out $want: ${all_packages[*]}"
 done
-if printf '%s\n' "${all_packages[@]}" | grep -qx omarchy-security-functions; then
+if grep -qx omarchy-security-functions < <(printf '%s\n' "${all_packages[@]}"); then
   fail "what a local build provides is fetched on top of it: ${all_packages[*]}"
 fi
 echo "ok - a local omarchy-boot-systemd doesn't stand in for the omarchy-boot the image needs"

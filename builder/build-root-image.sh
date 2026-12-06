@@ -230,7 +230,7 @@ write_layer() {
   # device) or an opaque directory in the upper layer would be extracted as
   # junk. A pacstrap of new packages deletes nothing; fail if one did.
   if [[ -n $(find "$upper" -type c -print -quit) ]] ||
-    getfattr -R --absolute-names -d -m '^trusted\.overlay\.opaque' "$upper" 2>/dev/null | grep -q .; then
+    grep -q . < <(getfattr -R --absolute-names -d -m '^trusted\.overlay\.opaque' "$upper" 2>/dev/null); then
     echo "ERROR: the $name layer deletes files from the image; it cannot be packed as a tarball" >&2
     return 1
   fi

@@ -372,7 +372,7 @@ offline_mirror_dir=/var/cache/omarchy-offline-cache/mirror/offline
 mkdir -p "$build_cache_dir" "$offline_mirror_dir"
 
 # Seed from the official Arch releng profile.
-cp -r /archiso/configs/releng/* "$build_cache_dir/"
+cp -R /archiso/configs/releng/* "$build_cache_dir/"
 rm "$build_cache_dir/airootfs/etc/motd"
 
 # We rely on the global CDN; drop reflector.
@@ -396,7 +396,7 @@ rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/Mod
 rm -rf "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/pacman-init.service"
 
 # Bring in our archiso profile additions.
-cp -r /configs/* "$build_cache_dir/"
+cp -R /configs/* "$build_cache_dir/"
 install -Dm755 /usr/local/bin/omarchy-image-write "$build_cache_dir/airootfs/usr/local/bin/omarchy-image-write"
 mkdir -p "$build_cache_dir/airootfs/usr/share/omarchy-iso"
 echo "$OMARCHY_MIRROR" > "$build_cache_dir/airootfs/root/omarchy_mirror"
@@ -415,7 +415,7 @@ fi
 # first-boot setup and runs its scripts in the new system.
 rm -rf "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 if [[ -d /oem ]]; then
-  cp -r /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
+  cp -R /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 fi
 # The kernel the installer puts on the target: the image's own on aarch64,
 # empty on x86_64, where the installer picks per machine.
@@ -1084,7 +1084,7 @@ rm -f "$renamed_list" "$unresolved_list"
 still_unresolved=()
 for p in "${unresolved[@]}"; do
   new=${renamed_packages[$p]:-}
-  if [[ -n $new ]] && printf '%s\n' "${offered[@]}" | grep -Fxq "$new"; then
+  if [[ -n $new ]] && grep -Fxq "$new" < <(printf '%s\n' "${offered[@]}"); then
     echo "NOTE: $p is gone from every repository; following its rename to $new" >&2
     all_packages+=("$new")
     printf '%s %s\n' "$p" "$new" >>"$renamed_list"
@@ -1283,8 +1283,8 @@ image_package_list() {
     # (such as linux-t2) is also installed.
     if [[ -n ${all_packages[*]:-} ]] &&
       grep -qxF linux-omarchy "$archinstall_packages_file" &&
-      printf '%s\n' "${all_packages[@]}" | grep -qxF linux-omarchy-xpadneo &&
-      printf '%s\n' "${all_packages[@]}" | grep -qxF xpadneo; then
+      grep -qxF linux-omarchy-xpadneo < <(printf '%s\n' "${all_packages[@]}") &&
+      grep -qxF xpadneo < <(printf '%s\n' "${all_packages[@]}"); then
       printf '%s\n' linux-omarchy-xpadneo xpadneo
     fi
     # The shipped copy, which is what the install reads too. A Snapdragon ISO

@@ -283,44 +283,61 @@ stop_pid_tree() {
   kill -TERM "$pid" 2>/dev/null || true
 }
 
+# Serialize shell functions and overlay worker state so an isolated unshare
+# child sees the same helpers and variables (including arrays) as the caller.
+_write_overlay_env() {
+  local out=$1 v
+  {
+    declare -f
+    for v in BUILDER_DIR OMARCHY_FAST_COMPRESSION SOURCE_DATE_EPOCH \
+      effective_pacman_conf image_kernel image_kver n1x_lines output \
+      prebuilt_ukis qcom_modules QUALCOMM_ADRENO_FIRMWARE root splash_uki uki_tmp; do
+      declare -p "$v" 2>/dev/null || true
+    done
+  } >"$out"
+}
+
+_run_in_image_overlay() {
+  local overlay=$1 run=$2
+  shift 2
+  trap 'exit 143' TERM INT
+  # tmpfs for the upper layer: the image's btrfs has no room to spare, and the
+  # builder's own root is an overlay, which cannot be an upper layer.
+  mount -t tmpfs -o size=6G omarchy-layer "$overlay/rw" || exit 1
+  mkdir -p "$overlay/rw/upper" "$overlay/rw/work"
+  mount -t overlay omarchy-layer \
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+  "$run" "$overlay/merged" "$overlay/rw/upper" "$@"
+}
+
 _with_image_overlay() {
   local run=$1 overlay child_pid="" status=0
   shift
   overlay=$(mktemp -d)
+  # shellcheck disable=SC2329 # invoked by EXIT trap
   cleanup_overlay() {
     local rc=$?
     set +e
     if [[ -n $child_pid ]]; then
-      stop_pid_tree "$child_pid"
+      kill -KILL "$child_pid" 2>/dev/null || true
       wait "$child_pid" 2>/dev/null || true
     fi
-    if mountpoint -q "$overlay/merged" 2>/dev/null; then
-      umount -R "$overlay/merged" 2>/dev/null || { sleep 0.2; umount -R "$overlay/merged" 2>/dev/null || true; }
-    fi
-    if mountpoint -q "$overlay/rw" 2>/dev/null; then
-      umount "$overlay/rw" 2>/dev/null || { sleep 0.2; umount "$overlay/rw" 2>/dev/null || true; }
-    fi
-    rm -rf "$overlay"
+    rm -rf "$overlay" || true
     exit "$rc"
   }
   trap cleanup_overlay EXIT
   trap 'exit 143' TERM INT
   mkdir -p "$overlay/rw" "$overlay/merged"
-  # tmpfs for the upper layer: the image's btrfs has no room to spare, and the
-  # builder's own root is an overlay, which cannot be an upper layer.
-  mount -t tmpfs -o size=6G omarchy-layer "$overlay/rw" || exit 1
-  mkdir -p "$overlay/rw/upper" "$overlay/rw/work"
-  if mount -t overlay omarchy-layer \
-       -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged"; then
-    "$run" "$overlay/merged" "$overlay/rw/upper" "$@" &
-    child_pid=$!
-    wait "$child_pid" || status=$?
-    child_pid=""
-    umount -R "$overlay/merged" || (( status == 2 )) || status=1
-  else
-    status=1
-  fi
-  umount "$overlay/rw" || (( status == 2 )) || status=1
+  _write_overlay_env "$overlay/env.sh" || exit 1
+  # Isolate the overlay mount and chroot work in private mount and PID
+  # namespaces: on exit the kernel synchronously reaps any lingering child and
+  # tears down the overlay without ever hitting EBUSY in the shared namespace.
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  unshare --mount --propagation private --fork --pid --mount-proc --kill-child \
+    bash -euo pipefail -c 'source "$1/env.sh"; _run_in_image_overlay "$@"' _ "$overlay" "$run" "$@" &
+  child_pid=$!
+  wait "$child_pid" || status=$?
+  child_pid=""
   exit "$status"
 }
 
@@ -488,46 +505,50 @@ INSTALL
 # directory read-only, then pack the RTX Spark layer tarball concurrently with
 # building prebuilt-uki-n1x.efi, where the image gets pre-built UKIs, in a
 # second overlay stacked over it.
-_build_n1x_stacked_overlay() {
-  local out_dir=${1:-$root/var/lib/omarchy-iso}
-  local overlay child_pid="" layer_pid="" uki_pid="" status=0 layer_rc=0 uki_rc=0
+_n1x_install_stage() {
+  local overlay=$1
   local -a n1x_packages
-  overlay=$(mktemp -d)
-  cleanup_n1x_overlay() {
-    local rc=$? pid mp
+  trap 'exit 143' TERM INT
+  mount -t overlay omarchy-n1x-layer \
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+  mapfile -t n1x_packages < <(grep -hv '^\s*#\|^\s*$' "$overlay/merged/usr/share/omarchy/install/omarchy-aarch64-n1x.packages")
+  ((${#n1x_packages[@]})) || exit 1
+  # shellcheck disable=SC2034 # read by install_layer_packages
+  layer_upper="$overlay/rw/upper"
+  install_layer_packages "$overlay/merged" "${n1x_packages[@]}"
+}
+
+_run_n1x_stacked_overlay() {
+  local overlay=$1 out_dir=$2 install_pid="" layer_pid="" uki_pid="" install_rc=0 layer_rc=0 uki_rc=0
+  # shellcheck disable=SC2329 # invoked by EXIT trap
+  cleanup_n1x_stage() {
+    local rc=$? pid
     set +e
-    for pid in "$child_pid" "$layer_pid" "$uki_pid"; do
+    if [[ -n $install_pid ]]; then
+      kill -KILL "$install_pid" 2>/dev/null || true
+      wait "$install_pid" 2>/dev/null || true
+    fi
+    for pid in "$layer_pid" "$uki_pid"; do
       [[ -n $pid ]] || continue
       stop_pid_tree "$pid"
       wait "$pid" 2>/dev/null || true
     done
-    for mp in "$overlay/uki-merged" "$overlay/uki-rw" "$overlay/merged" "$overlay/rw"; do
-      if mountpoint -q "$mp" 2>/dev/null; then
-        umount -R "$mp" 2>/dev/null || { sleep 0.2; umount -R "$mp" 2>/dev/null || true; }
-      fi
-    done
-    rm -rf "$overlay"
     exit "$rc"
   }
-  trap cleanup_n1x_overlay EXIT
+  trap cleanup_n1x_stage EXIT
   trap 'exit 143' TERM INT
-  mkdir -p "$overlay/rw" "$overlay/merged" "$overlay/uki-rw" "$overlay/uki-merged"
   mount -t tmpfs -o size=6G omarchy-n1x-layer "$overlay/rw" || exit 1
   mkdir -p "$overlay/rw/upper" "$overlay/rw/work"
-  mount -t overlay omarchy-n1x-layer \
-    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
 
-  mapfile -t n1x_packages < <(grep -hv '^\s*#\|^\s*$' "$overlay/merged/usr/share/omarchy/install/omarchy-aarch64-n1x.packages")
-  ((${#n1x_packages[@]})) || exit 1
-  (
-    layer_upper="$overlay/rw/upper"
-    install_layer_packages "$overlay/merged" "${n1x_packages[@]}"
-  ) &
-  child_pid=$!
-  wait "$child_pid" || status=$?
-  child_pid=""
-  umount -R "$overlay/merged" || status=1
-  (( status == 0 )) || exit "$status"
+  # Run the package install in its own nested private namespace so
+  # $overlay/merged is synchronously unmounted before write_layer packs upper.
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  unshare --mount --propagation private --fork --pid --mount-proc --kill-child \
+    bash -euo pipefail -c 'source "$1/env.sh"; _n1x_install_stage "$1"' _ "$overlay" &
+  install_pid=$!
+  wait "$install_pid" || install_rc=$?
+  install_pid=""
+  (( install_rc == 0 )) || exit "$install_rc"
 
   # $overlay/rw/upper is now unmounted and read-only: pack the RTX Spark layer
   # concurrently with building the RTX Spark UKI on a stacked overlay over it.
@@ -557,18 +578,37 @@ _build_n1x_stacked_overlay() {
   fi
   [[ -f $overlay/uki.log ]] && cat "$overlay/uki.log"
 
-  if mountpoint -q "$overlay/uki-merged" 2>/dev/null; then
-    umount -R "$overlay/uki-merged" || status=1
-  fi
-  if mountpoint -q "$overlay/uki-rw" 2>/dev/null; then
-    umount "$overlay/uki-rw" || status=1
-  fi
-  umount "$overlay/rw" || status=1
   if (( uki_rc != 0 )); then
     echo "WARNING: no RTX Spark pre-built UKI; RTX Spark installs will build their own" >&2
     rm -f "$out_dir/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods}
   fi
-  (( layer_rc == 0 )) || status=1
+  exit "$layer_rc"
+}
+
+_build_n1x_stacked_overlay() {
+  local out_dir=${1:-$root/var/lib/omarchy-iso} overlay child_pid="" status=0
+  overlay=$(mktemp -d)
+  # shellcheck disable=SC2329 # invoked by EXIT trap
+  cleanup_n1x_overlay() {
+    local rc=$?
+    set +e
+    if [[ -n $child_pid ]]; then
+      kill -KILL "$child_pid" 2>/dev/null || true
+      wait "$child_pid" 2>/dev/null || true
+    fi
+    rm -rf "$overlay" || true
+    exit "$rc"
+  }
+  trap cleanup_n1x_overlay EXIT
+  trap 'exit 143' TERM INT
+  mkdir -p "$overlay/rw" "$overlay/merged" "$overlay/uki-rw" "$overlay/uki-merged"
+  _write_overlay_env "$overlay/env.sh" || exit 1
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  unshare --mount --propagation private --fork --pid --mount-proc --kill-child \
+    bash -euo pipefail -c 'source "$1/env.sh"; _run_n1x_stacked_overlay "$1" "$2"' _ "$overlay" "$out_dir" &
+  child_pid=$!
+  wait "$child_pid" || status=$?
+  child_pid=""
   exit "$status"
 }
 

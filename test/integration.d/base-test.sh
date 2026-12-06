@@ -1266,6 +1266,79 @@ check_first_boot_update_units() {
   [[ $RELEASE_ISO == true ]]
 }
 
+# Guard the install hot path on edge/rehearsal builds from this tree: default
+# UEFI installs must reuse the pre-built initramfs/UKI, helpers/flush-packages.sh
+# must not run deferred pacman installs on generic VM hardware, and Configuring
+# system / Finalize boot must stay within their phase budgets on the default
+# variant. Stable, rc, and released ISOs are noted, not failed.
+check_install_fast_path() {
+  local log="$1" timing="$2" fail=0 flush_pkgs config_s boot_s iso_name=""
+  local max_config_s=2.5 max_boot_s=5.0
+  local expect_prebuilt=0 check_budgets=0
+
+  if [[ -n ${ISO:-} ]]; then
+    iso_name=$(basename "$ISO")
+    iso_name=${iso_name/-devssh/}
+  fi
+
+  if [[ $iso_name != *-snapdragon* && ${FIRMWARE:-uefi} == uefi && ${KB_LAYOUT:-us} == us && \
+        ${INSTALL_KERNEL:-linux-omarchy} == linux-omarchy && -z ${PLATFORM:-} ]]; then
+    expect_prebuilt=1
+    if [[ ${VARIANT:-default} == default && -z ${OMARCHY_ISO_THROTTLE_BPS:-} && -z ${CPU_FLAGS:-} ]]; then
+      check_budgets=1
+    fi
+  fi
+
+  if [[ ! -s $log ]]; then
+    echo "Install fast-path check: missing or empty $log" >&2
+    fail=1
+  else
+    if (( expect_prebuilt )) && ! grep -aEq '› (using pre-built initramfs for |deployed pre-built UKI \()' "$log"; then
+      echo "Install did not reuse the pre-built initramfs/UKI (see $log)" >&2
+      fail=1
+    fi
+    if ! flush_pkgs=$(awk '
+      /Starting: \/usr\/share\/omarchy\/install\/helpers\/flush-packages\.sh/ { in_flush = 1; next }
+      /Completed: \/usr\/share\/omarchy\/install\/helpers\/flush-packages\.sh/ { in_flush = 0; next }
+      in_flush && /Packages \(/ { print }
+    ' "$log"); then
+      echo "Install fast-path check: failed to scan $log" >&2
+      fail=1
+    elif [[ -n $flush_pkgs ]]; then
+      echo "Install ran deferred pacman packages in helpers/flush-packages.sh: $flush_pkgs" >&2
+      fail=1
+    fi
+  fi
+
+  if (( check_budgets )); then
+    if [[ ! -s $timing ]]; then
+      echo "Install fast-path check: missing or empty $timing" >&2
+      fail=1
+    else
+      if ! config_s=$(jq -er '[.phases[]? | select(.name == "Configuring system") | .elapsed | select(type == "number" and . >= 0 and . < 1e9)] | first // error' "$timing" 2>/dev/null) ||
+         LC_ALL=C awk -v got="$config_s" -v max="$max_config_s" 'BEGIN { exit !(got + 0 > max + 0) }'; then
+        echo "Configuring system took ${config_s:-missing}s (budget ${max_config_s}s; see $timing)" >&2
+        fail=1
+      fi
+      if ! boot_s=$(jq -er '[.phases[]? | select(.name == "Finalizing boot and user") | ((.steps[]? | select(.name == "Finalize boot") | .elapsed), .elapsed) | select(type == "number" and . >= 0 and . < 1e9)] | first // error' "$timing" 2>/dev/null) ||
+         LC_ALL=C awk -v got="$boot_s" -v max="$max_boot_s" 'BEGIN { exit !(got + 0 > max + 0) }'; then
+        echo "Finalize boot took ${boot_s:-missing}s (budget ${max_boot_s}s; see $timing)" >&2
+        fail=1
+      fi
+    fi
+  fi
+
+  (( fail == 0 )) && return 0
+  if [[ ${RELEASE_ISO:-false} == true ]]; then
+    return 0
+  fi
+  if [[ -n $iso_name && $iso_name != *edge* && $iso_name != *rehearsal* && \
+        $iso_name != *dev* && $iso_name != *local* && $iso_name != *pr* ]]; then
+    return 0
+  fi
+  return 1
+}
+
 install_phase() {
   log "Installing $(basename "$ISO") unattended via cidata (headless)"
 
@@ -1313,6 +1386,7 @@ install_phase() {
   ssh_sudo "systemctl show ldconfig.service systemd-hwdb-update.service systemd-journal-catalog-update.service systemd-sysusers.service -p Id -p ConditionResult" \
     >"$BASE_DIR/first-boot-update-units.txt" 2>/dev/null || true
   check_first_boot_update_units "$BASE_DIR/first-boot-update-units.txt" || return 1
+  check_install_fast_path "$BASE_DIR/omarchy-install.log" "$BASE_DIR/omarchy-install-timing.json" || return 1
 
   # Everything the boot and the install read off the install medium, as QEMU
   # counted it at the ISO drive: the number a slow USB stick turns into time.

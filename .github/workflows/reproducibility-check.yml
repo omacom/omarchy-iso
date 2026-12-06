@@ -1,0 +1,189 @@
+name: Reproducibility check
+
+# Manual two-build ISO SHA-256 check against a frozen package channel (rc or
+# stable). Builds the same ISO twice on two independent Namespace runners with
+# one SOURCE_DATE_EPOCH (from the mirror's /lastsync), verifies both builds
+# saw identical repository database hashes, prints both SHA-256s, and fails if
+# they differ.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Frozen package channel to build from"
+        type: choice
+        options: [rc, stable]
+        default: rc
+      arch:
+        description: "Target architecture"
+        type: choice
+        options: [x86_64, aarch64, both]
+        default: x86_64
+      fast:
+        description: "Use --fast (zstd:1) instead of release zstd:15"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reproducibility-check-${{ github.ref }}-${{ inputs.channel }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve /lastsync
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      arches: ${{ steps.resolve.outputs.arches }}
+    steps:
+      - id: resolve
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          ARCH_CHOICE: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH_CHOICE" in
+            x86_64) arches=(x86_64) ;;
+            aarch64) arches=(aarch64) ;;
+            both) arches=(x86_64 aarch64) ;;
+          esac
+
+          entries=()
+          for a in "${arches[@]}"; do
+            host="${CHANNEL}-mirror.omarchy.org"
+            [[ $a != aarch64 ]] || host="arm-${host}"
+            epoch=$(curl -fsSL --retry 3 "https://${host}/lastsync" | tr -d '[:space:]')
+            [[ $epoch =~ ^[0-9]+$ ]] || { echo "::error::invalid /lastsync from ${host}: ${epoch}"; exit 1; }
+            for slot in a b; do
+              entries+=("$(jq -cn --arg arch "$a" --arg slot "$slot" --arg epoch "$epoch" '{arch: $arch, slot: $slot, epoch: $epoch}')")
+            done
+          done
+
+          echo "matrix=$(printf '%s\n' "${entries[@]}" | jq -cs '{include: .}')" >> "$GITHUB_OUTPUT"
+          echo "arches=$(printf '%s\n' "${arches[@]}" | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: "${{ matrix.arch }} build-${{ matrix.slot }} (${{ inputs.channel }})"
+    needs: prepare
+    runs-on: ${{ matrix.arch == 'aarch64' && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-linux-amd64-16x32' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4.4.1
+        if: matrix.arch == 'x86_64'
+
+      - name: Build ISO and record SHA-256
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          ARCH: ${{ matrix.arch }}
+          SLOT: ${{ matrix.slot }}
+          FAST: ${{ inputs.fast }}
+          SOURCE_DATE_EPOCH: ${{ matrix.epoch }}
+          TZ: UTC
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+          hash_repo_dbs() {
+            local repo url sha
+            local -a urls=("https://pkgs.omarchy.org/${CHANNEL}/${ARCH}/omarchy.db")
+            if [[ $ARCH == aarch64 ]]; then
+              for repo in core extra alarm aur; do
+                urls+=("https://arm-${CHANNEL}-mirror.omarchy.org/aarch64/${repo}/${repo}.db")
+              done
+            else
+              for repo in core extra multilib; do
+                urls+=("https://${CHANNEL}-mirror.omarchy.org/${repo}/os/x86_64/${repo}.db")
+              done
+            fi
+            for url in "${urls[@]}"; do
+              sha=$(curl -fsSL --retry 3 "$url" | sha256sum | awk '{print $1}')
+              printf '%s  %s\n' "$sha" "$url"
+            done
+          }
+
+          mkdir -p repro-sha
+          hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs"
+
+          args=(--arch "$ARCH" --no-cache --no-boot-offer)
+          [[ $CHANNEL != rc ]] || args+=(--rc)
+          [[ $FAST != true ]] || args+=(--fast)
+          ./bin/omarchy-iso-make "${args[@]}"
+
+          hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs.after"
+          if ! diff -u "repro-sha/${ARCH}-${SLOT}.dbs" "repro-sha/${ARCH}-${SLOT}.dbs.after"; then
+            echo "::error::${CHANNEL}/${ARCH} repository databases changed during build-${SLOT}"
+            exit 1
+          fi
+          rm -f "repro-sha/${ARCH}-${SLOT}.dbs.after"
+
+          shopt -s nullglob
+          isos=(release/*.iso)
+          shopt -u nullglob
+          [ "${#isos[@]}" -eq 1 ] || { echo "::error::expected one ISO in release/, found ${#isos[@]}"; exit 1; }
+          (cd release && sha256sum "${isos[0]##*/}") | tee "repro-sha/${ARCH}-${SLOT}.sha256"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: repro-sha-${{ matrix.arch }}-${{ matrix.slot }}
+          path: |
+            repro-sha/${{ matrix.arch }}-${{ matrix.slot }}.sha256
+            repro-sha/${{ matrix.arch }}-${{ matrix.slot }}.dbs
+          retention-days: 7
+          if-no-files-found: error
+
+  compare:
+    name: Compare SHA-256
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: repro-sha-*
+          path: repro-sha
+          merge-multiple: true
+
+      - name: Print and compare SHA-256s
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          FAST: ${{ inputs.fast }}
+          ARCHES: ${{ needs.prepare.outputs.arches }}
+        run: |
+          set -euo pipefail
+          mapfile -t arches < <(jq -er '.[]' <<<"$ARCHES")
+          [ "${#arches[@]}" -gt 0 ] || { echo "::error::no architectures to compare"; exit 1; }
+
+          {
+            echo "### Reproducibility check (\`${CHANNEL}\`, \`fast=${FAST}\`)"
+            echo ""
+            echo "| Arch | Result | build-a | build-b |"
+            echo "| --- | --- | --- | --- |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          rc=0
+          for arch in "${arches[@]}"; do
+            read -r sha_a name_a < "repro-sha/${arch}-a.sha256"
+            read -r sha_b name_b < "repro-sha/${arch}-b.sha256"
+            if ! diff -u "repro-sha/${arch}-a.dbs" "repro-sha/${arch}-b.dbs"; then
+              res="**INPUTS MOVED**"
+              rc=1
+            elif [[ $sha_a =~ ^[0-9a-f]{64}$ && $sha_a == "$sha_b" && $name_a == "$name_b" ]]; then
+              res="**MATCH**"
+            else
+              res="**MISMATCH**"
+              rc=1
+            fi
+            echo "| \`${arch}\` | ${res} | \`${sha_a}\` (\`${name_a}\`) | \`${sha_b}\` (\`${name_b}\`) |" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$rc"

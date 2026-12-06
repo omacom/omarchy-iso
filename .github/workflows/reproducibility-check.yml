@@ -2,8 +2,9 @@ name: Reproducibility check
 
 # Manual two-build ISO SHA-256 check against a frozen package channel (rc or
 # stable). Builds the same ISO twice on two independent Namespace runners with
-# one SOURCE_DATE_EPOCH (from the mirror's /lastsync), prints both SHA-256s,
-# and fails if they differ.
+# one SOURCE_DATE_EPOCH (from the mirror's /lastsync), verifies both builds
+# saw identical repository database hashes, prints both SHA-256s, and fails if
+# they differ.
 
 on:
   workflow_dispatch:
@@ -93,22 +94,51 @@ jobs:
           LC_ALL: C.UTF-8
         run: |
           set -euo pipefail
+          hash_repo_dbs() {
+            local repo url sha
+            local -a urls=("https://pkgs.omarchy.org/${CHANNEL}/${ARCH}/omarchy.db")
+            if [[ $ARCH == aarch64 ]]; then
+              for repo in core extra alarm aur; do
+                urls+=("https://arm-${CHANNEL}-mirror.omarchy.org/aarch64/${repo}/${repo}.db")
+              done
+            else
+              for repo in core extra multilib; do
+                urls+=("https://${CHANNEL}-mirror.omarchy.org/${repo}/os/x86_64/${repo}.db")
+              done
+            fi
+            for url in "${urls[@]}"; do
+              sha=$(curl -fsSL --retry 3 "$url" | sha256sum | awk '{print $1}')
+              printf '%s  %s\n' "$sha" "$url"
+            done
+          }
+
+          mkdir -p repro-sha
+          hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs"
+
           args=(--arch "$ARCH" --no-cache --no-boot-offer)
           [[ $CHANNEL != rc ]] || args+=(--rc)
           [[ $FAST != true ]] || args+=(--fast)
           ./bin/omarchy-iso-make "${args[@]}"
 
+          hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs.after"
+          if ! diff -u "repro-sha/${ARCH}-${SLOT}.dbs" "repro-sha/${ARCH}-${SLOT}.dbs.after"; then
+            echo "::error::${CHANNEL}/${ARCH} repository databases changed during build-${SLOT}"
+            exit 1
+          fi
+          rm -f "repro-sha/${ARCH}-${SLOT}.dbs.after"
+
           shopt -s nullglob
           isos=(release/*.iso)
           shopt -u nullglob
           [ "${#isos[@]}" -eq 1 ] || { echo "::error::expected one ISO in release/, found ${#isos[@]}"; exit 1; }
-          mkdir -p repro-sha
           (cd release && sha256sum "${isos[0]##*/}") | tee "repro-sha/${ARCH}-${SLOT}.sha256"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: repro-sha-${{ matrix.arch }}-${{ matrix.slot }}
-          path: repro-sha/${{ matrix.arch }}-${{ matrix.slot }}.sha256
+          path: |
+            repro-sha/${{ matrix.arch }}-${{ matrix.slot }}.sha256
+            repro-sha/${{ matrix.arch }}-${{ matrix.slot }}.dbs
           retention-days: 7
           if-no-files-found: error
 
@@ -145,7 +175,10 @@ jobs:
           for arch in "${arches[@]}"; do
             read -r sha_a name_a < "repro-sha/${arch}-a.sha256"
             read -r sha_b name_b < "repro-sha/${arch}-b.sha256"
-            if [[ $sha_a =~ ^[0-9a-f]{64}$ && $sha_a == "$sha_b" && $name_a == "$name_b" ]]; then
+            if ! diff -u "repro-sha/${arch}-a.dbs" "repro-sha/${arch}-b.dbs"; then
+              res="**INPUTS MOVED**"
+              rc=1
+            elif [[ $sha_a =~ ^[0-9a-f]{64}$ && $sha_a == "$sha_b" && $name_a == "$name_b" ]]; then
               res="**MATCH**"
             else
               res="**MISMATCH**"

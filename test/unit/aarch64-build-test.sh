@@ -161,10 +161,12 @@ for cfg in grub.cfg loopback.cfg; do
       done
     fi
     grep -Eq '^%(AARCH64|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
-    # Every platform boots its default at once: the installer asks whether to
-    # install or try Omarchy, where Linux drives the keyboard.
-    grep -Fqx 'timeout_style=hidden' "$fixture/$platform-$cfg" || fail "$cfg ($platform) shows the boot menu"
-    grep -Fqx 'timeout=0' "$fixture/$platform-$cfg" || fail "$cfg ($platform) waits at the boot menu"
+    # The default entry still boots automatically: a short visible window
+    # lets affected machines pick a safe-graphics fallback when the default
+    # live boot hangs before the installer (e.g. nouveau on hybrid NVIDIA).
+    grep -Fqx 'timeout_style=menu' "$fixture/$platform-$cfg" || fail "$cfg ($platform) hides the boot menu"
+    grep -Fqx 'timeout=5' "$fixture/$platform-$cfg" || fail "$cfg ($platform) does not keep a short auto-boot window"
+    grep -Fqx 'default=archlinux' "$fixture/$platform-$cfg" || fail "$cfg ($platform) no longer defaults to Install"
     grep -Fq 'omarchy.try' "$fixture/$platform-$cfg" && fail "$cfg ($platform) still has a Try Omarchy entry"
   done
 done

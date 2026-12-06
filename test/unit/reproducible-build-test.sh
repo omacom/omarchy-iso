@@ -314,3 +314,43 @@ for p in "$work/clamp" "$work/clamp/sub" "$work/clamp/sub/new.txt" "$work/clamp/
     fail "clamp_root_mtimes did not clamp $p to $EPOCH (got $(stat -c %Y "$p"))"
 done
 echo "ok - clamp_root_mtimes clamps build-time root mtimes without altering packaged files"
+
+# 11. customize_airootfs.sh removes per-host NVMe identifiers (/etc/nvme/hostnqn
+# derives from the build host's DMI product_uuid).
+grep -qF '/etc/nvme/hostnqn' "$ROOT/configs/airootfs/root/customize_airootfs.sh" ||
+  fail "customize_airootfs.sh must remove /etc/nvme/hostnqn"
+echo "ok - customize_airootfs.sh strips per-host /etc/nvme/hostnqn"
+
+# 12. mkfs.btrfs --rootdir --shrink --subvol --compress preserves hardlinks,
+# symlinks, permissions (including setuid), mtimes, and xattrs.
+if command -v mkfs.btrfs >/dev/null && command -v btrfs >/dev/null; then
+  rm -rf "$work/meta-root" "$work/meta.img"
+  mkdir -p "$work/meta-root/omarchy-root/dir"
+  printf 'payload\n' >"$work/meta-root/omarchy-root/dir/a.txt"
+  chmod 0755 "$work/meta-root/omarchy-root/dir/a.txt"
+  ln "$work/meta-root/omarchy-root/dir/a.txt" "$work/meta-root/omarchy-root/dir/a-hard.txt"
+  ln -s a.txt "$work/meta-root/omarchy-root/dir/a-sym.txt"
+  printf 'suid\n' >"$work/meta-root/omarchy-root/dir/suid"
+  chmod 4755 "$work/meta-root/omarchy-root/dir/suid"
+  touch -h -d '@1699999000' "$work/meta-root/omarchy-root/dir/a.txt" \
+    "$work/meta-root/omarchy-root/dir/a-sym.txt" "$work/meta-root/omarchy-root/dir/suid"
+  has_xattr=0
+  if python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.omarchy", b"test")' \
+      "$work/meta-root/omarchy-root/dir/a.txt" 2>/dev/null; then
+    has_xattr=1
+  fi
+  : >"$work/meta.img"
+  SOURCE_DATE_EPOCH="$EPOCH" DETERMINISTIC_SEED=1 mkfs.btrfs -q -f -L omarchy-root-image \
+    -U 00000000-0000-5000-8000-000000000002 \
+    --rootdir "$work/meta-root" --shrink --subvol rw:omarchy-root --compress zstd:1 "$work/meta.img"
+  tree_dump=$(btrfs inspect-internal dump-tree "$work/meta.img")
+  grep -qF 'name: omarchy-root' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not create omarchy-root subvolume"
+  grep -qF 'mode 100755 links 2' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve hardlink nlink=2 and mode 0755"
+  grep -qF 'mode 104755 links 1' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve setuid mode 4755"
+  grep -qF 'mode 120777 links 1' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve symlink"
+  grep -qF 'mtime 1699999000.0' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve packaged mtime"
+  if (( has_xattr )); then
+    grep -qF 'name: user.omarchy' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve xattr"
+  fi
+  echo "ok - mkfs.btrfs --rootdir preserves subvolume, hardlinks, symlinks, modes, mtimes, and xattrs"
+fi

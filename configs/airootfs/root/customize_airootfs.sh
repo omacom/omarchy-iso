@@ -117,7 +117,7 @@ fi
 # it speaks English only. Drop build-time pacman.log and ldconfig aux-cache too.
 rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include \
   /var/log/pacman.log /var/cache/ldconfig/aux-cache \
-  /etc/brlapi.key /etc/iscsi/initiatorname.iscsi /etc/nvme/hostid
+  /etc/brlapi.key /etc/iscsi/initiatorname.iscsi /etc/nvme/hostid /etc/nvme/hostnqn
 find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name locale.alias -exec rm -rf {} +
 
 # kmscon draws the CJK installer with one face: Noto Sans Mono CJK, which lives

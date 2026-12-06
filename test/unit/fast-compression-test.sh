@@ -113,6 +113,6 @@ bash -n "$ROOT/builder/build-root-image.sh" || fail "build-root-image.sh has a s
   echo fast >"$work/upper/etc/test"
   OMARCHY_FAST_COMPRESSION=1 write_layer "$work/upper" aarch64-n1x >/dev/null
   [[ -s $(layer_path aarch64-n1x) ]]
-  tar --zstd -tf "$(layer_path aarch64-n1x)" | grep -qxF './etc/test'
+  tar --zstd -tf "$(layer_path aarch64-n1x)" | grep -xF './etc/test' >/dev/null
 ) || fail "write_layer failed under OMARCHY_FAST_COMPRESSION=1"
 echo "ok - write_layer succeeds under OMARCHY_FAST_COMPRESSION=1"

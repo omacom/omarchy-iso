@@ -475,7 +475,7 @@ ocr_screen_once() {
 wait_for_screen() {
   local text="$1" timeout="$2" started=$SECONDS slug
 
-  until ocr_screen | grep -qi "$text"; do
+  until grep -qi "$text" <<<"$(ocr_screen)"; do
     if ! vm_running; then
       echo "VM exited while waiting for screen: $text" >&2
       return 1
@@ -792,7 +792,7 @@ EOF
     press ret
     sleep 2
     # The password is empty; login may still prompt for it.
-    ocr_screen | grep -qi "password" && { press ret; sleep 2; }
+    grep -qi "password" <<<"$(ocr_screen)" && { press ret; sleep 2; }
     # The shell prompt, root@archiso ~ #. OCR reads its red "root@" as
     # noise, so match the rest: the login banner, "archiso login:", has no #.
     if ! wait_for_screen "archiso [^l]*#" 30; then

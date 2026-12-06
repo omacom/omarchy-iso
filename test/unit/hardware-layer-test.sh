@@ -35,7 +35,7 @@ echo "ok - $count hardware layer file(s) load without running anything and name 
 # The Panther Lake layer, on fixtures shaped like a Dell XPS 16 (DA16260).
 # Omarchy's detectors stand in as functions.
 fixture() {
-  rm -rf "$work/proc" "$work/sys"
+  rm -rf "${work:?}/proc" "${work:?}/sys"
   mkdir -p "$work/proc" "$work/sys/bus/acpi/devices/OVTI08F4:00" "$work/sys/devices/platform"
   printf 'processor\t: 0\ncpu family\t: 6\nmodel\t\t: 204\n' >"$work/proc/cpuinfo"
   echo OVTI08F4 >"$work/sys/bus/acpi/devices/OVTI08F4:00/hid"
@@ -65,7 +65,7 @@ NO_BATTERY=1 matches && fail "it matched without a battery"
 NO_SOF=1 matches && fail "it matched without SOF audio"
 NO_TUNING=1 matches && fail "it matched without a speaker tuning"
 # shellcheck disable=SC2016 # expanded by the inner shell
-bash -c 'source "$1" && printf "%s\n" "${layer_packages[@]}"' _ "$layers/intel-ptl-ipu7.layer" | grep -qxF lsp-plugins-lv2 ||
+grep -qxF lsp-plugins-lv2 < <(bash -c 'source "$1" && printf "%s\n" "${layer_packages[@]}"' _ "$layers/intel-ptl-ipu7.layer") ||
   fail "intel-ptl-ipu7.layer does not pre-pack lsp-plugins-lv2"
 sed -i 's/^model\t\t: 204/model\t\t: 189/' "$work/proc/cpuinfo"
 matches && fail "it matched a CPU model other than Panther Lake's"

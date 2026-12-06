@@ -23,13 +23,12 @@
 #
 # Environment:
 #   OMARCHY_FAST_COMPRESSION    When 1, build with minimal zstd compression
-#                               (btrfs compress-force=zstd:1 directly without staging,
-#                               RTX Spark layer zstd -1) for faster test builds.
+#                               (mkfs.btrfs --compress zstd:1, squashfs zstd 1,
+#                               hardware layers zstd -1) for faster test builds.
 #   OMARCHY_IMAGE_LOCALDB_COPY  Directory to copy the image's pacman local db
 #                               into, so the caller can resolve the per-machine
 #                               delta against what the image already holds.
-#   OMARCHY_IMAGE_SIZE          Sparse backing file size (default 24G). Only the
-#                               written extents cost anything.
+#   OMARCHY_MKFS_BTRFS          Optional mkfs.btrfs binary path (default: mkfs.btrfs).
 #   OMARCHY_IMAGE_SYNC_DBS      The build's online sync directory, whose indexes
 #                               the image ships (ship-sync-databases.sh).
 #   OMARCHY_TRY_LAYER           Where to write the Try layer for this image
@@ -39,7 +38,7 @@
 #   OMARCHY_TRY_NODE_DIR        The ISO's bundled Node tarball, for a runtime
 #                               that unpacks it while provisioning the user.
 #
-# Needs a privileged environment: loop devices and a btrfs mount.
+# Needs a privileged environment for arch-chroot and overlayfs layers.
 
 set -euo pipefail
 
@@ -945,21 +944,15 @@ if [[ ! -r $pacman_conf ]]; then
   exit 1
 fi
 
-# Forced zstd at level 15 by default: btrfs's incompressibility heuristic
-# declines a lot of data in this tree that zstd handles fine, and the image is
-# written to the target as it is. To avoid stalling single-threaded pacstrap on
-# btrfs writeback, pacstrap and pre-build steps run in an uncompressed staging
-# root and copy-tree-parallel.py then populates the mounted btrfs across every
-# CPU. Under OMARCHY_FAST_COMPRESSION=1 (omarchy-iso-make --fast), mount btrfs
-# at compress-force=zstd:1 up front and pacstrap directly into it.
-#
-# Forced in both modes for size: omarchy-image-write seals the image with a
-# Btrfs skip map (OBLKSUM2) so only unallocated frames are skipped and every
-# allocated frame is written (including raw zero runs in NOCOW or fallback
-# extents), and the dd fallback writes all blocks without conv=sparse.
-IMAGE_COMPRESS="compress-force=zstd:15"
+# Offline mkfs.btrfs --rootdir --shrink --compress zstd:15 by default (zstd:1
+# under OMARCHY_FAST_COMPRESSION=1 / --fast). Populating the btrfs image offline
+# from the finished staging tree avoids kernel extent-allocation nondeterminism
+# while keeping shipped release image size within ~0.5% of the mounted path.
+# omarchy-image-write seals the squashfs with a Btrfs skip map (OBLKSUM2) so
+# only unallocated frames are skipped and every allocated frame is written.
+IMAGE_COMPRESS="zstd:15"
 if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
-  IMAGE_COMPRESS="compress-force=zstd:1"
+  IMAGE_COMPRESS="zstd:1"
 fi
 # Name of the image's one subvolume. The installer renames it to @ after the
 # write (phases_impl.ROOT_IMAGE_SUBVOLUME).
@@ -992,26 +985,32 @@ clamp_root_mtimes() {
   find "$target_root" -depth -newermt "@$cutoff" -exec touch -h -m -d "@$SOURCE_DATE_EPOCH" {} +
 }
 
-mount_root_btrfs() {
-  truncate -s "${OMARCHY_IMAGE_SIZE:-24G}" "$backing"
-  # Docker fills the container's /dev once, at start. A loop device the kernel
-  # creates afterwards (loop-control hands one out on demand, loading the module
-  # on a host that had none) exists on the host but has no node in here, so make
-  # the nodes ourselves when they are missing.
-  [[ -e /dev/loop-control ]] || mknod /dev/loop-control c 10 237
-  # losetup reports a device whose node is missing as "/dev/loopN (lost)".
-  loop=$(losetup --find | awk '{ print $1 }')
-  [[ $loop == /dev/loop[0-9]* ]] || { echo "ERROR: no free loop device: $loop" >&2; exit 1; }
-  [[ -b $loop ]] || mknod "$loop" b 7 "${loop#/dev/loop}"
-  losetup "$loop" "$backing"
-  mkfs.btrfs -q -L omarchy-root-image "$loop"
-  mkdir -p "$mnt"
-  local btrfs_threads
-  btrfs_threads=$(nproc)
-  (( btrfs_threads > 64 )) && btrfs_threads=64
-  (( btrfs_threads < 1 )) && btrfs_threads=1
-  mount -o "$IMAGE_COMPRESS,noatime,commit=600,thread_pool=$btrfs_threads" "$loop" "$mnt"
-  btrfs subvolume create "$mnt/$IMAGE_SUBVOLUME" >/dev/null
+# Derive a deterministic UUIDv5 for the root Btrfs filesystem from
+# SOURCE_DATE_EPOCH, architecture, and the sorted installed package set so
+# identical inputs produce the exact same FSID while distinct builds stay unique.
+# The installer assigns a fresh per-machine FSID via `btrfstune -f -m`.
+root_image_uuid() {
+  local local_db="$1/var/lib/pacman/local" pkg_hash=""
+  if [[ -d $local_db ]]; then
+    pkg_hash=$(find "$local_db" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort | sha256sum | awk '{print $1}')
+  fi
+  uuidgen --sha1 --namespace @dns --name "omarchy-root-image:${SOURCE_DATE_EPOCH:-}:$(uname -m):${pkg_hash}"
+}
+
+# mkfs.btrfs caps every inode mtime to SOURCE_DATE_EPOCH (mkfs/rootdir.c).
+# After clamp_root_mtimes has already clamped build-time files, any entry still
+# newer than SOURCE_DATE_EPOCH comes from a packaged archive (e.g. a package
+# published to pkgs.omarchy.org after mirror /lastsync). Raising mkfs.btrfs's
+# SOURCE_DATE_EPOCH to that deterministic maximum preserves every packaged
+# .MTREE mtime so pacman -Qkk stays clean on the installed system.
+mkfs_root_epoch() {
+  local target_root=$1 epoch=${SOURCE_DATE_EPOCH:-} newest=0
+  [[ -n $epoch ]] || return 0
+  newest=$(find "$target_root" -newermt "@$epoch" -printf '%T@\n' | awk -F. 'BEGIN{m=0} $1+0>m{m=$1+0} END{print m}')
+  if (( newest > epoch )); then
+    epoch=$newest
+  fi
+  printf '%s\n' "$epoch"
 }
 
 # Boot-image pacman hooks that must not run while the image is built: there is
@@ -1031,22 +1030,18 @@ deferred_boot_hooks=(
 )
 
 work=$(mktemp -d /tmp/omarchy-root-image.XXXXXX)
-stage="$work/stage"
+stage_parent="$work/rootdir"
+stage="$stage_parent/$IMAGE_SUBVOLUME"
 backing="$work/image.btrfs"
-mnt="$work/mnt"
-loop=""
 
 # Anything that touches a keyring under the image (pacman-key in a scriptlet,
 # say) starts a gpg-agent for that homedir and leaves it running; until it is
-# gone the image cannot be unmounted. Nothing should, as no keyring exists in
-# the image, but kill whatever did.
+# gone the staging tmpfs cannot be unmounted. Nothing should, as no keyring
+# exists in the image, but kill whatever did.
 stop_image_gpg_agents() {
-  local dir
-  for dir in "$stage" "$mnt/$IMAGE_SUBVOLUME"; do
-    [[ -d "$dir/etc/pacman.d/gnupg" ]] || continue
-    gpgconf --homedir "$dir/etc/pacman.d/gnupg" --kill all 2>/dev/null || true
-    pkill -f "$dir/etc/pacman.d/gnupg" 2>/dev/null || true
-  done
+  [[ -d "$stage/etc/pacman.d/gnupg" ]] || return 0
+  gpgconf --homedir "$stage/etc/pacman.d/gnupg" --kill all 2>/dev/null || true
+  pkill -f "$stage/etc/pacman.d/gnupg" 2>/dev/null || true
 }
 
 # Return the smaller of host MemAvailable and remaining container cgroup memory
@@ -1101,19 +1096,12 @@ cleanup() {
     wait "${prebuilt_pids[@]}" "${hardware_layer_pids[@]}" ${try_layer_pid:+"$try_layer_pid"} 2>/dev/null || true
   fi
   stop_image_gpg_agents
-  if mountpoint -q "$stage" 2>/dev/null; then
+  if mountpoint -q "$stage_parent" 2>/dev/null; then
     sleep 1
-    umount -R "$stage" || echo "WARNING: $stage is still mounted; leaving $work in place" >&2
-  fi
-  if mountpoint -q "$mnt" 2>/dev/null; then
-    sleep 1
-    if ! umount -R "$mnt"; then
-      echo "WARNING: $mnt is still mounted; leaving $work in place" >&2
+    if ! umount -R "$stage_parent"; then
+      echo "WARNING: $stage_parent is still mounted; leaving $work in place" >&2
       return $status
     fi
-  fi
-  if [[ -n $loop ]]; then
-    losetup -d "$loop" || true
   fi
   rm -rf "$work"
   return $status
@@ -1121,25 +1109,21 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-mkdir -p "$work/hooks" "$stage"
+mkdir -p "$work/hooks" "$stage_parent"
 for hook in "${deferred_boot_hooks[@]}"; do
   ln -s /dev/null "$work/hooks/$hook"
 done
 effective_pacman_conf="$work/pacman.conf"
 sed "/^\[options\]/a HookDir = $work/hooks/" "$pacman_conf" >"$effective_pacman_conf"
 
-if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
-  mount_root_btrfs
-  root="$mnt/$IMAGE_SUBVOLUME"
-else
-  # Stage in tmpfs when ample memory is free so pacstrap avoids disk I/O before
-  # the parallel copy into the compressed btrfs image.
-  mem_avail_kb=$(usable_memory_kb)
-  if (( mem_avail_kb >= 20 * 1024 * 1024 )); then
-    mount -t tmpfs -o size=16G,mode=0755 omarchy-root-stage "$stage" 2>/dev/null || true
-  fi
-  root="$stage"
+# Stage in tmpfs when ample memory is free so pacstrap and read-only overlay
+# consumers avoid disk I/O before mkfs.btrfs --rootdir writes the image.
+mem_avail_kb=$(usable_memory_kb)
+if (( mem_avail_kb >= 20 * 1024 * 1024 )); then
+  mount -t tmpfs -o size=16G,mode=0755 omarchy-root-stage "$stage_parent" 2>/dev/null || true
 fi
+mkdir -p "$stage"
+root="$stage"
 
 echo "Building root image with ${#packages[@]} packages"
 # -c: packages come straight from the config's CacheDir (the offline mirror),
@@ -1245,10 +1229,6 @@ bash "$BUILDER_DIR/follow-renamed-packages.sh" "$root/usr/share/omarchy/install"
 # software before its first update (see ship-sync-databases.sh).
 if [[ -n ${OMARCHY_IMAGE_SYNC_DBS:-} ]]; then
   bash "$BUILDER_DIR/ship-sync-databases.sh" "$root" "$OMARCHY_IMAGE_SYNC_DBS"
-fi
-
-if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
-  btrfs filesystem sync "$mnt"
 fi
 
 # Build the UKI here, once, so the installer copies it to the ESP and skips
@@ -1499,25 +1479,20 @@ CONF
   printf '%s%s\n' "$prebuilt_cmdline" "$(printf '%*s' $((1800 - ${#prebuilt_cmdline})) '' | tr ' ' 0)" \
     >"$root/etc/kernel/cmdline.prebuilt-uki"
 
-  # Once the staging tree is ready, pre-built UKIs, hardware layers,
-  # Try layers, and the parallel btrfs copy are all independent read-only
-  # consumers of $root. Stage the temporary UKI build files outside $root
-  # and remove them from $root before mounting any overlay so $root stays
-  # strictly read-only while every overlay and copy-tree-parallel.py overlap.
+  # Once the staging tree is ready, pre-built UKIs, hardware layers, and
+  # Try layers are all independent read-only consumers of $root. Stage the
+  # temporary UKI build files outside $root and remove them from $root before
+  # mounting any overlay so $root stays strictly read-only while overlays run.
   stage_async=0
   prebuilt_async=0
   stage_mem_avail_kb=$(usable_memory_kb)
-  if [[ ${OMARCHY_FAST_COMPRESSION:-} != 1 ]]; then
-    if (( stage_mem_avail_kb >= 12 * 1024 * 1024 )); then
-      stage_async=1
-    fi
-    # Require >= 16 GiB free on top of $stage + mirror recompression before
-    # launching concurrent UKI/RTX Spark overlays so 32 GiB runners never
-    # approach OOM, while 64 GiB hosts overlap the full ~210 s UKI chain.
-    if (( stage_mem_avail_kb >= 16 * 1024 * 1024 )); then
-      prebuilt_async=1
-    fi
-  elif (( stage_mem_avail_kb >= 6 * 1024 * 1024 )); then
+  if (( stage_mem_avail_kb >= 12 * 1024 * 1024 )); then
+    stage_async=1
+  fi
+  # Require >= 16 GiB free on top of $stage + mirror recompression before
+  # launching concurrent UKI/RTX Spark overlays so 32 GiB runners never
+  # approach OOM, while 64 GiB hosts overlap the full ~210 s UKI chain.
+  if (( stage_mem_avail_kb >= 16 * 1024 * 1024 )); then
     prebuilt_async=1
   fi
 
@@ -1543,9 +1518,6 @@ CONF
       "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods} \
       "$root/var/lib/omarchy-iso/prebuilt-uki-qualcomm".{efi,modules,modprobe,initrd-mods,files,dropins,compatibles,inputs} \
       "$root/var/lib/omarchy-iso/prebuilt-uki-n1x".{efi,modules,modprobe,initrd-mods}
-    if [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]]; then
-      btrfs filesystem sync "$mnt"
-    fi
     if [[ -n ${OMARCHY_SNAPDRAGON:-} ]]; then
       if [[ $(uname -m) == aarch64 ]] && (( prebuilt_ukis )); then
         build_qualcomm_prebuilt_uki "$prebuilt_out" >"$qcom_uki_log" 2>&1 &
@@ -1606,7 +1578,7 @@ CONF
         fi
       else
         echo "WARNING: mkinitcpio failed; the installer will build the UKI"
-        # Clean up any partial output that would upset btrfs shrink downstream.
+        # Clean up any partial output so it does not ship in the image.
         rm -f "$root/var/lib/omarchy-iso/prebuilt-uki".{efi,initrd-mods}
       fi
     fi
@@ -1639,15 +1611,13 @@ CONF
 fi
 
 # When $image_kver was empty, still decide whether read-only stage consumers
-# can overlap with the parallel btrfs copy.
+# can overlap with each other.
 if [[ -z $image_kver ]]; then
   stage_async=0
   prebuilt_async=0
-  if [[ ${OMARCHY_FAST_COMPRESSION:-} != 1 ]]; then
-    stage_mem_avail_kb=$(usable_memory_kb)
-    if (( stage_mem_avail_kb >= 12 * 1024 * 1024 )); then
-      stage_async=1
-    fi
+  stage_mem_avail_kb=$(usable_memory_kb)
+  if (( stage_mem_avail_kb >= 12 * 1024 * 1024 )); then
+    stage_async=1
   fi
 fi
 
@@ -1658,8 +1628,8 @@ if [[ -n $image_kver ]]; then
   build_hardware_layers
 fi
 
-# The Try layer is built against the finished image, before copying into the
-# compressed btrfs filesystem: it only reads the image, through an overlay whose
+# The Try layer is built against the finished staging tree before mkfs.btrfs
+# packs it: it only reads the image, through an overlay whose
 # upper directory it keeps. Pass effective_pacman_conf so deferred boot hooks
 # (mkinitcpio/Limine) stay masked when pacstrap installs Try packages.
 try_layer_log="$work/try-layer.log"
@@ -1699,8 +1669,7 @@ join_stage_consumers() {
 join_prebuilt_boot_images() {
   local target_root=$1
   local qcom_status=0 generic_status=0 n1x_status=0
-  local f pid copy_rc=0
-  local -a copy_pids=()
+  local f copy_rc=0
   (( prebuilt_async )) || return 0
 
   if [[ -n $qcom_uki_pid ]]; then
@@ -1737,78 +1706,43 @@ join_prebuilt_boot_images() {
 
   prebuilt_pids=()
 
-  # Copy the finished prebuilt boot artifacts into the btrfs image in parallel
-  # so btrfs compresses all of them concurrently before syncing.
   for f in "$prebuilt_out"/*; do
     [[ -f $f ]] || continue
-    cp -p "$f" "$target_root/var/lib/omarchy-iso/${f##*/}" &
-    copy_pids+=($!)
-  done
-  for pid in "${copy_pids[@]}"; do
-    wait "$pid" || copy_rc=1
+    cp -p "$f" "$target_root/var/lib/omarchy-iso/${f##*/}" || copy_rc=1
   done
   (( copy_rc == 0 )) || exit 1
-  btrfs filesystem sync "$mnt"
 }
 
-if [[ ${OMARCHY_FAST_COMPRESSION:-} != 1 ]]; then
-  # Now create the compressed btrfs filesystem and populate it in parallel across
-  # every CPU so zstd:15 runs at full host parallelism, then join all read-only
-  # consumers and free the staging tree before shrinking and packing.
-  mount_root_btrfs
+# Join all read-only overlay consumers (hardware layers and Try layer) before
+# writing prebuilt UKI artifacts into $stage or clamping mtimes, since mutating
+# an active overlayfs lowerdir is undefined behavior.
+join_stage_consumers
+join_prebuilt_boot_images "$stage"
 
-  echo "Populating btrfs root image with $IMAGE_COMPRESS across $(nproc) CPUs"
-  copy_start=$(date +%s)
-  python3 "$BUILDER_DIR/copy-tree-parallel.py" "$stage" "$mnt/$IMAGE_SUBVOLUME"
-  btrfs filesystem sync "$mnt"
-  echo "Populated btrfs root image in $(( $(date +%s) - copy_start ))s"
+clamp_root_mtimes "$stage" "$build_start_epoch"
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  touch -h -m -d "@$SOURCE_DATE_EPOCH" "$stage" "$stage_parent"
+fi
 
-  join_prebuilt_boot_images "$mnt/$IMAGE_SUBVOLUME"
-  join_stage_consumers
-
-  if mountpoint -q "$stage" 2>/dev/null; then
-    umount -R "$stage"
-  fi
-  rm -rf "$stage"
+echo "Populating btrfs root image with $IMAGE_COMPRESS"
+copy_start=$(date +%s)
+: >"$backing"
+mkfs_btrfs=${OMARCHY_MKFS_BTRFS:-mkfs.btrfs}
+mkfs_args=(-q -f -L omarchy-root-image --rootdir "$stage_parent" --shrink --subvol "rw:$IMAGE_SUBVOLUME" --compress "$IMAGE_COMPRESS")
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  fs_uuid=$(root_image_uuid "$stage")
+  mkfs_epoch=$(mkfs_root_epoch "$stage")
+  mkfs_args+=(-U "$fs_uuid")
+  SOURCE_DATE_EPOCH="$mkfs_epoch" DETERMINISTIC_SEED=1 "$mkfs_btrfs" "${mkfs_args[@]}" "$backing"
 else
-  # Under --fast, $mnt/$IMAGE_SUBVOLUME is the lowerdir of all overlays, so
-  # join Try and hardware layers before writing prebuilt artifacts into it.
-  join_stage_consumers
-  join_prebuilt_boot_images "$mnt/$IMAGE_SUBVOLUME"
+  "$mkfs_btrfs" "${mkfs_args[@]}" "$backing"
 fi
+echo "Populated btrfs root image in $(( $(date +%s) - copy_start ))s"
 
-clamp_root_mtimes "$mnt/$IMAGE_SUBVOLUME" "$build_start_epoch"
-
-# The image is the loop backing file itself: the same on-disk bytes, written
-# to the target partition as they are.
-#
-# Shrink the filesystem and truncate the backing file first: xorriso stores a
-# file at its apparent size, so a sparse 24 GiB backing file would overflow
-# the medium even with 5 GiB in use.
-# Size it from the bytes actually in use, plus slack. `btrfs inspect-internal
-# min-dev-size` is unreliable (Debian bug #921038: off by gigabytes in both
-# directions). Too large is harmless, because the installer grows the
-# filesystem anyway; too small corrupts it.
-used_bytes=$(btrfs filesystem usage --raw "$mnt" | awk '/^\s+Used:/ {print $2; exit}')
-# 2 GiB of slack: shrinking relocates block groups and fails with ENOSPC when
-# the new size is too tight.
-shrink_mb=$(( (used_bytes / 1048576) + 2048 ))
-echo "Shrinking image btrfs to ${shrink_mb}M (used $((used_bytes / 1048576))M + 2048M slack)"
-# If the shrink fails, ship the image at its current size.
-if ! btrfs filesystem resize "${shrink_mb}M" "$mnt"; then
-  echo "WARNING: btrfs shrink to ${shrink_mb}M failed; keeping the current size"
-  image_size=${OMARCHY_IMAGE_SIZE:-24G}
-  shrink_mb=$(( ${image_size%G} * 1024 ))
+if mountpoint -q "$stage_parent" 2>/dev/null; then
+  umount -R "$stage_parent"
 fi
-# Free space inside the image still holds what the build and the shrink's
-# relocations left there. Discard it: the loop device punches holes in the
-# backing file, holes read back as zeros, and mksquashfs does not store them.
-fstrim -v "$mnt" || echo "WARNING: fstrim failed; free space ships as whatever it holds"
-btrfs filesystem sync "$mnt"
-umount "$mnt"
-losetup -d "$loop"
-loop=""
-truncate -s "${shrink_mb}M" "$backing"
+rm -rf "$stage_parent"
 
 # Compress the image for the ISO. zstd collapses the unused space; the data
 # is already compressed inside btrfs and shrinks little.
@@ -1839,9 +1773,13 @@ sfs_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && sfs_zstd_level=1
 mkdir -p "$work/sfs"
 ln "$backing" "$work/sfs/omarchy-root.img"
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  touch -h -m -d "@$SOURCE_DATE_EPOCH" "$backing" "$work/sfs"
+fi
 sfs_block_bytes=262144
 mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b "$sfs_block_bytes" -no-fragments -noappend -no-xattrs -quiet
 python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" "$sfs_block_bytes" "$work/skip.map"
 omarchy-image-write seal "$output" --skip-map "$work/skip.map"
+backing_mb=$(( $(stat -c %s "$backing") / 1048576 ))
 rm -f "$work/sfs/omarchy-root.img" "$work/skip.map"
-echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${shrink_mb}M apparent input)"
+echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${backing_mb}M apparent input)"

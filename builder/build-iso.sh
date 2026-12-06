@@ -289,6 +289,71 @@ pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
 pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
 
+# Probe whether a mkfs.btrfs binary builds byte-identical --rootdir --subvol
+# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 (requires upstream
+# kdave/btrfs-progs commit c0cf3e3d, not yet in Arch's btrfs-progs 7.3-1).
+mkfs_btrfs_subvol_reproducible() {
+  local bin=$1 d img1 img2 rc=1
+  d=$(mktemp -d /tmp/omarchy-mkfs-btrfs-probe.XXXXXX) || return 1
+  [[ -n $d ]] || return 1
+  img1="$d/a.img"
+  img2="$d/b.img"
+  if mkdir -p "$d/root/sub" \
+     && printf 'probe\n' >"$d/root/sub/f" \
+     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub" "$d/root" \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+       -U 00000000-0000-5000-8000-000000000001 \
+       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img1" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+       -U 00000000-0000-5000-8000-000000000001 \
+       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img2" >/dev/null 2>&1 \
+     && cmp -s "$img1" "$img2"; then
+    rc=0
+  fi
+  rm -rf "$d" || return 1
+  return "$rc"
+}
+
+# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d only while
+# the channel's btrfs-progs lacks reproducible --subvol support. Used solely
+# inside this builder container; never shipped in the ISO.
+ensure_reproducible_mkfs_btrfs() {
+  if mkfs_btrfs_subvol_reproducible mkfs.btrfs; then
+    export OMARCHY_MKFS_BTRFS=mkfs.btrfs
+    return 0
+  fi
+  echo "Installed mkfs.btrfs lacks reproducible --subvol; building v7.3 + c0cf3e3d for this ISO build"
+  pacman --noconfirm -S --needed make pkgconf
+  local build_dir tarball_url tarball_sha256
+  tarball_url="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"
+  tarball_sha256="d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a"
+  build_dir=$(mktemp -d /tmp/omarchy-btrfs-progs.XXXXXX)
+  (
+    set -euo pipefail
+    trap 'rm -rf "$build_dir"' EXIT
+    cd "$build_dir"
+    curl -fsSL --retry 3 --retry-delay 2 "$tarball_url" -o btrfs-progs.tar.xz
+    printf '%s  btrfs-progs.tar.xz\n' "$tarball_sha256" | sha256sum -c -
+    tar -xf btrfs-progs.tar.xz
+    cd btrfs-progs-v7.3
+    patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-reproducible-subvol.patch
+    # Autoconf probes optional commands (hostname, sh) that are absent in the
+    # container; keep those feature probes out of OMARCHY_SWALLOWED_ERRORS.
+    unset -f command_not_found_handle
+    unset OMARCHY_SWALLOWED_ERRORS
+    ./configure --disable-documentation --disable-python --disable-convert --disable-zoned --disable-libudev --quiet >configure.log 2>&1 || { cat configure.log >&2; exit 1; }
+    make -j"$(nproc)" mkfs.btrfs >make.log 2>&1 || { cat make.log >&2; exit 1; }
+    install -m 755 mkfs.btrfs /tmp/mkfs.btrfs
+  )
+  if ! mkfs_btrfs_subvol_reproducible /tmp/mkfs.btrfs; then
+    echo "ERROR: built /tmp/mkfs.btrfs failed reproducible --subvol probe" >&2
+    exit 1
+  fi
+  export OMARCHY_MKFS_BTRFS=/tmp/mkfs.btrfs
+}
+
+ensure_reproducible_mkfs_btrfs
+
 # Put OPR first in the container too so makepkg resolves the same overrides
 # as the online installer configuration.
 if ! grep -q '^\[omarchy\]' /etc/pacman.conf; then

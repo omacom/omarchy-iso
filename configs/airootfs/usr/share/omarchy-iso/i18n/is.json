@@ -38,8 +38,6 @@
   "bitlocker.abort": "Hætt við: BitLocker er virkt á þessum diski.",
   "bitlocker.quit": "Hætta í uppsetningarforritinu",
   "esp.checking": "Athuga EFI-disksneiðar á %1",
-  "esp.found": "Fann Windows ESP á %1 — hún verður látin óhreyfð.",
-  "esp.own": "Omarchy býr til sína eigin EFI-disksneið í lausa plássinu.",
   "esp.new": "Ný EFI-disksneið verður búin til í lausa plássinu.",
   "space.analyzing": "Greini laust pláss á %1",
   "freeSpace.title": "Setja Omarchy upp í %1 af lausu plássi.",

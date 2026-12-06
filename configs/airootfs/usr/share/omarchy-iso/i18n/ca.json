@@ -38,8 +38,6 @@
   "bitlocker.abort": "Cancel·lat: BitLocker està activat en aquest disc.",
   "bitlocker.quit": "Surt de l'instal·lador",
   "esp.checking": "Comprovant les particions EFI a %1",
-  "esp.found": "S'ha trobat una ESP de Windows a %1 — no es tocarà.",
-  "esp.own": "Omarchy crearà la seva pròpia partició EFI a l'espai lliure.",
   "esp.new": "Es crearà una nova partició EFI a l'espai lliure.",
   "space.analyzing": "Analitzant l'espai lliure a %1",
   "freeSpace.title": "Instal·la Omarchy als %1 d'espai lliure.",

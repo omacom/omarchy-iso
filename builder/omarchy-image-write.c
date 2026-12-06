@@ -3,7 +3,7 @@
  * of the drive.
  *
  *   omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]
- *   omarchy-image-write seal IMAGE.sfs
+ *   omarchy-image-write seal IMAGE.sfs [--skip-map BITMAP]
  *
  * One thread that decodes, copies and writes in turn (zstdcat | dd) gives the
  * drive one request at a time, and it sits idle while zstd works. The ISO's
@@ -27,9 +27,11 @@
  * kernel mounts the image as before: it reads no further than the superblock
  * says.
  *
- * Blocks that are all zeros are left unwritten, as dd conv=sparse does: the
- * target must not care what they hold (a freshly formatted partition, where
- * btrfs references none of them).
+ * Without a skip map (OBLKSUM1), blocks that are all zeros are left unwritten,
+ * as dd conv=sparse does. With --skip-map (OBLKSUM2), the trailer carries a
+ * bit-packed map of unallocated frames (plus its XXH64); write-squashfs skips
+ * only frames marked in that map and writes every other frame, including
+ * allocated all-zero frames, so a dirty LUKS target keeps valid data checksums.
  *
  * Exit status: 0 sealed, or written and synced; 2 the image is not one this
  * tool writes (a squashfs of another shape, or bad arguments), nothing written,
@@ -74,9 +76,11 @@
 #define SQUASHFS_REG_TYPE	2
 #define SQUASHFS_LREG_TYPE	9
 
-/* The end of a sealed image: zeros up to a whole sector, the blocks' XXH64
- * values, and this, all little-endian. */
+/* The end of a sealed image: zeros up to a whole sector, an optional skip
+ * bitmap and its XXH64 (OBLKSUM2), the blocks' XXH64 values, and the magic,
+ * all little-endian. */
 #define SUMS_MAGIC	0x314d55534b4c424fu	/* "OBLKSUM1" */
+#define SUMS_MAGIC2	0x324d55534b4c424fu	/* "OBLKSUM2" */
 #define SUM		8
 
 enum { FAILED = 1, REFUSED = 2 };
@@ -87,6 +91,7 @@ struct frame {
 	off_t dst;	/* offset on the target */
 	size_t dsize;	/* decompressed size */
 	int stored;	/* a squashfs block kept uncompressed: copied as it is */
+	int skip;	/* OBLKSUM2: unallocated frame, leave target untouched */
 	uint64_t sum;	/* XXH64 of the csize bytes */
 };
 
@@ -95,7 +100,7 @@ static struct frame *frames;
 static size_t *order;		/* the frames in the order they are written */
 static size_t nframes, max_dsize, max_csize, cached_frames, frame_batch = 1;
 static size_t stage_end, drop_start;
-static int src_fd = -1, target_fd, serialize_reads;
+static int src_fd = -1, target_fd, serialize_reads, has_skip_map;
 static pthread_mutex_t read_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Alignas(64) atomic_size_t next_frame;
 static atomic_size_t bytes_written, zero_frames;
@@ -299,7 +304,7 @@ static off_t squashfs_frames(size_t size)
 			die(REFUSED, "squashfs: block %zu: %zu bytes at byte %llu", k, c, (unsigned long long)pos);
 		if ((e & SQUASHFS_BLOCK_STORED) && c != d)
 			die(REFUSED, "squashfs: stored block %zu is %zu bytes, not %zu", k, c, d);
-		frames[k] = (struct frame){ pos, c, dst, d, !!(e & SQUASHFS_BLOCK_STORED), 0 };
+		frames[k] = (struct frame){ pos, c, dst, d, !!(e & SQUASHFS_BLOCK_STORED), 0, 0 };
 		if (d > max_dsize)
 			max_dsize = d;
 		if (c > max_csize)
@@ -311,16 +316,41 @@ static off_t squashfs_frames(size_t size)
 	return dst;
 }
 
-/* The sums seal() put at the end, after the squashfs. */
+/* The sums (and optional skip map) seal() put at the end, after the squashfs. */
 static void read_sums(size_t size)
 {
 	uint64_t used = get_le64(image + 40);
-	size_t k;
+	uint64_t magic = get_le64(image + size - SUM);
+	size_t avail = size - used, k;
 
-	if (get_le64(image + size - SUM) != SUMS_MAGIC || (size - used) / SUM <= nframes)
-		die(REFUSED, "no block checksums: not an image sealed by omarchy-image-write");
-	for (k = 0; k < nframes; k++)
-		frames[k].sum = get_le64(image + size - SUM - (nframes - k) * SUM);
+	has_skip_map = 0;
+	if (magic == SUMS_MAGIC) {
+		if (avail / SUM <= nframes)
+			die(REFUSED, "no block checksums: not an image sealed by omarchy-image-write");
+		for (k = 0; k < nframes; k++)
+			frames[k].sum = get_le64(image + size - SUM - (nframes - k) * SUM);
+		return;
+	}
+	if (magic == SUMS_MAGIC2) {
+		size_t bm_len = (nframes + 7) / 8;
+		size_t tail = bm_len + (nframes + 2) * SUM;
+		const uint8_t *bm;
+
+		if (avail < tail)
+			die(REFUSED, "no block checksums: truncated skip map trailer");
+		bm = image + size - tail;
+		if (XXH64(bm, bm_len, 0) != get_le64(bm + bm_len))
+			die(FAILED, "skip map checksum mismatch: corrupted image");
+		if ((nframes & 7) && (bm[bm_len - 1] & (uint8_t)~((1u << (nframes & 7)) - 1u)))
+			die(REFUSED, "skip map has unused trailing bits set");
+		has_skip_map = 1;
+		for (k = 0; k < nframes; k++) {
+			frames[k].skip = (bm[k >> 3] >> (k & 7)) & 1;
+			frames[k].sum = get_le64(bm + bm_len + SUM + k * SUM);
+		}
+		return;
+	}
+	die(REFUSED, "no block checksums: not an image sealed by omarchy-image-write");
 }
 
 static uint64_t now_ns(void)
@@ -406,7 +436,7 @@ struct worker {
 
 static int read_frame(struct worker *w, const struct frame *f)
 {
-	if (f->csize == 0)
+	if (f->csize == 0 || f->skip)
 		return 0;
 	return pread_all(src_fd, f->stored ? w->buf : w->cbuf, f->csize, (off_t)f->src);
 }
@@ -431,7 +461,7 @@ static const struct frame *take_frame(struct worker *w, int *err)
 		if (w->next < stage_end && !atomic_load(&failed)) {
 			f = &frames[order[w->next]];
 			*err = read_frame(w, f);
-			if (!*err && f->csize > 0)
+			if (!*err && !f->skip && f->csize > 0)
 				drop_behind(f->src + f->csize, w->page);
 		}
 		pthread_mutex_unlock(&read_mu);
@@ -454,32 +484,39 @@ static int decode_and_write(struct worker *w, const struct frame *f, int err, ui
 	size_t k = f - frames, n;
 	uint64_t t1;
 
-	if (f->csize == 0) {
+	if (has_skip_map ? f->skip : f->csize == 0) {
 		w->zeros++;
 		w->skip += now_ns() - t0;
 		return 0;
 	}
-	if (err) {
-		fail("frame %zu: read at byte %zu: %s", k, f->src, strerror(-err));
-		return -1;
-	}
-	if (XXH64(f->stored ? w->buf : w->cbuf, f->csize, 0) != f->sum) {
-		fail("frame %zu: the install medium returned bad data at byte %zu: "
-		     "try another port or stick, or re-flash it", k, f->src);
-		return -1;
-	}
-	n = f->stored ? f->dsize : ZSTD_decompressDCtx(w->dctx, w->buf, f->dsize, w->cbuf, f->csize);
-	t1 = now_ns();
-	w->decode += t1 - t0;
-	if (ZSTD_isError(n) || n != f->dsize) {
-		fail("frame %zu: %s", k, ZSTD_isError(n) ?
-		     ZSTD_getErrorName(n) : "decoded to the wrong size");
-		return -1;
-	}
-	if (all_zero(w->buf, n)) {
-		w->zeros++;
-		w->skip += now_ns() - t1;
-		return 0;
+	if (f->csize == 0) {
+		memset(w->buf, 0, f->dsize);
+		n = f->dsize;
+		t1 = now_ns();
+		w->decode += t1 - t0;
+	} else {
+		if (err) {
+			fail("frame %zu: read at byte %zu: %s", k, f->src, strerror(-err));
+			return -1;
+		}
+		if (XXH64(f->stored ? w->buf : w->cbuf, f->csize, 0) != f->sum) {
+			fail("frame %zu: the install medium returned bad data at byte %zu: "
+			     "try another port or stick, or re-flash it", k, f->src);
+			return -1;
+		}
+		n = f->stored ? f->dsize : ZSTD_decompressDCtx(w->dctx, w->buf, f->dsize, w->cbuf, f->csize);
+		t1 = now_ns();
+		w->decode += t1 - t0;
+		if (ZSTD_isError(n) || n != f->dsize) {
+			fail("frame %zu: %s", k, ZSTD_isError(n) ?
+			     ZSTD_getErrorName(n) : "decoded to the wrong size");
+			return -1;
+		}
+		if (!has_skip_map && all_zero(w->buf, n)) {
+			w->zeros++;
+			w->skip += now_ns() - t1;
+			return 0;
+		}
 	}
 	t0 = now_ns();
 	w->skip += t0 - t1;
@@ -554,7 +591,7 @@ static int frame_cached(const unsigned char *vec, const struct frame *f, size_t 
 {
 	size_t p, end;
 
-	if (f->csize == 0)
+	if (f->csize == 0 || f->skip)
 		return 1;
 	p = f->src / page;
 	end = (f->src + f->csize + page - 1) / page;
@@ -785,29 +822,62 @@ static int write_image(const char *path, const char *target, int threads)
 	return 0;
 }
 
-static int seal(const char *path)
+static int seal(const char *path, const char *skip_map_path)
 {
-	size_t size, len, k;
+	size_t size, bm_len = 0, tail, len, k;
+	uint64_t magic;
 	uint8_t *end, *sums;
-	int fd;
+	int fd, bm_fd = -1;
 
 	fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		die(REFUSED, "%s: %s", path, strerror(errno));
 	image = map_fd(fd, path, &size);
 	squashfs_frames(size);
-	if (get_le64(image + size - SUM) == SUMS_MAGIC)
+	magic = get_le64(image + size - SUM);
+	if (magic == SUMS_MAGIC || magic == SUMS_MAGIC2)
 		die(REFUSED, "%s: already sealed", path);
 
-	len = (nframes + 1) * SUM;
-	len += -(size + len) % ALIGN;
+	if (skip_map_path) {
+		struct stat bm_st;
+
+		bm_len = (nframes + 7) / 8;
+		bm_fd = open(skip_map_path, O_RDONLY | O_CLOEXEC);
+		if (bm_fd < 0)
+			die(REFUSED, "%s: %s", skip_map_path, strerror(errno));
+		if (fstat(bm_fd, &bm_st) < 0)
+			die(REFUSED, "%s: %s", skip_map_path, strerror(errno));
+		if (!S_ISREG(bm_st.st_mode))
+			die(REFUSED, "%s: not a regular file", skip_map_path);
+		if (bm_st.st_size != (off_t)bm_len)
+			die(REFUSED, "%s: %lld bytes, expected %zu for %zu frames",
+			    skip_map_path, (long long)bm_st.st_size, bm_len, nframes);
+		tail = bm_len + (nframes + 2) * SUM;
+	} else {
+		tail = (nframes + 1) * SUM;
+	}
+
+	len = tail + (-(size + tail) % ALIGN);
 	end = calloc(1, len);
 	if (!end)
 		die(FAILED, "out of memory");
-	sums = end + len - (nframes + 1) * SUM;
+	if (skip_map_path) {
+		uint8_t *bm = end + len - tail;
+		int err = pread_all(bm_fd, bm, bm_len, 0);
+
+		close(bm_fd);
+		if (err)
+			die(REFUSED, "%s: %s", skip_map_path, strerror(-err));
+		if ((nframes & 7) && (bm[bm_len - 1] & (uint8_t)~((1u << (nframes & 7)) - 1u)))
+			die(REFUSED, "%s: unused trailing bits must be zero", skip_map_path);
+		put_le64(bm + bm_len, XXH64(bm, bm_len, 0));
+		sums = bm + bm_len + SUM;
+	} else {
+		sums = end + len - tail;
+	}
 	for (k = 0; k < nframes; k++)
 		put_le64(sums + k * SUM, XXH64(image + frames[k].src, frames[k].csize, 0));
-	put_le64(sums + nframes * SUM, SUMS_MAGIC);
+	put_le64(sums + nframes * SUM, skip_map_path ? SUMS_MAGIC2 : SUMS_MAGIC);
 	writing = 1;
 	errno = -pwrite_all(fd, end, len, size);
 	if (errno || close(fd))
@@ -821,7 +891,9 @@ int main(int argc, char **argv)
 	signal(SIGBUS, on_sigbus);
 
 	if (argc == 3 && !strcmp(argv[1], "seal"))
-		return seal(argv[2]);
+		return seal(argv[2], NULL);
+	if (argc == 5 && !strcmp(argv[1], "seal") && !strcmp(argv[3], "--skip-map"))
+		return seal(argv[2], argv[4]);
 	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "write-squashfs")) {
 		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 		int threads = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
@@ -839,5 +911,5 @@ int main(int argc, char **argv)
 		return write_image(argv[2], argv[3], threads);
 	}
 	die(REFUSED, "usage: omarchy-image-write write-squashfs IMAGE.sfs TARGET [THREADS]\n"
-	    "       omarchy-image-write seal IMAGE.sfs");
+	    "       omarchy-image-write seal IMAGE.sfs [--skip-map BITMAP]");
 }

@@ -129,11 +129,18 @@ mount_at -t overlay omarchy-try \
   "$nextroot" || fail "could not mount the session root"
 
 # A kernel the image has no modules for (linux-t2, which a Mac boots) keeps the
-# live system's own.
+# live system's own. Mask xpadneo's udev rules when that kernel lacks its
+# module so Bluetooth Xbox controllers keep their working driver.
 kver=$(uname -r)
 if [[ ! -d $nextroot/usr/lib/modules/$kver && -d $live_modules/$kver ]]; then
   mount_at --bind "$live_modules/$kver" "$nextroot/usr/lib/modules/$kver" ||
     fail "could not give the session the live kernel's modules"
+  if [[ -f $nextroot/usr/lib/udev/rules.d/60-xpadneo.rules ]] &&
+    ! grep -q '/hid-xpadneo\.ko' "$live_modules/$kver/modules.dep" 2>/dev/null; then
+    mkdir -p "$nextroot/etc/udev/rules.d" &&
+      ln -sf /dev/null "$nextroot/etc/udev/rules.d/60-xpadneo.rules" ||
+      fail "could not mask xpadneo udev rules for $kver"
+  fi
 fi
 
 # The session runs the hardware setup an install runs for this machine
@@ -144,7 +151,7 @@ fi
 if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
   mount_at --bind -o ro "$offline_mirror" "$nextroot$offline_mirror" ||
     fail "could not give the session the offline repository"
-  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
+  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nCacheDir = /var/cache/pacman/pkg/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
 fi
 

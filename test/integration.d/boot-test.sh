@@ -122,12 +122,12 @@ check_firmware_boot() {
     fi
     if [[ $loader == "limine" ]]; then
       check "a Limine EFI binary is on the ESP" \
-        ssh_sudo "test -e /boot/EFI/limine/limine_x64.efi -o -e /boot/EFI/BOOT/BOOTX64.EFI"
+        ssh_sudo "test -e /boot/EFI/limine/limine_${EFI_ARCH}.efi -o -e /boot/EFI/BOOT/BOOT${EFI_ARCH_UPPER}.EFI"
       check "efibootmgr has a Limine entry" \
         ssh_sudo "efibootmgr | grep -qi limine"
     else
       check "systemd-boot is on the ESP" \
-        ssh_sudo "test -s /boot/EFI/systemd/systemd-bootx64.efi -a -s /boot/EFI/BOOT/BOOTX64.EFI"
+        ssh_sudo "test -s /boot/EFI/systemd/systemd-boot${EFI_ARCH}.efi -a -s /boot/EFI/BOOT/BOOT${EFI_ARCH_UPPER}.EFI"
       check "efibootmgr has an Omarchy Boot entry, first in the boot order" \
         ssh_sudo "efibootmgr | awk '/^BootOrder:/ { split(\$2, order, \",\") } /Omarchy Boot/ { sub(/^Boot/, \"\", \$1); sub(/\\*\$/, \"\", \$1); entry = \$1 } END { exit !(entry != \"\" && order[1] == entry) }'"
       check "systemd-boot started this boot" \

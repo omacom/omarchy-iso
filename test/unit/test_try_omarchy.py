@@ -133,6 +133,55 @@ class BuildTryLayerTest(unittest.TestCase):
         self.assertIn("systemd-networkd.service", self.text)
         self.assertIn("systemd-networkd-wait-online.service", self.text)
 
+    def test_disables_drive_automount_in_try(self):
+        # Hyprland autostart runs omarchy-drive-automount via uwsm-app with
+        # /usr/share/omarchy/bin ahead of /usr/local/bin on PATH.
+        self.assertIn("if [[ -x $merged/usr/bin/udiskie ]]; then", self.text)
+        m = re.search(
+            r'for target in "\$merged/usr/bin/omarchy-drive-automount" "\$merged/usr/share/omarchy/bin/omarchy-drive-automount"; do.*?\ndone',
+            self.text,
+            re.S,
+        )
+        self.assertIsNotNone(m, "omarchy-drive-automount is not replaced with a no-op in Try")
+
+        # Execute the replacement loop against both packaged (symlinked) and
+        # un-symlinked /usr/share/omarchy/bin layouts.
+        with tempfile.TemporaryDirectory() as tmp:
+            merged = Path(tmp) / "packaged"
+            (merged / "usr/bin").mkdir(parents=True)
+            (merged / "usr/share/omarchy/bin").mkdir(parents=True)
+            real = merged / "usr/bin/omarchy-drive-automount"
+            real.write_text("#!/bin/bash\nexit 42\n")
+            real.chmod(0o755)
+            # Point the symlink at an existing sentinel so [[ -f $link ]] is
+            # true and only && ! -L $target protects it from replacement.
+            sentinel = Path(tmp) / "host-automount"
+            sentinel.write_text("#!/bin/bash\nexit 99\n")
+            link = merged / "usr/share/omarchy/bin/omarchy-drive-automount"
+            link.symlink_to(sentinel)
+
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'merged="{merged}"\n{m.group(0)}'],
+                check=True,
+            )
+            self.assertTrue(link.is_symlink())
+            self.assertIn("exit 99", sentinel.read_text())
+            res = subprocess.run([str(real)], capture_output=True)
+            self.assertEqual(res.returncode, 0)
+
+            local = Path(tmp) / "local-source"
+            (local / "usr/share/omarchy/bin").mkdir(parents=True)
+            local_bin = local / "usr/share/omarchy/bin/omarchy-drive-automount"
+            local_bin.write_text("#!/bin/bash\nexit 42\n")
+            local_bin.chmod(0o755)
+
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'merged="{local}"\n{m.group(0)}'],
+                check=True,
+            )
+            res = subprocess.run([str(local_bin)], capture_output=True)
+            self.assertEqual(res.returncode, 0)
+
     def test_masks_disk_and_hibernate_units(self):
         for unit in (
             "systemd-hibernate-clear.service",
@@ -183,6 +232,12 @@ class BuildTryLayerTest(unittest.TestCase):
     def test_driver_layer_stubs_systemctl_on_pass_one_only(self):
         self.assertIn('printf \'#!/bin/sh\\nexit 0\\n\' >"$stubs/systemctl"', self.text)
         self.assertIn('rm -f "$stubs/systemctl"', self.text)
+
+    def test_driver_layer_isolates_overlay_in_private_mount_and_pid_namespaces(self):
+        driver_section = self.text.split("driver_layer_populate()", 1)[1].split("driver_pids=()", 1)[0]
+        self.assertIn("unshare --mount --propagation private --fork --pid --mount-proc --kill-child", driver_section)
+        self.assertIn('trap "exit 143" TERM INT', driver_section)
+        self.assertNotIn('umount -R "$root"', driver_section)
 
     def test_the_bar_does_not_read_trys_sudo_as_a_warning(self):
         # omarchy-sudo-passwordless --active asks sudo for its own __status;
@@ -328,6 +383,18 @@ class LiveSystemLeavesTheMachineTest(unittest.TestCase):
         # Before anything that can end the script early.
         self.assertLess(text.index("LOCAL"), text.index("fw=/usr/lib/firmware"))
 
+    def test_live_blacklists_bluetooth_drivers_whose_firmware_is_stripped(self):
+        customize = (ROOT / "configs/airootfs/root/customize_airootfs.sh").read_text()
+        self.assertIn('"$fw"/intel/ibt-*', customize)
+        conf = (ROOT / "configs/airootfs/etc/modprobe.d/blacklist-bluetooth.conf").read_text()
+        directives = {
+            " ".join(line.split())
+            for line in conf.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertIn("blacklist btusb", directives)
+        self.assertIn("blacklist btintel_pcie", directives)
+
 
 class DedupAndBuildIsoTest(unittest.TestCase):
     def test_dedup_keeps_firmware_dbus_polkit_and_creates_missing_keep_dirs(self):
@@ -412,8 +479,9 @@ class DedupAndBuildIsoTest(unittest.TestCase):
         self.assertNotIn("fc-cache -f >/dev/null 2>&1 || true", text)
         self.assertIn('/var/cache/fontconfig/*.cache-*', text)
         # Clamp must run after trimming noto-cjk and before fc-cache.
-        self.assertLess(text.index("NotoSansCJK-Regular.ttc -delete"), text.index("touch -m -d"))
-        self.assertLess(text.index("touch -m -d"), text.index("fc-cache -s -f"))
+        font_clamp = text.index('find /usr/share/fonts -type d -exec touch -m -d "@$font_epoch" {} +')
+        self.assertLess(text.index("NotoSansCJK-Regular.ttc -delete"), font_clamp)
+        self.assertLess(font_clamp, text.index("fc-cache -s -f"))
 
     def test_dedup_creates_missing_loop_node_before_attaching(self):
         text = DEDUP.read_text()

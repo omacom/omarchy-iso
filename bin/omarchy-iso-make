@@ -340,6 +340,8 @@ OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 DOCKER_ARGS=(
   --rm
   --privileged
+  -e "TZ=UTC"
+  -e "LC_ALL=C.UTF-8"
   -e "OMARCHY_ISO_REF=$OMARCHY_ISO_REF"
   -e "OMARCHY_MIRROR=$OMARCHY_MIRROR"
   -e "OMARCHY_OEM_INSTALL=${OMARCHY_OEM_INSTALL:-}"
@@ -390,6 +392,10 @@ fi
 
 if [[ -n $PRESET_FILE ]]; then
   DOCKER_ARGS+=(-v "$PRESET_FILE:/preset.json:ro")
+fi
+
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  DOCKER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
 fi
 
 # Mount the build cache directories where packages are downloaded. Channels and

@@ -66,3 +66,44 @@ for pkg in linux-firmware-qcom qcom-firmware-extract; do
   }
 done
 echo "ok: the Snapdragon image bakes in the Qualcomm default package set"
+
+# linux-omarchy-xpadneo and xpadneo are baked into the root image whenever
+# linux-omarchy is the image kernel and both packages are in the mirror, and
+# omitted for custom kernels or mirrors that lack them.
+# shellcheck disable=SC2034 # read by image_package_list
+all_packages=(linux-omarchy-xpadneo xpadneo)
+mapfile -t xpadneo_image < <(image_package_list)
+for pkg in linux-omarchy-xpadneo xpadneo; do
+  printf '%s\n' "${xpadneo_image[@]}" | grep -qxF "$pkg" || {
+    echo "the root image lacks $pkg when linux-omarchy and both packages are in the mirror"
+    exit 1
+  }
+done
+printf '%s\n' linux-aarch64 linux-aarch64-headers >"$work/other-kernel.packages"
+mapfile -t other_kernel_image < <(archinstall_packages_file="$work/other-kernel.packages" image_package_list)
+for pkg in linux-omarchy-xpadneo xpadneo; do
+  if printf '%s\n' "${other_kernel_image[@]}" | grep -qxF "$pkg"; then
+    echo "a non-linux-omarchy image unexpectedly included $pkg"
+    exit 1
+  fi
+done
+# shellcheck disable=SC2034 # read by image_package_list
+mapfile -t missing_pair_image < <(all_packages=(xpadneo); image_package_list)
+if printf '%s\n' "${missing_pair_image[@]}" | grep -qxF xpadneo; then
+  echo "the root image included xpadneo when linux-omarchy-xpadneo was absent"
+  exit 1
+fi
+echo "ok: linux-omarchy images bake in linux-omarchy-xpadneo and xpadneo when in the mirror"
+
+# x86_64 default systemd-boot builds bake omarchy-boot-systemd into the root
+# image in place of limine so UEFI installs skip the pacman boot-stack swap.
+mapfile -t baked_sdboot_image < <(bake_systemd_boot=1 image_package_list)
+printf '%s\n' "${baked_sdboot_image[@]}" | grep -qxF omarchy-boot-systemd || {
+  echo "bake_systemd_boot=1 root image lacks omarchy-boot-systemd"
+  exit 1
+}
+if printf '%s\n' "${baked_sdboot_image[@]}" | grep -qxF limine; then
+  echo "bake_systemd_boot=1 root image still included limine"
+  exit 1
+fi
+echo "ok: bake_systemd_boot=1 bakes omarchy-boot-systemd in place of limine"

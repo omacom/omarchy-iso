@@ -1,14 +1,18 @@
 """UEFI x86_64 installs boot through systemd-boot.
 
-The image carries Limine's stack (omarchy-boot), which BIOS installs keep. A
-UEFI install swaps it for omarchy-boot-systemd, puts systemd-boot on the ESP
-with an "Omarchy Boot" entry, writes the cmdline where systemd-boot's boot
-images read it, and has omarchy-boot-switch install build those images at the
-end. validate_boot checks what the firmware will find. Tested against a
-synthesised target and ESP, with pacman, arch-chroot and efibootmgr recorded
-instead of run.
+x86_64 ISOs bake omarchy-boot-systemd into the root image so UEFI installs skip
+pacman, while BIOS, Intel Mac, protected-mode, and explicit Limine installs swap
+it back to omarchy-boot from the offline mirror. Limine-baked ISOs (aarch64 and
+older channels) swap omarchy-boot for omarchy-boot-systemd on UEFI. Setup puts
+systemd-boot on the ESP with an "Omarchy Boot" entry, writes the cmdline where
+systemd-boot's boot images read it, and has omarchy-boot-switch install build
+those images at the end. validate_boot checks what the firmware will find.
+Tested against a synthesised target and ESP, with pacman, arch-chroot and
+efibootmgr recorded instead of run.
 """
 
+import hashlib
+import shutil
 import sys
 import tempfile
 import types
@@ -26,6 +30,23 @@ from test_uki_cmdline import uki  # noqa: E402
 
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
 CMDLINE = "cryptdevice=PARTUUID=p:root root=/dev/mapper/root zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs"
+LUKS = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6"
+SPLIT_CMDLINE = f"cryptdevice=UUID={LUKS}:omarchy_root:allow-discards root=/dev/mapper/omarchy_root zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs"
+WINDOWS_GUID = "0a1b2c3d-4e5f-4061-8728-394a5b6c7d8e"
+XBOOTLDR_GUID = "55555555-0000-0000-0000-00000000000b"
+
+
+def device_path(guid, *paths):
+    """A device path as efibootmgr 18 --verbose prints its bytes under an entry."""
+    import struct
+    import uuid as uuid_module
+    hd = struct.pack("<BBHIQQ", 4, 1, 42, 1, 2048, 204800) + uuid_module.UUID(guid).bytes_le + bytes([2, 2])
+    nodes = [hd]
+    for path in paths:
+        name = (path + "\0").encode("utf-16-le")
+        nodes.append(struct.pack("<BBH", 4, 4, 4 + len(name)) + name)
+    nodes.append(bytes([0x7F, 0xFF, 4, 0]))
+    return " / ".join(" ".join(f"{b:02x}" for b in node) for node in nodes)
 
 
 class SystemdBootInstallTest(unittest.TestCase):
@@ -103,6 +124,45 @@ class SystemdBootInstallTest(unittest.TestCase):
                 self.setUp()
                 setup()
                 self.assertEqual(phases._boot_loader(self.ctx), "limine")
+
+    def test_free_space_installs_get_systemd_boot_from_windows_esp(self):
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        self.ctx.state["windows_esp"] = "/dev/vda1"
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
+    def test_only_a_runtime_that_knows_the_xbootldr_layout_boots_from_windows_esp(self):
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        efi = {"entries": {
+            "0000": f"Windows Boot Manager\tHD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            "0001": "Windows Boot Manager\tHD(4,GPT,77777777-0000-0000-0000-000000000004,0x800,0x32000)/\\EFI\\Other\\boot.efi",
+            "0002": "Windows Boot Manager (old)\tHD(2,GPT,88888888-0000-0000-0000-000000000002,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            "0003": "Windows Boot Manager\tHD(3,GPT,99999999-0000-0000-0000-000000000003,0x800,0x32000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)",
+            # Switched off, or out of BootOrder: firmware never starts them.
+            "0004": "Windows Boot Manager\tHD(4,GPT,44444444-0000-0000-0000-000000000004,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            "0005": "Windows Boot Manager\tHD(5,GPT,55555555-0000-0000-0000-000000000005,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            # Optional data printed straight after the path; the bytes say where it ends.
+            "0006": "Windows Boot Manager\tHD(6,GPT,66666666-0000-0000-0000-000000000006,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi57494e444f5753",
+        }, "order": ["0000", "0003", "0004", "0006"], "inactive": {"0004"},
+           "device_paths": {"0006": device_path("66666666-0000-0000-0000-000000000006", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")}}
+        with mock.patch.object(phases, "boot_beside_windows") as beside, \
+                mock.patch.object(phases, "_read_efibootmgr", return_value=efi):
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_not_called()
+            self.write("usr/bin/omarchy-boot-partitions", "#!/bin/bash\n")
+            phases.os.environ["OMARCHY_ISO_BOOT_LOADER"] = "limine"
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_not_called()
+            del phases.os.environ["OMARCHY_ISO_BOOT_LOADER"]
+            phases._boot_beside_windows(self.ctx)
+            # Only the ESPs Windows Boot Manager starts bootmgfw.efi from.
+            beside.assert_called_once_with(self.ctx, {WINDOWS_GUID, "99999999-0000-0000-0000-000000000003",
+                                                      "66666666-0000-0000-0000-000000000006"})
+            # Once the loader is decided, nothing moves under it.
+            self.ctx.state["boot_loader"] = "limine"
+            phases._boot_beside_windows(self.ctx)
+            beside.assert_called_once()
 
     def test_installs_into_existing_partitions_keep_limine(self):
         # A free-space install beside another system is one of them.
@@ -191,6 +251,30 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases._install_systemd_boot_stack(self.ctx)
 
         self.assertEqual(db_seen_by_pacman, [b"recompressed-db-bytes"])
+
+    def test_baked_systemd_boot_in_root_image_skips_pacman_on_uefi_and_swaps_to_limine_when_needed(self):
+        # Root image already carries omarchy-boot-systemd and the offline mirror
+        # carries omarchy-boot instead of omarchy-boot-systemd.
+        (self.mirror / "omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst").unlink()
+        self.write("var/lib/pacman/local/omarchy-boot-systemd-4.6.0-1/desc", "%NAME%\nomarchy-boot-systemd\n")
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
+        phases._install_systemd_boot_stack(self.ctx)
+        self.assertEqual(self.commands, [])
+
+        # On a Limine install (BIOS, Intel Mac, or explicit override), swap back
+        # from omarchy-boot-systemd to omarchy-boot.
+        phases._install_limine_boot_stack(self.ctx)
+        self.assertEqual(len(self.commands), 1)
+        swap = self.commands[0]
+        self.assertEqual(swap[:3], ["pacman", "--root", str(self.root)])
+        self.assertIn("--ask=4", swap)
+        self.assertIn("--hookdir", swap)
+        self.assertEqual(swap[-2:], ["-S", "omarchy-boot"])
+
+    def test_install_limine_boot_stack_is_a_noop_when_root_image_already_has_limine(self):
+        phases._install_limine_boot_stack(self.ctx)
+        self.assertEqual(self.commands, [])
 
     def test_the_loader_goes_on_the_esp_with_an_omarchy_boot_entry(self):
         self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
@@ -355,9 +439,357 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertIn("--prefer", install_cmd)
         self.assertEqual(install_cmd[install_cmd.index("--prefer") + 1], "linux-t2")
 
-    def _seed_prebuilt_splash_uki(self):
-        import hashlib
+    def beside_windows(self):
+        """What _boot_beside_windows leaves for the rest of the install."""
+        self.ctx.is_protected = True
+        self.ctx.omarchy_install["free_space_plan"] = {"disk": "/dev/vda"}
+        self.ctx.omarchy_install["boot"] = {"esp_mount": "/efi", "xbootldr_mount": "/boot", "enable_fallback": False}
+        self.ctx.omarchy_install["storage"].update(esp_device="/dev/vda1", xbootldr_device="/dev/vda5", luks_uuid=LUKS,
+                                                   root_mapper="/dev/mapper/omarchy_root")
+        self.ctx.state["windows_esp"] = "/dev/vda1"
+        self.ctx.state["windows_esp_mount"] = {"device": "/dev/vda1", "partuuid": WINDOWS_GUID, "mount": str(self.root / "efi")}
+        (self.root / "etc").mkdir(parents=True, exist_ok=True)
 
+    def finalize_beside_windows(self, firmware, prebuilt=False):
+        self.beside_windows()
+        self.write("etc/machine-id", MACHINE_ID + "\n")
+        self.write("etc/snapper/configs/root", "")
+        self.write("etc/kernel/cmdline", SPLIT_CMDLINE + "\n")
+        self.write("usr/lib/modules/7.3-omarchy/pkgbase", "linux-omarchy\n")
+        self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")
+        with mock.patch.object(phases.subprocess, "run", firmware.run):
+            phases._install_limine_efi(self.ctx, esp_mount="/efi", disk=Path("/dev/vda"), part=1)
+            with mock.patch.object(phases, "_drop_initramfs_modules_the_kernel_lacks"), \
+                    mock.patch.object(phases, "_prebuilt_initramfs_for_systemd_boot",
+                                      wraps=phases._prebuilt_initramfs_for_systemd_boot if prebuilt else (lambda _ctx: None)):
+                phases.finalize_systemd_boot(self.ctx)
+
+    def test_beside_windows_the_install_names_both_partitions_to_the_boot_tooling(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        self.assertIn(
+            ["arch-chroot", str(self.root), "env", "OMARCHY_BOOT_ESP=/efi", "OMARCHY_BOOT_XBOOTLDR=/boot",
+             "omarchy-boot-switch", "install", "--no-efi-register"],
+            firmware.commands,
+        )
+        self.assertEqual(phases._with_boot_store(self.ctx, ["true"])[:3],
+                         ["env", "OMARCHY_BOOT_ESP=/efi", "OMARCHY_BOOT_XBOOTLDR=/boot"])
+
+    def test_beside_windows_the_firmware_changes_only_after_the_boot_files_are_written(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        index = {name: next(i for i, c in enumerate(firmware.commands) if match(c))
+                 for name, match in {
+                     "rw": lambda c: c[:3] == ["mount", "-o", "remount,rw"],
+                     "install": lambda c: "omarchy-boot-switch" in c,
+                     "sync_esp": lambda c: c == ["sync", "-f", str(self.root / "efi")],
+                     "sync_boot": lambda c: c == ["sync", "-f", str(self.root / "boot")],
+                     "create": lambda c: c[:2] == ["efibootmgr", "--create"],
+                 }.items()}
+        self.assertLess(index["rw"], index["install"])
+        self.assertLess(index["install"], index["sync_esp"])
+        self.assertLess(index["sync_esp"], index["create"])
+        self.assertLess(index["sync_boot"], index["create"])
+        # Windows' ESP stays writable after publication so OEM setup hooks can update loader.conf.
+        self.assertFalse(any(c[:3] == ["mount", "-o", "remount,ro"] for c in firmware.commands))
+        self.assertFalse((self.root / "efi/EFI/BOOT").exists(), "no fallback loader on Windows' ESP")
+        omarchy = next(n for n, (label, _) in firmware.entries.items() if label == "Omarchy Boot")
+        self.assertEqual(firmware.order, [omarchy, "0000", "0001"], "Omarchy Boot first, Windows Boot Manager kept")
+        self.assertEqual(firmware.boot_next, omarchy)
+        self.assertEqual(self.ctx.state["firmware_before"]["order"], ["0000", "0001"])
+
+    def test_beside_windows_missing_boot_files_stop_the_install_before_the_firmware_changes(self):
+        firmware = FakeFirmware(self, writes=False)
+        with self.assertRaisesRegex(RuntimeError, "no systemd-boot and loader.conf"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+        self.assertEqual(firmware.order, ["0000", "0001"])
+
+    def test_beside_windows_an_omarchy_entry_not_first_in_bootorder_stops_the_install(self):
+        for label, order_on_create, initial_order in (
+            ("left out of BootOrder", False, ["0000", "0001"]),
+            ("stuck behind Windows", False, ["0000", "0002", "0001"]),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                firmware = FakeFirmware(self)
+                firmware.order = list(initial_order)
+                firmware.order_on_create = order_on_create
+                firmware.refuse_bootorder = True
+                with self.assertRaisesRegex(RuntimeError, "active Omarchy Boot entry first in BootOrder"):
+                    self.finalize_beside_windows(firmware)
+                self.assertIn("firmware_before", self.ctx.state, "the rollback knows what to put back")
+
+    def test_beside_windows_a_windows_entry_that_changes_stops_the_install(self):
+        firmware = FakeFirmware(self)
+        firmware.on_create = lambda: firmware.entries.__setitem__(
+            "0000", ("Windows Boot Manager", "HD(2,GPT,77777777-0000-0000-0000-000000000007,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi"))
+        with self.assertRaisesRegex(RuntimeError, "changed Windows Boot Manager's entries"):
+            self.finalize_beside_windows(firmware)
+
+    def test_beside_windows_a_boot_partition_mounted_from_elsewhere_stops_the_install_before_the_firmware(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_source = "/dev/vda2"
+        with self.assertRaisesRegex(RuntimeError, "boot is mounted from /dev/vda2"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+
+    def test_beside_windows_a_boot_image_for_another_root_stops_the_install_before_the_firmware(self):
+        firmware = FakeFirmware(self)
+        firmware.cmdline = SPLIT_CMDLINE.replace(LUKS, "00000000-dead-beef-0000-000000000000")
+        with self.assertRaisesRegex(RuntimeError, "doesn't unlock LUKS"):
+            self.finalize_beside_windows(firmware)
+        self.assertFalse(any(c[:2] == ["efibootmgr", "--create"] for c in firmware.commands))
+
+    def test_beside_windows_no_boot_option_that_was_there_is_deleted(self):
+        firmware = FakeFirmware(self)
+        # A stale and a duplicate Omarchy Boot, as earlier installs leave them.
+        omarchy = f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\systemd\\systemd-bootx64.efi"
+        firmware.entries.update({"0007": ("Omarchy Boot", omarchy), "0008": ("Omarchy Boot", omarchy),
+                                 "0009": ("Omarchy Boot", "HD(9,GPT,99999999-0000-0000-0000-000000000009,0x800,0x32000)/\\EFI\\systemd\\systemd-bootx64.efi")})
+        self.finalize_beside_windows(firmware)
+        self.assertTrue({"0000", "0001", "0007", "0008", "0009"} <= set(firmware.entries))
+        self.assertFalse(any("--delete-bootnum" in c for c in firmware.commands))
+
+    def test_beside_windows_a_switched_off_windows_option_that_changes_stops_the_install(self):
+        firmware = FakeFirmware(self)
+        firmware.entries["0002"] = ("Windows Boot Manager", "HD(2,GPT,22222222-0000-0000-0000-000000000002,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+        firmware.inactive.add("0002")
+        firmware.on_create = lambda: firmware.inactive.discard("0002")
+        with self.assertRaisesRegex(RuntimeError, "Boot0002 isn't the Windows Boot Manager option it was"):
+            self.finalize_beside_windows(firmware)
+
+    def test_a_rollback_deletes_only_the_entry_it_created_and_restores_bootorder_exactly(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0001"
+        before = {"entries": dict(firmware.entries), "order": list(firmware.order)}
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertIn(created, firmware.entries)
+        # Another Omarchy Boot appears that this install didn't create.
+        firmware.entries["000F"] = firmware.entries[created]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertNotIn(created, firmware.entries)
+        self.assertIn("000F", firmware.entries)
+        self.assertEqual(firmware.order, before["order"])
+        self.assertEqual(firmware.boot_next, "0001")
+        self.assertEqual(errors, [])
+
+    def test_a_rollback_reports_a_boot_option_that_went_missing_instead_of_hiding_it(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        del firmware.entries["0001"]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.order, ["0000", "0001"], "BootOrder goes back exactly, unfiltered")
+        self.assertTrue(errors and "Boot0001 is gone" in errors[0], errors)
+
+    def test_an_entry_created_but_left_out_of_bootorder_is_known_and_taken_back(self):
+        firmware = FakeFirmware(self)
+        firmware.create_fails_after_write = True
+        with self.assertRaisesRegex(RuntimeError, "active Omarchy Boot entry first in BootOrder"):
+            self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertEqual(created, "0002", "the first free number, chosen before efibootmgr ran")
+        self.assertIn(created, firmware.entries)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertNotIn(created, firmware.entries)
+        self.assertEqual(firmware.order, ["0000", "0001"])
+        self.assertEqual(errors, [])
+
+    def test_load_option_target_handles_malformed_dp_and_split_or_unprefixed_paths(self):
+        state = {
+            "entries": {
+                "0001": f"Windows Boot Manager\tHD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+                "0002": "Windows Boot Manager\tHD(2,GPT,22222222-0000-0000-0000-000000000002,0x800,0x32000)/File(EFI\\Microsoft\\Boot\\bootmgfw.efi)",
+                "0003": "Windows Boot Manager\tHD(3,GPT,33333333-0000-0000-0000-000000000003,0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+            },
+            "order": ["0001", "0002", "0003"],
+            "device_paths": {
+                "0001": "04 01 ZZZ",  # malformed hex falls back to text parsing
+                "0002": device_path("22222222-0000-0000-0000-000000000002", "EFI\\Microsoft", "Boot\\bootmgfw.efi"),
+                "0003": device_path("33333333-0000-0000-0000-000000000003", "EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+            },
+        }
+        self.assertEqual(
+            phases._windows_boot_manager_guids(state),
+            {WINDOWS_GUID, "22222222-0000-0000-0000-000000000002", "33333333-0000-0000-0000-000000000003"},
+        )
+
+    def test_a_firmware_reassigned_bootnum_is_tracked_and_removed_on_rollback(self):
+        firmware = FakeFirmware(self)
+        firmware.force_bootnum = "000A"
+        self.finalize_beside_windows(firmware)
+        self.assertEqual(self.ctx.state["firmware_before"]["created"], "000A")
+        self.assertIn("000A", firmware.entries)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertNotIn("000A", firmware.entries)
+        self.assertEqual(firmware.order, ["0000", "0001"])
+        self.assertEqual(errors, [])
+
+    def test_a_bootnext_that_cant_go_back_is_reported_exactly(self):
+        firmware = FakeFirmware(self)
+        firmware.entries["0005"] = ("USB stick", "PciRoot(0x0)/Pci(0x14,0x0)/USB(2,0)")
+        firmware.boot_next = "0005"
+        self.finalize_beside_windows(firmware)
+        del firmware.entries["0005"]
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertTrue(errors and "refused BootNext 0005" in errors[0] and "BootNext is" in errors[0], errors)
+
+    def test_a_rollback_restores_bootnext_before_deleting_its_entry_and_restoring_bootorder(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0001"
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        start = len(firmware.commands)
+        with mock.patch.object(phases.subprocess, "run", firmware.run):
+            phases.restore_firmware(self.ctx)
+        rollback = firmware.commands[start:]
+        index = {name: next(i for i, c in enumerate(rollback) if match(c)) for name, match in {
+            "next": lambda c: c[:2] == ["efibootmgr", "--bootnext"],
+            "delete": lambda c: c[:1] == ["efibootmgr"] and "--delete-bootnum" in c and created in c,
+            "order": lambda c: c[:2] == ["efibootmgr", "--bootorder"],
+        }.items()}
+        self.assertLess(index["next"], index["delete"])
+        self.assertLess(index["delete"], index["order"])
+        self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], "0001"))
+
+    def test_a_rollback_with_no_bootnext_before_clears_its_own_through_efibootmgr(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        self.assertEqual(firmware.boot_next, created)
+        start = len(firmware.commands)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        rollback = firmware.commands[start:]
+        clear = next(i for i, c in enumerate(rollback) if c[:2] == ["efibootmgr", "--delete-bootnext"])
+        delete = next(i for i, c in enumerate(rollback) if "--delete-bootnum" in c and created in c)
+        self.assertLess(clear, delete, "BootNext is cleared while the option it names still exists")
+        self.assertEqual((firmware.order, firmware.boot_next), (["0000", "0001"], ""))
+        self.assertEqual(errors, [])
+
+    def test_a_dangling_bootnext_does_not_block_beside_windows_or_rollback(self):
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0009"
+        self.finalize_beside_windows(firmware)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.order, ["0000", "0001"])
+        self.assertEqual(firmware.boot_next, "")
+        self.assertEqual(errors, [])
+
+    def test_bootnext_falls_back_to_efivars_when_efibootmgr_cannot_clear_it(self):
+        firmware = FakeFirmware(self)
+        self.finalize_beside_windows(firmware)
+        created = self.ctx.state["firmware_before"]["created"]
+        del firmware.entries[created]
+        firmware.order.remove(created)
+        errors = []
+        with mock.patch.object(phases.subprocess, "run", firmware.run), mock.patch.object(phases, "error", errors.append):
+            phases.restore_firmware(self.ctx)
+        self.assertEqual(firmware.boot_next, "")
+        self.assertEqual(errors, [])
+
+    def test_a_late_failure_puts_the_firmware_and_windows_esp_back(self):
+        # Windows' ESP as it was before the install.
+        self.write("efi/EFI/Microsoft/Boot/bootmgfw.efi", "windows")
+        firmware = FakeFirmware(self)
+        firmware.boot_next = "0001"
+        before = {"entries": dict(firmware.entries), "order": list(firmware.order)}
+        self.finalize_beside_windows(firmware)
+        self.assertNotEqual(firmware.order, before["order"])
+        # Then something fails, after the firmware was pointed at the install.
+        with mock.patch.object(phases.subprocess, "run", firmware.run), \
+                mock.patch.object(phases, "rollback_free_space_parts"):
+            phases.cleanup_protected_state(self.ctx)
+        self.assertEqual(firmware.entries, before["entries"], "only the entry this run created goes")
+        self.assertEqual(firmware.order, before["order"])
+        self.assertEqual(firmware.boot_next, "0001")
+        self.assertEqual(sorted(p.relative_to(self.root / "efi").as_posix() for p in (self.root / "efi").rglob("*")),
+                         ["EFI", "EFI/Microsoft", "EFI/Microsoft/Boot", "EFI/Microsoft/Boot/bootmgfw.efi"])
+        self.assertNotIn("firmware_before", self.ctx.state)
+        self.assertNotIn("windows_esp_written", self.ctx.state)
+
+    def test_beside_windows_fstab_never_lets_fsck_repair_windows_esp(self):
+        self.beside_windows()
+        # Split layout uses PARTUUID for /efi and /boot; Windows' ESP does not need a FAT UUID.
+        uuids = {"/dev/mapper/omarchy_root": "ROOT"}
+        partuuids = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": XBOOTLDR_GUID}
+        with mock.patch.object(phases, "_blkid_uuid", side_effect=uuids.__getitem__), \
+                mock.patch.object(phases, "_partuuid", side_effect=lambda d: partuuids[d]):
+            phases._write_pre_mounted_fstab(self.ctx)
+            lines = [line.split() for line in (self.root / "etc/fstab").read_text().splitlines() if "UUID=" in line]
+            # Both FAT serials are the same; the GPT partition GUIDs aren't.
+            self.assertIn([f"PARTUUID={WINDOWS_GUID}", "/efi", "vfat", "umask=0077", "0", "0"], lines)
+            self.assertIn([f"PARTUUID={XBOOTLDR_GUID}", "/boot", "vfat", "umask=0077", "0", "2"], lines)
+            partuuids["/dev/vda5"] = WINDOWS_GUID
+            with self.assertRaisesRegex(RuntimeError, "same partition"):
+                phases._write_pre_mounted_fstab(self.ctx)
+            partuuids["/dev/vda5"] = XBOOTLDR_GUID
+            mounts = {str(self.root / "efi"): "/dev/vda1", str(self.root / "boot"): "/dev/vda5"}
+            partuuids["/dev/vda2"] = "bad"
+
+            def lookup(command, **_kwargs):
+                out = mounts.get(command[-1], "") if command[0] == "findmnt" else partuuids.get(command[-1], "")
+                return types.SimpleNamespace(returncode=0, stdout=out + "\n", stderr="")
+
+            self.write("etc/crypttab.initramfs", f"omarchy_root UUID={LUKS} none luks\n")
+            with mock.patch.object(phases, "capture", lookup):
+                phases._validate_pre_mounted_filesystems(self.ctx)
+                mounts[str(self.root / "boot")] = "/dev/vda2"
+                with self.assertRaisesRegex(RuntimeError, "/boot is mounted from /dev/vda2"):
+                    phases._validate_pre_mounted_filesystems(self.ctx)
+                mounts[str(self.root / "boot")] = "/dev/vda5"
+                fstab = self.root / "etc/fstab"
+                fstab.write_text(fstab.read_text().replace("umask=0077              0 0", "umask=0077              0 2"))
+                with self.assertRaisesRegex(RuntimeError, f"not PARTUUID={WINDOWS_GUID}"):
+                    phases._validate_pre_mounted_filesystems(self.ctx)
+                fstab.write_text(fstab.read_text().replace("umask=0077              0 2", "umask=0077              0 0", 1)
+                                 + "UUID=OTHER /boot vfat umask=0077 0 2\n")
+                with self.assertRaisesRegex(RuntimeError, "2 rows for /boot"):
+                    phases._validate_pre_mounted_filesystems(self.ctx)
+
+    def test_beside_windows_validation_finds_the_loader_on_windows_esp_and_the_images_on_xbootldr(self):
+        self.installed()
+        self.beside_windows()
+        image = self.root / f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi"
+        image.write_bytes(uki(SPLIT_CMDLINE.encode()))
+        (self.root / "boot/EFI/BOOT/BOOTX64.EFI").unlink()
+        (self.root / "efi/EFI").mkdir(parents=True)
+        (self.root / "boot/EFI/systemd").rename(self.root / "efi/EFI/systemd")
+        (self.root / "boot/loader").rename(self.root / "efi/loader")
+        self.write("efi/EFI/BOOT/BOOTX64.EFI", "windows")
+        with mock.patch.object(phases, "_validate_pre_mounted_filesystems"):
+            self.validate()
+            for wrong in (SPLIT_CMDLINE.replace(LUKS, "00000000-dead-beef-0000-000000000000"),
+                          SPLIT_CMDLINE.replace(":omarchy_root:", ":other_root:")):
+                image.write_bytes(uki(wrong.encode()))
+                with self.assertRaisesRegex(RuntimeError, "doesn't unlock LUKS"):
+                    self.validate()
+            image.write_bytes(uki(SPLIT_CMDLINE.encode()))
+            stray = self.root / "efi/EFI/Linux" / image.name
+            stray.parent.mkdir()
+            image.rename(stray)
+            with self.assertRaisesRegex(RuntimeError, "no boot image"):
+                self.validate()
+            shutil.copy(stray, image)
+            with self.assertRaisesRegex(RuntimeError, "went onto Windows' ESP"):
+                self.validate()
+
+
+    def _seed_prebuilt_splash_uki(self):
         self.write("etc/snapper/configs/root", "")
         self.write("etc/kernel/cmdline", CMDLINE + "\n")
         self.write("usr/bin/omarchy-boot-switch", "#!/bin/bash\n# supports --initramfs\n")
@@ -400,6 +832,32 @@ class SystemdBootInstallTest(unittest.TestCase):
         # Staged temp file must be removed after omarchy-boot-switch returns.
         self.assertFalse((self.root / chroot_path.lstrip("/")).exists())
 
+    def test_beside_windows_the_prebuilt_initramfs_goes_in_inside_the_publication_window(self):
+        self._seed_prebuilt_splash_uki()
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        firmware = FakeFirmware(self)
+        roomy = types.SimpleNamespace(total=2 << 30, used=0, free=2 << 30)
+        with mock.patch.object(phases.shutil, "disk_usage", return_value=roomy):
+            self.finalize_beside_windows(firmware, prebuilt=True)
+        install = next(i for i, c in enumerate(firmware.commands) if "omarchy-boot-switch" in c)
+        self.assertIn("--initramfs", firmware.commands[install])
+        rw = next(i for i, c in enumerate(firmware.commands) if c[:3] == ["mount", "-o", "remount,rw"])
+        create = next(i for i, c in enumerate(firmware.commands) if c[:2] == ["efibootmgr", "--create"])
+        self.assertLess(rw, install)
+        self.assertLess(install, create)
+        self.assertEqual(list((self.root / "var/lib/omarchy-iso").glob(".prebuilt-initramfs-*")), [])
+
+    def test_beside_windows_the_prebuilt_space_check_is_the_xbootldr_partition_s(self):
+        self._seed_prebuilt_splash_uki()
+        self.beside_windows()
+        (self.root / "efi").mkdir(parents=True, exist_ok=True)
+        (self.root / "boot").mkdir(parents=True, exist_ok=True)
+        checked = []
+        roomy = types.SimpleNamespace(total=2 << 30, used=0, free=2 << 30)
+        with mock.patch.object(phases.shutil, "disk_usage", side_effect=lambda path: checked.append(Path(path)) or roomy):
+            self.assertIsNotNone(phases._prebuilt_initramfs_for_systemd_boot(self.ctx))
+        self.assertEqual(checked, [self.root / "boot"])
+
     def test_systemd_boot_rebuilds_when_prebuilt_initrd_is_ineligible(self):
         cases = (
             ("added_early_modules", lambda: self.write("etc/mkinitcpio.conf.d/nvidia.conf", "MODULES+=(nvidia)\n")),
@@ -414,6 +872,7 @@ class SystemdBootInstallTest(unittest.TestCase):
                 self.write("usr/lib/modules/7.4-omarchy/modules.dep", ""),
             )),
             ("non_us_keymap", lambda: self.write("etc/vconsole.conf", "KEYMAP=de\n")),
+            ("added_modprobe_blacklist", lambda: self.write("usr/lib/modprobe.d/broadcom-wl-dkms.conf", "blacklist bcma\n")),
         )
         for label, mutate in cases:
             with self.subTest(case=label):
@@ -444,6 +903,88 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases.finalize_systemd_boot(self.ctx)
         install_cmd = next(c for c in self.commands if "omarchy-boot-switch" in c)
         self.assertNotIn("--initramfs", install_cmd)
+
+
+class FakeFirmware:
+    """NVRAM as efibootmgr shows it, starting with Windows Boot Manager and a
+    USB entry, plus the rest of what finalize_systemd_boot runs: the install
+    writes the boot files (unless told not to) and every command is recorded."""
+
+    def __init__(self, test, writes=True):
+        self.test, self.writes = test, writes
+        self.entries = {
+            "0000": ("Windows Boot Manager", f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+            "0001": ("UEFI USB", "PciRoot(0x0)/Pci(0x14,0x0)/USB(1,0)"),
+        }
+        self.order = ["0000", "0001"]
+        self.boot_next = ""
+        self.commands = []
+        self.order_on_create = True
+        self.create_fails_after_write = False
+        self.refuse_bootorder = False
+        self.inactive = set()
+        self.cmdline = SPLIT_CMDLINE
+        self.on_create = lambda: None
+        self.boot_source = "/dev/vda5"
+        self.force_bootnum = None
+
+    def listing(self):
+        lines = [f"BootCurrent: 0000"] + ([f"BootNext: {self.boot_next}"] if self.boot_next else [])
+        lines.append("BootOrder: " + ",".join(self.order))
+        lines += [f"Boot{num}{' ' if num in self.inactive else '*'} {label}\t{path}" for num, (label, path) in sorted(self.entries.items())]
+        return "\n".join(lines) + "\n"
+
+    def run(self, command, **_kwargs):
+        command = list(command)
+        self.commands.append(command)
+        out = ""
+        if command[0] == "efibootmgr":
+            args = command[1:]
+            if args[:1] == ["--create"]:
+                opts = dict(zip(args[1::2], args[2::2]))
+                num = self.force_bootnum or opts.get("--bootnum") or f"{max(int(n, 16) for n in self.entries) + 1:04X}"
+                self.entries[num] = (opts["--label"], f"HD(1,GPT,{WINDOWS_GUID},0x800,0x32000)/{opts['--loader']}")
+                if self.create_fails_after_write:
+                    # efibootmgr 18 writes Boot#### before BootOrder, and can fail between.
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Could not prepare boot order")
+                if self.order_on_create:
+                    self.order.insert(0, num)
+                self.on_create()
+                out = self.listing()
+            elif args[:1] == ["--bootorder"]:
+                if self.refuse_bootorder:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="refused")
+                self.order = args[1].split(",")
+            elif args[:1] == ["--bootnext"]:
+                if args[1] not in self.entries:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr=f"Boot{args[1]} does not exist")
+                self.boot_next = args[1]
+            elif args[:1] == ["--delete-bootnext"]:
+                # As efibootmgr 18 does, with BootNext naming an option that's gone.
+                if self.boot_next not in self.entries:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Could not delete BootNext")
+                self.boot_next = ""
+            elif args[:1] == ["--delete-bootorder"]:
+                self.order = []
+            elif "--delete-bootnum" in args:
+                num = args[args.index("--bootnum") + 1]
+                self.entries.pop(num, None)
+                self.order = [n for n in self.order if n != num]
+            else:
+                out = self.listing()
+        elif command[0] == "rm" and command[-1].endswith(f"BootNext-{phases.EFI_GLOBAL_VARIABLE}"):
+            self.boot_next = ""
+        elif command[:2] == ["lsblk", "-nlo"]:
+            out = f"1 {WINDOWS_GUID}\n5 55555555-0000-0000-0000-000000000005\n"
+        elif command[:2] == ["findmnt", "-no"]:
+            out = {"efi": "/dev/vda1", "boot": self.boot_source}.get(Path(command[-1]).name, "")
+        elif command[:2] == ["lsblk", "-dno"]:
+            out = {"/dev/vda1": WINDOWS_GUID, "/dev/vda5": XBOOTLDR_GUID}.get(command[-1], "")
+        elif "omarchy-boot-switch" in command and self.writes:
+            self.test.write("efi/EFI/systemd/systemd-bootx64.efi", "systemd-boot")
+            self.test.write("efi/loader/loader.conf", "timeout 0\n")
+            self.test.write(f"boot/EFI/Linux/omarchy-{MACHINE_ID[:8]}-linux-omarchy-abc123.efi", uki(self.cmdline.encode()))
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
 
 
 if __name__ == "__main__":

@@ -38,8 +38,6 @@
   "bitlocker.abort": "중단됨: 이 디스크에 BitLocker가 켜져 있습니다.",
   "bitlocker.quit": "설치 프로그램 종료",
   "esp.checking": "%1의 기존 EFI 파티션을 확인하는 중",
-  "esp.found": "%1에서 Windows ESP를 찾았습니다. 그대로 둡니다.",
-  "esp.own": "Omarchy는 여유 공간에 전용 EFI 파티션을 만듭니다.",
   "esp.new": "여유 공간에 새 EFI 파티션을 만듭니다.",
   "space.analyzing": "%1의 여유 공간을 분석하는 중",
   "freeSpace.title": "%1의 여유 공간에 Omarchy를 설치합니다.",

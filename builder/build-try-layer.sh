@@ -108,6 +108,9 @@ in_try() {
 # packages went in; stamp each layer as the installer and the live system
 # (customize_airootfs.sh) do.
 mark_updated() {
+  if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    touch -m -d "@$SOURCE_DATE_EPOCH" "$1/usr"
+  fi
   arch-chroot "$1" /usr/lib/systemd/systemd-update-done
 }
 
@@ -557,11 +560,21 @@ ln -sf /dev/null "$merged/etc/systemd/system-generators/systemd-gpt-auto-generat
 install -d "$merged/etc/udev/rules.d"
 ln -sf /dev/null "$merged/etc/udev/rules.d/64-md-raid-assembly.rules"
 ln -sf /dev/null "$merged/etc/udev/rules.d/69-dm-lvm.rules"
-#   Omarchy's Hyprland autostart runs `udiskie --automount`, and a command
-#   line option beats udiskie's config file. /usr/local/bin is ahead of
-#   /usr/bin on PATH, so this wrapper turns it into --no-automount: Try mounts
-#   nothing on its own and never asks to unlock a disk.
-install -Dm755 /dev/stdin "$merged/usr/local/bin/udiskie" <<'EOF'
+#   Hyprland autostart runs omarchy-drive-automount via uwsm-app, with
+#   /usr/share/omarchy/bin prepended ahead of /usr/local/bin on PATH. Replace
+#   the script with a no-op so Try neither mounts/unlocks drives nor leaves an
+#   idle watcher or failed transient unit behind.
+for target in "$merged/usr/bin/omarchy-drive-automount" "$merged/usr/share/omarchy/bin/omarchy-drive-automount"; do
+  [[ -f $target && ! -L $target ]] || continue
+  install -Dm755 /dev/stdin "$target" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+done
+#   Older runtimes before omarchy-drive-automount ran `udiskie --automount`,
+#   where a command line option beats udiskie's config file.
+if [[ -x $merged/usr/bin/udiskie ]]; then
+  install -Dm755 /dev/stdin "$merged/usr/local/bin/udiskie" <<'EOF'
 #!/bin/bash
 args=()
 for arg in "$@"; do
@@ -572,6 +585,7 @@ for arg in "$@"; do
 done
 exec /usr/bin/udiskie "${args[@]}"
 EOF
+fi
 
 # The audio firmware an install adds only where the sound hardware needs it
 # (per_machine_packages in build-iso.sh), so the image leaves it out. A Try
@@ -609,6 +623,21 @@ fi
 
 mark_updated "$merged"
 umount -R "$merged"
+rm -f "$upper/var/cache/ldconfig/aux-cache" "$upper/var/log/pacman.log" "$upper/var/lib/lastlog/lastlog2.db"
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  keyring="$upper/home/$TRY_USER/.local/share/keyrings/Default_keyring.keyring"
+  if [[ -f $keyring ]]; then
+    sed -i "s/^ctime=[0-9]*/ctime=$SOURCE_DATE_EPOCH/" "$keyring"
+  fi
+  icons_rev="$upper/home/$TRY_USER/.local/state/omarchy/current/icons.revision"
+  if [[ -f $icons_rev ]]; then
+    printf '%s000000\t%s000000\n' "$SOURCE_DATE_EPOCH" "$SOURCE_DATE_EPOCH" >"$icons_rev"
+  fi
+  theme_gen="$upper/home/$TRY_USER/.local/state/omarchy/current/theme.generation"
+  if [[ -f $theme_gen ]]; then
+    printf '0-%s000000\n' "$SOURCE_DATE_EPOCH" >"$theme_gen"
+  fi
+fi
 
 try_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && try_zstd_level=1
@@ -630,6 +659,9 @@ try_mksquashfs_opts=(-processors "$try_mksquashfs_procs" -mem "$try_mksquashfs_m
 # a 0:0 character device; both must survive for the layer to hide what it
 # deleted. $upper is unmounted and read-only now, so packing omarchy-try.sfs
 # can overlap with the read-only driver_layer overlays below.
+# Drop kernel-generated build-host overlayfs tracking xattrs (origin/uuid/impure)
+# while keeping trusted.overlay.opaque and capability xattrs.
+try_mksquashfs_opts+=(-xattrs-exclude '^trusted\.overlay\.(origin|uuid|impure)$')
 mksquashfs "$upper" "$output" -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet &
 try_sfs_pid=$!
 try_bg_pids+=("$try_sfs_pid")
@@ -645,19 +677,19 @@ try_bg_pids+=("$try_sfs_pid")
 # The 32-bit libraries stay out (omarchy-hw-x86 answers no): a session that
 # forgets everything has no Steam to run. So do kernels and headers: on a Mac
 # omarchy-try gives the session the live system's own linux-t2 modules.
-driver_layer() { # name, script, lspci line, PCI vendor, device, class
-  local name=$1 script=$2 line=$3 dir="$work/$1"
+driver_layer_populate() { # name, script, line, vendor, device, class, dir, upper, image_root, pacman_conf
+  local name=$1 script=$2 line=$3 vendor=$4 device=$5 class=$6 dir=$7
+  local upper=$8 image_root=$9 pacman_conf=${10}
   local root="$dir/merged" stubs="$dir/merged/omarchy-try-stubs" packages=()
 
-  mkdir -p "$dir/upper" "$dir/work" "$root"
   mount -t overlay "try-$name" \
     -o "lowerdir=$upper:$image_root,upperdir=$dir/upper,workdir=$dir/work,index=off,metacopy=off,redirect_dir=off" \
     "$root"
 
   mkdir -p "$stubs/pci/0000:01:00.0"
-  printf '%s\n' "$4" >"$stubs/pci/0000:01:00.0/vendor"
-  printf '%s\n' "$5" >"$stubs/pci/0000:01:00.0/device"
-  printf '%s\n' "$6" >"$stubs/pci/0000:01:00.0/class"
+  printf '%s\n' "$vendor" >"$stubs/pci/0000:01:00.0/vendor"
+  printf '%s\n' "$device" >"$stubs/pci/0000:01:00.0/device"
+  printf '%s\n' "$class" >"$stubs/pci/0000:01:00.0/class"
   printf '#!/bin/sh\necho "%s"\n' "$line" >"$stubs/lspci"
   printf '#!/bin/sh\nprintf "%%s\\n" "$@" >>/omarchy-try-stubs/packages\n' >"$stubs/omarchy-pkg-add"
   printf '#!/bin/sh\nexit 1\n' >"$stubs/omarchy-hw-x86"
@@ -678,13 +710,29 @@ driver_layer() { # name, script, lspci line, PCI vendor, device, class
       rm -f "$stubs/systemctl"
       mapfile -t packages < <(grep -Ev '^(linux-t2|lib32-.*|.*-headers)$' "$stubs/packages")
       ((${#packages[@]})) || { echo "build-try-layer.sh: $script asked for nothing" >&2; exit 1; }
+      printf '%s\n' "${packages[@]}" >"$dir/packages"
       pacstrap -C "$pacman_conf" -c -G -M "$root" "${packages[@]}" >/dev/null
     fi
   done
 
   rm -rf "$stubs"
   mark_updated "$root"
-  umount -R "$root"
+}
+
+driver_layer() { # name, script, lspci line, PCI vendor, device, class
+  local name=$1 script=$2 line=$3 vendor=$4 device=$5 class=$6 dir="$work/$1" packages=()
+
+  trap 'exit 143' TERM INT
+  mkdir -p "$dir/upper" "$dir/work" "$dir/merged"
+  # Isolate the overlay mount and chroot work in private mount and PID
+  # namespaces: on exit the kernel synchronously reaps any lingering child and
+  # tears down the overlay without ever hitting EBUSY in the shared namespace.
+  export -f driver_layer_populate mark_updated
+  unshare --mount --propagation private --fork --pid --mount-proc --kill-child \
+    bash -euo pipefail -c 'trap "exit 143" TERM INT; driver_layer_populate "$@"' _ \
+    "$name" "$script" "$line" "$vendor" "$device" "$class" "$dir" "$upper" "$image_root" "$pacman_conf"
+  mapfile -t packages <"$dir/packages"
+  rm -f "$dir/upper/var/cache/ldconfig/aux-cache" "$dir/upper/var/log/pacman.log"
   mksquashfs "$dir/upper" "$(dirname "$output")/omarchy-try-$name.sfs" \
     -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet
   echo "Try $name layer: $(du -h "$(dirname "$output")/omarchy-try-$name.sfs" | cut -f1) (${packages[*]})"

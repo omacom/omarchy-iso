@@ -38,8 +38,6 @@
   "bitlocker.abort": "Afbrudt: BitLocker er slået til på denne disk.",
   "bitlocker.quit": "Afslut installationsprogrammet",
   "esp.checking": "Tjekker eksisterende EFI-partitioner på %1",
-  "esp.found": "Fandt en Windows-ESP på %1 — den bliver ikke rørt.",
-  "esp.own": "Omarchy opretter sin egen EFI-partition i den ledige plads.",
   "esp.new": "Der oprettes en ny EFI-partition i den ledige plads.",
   "space.analyzing": "Analyserer ledig plads på %1",
   "freeSpace.title": "Installér Omarchy i de %1 ledig plads.",

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Megszakítva: ezen a lemezen be van kapcsolva a BitLocker.",
   "bitlocker.quit": "Kilépés a telepítőből",
   "esp.checking": "Meglévő EFI partíciók ellenőrzése: %1",
-  "esp.found": "Windows ESP található itt: %1 — érintetlen marad.",
-  "esp.own": "Az Omarchy saját EFI partíciót hoz létre a szabad területen.",
   "esp.new": "A szabad területen új EFI partíció jön létre.",
   "space.analyzing": "Szabad hely elemzése: %1",
   "freeSpace.title": "Az Omarchy telepítése a(z) %1 szabad helyre.",

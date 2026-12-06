@@ -24,6 +24,10 @@ on:
         description: "Release or release candidate to start from, like 4.0.4 or 4.6.0-rc1 (default: the latest)"
         type: string
         default: ""
+      secure_boot:
+        description: "After upgrading, switch to systemd-boot (if needed), enable Secure Boot in OVMF Setup Mode, and verify 14/14 status"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +38,7 @@ concurrency:
 
 env:
   TO: ${{ inputs.to || 'edge' }}
+  SECURE_BOOT: ${{ inputs.secure_boot && 'true' || '' }}
 
 jobs:
   upgrade:
@@ -43,7 +48,7 @@ jobs:
     outputs:
       from: ${{ steps.release.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
 
       - id: release
         env:
@@ -89,7 +94,7 @@ jobs:
         run: |
           sudo chmod 0666 /dev/kvm
           docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
-            -e OMARCHY_INTEGRATION_DISK_CACHE=none -e OMARCHY_INTEGRATION_KERNEL -e TO \
+            -e OMARCHY_INTEGRATION_DISK_CACHE=none -e OMARCHY_INTEGRATION_KERNEL -e TO -e SECURE_BOOT \
             ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
               if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
                 printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
@@ -97,7 +102,7 @@ jobs:
               fi
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
               for attempt in 1 2 3; do
-                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf socat \
+                pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf swtpm socat \
                   imagemagick tesseract tesseract-data-eng mtools dosfstools jq openssh openssl python curl >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
@@ -110,7 +115,9 @@ jobs:
               # its first boot and turns on Passwordless Login for the rest.
               ./test/integration release/*.iso boot --release-iso --no-preview --memory 8192 --timeout 1800 || status=$?
               if [ "$status" = 0 ]; then
-                VM_STATE_DIR=/w ./test/upgrade-test "$(ls -d test-runs/*-integration*)" "$TO" upgrade-evidence || status=$?
+                sb_flag=()
+                [ -n "$SECURE_BOOT" ] && sb_flag=(--secure-boot)
+                VM_STATE_DIR=/w ./test/upgrade-test "${sb_flag[@]}" "$(ls -d test-runs/*-integration*)" "$TO" upgrade-evidence || status=$?
               else
                 # No installed system to upgrade: keep what the install left,
                 # its logs and screenshots, not its disks or keys.
@@ -128,7 +135,7 @@ jobs:
 
       - name: Keep the evidence
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: upgrade-test-${{ github.run_id }}-${{ github.run_attempt }}
           path: upgrade-evidence/
@@ -159,7 +166,7 @@ jobs:
       SHOTS_BRANCH: upgrade-test-screenshots
     steps:
       # No evidence at all still gets a comment saying so.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         continue-on-error: true
         with:
           name: upgrade-test-${{ github.run_id }}-${{ github.run_attempt }}

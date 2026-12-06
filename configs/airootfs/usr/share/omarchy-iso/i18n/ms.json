@@ -38,8 +38,6 @@
   "bitlocker.abort": "Dibatalkan: BitLocker didayakan pada cakera ini.",
   "bitlocker.quit": "Keluar dari pemasang",
   "esp.checking": "Menyemak partisyen EFI sedia ada pada %1",
-  "esp.found": "ESP Windows ditemui di %1 — ia tidak akan diusik.",
-  "esp.own": "Omarchy akan mencipta partisyen EFI sendiri dalam ruang kosong.",
   "esp.new": "Partisyen EFI baharu akan dicipta dalam ruang kosong.",
   "space.analyzing": "Menganalisis ruang kosong pada %1",
   "freeSpace.title": "Pasang Omarchy dalam %1 ruang kosong.",

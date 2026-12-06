@@ -71,6 +71,7 @@ for pkg in "${packages[@]}"; do
     cd '$pkg_work' &&
     PKGDEST='$work_dir' \
     OMARCHY_SRC=/omarchy-source \
+    ${SOURCE_DATE_EPOCH:+SOURCE_DATE_EPOCH='$SOURCE_DATE_EPOCH'} \
     MAKEFLAGS='-j$(nproc)' \
     makepkg --noconfirm --skippgpcheck --skipchecksums --nodeps -f
   "

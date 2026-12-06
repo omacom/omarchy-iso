@@ -269,7 +269,7 @@ for live_dir in unlinked_dirs:
     os.utime(live_dir, ns=(dir_stat.st_atime_ns, dir_stat.st_mtime_ns))
 
 with open(pseudo, "w") as f:
-    f.writelines(pseudo_lines)
+    f.writelines(sorted(pseudo_lines))
 # The hook boots this tree over the image only when it finds this mark.
 with open(os.path.join(live, "etc", "omarchy-iso-live-over-image"), "w") as f:
     f.write("The live system is a layer over omarchy-root.sfs (builder/dedup-airootfs.sh).\n")

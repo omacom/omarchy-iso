@@ -2,6 +2,17 @@
 
 set -e
 
+export TZ=UTC LC_ALL=C.UTF-8
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  if [[ ! $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]; then
+    echo "ERROR: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2
+    exit 1
+  fi
+else
+  SOURCE_DATE_EPOCH=$(date +%s)
+fi
+export SOURCE_DATE_EPOCH
+
 OMARCHY_ISO_REF="${OMARCHY_ISO_REF:-quattro}"
 OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
@@ -264,6 +275,15 @@ else
   chmod 0755 "$mkarchiso_command"
 fi
 
+# xorriso preserves source file mtimes newer than SOURCE_DATE_EPOCH, and
+# mkarchiso writes arch/grubenv and boot/*.uuid right before _build_iso_image.
+# Clamp every entry in isofs_dir immediately before xorriso runs.
+if [[ $(grep -cFx '    _msg_info "Creating ISO image..."' "$mkarchiso_command") != 1 ]]; then
+  echo "ERROR: $mkarchiso_command missing _build_iso_image anchor for mtime clamp" >&2
+  exit 1
+fi
+sed -i 's|^    _msg_info "Creating ISO image..."$|    find "${isofs_dir}" -newermt "@${SOURCE_DATE_EPOCH}" -exec touch -h -m -d "@${SOURCE_DATE_EPOCH}" {} +\n&|' "$mkarchiso_command"
+
 # The root image writer (builder/omarchy-image-write.c): build-root-image.sh
 # seals the image with it below, and the live root ships it to write the image
 # at install time. The container's libzstd is the one the
@@ -290,6 +310,71 @@ pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
 # scriptlet already runs pacman-key --populate omarchy.
 pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
+
+# Probe whether a mkfs.btrfs binary builds byte-identical --rootdir --subvol
+# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 (requires upstream
+# kdave/btrfs-progs commit c0cf3e3d, not yet in Arch's btrfs-progs 7.3-1).
+mkfs_btrfs_subvol_reproducible() {
+  local bin=$1 d img1 img2 rc=1
+  d=$(mktemp -d /tmp/omarchy-mkfs-btrfs-probe.XXXXXX) || return 1
+  [[ -n $d ]] || return 1
+  img1="$d/a.img"
+  img2="$d/b.img"
+  if mkdir -p "$d/root/sub" \
+     && printf 'probe\n' >"$d/root/sub/f" \
+     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub" "$d/root" \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+       -U 00000000-0000-5000-8000-000000000001 \
+       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img1" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+       -U 00000000-0000-5000-8000-000000000001 \
+       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img2" >/dev/null 2>&1 \
+     && cmp -s "$img1" "$img2"; then
+    rc=0
+  fi
+  rm -rf "$d" || return 1
+  return "$rc"
+}
+
+# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d only while
+# the channel's btrfs-progs lacks reproducible --subvol support. Used solely
+# inside this builder container; never shipped in the ISO.
+ensure_reproducible_mkfs_btrfs() {
+  if mkfs_btrfs_subvol_reproducible mkfs.btrfs; then
+    export OMARCHY_MKFS_BTRFS=mkfs.btrfs
+    return 0
+  fi
+  echo "Installed mkfs.btrfs lacks reproducible --subvol; building v7.3 + c0cf3e3d for this ISO build"
+  pacman --noconfirm -S --needed make pkgconf
+  local build_dir tarball_url tarball_sha256
+  tarball_url="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"
+  tarball_sha256="d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a"
+  build_dir=$(mktemp -d /tmp/omarchy-btrfs-progs.XXXXXX)
+  (
+    set -euo pipefail
+    trap 'rm -rf "$build_dir"' EXIT
+    cd "$build_dir"
+    curl -fsSL --retry 3 --retry-delay 2 "$tarball_url" -o btrfs-progs.tar.xz
+    printf '%s  btrfs-progs.tar.xz\n' "$tarball_sha256" | sha256sum -c -
+    tar -xf btrfs-progs.tar.xz
+    cd btrfs-progs-v7.3
+    patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-reproducible-subvol.patch
+    # Autoconf probes optional commands (hostname, sh) that are absent in the
+    # container; keep those feature probes out of OMARCHY_SWALLOWED_ERRORS.
+    unset -f command_not_found_handle
+    unset OMARCHY_SWALLOWED_ERRORS
+    ./configure --disable-documentation --disable-python --disable-convert --disable-zoned --disable-libudev --quiet >configure.log 2>&1 || { cat configure.log >&2; exit 1; }
+    make -j"$(nproc)" mkfs.btrfs >make.log 2>&1 || { cat make.log >&2; exit 1; }
+    install -m 755 mkfs.btrfs /tmp/mkfs.btrfs
+  )
+  if ! mkfs_btrfs_subvol_reproducible /tmp/mkfs.btrfs; then
+    echo "ERROR: built /tmp/mkfs.btrfs failed reproducible --subvol probe" >&2
+    exit 1
+  fi
+  export OMARCHY_MKFS_BTRFS=/tmp/mkfs.btrfs
+}
+
+ensure_reproducible_mkfs_btrfs
 
 # Put OPR first in the container too so makepkg resolves the same overrides
 # as the online installer configuration.
@@ -465,7 +550,7 @@ if [[ ${OMARCHY_INSTALL_DEBUG:-} == "1" ]]; then
   touch "$build_cache_dir/airootfs/usr/share/omarchy-iso/install-debug"
   {
     echo "debug=1"
-    echo "built_at=$(date -Is)"
+    echo "built_at=$(date -u -d "@$SOURCE_DATE_EPOCH" -Is)"
     echo "ref=$OMARCHY_ISO_REF"
     echo "mirror=$OMARCHY_MIRROR"
     echo "runtime_package=$OMARCHY_RUNTIME_PACKAGE"
@@ -1140,6 +1225,14 @@ else
   without_swap "no repository offers omarchy-boot-systemd"
 fi
 
+# On x86_64, UEFI installs default to systemd-boot: bake omarchy-boot-systemd
+# into the root image and ship omarchy-boot (Limine) in the offline mirror for
+# BIOS, Intel Macs, and protected-mode installs so UEFI skips the pacman swap.
+bake_systemd_boot=0
+if [[ $OMARCHY_ARCH == x86_64 && $boot_swap_package == omarchy-boot-systemd ]]; then
+  bake_systemd_boot=1
+fi
+
 # The online transaction intentionally excludes packages built from the local
 # checkouts. Add those exact artifacts back to the keep-set after verifying
 # that the local build left exactly one file for each selected package name.
@@ -1212,6 +1305,17 @@ image_package_list() {
       grep -Fxv -f <(printf '%s\n' "${per_machine_packages[@]}") || true
     grep -hv '^#\|^$' /builder/image.packages
     ((${#image_arch_packages[@]} == 0)) || printf '%s\n' "${image_arch_packages[@]}"
+    # xbox-controllers.sh installs linux-omarchy-xpadneo and xpadneo on every
+    # install whose only kernel is linux-omarchy (x86_64 and aarch64). Bake
+    # them into the image (80 KiB) so flush-packages.sh does not run pacman on
+    # every default install; phases_impl.py removes them when another kernel
+    # (such as linux-t2) is also installed.
+    if [[ -n ${all_packages[*]:-} ]] &&
+      grep -qxF linux-omarchy "$archinstall_packages_file" &&
+      printf '%s\n' "${all_packages[@]}" | grep -qxF linux-omarchy-xpadneo &&
+      printf '%s\n' "${all_packages[@]}" | grep -qxF xpadneo; then
+      printf '%s\n' linux-omarchy-xpadneo xpadneo
+    fi
     # The shipped copy, which is what the install reads too. A Snapdragon ISO
     # installs Snapdragon laptops only, so baking its platform set into the
     # root image avoids pacstrapping ~600 MiB of firmware and tools at install
@@ -1222,7 +1326,14 @@ image_package_list() {
       grep -hv '^#\|^$' "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.packages"
     fi
     printf '%s\n' "$OMARCHY_RUNTIME_PACKAGE" "$OMARCHY_SETTINGS_PACKAGE" "$OMARCHY_NVIM_PACKAGE"
-  } | sort -u
+    if (( ${bake_systemd_boot:-0} )); then
+      printf '%s\n' omarchy-boot-systemd
+    fi
+  } | if (( ${bake_systemd_boot:-0} )); then
+    grep -Fxv -e limine -e limine-mkinitcpio-hook -e limine-snapper-sync -e omarchy-boot || true
+  else
+    cat
+  fi | sort -u
 }
 mapfile -t image_packages < <(image_package_list)
 
@@ -1306,21 +1417,23 @@ if ! installable_files="$(
 fi
 # The boot swap package is never in the image, and what it adds to it ships.
 if [[ -n $boot_swap_package ]]; then
-  if [[ -n ${LOCAL_OMARCHY_BUILD:-} && " ${local_packages[*]} " == *" omarchy-boot-systemd "* ]]; then
+  mirror_swap_package=$boot_swap_package
+  (( ${bake_systemd_boot:-0} )) && mirror_swap_package=omarchy-boot
+  if [[ -n ${LOCAL_OMARCHY_BUILD:-} && " ${local_packages[*]} " == *" $mirror_swap_package "* ]]; then
     # What it depends on, as built: the channel's database doesn't know it.
     swap_depends=()
-    for archive in "$offline_mirror_dir"/omarchy-boot-systemd-[0-9]*.pkg.tar.*; do
+    for archive in "$offline_mirror_dir/$mirror_swap_package"-[0-9]*.pkg.tar.*; do
       [[ $archive == *.sig ]] && continue
       installable_files+=$'\n'"${archive##*/}"
       mapfile -t -O "${#swap_depends[@]}" swap_depends < <(bsdtar -xOf "$archive" .PKGINFO | sed -n 's/^depend = //p')
     done
-    (( ${#swap_depends[@]} )) || { echo "ERROR: the omarchy-boot-systemd build names no dependencies" >&2; exit 1; }
+    (( ${#swap_depends[@]} )) || { echo "ERROR: the $mirror_swap_package build names no dependencies" >&2; exit 1; }
   else
-    swap_depends=(omarchy-boot-systemd)
+    swap_depends=("$mirror_swap_package")
   fi
   if ! swap_files="$(pacman --config "$online_pacman_conf" --noconfirm \
     --dbpath /tmp/offlinedb -S --print --print-format '%f' "${swap_depends[@]}")"; then
-    echo "ERROR: could not resolve the systemd-boot stack UEFI installs switch to" >&2
+    echo "ERROR: could not resolve the boot stack ($mirror_swap_package)" >&2
     exit 1
   fi
   installable_files+=$'\n'"$swap_files"
@@ -1554,7 +1667,20 @@ stage_snapdragon_firmware() {
       --zap-manifest "$provided_root/usr/share/omarchy-iso/qcom-live-zap.list" \
       "${qcom_tree_packages[@]}" "$offline_mirror_dir/$qcom_kernel_file" \
       "$root_image_dir/qcom-firmware" "${qcom_firmware_files[@]}"
-    stage_live_qcom_provided_lists "$provided_root" "${qcom_firmware_files[@]}"
+    # Include shipped omarchy-platform-qualcomm board-support packages as well:
+    # they can carry provided.d lists for boot-firmware-loaded blobs (e.g.
+    # Glymur SOCCP) without providing qcom-firmware-<folder>.
+    mapfile -t qcom_provided_files < <(
+      {
+        (( ${#qcom_firmware_files[@]} )) && printf '%s\n' "${qcom_firmware_files[@]}"
+        while IFS= read -r file; do
+          [[ -n $file ]] && printf '%s\n' "$offline_mirror_dir/$file"
+        done < <(comm -12 \
+          <(qcom_platform_package_files "$offline_mirror_dir/offline.db.tar.gz") \
+          <(LC_ALL=C sort -u "$shipped_list"))
+      } | LC_ALL=C sort -u
+    )
+    stage_live_qcom_provided_lists "$provided_root" "${qcom_provided_files[@]}"
   fi
 }
 

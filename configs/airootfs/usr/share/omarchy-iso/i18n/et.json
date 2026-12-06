@@ -38,8 +38,6 @@
   "bitlocker.abort": "Katkestatud: sellel kettal on BitLocker sees.",
   "bitlocker.quit": "Välju paigaldajast",
   "esp.checking": "Kontrollin EFI-partitsioone kettal %1",
-  "esp.found": "Leidsin Windowsi ESP partitsioonil %1 — seda ei puudutata.",
-  "esp.own": "Omarchy loob vabasse ruumi oma EFI-partitsiooni.",
   "esp.new": "Vabasse ruumi luuakse uus EFI-partitsioon.",
   "space.analyzing": "Analüüsin vaba ruumi kettal %1",
   "freeSpace.title": "Paigalda Omarchy vabasse ruumi (%1).",

@@ -38,8 +38,6 @@
   "bitlocker.abort": "Abgebrochen: BitLocker ist auf diesem Laufwerk aktiv.",
   "bitlocker.quit": "Installer beenden",
   "esp.checking": "Prüfe vorhandene EFI-Partitionen auf %1",
-  "esp.found": "Windows-ESP auf %1 gefunden — sie bleibt unangetastet.",
-  "esp.own": "Omarchy legt im freien Speicher eine eigene EFI-Partition an.",
   "esp.new": "Im freien Speicher wird eine neue EFI-Partition angelegt.",
   "space.analyzing": "Analysiere freien Speicher auf %1",
   "freeSpace.title": "Omarchy in %1 freiem Speicher installieren.",

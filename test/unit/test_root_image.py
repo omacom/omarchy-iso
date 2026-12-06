@@ -555,6 +555,23 @@ class FinishRootImageTest(unittest.TestCase):
             phases_impl._finish_root_image(self.ctx)
         self.assertEqual(self.calls, [])
 
+    def test_accepts_systemd_boot_or_limine_and_rejects_neither(self):
+        # Exercise ROOT_IMAGE_REQUIRED_PACKAGES directly instead of setUp's limine mock.
+        with mock.patch.object(phases_impl, "_root_image_required_packages",
+                               return_value=[*phases_impl.ROOT_IMAGE_REQUIRED_PACKAGES, "omarchy"]):
+            self.packages = {"omarchy-boot-systemd", "omarchy-keyring", "omarchy"}
+            phases_impl._finish_root_image(self.ctx)
+
+            self.calls.clear()
+            self.packages = {"limine", "omarchy-keyring", "omarchy"}
+            phases_impl._finish_root_image(self.ctx)
+
+            self.calls.clear()
+            self.packages = {"omarchy-keyring", "omarchy"}
+            with self.assertRaisesRegex(RuntimeError, "lacks required packages: limine or omarchy-boot-systemd"):
+                phases_impl._finish_root_image(self.ctx)
+            self.assertEqual(self.calls, [])
+
 
 class FakeUnitProc:
     """What Popen(systemd-run --wait --pipe ...) hands back."""

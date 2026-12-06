@@ -88,7 +88,7 @@ All aarch64 images default to the stable channel (`--rc` or `--edge` selects ano
 
 ## Testing the ISO
 
-- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`).
+- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
 - **Interactive VM boot:** `./bin/omarchy-iso-boot [release/omarchy.iso]`.
 - **Dual-boot fixture:** `./bin/omarchy-iso-test-windows-disk [release/omarchy.iso]` builds a synthetic `/tmp` disk with an ESP, data partition, and unallocated space (no Windows) to exercise partition preservation.
 
@@ -98,11 +98,12 @@ All aarch64 images default to the stable channel (`--rc` or `--edge` selects ano
 
 ```bash
 ./bin/omarchy-iso-test release/omarchy.iso --install-only                              # build reusable base
+./bin/omarchy-iso-test release/omarchy.iso --provision --install-only                  # deferred first-boot owner setup (also runs in CI)
 ./bin/omarchy-iso-test release/omarchy.iso --reuse-base --sync-omarchy ../omarchy      # iterate on tests
 ./bin/omarchy-iso-test release/omarchy-oem-*.iso --oem --oem-config acme/oem.json --install-only
 ```
 
-With `--oem`, the harness waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
+With `--provision` (run in CI as `x86_64: deferred provisioning`), the harness installs without creating an owner account, drives first-boot setup on reboot, and checks the applied LUKS sector size and hostname. With `--oem`, it waits for the unattended factory install to reboot, drives first-boot owner setup (and the EULA flow when `--oem-config` is passed), and verifies the OEM bundle and acceptance record (`oem-setup.txt`).
 
 ### Integration testing
 
@@ -115,6 +116,9 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 ```
 
 - `factory-reset` fixtures Windows and foreign Linux boot entries on the ESP (and Limine entries on BIOS), runs `omarchy-system-factory-reset`, and asserts foreign entries survive while the old Omarchy identity is retired.
+- `snapshot` creates a snapshot, mutates the root, boots into the read-only snapshot overlay on `systemd-boot` (or restores via `limine-snapper-restore` on Limine), restores, and verifies zero failed units.
+- `boot-switch` tests reverting and completing the two-boot Limine to `systemd-boot` migration (`omarchy-boot-switch`) on UEFI, then enables Secure Boot on the migrated machine.
+- `secure-boot` boots under SMM-enforced OVMF (`OVMF_CODE.secboot.4m.fd`), `swtpm` TPM 2.0, and Intel IOMMU to test `omarchy-boot-secure` Setup Mode, User Mode append, unsigned-kernel rejection, `sbctl` untracking, snapshots under Secure Boot, Windows ESP preservation, and teardown.
 - `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and checks that a failed `omarchy-root-image-verify.service` halts pre-flight with "re-flash" and leaves a disk containing an existing filesystem byte-for-byte unchanged (runs standalone with `OMARCHY_INTEGRATION_ISO`).
 
 ### Upgrade testing
@@ -124,8 +128,12 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 ```bash
 ./test/integration release/omarchy.iso boot                                # pass --release-iso for shipped ISOs
 ./test/upgrade-test test-runs/omarchy-integration-luks edge upgrade-evidence    # edge or rc
+./test/upgrade-test --secure-boot test-runs/omarchy-integration-luks rc upgrade-evidence
 gh workflow run upgrade-test.yml -f to=edge                                # add -f from=<version> for older releases
+gh workflow run upgrade-test.yml -f to=rc -f from=4.5.0 -f secure_boot=true
 ```
+
+Pass `--secure-boot` (or `-f secure_boot=true` in `upgrade-test.yml`) to verify the post-upgrade Secure Boot path. That mode requires `swtpm` and `OVMF_CODE.secboot.4m.fd`, adds two boots to switch from Limine to `systemd-boot` when needed, boots SMM OVMF with TPM 2.0 and Intel IOMMU in Setup Mode to run `omarchy-boot-secure enable --yes`, and reboots once more under enforcing Secure Boot to assert all 14 `omarchy-boot-secure status` checks and zero failed units.
 
 Pass `--release-iso` to `test/integration` when starting from a shipped release (such as `4.0.6`) so legacy first-boot `ConditionNeedsUpdate=` units are noted rather than failed. The workflow posts and updates a PR comment when run on a PR branch.
 
@@ -153,7 +161,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 - **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
-- **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso>` writes `<iso>.sig` using the signing key from the shared Omarchy 1Password vault.
+- **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
 - **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
 
 ### What is published, and where
@@ -187,7 +195,7 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - **Live boot & Just try:** Interactive media boot into the Omarchy Configurator inside `kmscon`. On x86_64 consumer ISOs, the welcome screen also offers **Just try**, which soft-reboots (`systemctl soft-reboot`) into a live Omarchy desktop over a tmpfs + `omarchy-root.sfs` + `omarchy-try.sfs` overlay without touching any disk.
 - **Background prep units:** Once the greeter draws its logo (`omarchy-greeter-ready.service`, released immediately on unattended and OEM paths), background units verify the medium's SHA-256 checksums (`omarchy-mirror-verify.service`, `omarchy-root-image-verify.service`), calibrate LUKS Argon2id (`omarchy-luks-calibrate.service`), pre-build a per-machine pacman keyring, and warm the page cache.
 - **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
-- **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS, Intel T2 Macs and installs into existing partitions, such as free space beside another system) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, and target unmount/close so the stick can be removed before rebooting.
+- **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS, Intel T2 Macs and installs into partitions made beforehand; a free-space install beside Windows gets systemd-boot on Windows' own ESP, which lists Windows by itself, with its boot images on an XBOOTLDR partition of its own) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, and target unmount/close so the stick can be removed before rebooting.
 
 ## Guides
 

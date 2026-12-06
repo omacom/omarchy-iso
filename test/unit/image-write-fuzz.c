@@ -102,7 +102,8 @@ static void check_frames(size_t size, off_t total)
 
 		if (f->src > size || f->csize > size - f->src || f->dst != dst ||
 		    f->dsize == 0 || f->dsize % ALIGN || f->dsize > max_dsize ||
-		    f->csize > max_csize || (f->stored && f->csize != f->dsize)) {
+		    f->csize > max_csize || (f->stored && f->csize != f->dsize) ||
+		    (f->skip != 0 && f->skip != 1)) {
 			fprintf(stderr, "frame %zu: %zu bytes at byte %zu of %zu to %zu bytes at %lld\n",
 				k, f->csize, f->src, size, f->dsize, (long long)f->dst);
 			abort();
@@ -143,9 +144,11 @@ int main(int argc, char **argv)
 		image = exact;
 		frames = NULL;
 		nframes = max_dsize = max_csize = 0;
+		has_skip_map = 0;
 		if (!setjmp(refused)) {
-			check_frames(size, squashfs_frames(size));
+			off_t total = squashfs_frames(size);
 			read_sums(size);
+			check_frames(size, total);
 			placed++;
 		} else {
 			if (run < argc - 2)

@@ -53,25 +53,43 @@ def contrast(a, b):
 
 
 class MenuEntries(unittest.TestCase):
-    def test_uefi_menu_offers_install_only(self):
+    def test_uefi_menu_offers_install_and_safe_graphics(self):
         config = configured("grub.cfg", "x86_64")
         # The device-tree entry is inside `if grub_cpu == arm64`.
-        self.assertEqual([e for e in entries(config) if "device tree" not in e], ["Install"])
+        self.assertEqual(
+            [e for e in entries(config) if "device tree" not in e],
+            ["Install", "Install (safe graphics, no nouveau)", "Install (safe graphics, nomodeset)"],
+        )
 
-    def test_iso_file_menu_offers_install_only(self):
-        self.assertEqual(entries(configured("loopback.cfg", "x86_64")), ["Install"])
+    def test_iso_file_menu_offers_install_and_safe_graphics(self):
+        self.assertEqual(
+            entries(configured("loopback.cfg", "x86_64")),
+            ["Install", "Install (safe graphics, no nouveau)", "Install (safe graphics, nomodeset)"],
+        )
 
     def test_grub_boots_install_without_a_key(self):
-        # A wired Apple Magic Keyboard reaches no firmware menu: a menu that
-        # waited, or offered Try, would boot whatever its countdown chose.
+        # A wired Apple Magic Keyboard reaches no firmware menu: keep Install as
+        # the default and auto-boot it after a short window for machines that
+        # need a safe-graphics fallback (e.g. hybrid NVIDIA/nouveau hangs).
         for name in ("grub.cfg", "loopback.cfg"):
             for arch in ("x86_64", "aarch64"):
                 with self.subTest(cfg=name, arch=arch):
                     config = configured(name, arch)
                     self.assertRegex(config, r"(?m)^default=archlinux$")
-                    self.assertRegex(config, r"(?m)^timeout=0$")
-                    self.assertRegex(config, r"(?m)^timeout_style=hidden$")
+                    self.assertRegex(config, r"(?m)^timeout=5$")
+                    self.assertRegex(config, r"(?m)^timeout_style=menu$")
                     self.assertNotIn("omarchy.try", config)
+
+    def test_safe_graphics_entries_keep_default_options(self):
+        for name in ("grub.cfg", "loopback.cfg"):
+            config = configured(name, "x86_64")
+            self.assertIn("modprobe.blacklist=nouveau nouveau.modeset=0", config)
+            self.assertIn("nomodeset nouveau.modeset=0", config)
+            # Safe entries keep the normal live boot options; only graphics quirks differ.
+            for line in config.splitlines():
+                if "safe graphics, no nouveau" in line.lower() or "safe graphics, nomodeset" in line.lower():
+                    continue
+            self.assertRegex(config, r"linux .*archisobasedir=.*%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS% modprobe.blacklist=nouveau nouveau.modeset=0|linux .*archisobasedir=.* modprobe.blacklist=nouveau nouveau.modeset=0")
 
     def test_aarch64_keeps_its_own_entries(self):
         config = configured("grub.cfg", "aarch64")
@@ -110,10 +128,13 @@ class MenuEntries(unittest.TestCase):
         self.assertLess(row["HELPMSGENDROW"], 30)
         self.assertGreaterEqual(row["HELPMSGENDROW"], row["HELPMSGROW"] + row["VSHIFT"])
 
-    def test_bios_and_uefi_boot_at_once(self):
+    def test_bios_and_uefi_boot_defaults(self):
         grub_timeout = re.search(r"^timeout=(\d+)$", configured("grub.cfg", "x86_64"), re.M)
         bios_timeout = re.search(r"^TIMEOUT (\d+)$", (SYSLINUX / "archiso_sys.cfg").read_text(), re.M)
-        self.assertEqual(int(grub_timeout.group(1)), 0)
+        # A short visible window allows picking a safe-graphics fallback when the
+        # default live boot hangs before the installer (e.g. nouveau on hybrid NVIDIA).
+        # Default remains Install, so unattended/keyboard-limited boots still proceed.
+        self.assertEqual(int(grub_timeout.group(1)), 5)
         # syslinux counts tenths of a second, and TIMEOUT 0 waits forever.
         self.assertEqual(int(bios_timeout.group(1)), 1)
 
@@ -170,13 +191,13 @@ class Theme(unittest.TestCase):
     def test_the_menu_holds_its_entries(self):
         menu = self.theme[self.theme.index("+ boot_menu"):]
         value = lambda key: int(re.search(rf"\b{key} = (\d+)\b", menu).group(1))
-        # Two entries, with no scrolling at any resolution. GRUB's
-        # list takes the selection box's edges (select_n/select_s, 1 px each,
-        # built by builder/boot-menu-theme.sh) off its height before it counts
-        # rows.
+        # Three entries (Install + two safe-graphics fallbacks), with no
+        # scrolling at any resolution. GRUB's list takes the selection box's
+        # edges (select_n/select_s, 1 px each, built by builder/boot-menu-theme.sh)
+        # off its height before it counts rows.
         edges = 2
         self.assertIn('for part in n ne e se s c; do\n    magick -size 1x1', self.builder)
-        self.assertEqual(value("height"), 2 * value("item_height") + value("item_spacing") + edges)
+        self.assertEqual(value("height"), 3 * value("item_height") + 2 * value("item_spacing") + edges)
 
     def test_entries_are_readable(self):
         background = re.search(r'desktop-color: "(#[0-9a-f]{6})"', self.theme).group(1)

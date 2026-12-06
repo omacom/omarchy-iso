@@ -9,6 +9,7 @@ installers below take exactly those signatures.
 """
 
 import shutil
+import subprocess
 import sys
 import types
 import unittest
@@ -122,7 +123,8 @@ class InstallBaseDeltaTest(unittest.TestCase):
             LVM_ON_LUKS = "lvm_on_luks"
             LUKS_ON_LVM = "luks_on_lvm"
 
-        installer = Installer45(self.target(), [])
+        target = self.target()
+        installer = Installer45(target, [])
         installer._hooks = ["base", "udev", "encrypt", "filesystems", "fsck"]
         installer.add_additional_packages = lambda package: installer.calls.append(("add", package))
         installer._prepare_encrypt = lambda before="filesystems": installer.calls.append(("encrypt", before))
@@ -146,6 +148,20 @@ class InstallBaseDeltaTest(unittest.TestCase):
         self.assertIn(("prepare", "xfs"), installer.calls)
         self.assertIn(("encrypt", "lvm2"), installer.calls)
         self.assertIn("lvm2", installer._hooks)
+
+        # The runtime's own mkinitcpio drop-in replaces HOOKS, so the hook is
+        # also persisted in a target drop-in that mkinitcpio sources after it.
+        dropin = target / "etc/mkinitcpio.conf.d/zz-omarchy-lvm.conf"
+        self.assertTrue(dropin.is_file())
+        # Sourced twice: lvm2 lands before filesystems once, not twice.
+        result = subprocess.run(
+            ["bash", "-c",
+             'HOOKS=(base udev encrypt filesystems fsck); source "$1"; source "$1"; '
+             'printf "%s\\n" "${HOOKS[*]}"',
+             "_", str(dropin)],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertEqual(result.stdout.split(), ["base", "udev", "encrypt", "lvm2", "filesystems", "fsck"])
 
     def test_non_prebuilt_locale_falls_through_to_set_locale(self):
         target = self.target()

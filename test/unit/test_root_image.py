@@ -83,11 +83,21 @@ class VerifyRootImageLayoutTest(unittest.TestCase):
                 phases_impl.verify_root_image_layout(with_subvolumes(*extra))
 
     def test_lvm_root_volume_must_be_xfs(self):
-        def lvm_layout(fs_type, mountpoint="/"):
+        def lvm_layout(fs_type, mountpoint="/", extra=()):
             return {"lvm_config": {"config_type": "default", "vol_groups": [
-                {"volumes": [{"mountpoint": mountpoint, "fs_type": fs_type}]}]}}
+                {"volumes": [{"mountpoint": mountpoint, "fs_type": fs_type}, *extra]}]}}
 
         phases_impl.verify_root_image_layout(lvm_layout("xfs"))
+        # A separate volume mounted under / comes back empty after the XFS
+        # placement, losing the image's files under it: refused up front.
+        with self.assertRaisesRegex(RuntimeError, "mounted at /var"):
+            phases_impl.verify_root_image_layout(
+                lvm_layout("xfs", extra=[{"mountpoint": "/var", "fs_type": "xfs"}])
+            )
+        # No mountpoint (swap) is not in the image's way.
+        phases_impl.verify_root_image_layout(
+            lvm_layout("xfs", extra=[{"mountpoint": None, "fs_type": "swap"}])
+        )
         with self.assertRaisesRegex(RuntimeError, "LVM root volume"):
             phases_impl.verify_root_image_layout(lvm_layout("btrfs"))
         with self.assertRaisesRegex(RuntimeError, "LVM root volume"):

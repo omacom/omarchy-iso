@@ -90,13 +90,20 @@ fi
 # deactivated first. lvm2 may not be on the image at all (a btrfs root has no
 # volume group), which is no error.
 deactivate_vg_over() {
-  local mapper=$1 vg
-  [[ -e /dev/mapper/$mapper ]] || return 0
+  local mapper=$1 dev vg
   command -v pvs >/dev/null && command -v vgchange >/dev/null || return 0
-  while read -r vg; do
-    [[ -n $vg ]] || continue
-    vgchange -an "$vg" >/dev/null 2>&1 || true
-  done < <(pvs --noheadings -o vg_name "/dev/mapper/$mapper" 2>/dev/null | tr -d '[:space:]' || true)
+  # The caller may name the LVM logical volume (/dev/mapper/omarchy-root)
+  # rather than the LUKS mapper under it, and pvs on an LV finds no volume
+  # group: walk the named device's ancestry and ask each device once.
+  while IFS= read -r dev; do
+    [[ -n $dev ]] || continue
+    # Trim only the spaces around each name: tr -d would eat the final
+    # newline, and `while read` would never run vgchange for the last VG.
+    while IFS= read -r vg; do
+      [[ -n $vg ]] || continue
+      vgchange -an "$vg" >/dev/null 2>&1 || true
+    done < <(pvs --noheadings -o vg_name "$dev" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)
+  done < <(lsblk -nspo NAME "/dev/mapper/$mapper" 2>/dev/null | awk '!seen[$0]++')
 }
 
 close_failed=0

@@ -557,6 +557,27 @@ def target_package_names(target: Path) -> set[str]:
     return {entry.name.rsplit("-", 2)[0] for entry in local_db.iterdir() if (entry / "desc").is_file()}
 
 
+# The runtime's /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf replaces HOOKS
+# wholesale, so inserting lvm2 into installer._hooks in memory does not reach
+# the built initramfs. This drop-in sorts after it (zz) and is sourced by
+# mkinitcpio in turn: it puts lvm2 immediately before filesystems, after
+# encrypt/sd-encrypt, so boot can activate the root volume group.
+MKINITCPIO_LVM_DROPIN = Path("etc/mkinitcpio.conf.d/zz-omarchy-lvm.conf")
+MKINITCPIO_LVM_DROPIN_TEXT = """\
+# The runtime's 00-omarchy-hooks.conf replaces HOOKS, so lvm2 is added back
+# here: before filesystems (after encrypt/sd-encrypt), so the root volume
+# group can be activated at boot.
+_omarchy_lvm_hooks=()
+for _omarchy_hook in "${HOOKS[@]}"; do
+  [[ $_omarchy_hook == lvm2 ]] && continue
+  [[ $_omarchy_hook == filesystems ]] && _omarchy_lvm_hooks+=(lvm2)
+  _omarchy_lvm_hooks+=("$_omarchy_hook")
+done
+HOOKS=("${_omarchy_lvm_hooks[@]}")
+unset _omarchy_lvm_hooks _omarchy_hook
+"""
+
+
 def install_base_delta(
     installer: Installer,
     arch_config: ArchConfig,
@@ -573,8 +594,10 @@ def install_base_delta(
     ends up as that call would leave it: filesystem/encryption preparation
     (which also decides the mkinitcpio hooks), microcode detection, pacman.conf
     handling, vconsole, hostname, locale, and the helper flags later Installer
-    methods look at. LVM layouts prepare the logical volumes' filesystems and
-    put lvm2 before encrypt in the hooks, as minimal_installation does."""
+    methods look at. LVM layouts prepare the logical volumes' filesystems, put
+    lvm2 before encrypt in the hooks as minimal_installation does, and persist
+    that hook in a mkinitcpio drop-in because the runtime's own drop-in
+    replaces HOOKS."""
     disk_config = installer._disk_config
 
     # Each framework call below has its own [step] timer: the function takes
@@ -588,6 +611,9 @@ def install_base_delta(
             installer.add_additional_packages("lvm2")
             if "lvm2" not in installer._hooks and "filesystems" in installer._hooks:
                 installer._hooks.insert(installer._hooks.index("filesystems") - 1, "lvm2")
+            dropin = installer.target / MKINITCPIO_LVM_DROPIN
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(MKINITCPIO_LVM_DROPIN_TEXT)
             for vg in disk_config.lvm_config.vol_groups:
                 for vol in vg.volumes:
                     if vol.fs_type is None:

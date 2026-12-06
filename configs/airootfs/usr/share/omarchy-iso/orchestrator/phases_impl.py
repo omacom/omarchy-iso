@@ -398,12 +398,27 @@ def verify_root_image_layout(disk_config: dict) -> None:
     copied onto it). Checked from the JSON so a layout the image cannot land
     on fails before archinstall creates it."""
     if disk_config.get("lvm_config"):
-        for vg in (disk_config["lvm_config"] or {}).get("vol_groups") or []:
-            for vol in vg.get("volumes") or []:
-                if vol.get("mountpoint") == "/" and vol.get("fs_type") == "xfs":
-                    return
+        volumes = [
+            vol
+            for vg in (disk_config["lvm_config"] or {}).get("vol_groups") or []
+            for vol in vg.get("volumes") or []
+        ]
+        # The XFS placement unmounts every child of /, copies the image onto
+        # /, then remounts the children: a separate /var or /usr volume would
+        # come back empty and lose the image's files under it. Refuse those
+        # layouts before the disk changes; an unmounted volume (swap) is fine.
+        for vol in volumes:
+            mountpoint = vol.get("mountpoint")
+            if mountpoint and mountpoint != "/":
+                raise RuntimeError(
+                    f"root image install cannot place the image under a separate LVM volume "
+                    f"mounted at {mountpoint}: it needs the LVM root volume on / as xfs"
+                )
+        roots = [vol for vol in volumes if vol.get("mountpoint") == "/"]
+        if len(roots) == 1 and roots[0].get("fs_type") == "xfs":
+            return
         raise RuntimeError(
-            "root image install needs the LVM root volume on / as xfs; "
+            "root image install needs exactly one LVM root volume on / as xfs; "
             "disk_config mounts / from no such volume"
         )
 

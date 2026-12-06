@@ -1583,14 +1583,43 @@ fi
 disk_encryption_config=$(cat <<-_EOF_
 ,
         "disk_encryption": {
-            "encryption_type": "luks",
+            "encryption_type": "lvm_on_luks",
             "lvm_volumes": [],
             "iter_time": 2000,
             "partitions": [ "8c2c2b92-1070-455d-b76a-56263bab24aa" ]$encryption_password_line
+        },
+        "lvm_config": {
+            "config_type": "default",
+            "vol_groups": [
+                {
+                    "name": "omarchy",
+                    "lvm_pvs": [ "8c2c2b92-1070-455d-b76a-56263bab24aa" ],
+                    "volumes": [
+                        {
+                            "obj_id": "1f0d6a4e-7c2b-4b8e-9a51-3d8f2c6e0b74",
+                            "status": "create",
+                            "name": "root",
+                            "fs_type": "xfs",
+                            "length": {
+                                "sector_size": { "unit": "B", "value": 512 },
+                                "unit": "B",
+                                "value": $main_partition_size
+                            },
+                            "mountpoint": "/",
+                            "mount_options": [ "noatime", "logbsize=256k" ],
+                            "btrfs": []
+                        }
+                    ]
+                }
+            ]
         }
 _EOF_
 )
 
+# The main partition is an LVM physical volume inside LUKS: archinstall
+# requires a filesystem type on an encrypted partition it validates, but with
+# lvm_config it never formats the PV. ext4 is that placeholder; the root LV
+# above is the XFS filesystem that is actually created.
 cat <<-_EOF_ >user_configuration.json
 {
     "app_config": null,
@@ -1644,16 +1673,11 @@ cat <<-_EOF_ >user_configuration.json
                         "type": "primary"
                     },
                     {
-                        "btrfs": [
-                            { "mountpoint": "/", "name": "@" },
-                            { "mountpoint": "/home", "name": "@home" },
-                            { "mountpoint": "/var/log", "name": "@log" },
-                            { "mountpoint": "/var/cache/pacman/pkg", "name": "@pkg" }
-                        ],
+                        "btrfs": [],
                         "dev_path": null,
                         "flags": [],
-                        "fs_type": "btrfs",
-                        "mount_options": [ "noatime", "compress=zstd:1" ],
+                        "fs_type": "ext4",
+                        "mount_options": [],
                         "mountpoint": null,
                         "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
                         "size": {

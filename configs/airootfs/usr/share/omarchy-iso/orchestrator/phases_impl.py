@@ -363,7 +363,7 @@ def prepare_install_target(ctx: InstallContext) -> None:
             )
         verify_protected_mounts(ctx)
         # The protected layout exists already; check the real mounts.
-        _, device = _root_image_target_mounts(ctx.target)
+        _, device, _ = _root_image_target_mounts(ctx.target)
         verify_pre_mounted_root_empty(ctx, device)
     else:
         verify_root_image_layout(ctx.user_configuration.get("disk_config") or {})
@@ -375,11 +375,12 @@ def prepare_install_target(ctx: InstallContext) -> None:
 
 def verify_disk_encryption(ctx: InstallContext) -> None:
     """Every install is encrypted. A full-disk install is one archinstall
-    encrypts, so its JSON must ask for LUKS and its credentials carry the
-    passphrase: archinstall reads it from user_credentials.json, and a
-    disk_encryption block without one there formats no LUKS at all."""
+    encrypts, so its JSON must ask for LUKS (directly, or as the LUKS layer
+    under LVM) and its credentials carry the passphrase: archinstall reads it
+    from user_credentials.json, and a disk_encryption block without one there
+    formats no LUKS at all."""
     disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
-    if disk_encryption.get("encryption_type") != "luks" or not disk_encryption.get("partitions"):
+    if disk_encryption.get("encryption_type") not in ("luks", "lvm_on_luks") or not disk_encryption.get("partitions"):
         raise RuntimeError(
             "every install is encrypted, but user_configuration.json has no LUKS "
             "disk_config.disk_encryption naming the partition to encrypt"
@@ -391,12 +392,35 @@ def verify_disk_encryption(ctx: InstallContext) -> None:
 
 
 def verify_root_image_layout(disk_config: dict) -> None:
-    """The root image replaces the target's @ subvolume, so the configurator
-    JSON must put the root on a btrfs @ subvolume, and the image path has no
-    LVM support (install_base_delta). Checked from the JSON so a layout the
-    image cannot land on fails before archinstall creates it."""
+    """The root image carries the target system, so the configurator JSON must
+    describe a root the image can be placed on: a btrfs @ subvolume (written
+    over the device), or an XFS logical volume over LVM (the image's tree is
+    copied onto it). Checked from the JSON so a layout the image cannot land
+    on fails before archinstall creates it."""
     if disk_config.get("lvm_config"):
-        raise RuntimeError("root image install does not support LVM layouts")
+        volumes = [
+            vol
+            for vg in (disk_config["lvm_config"] or {}).get("vol_groups") or []
+            for vol in vg.get("volumes") or []
+        ]
+        # The XFS placement unmounts every child of /, copies the image onto
+        # /, then remounts the children: a separate /var or /usr volume would
+        # come back empty and lose the image's files under it. Refuse those
+        # layouts before the disk changes; an unmounted volume (swap) is fine.
+        for vol in volumes:
+            mountpoint = vol.get("mountpoint")
+            if mountpoint and mountpoint != "/":
+                raise RuntimeError(
+                    f"root image install cannot place the image under a separate LVM volume "
+                    f"mounted at {mountpoint}: it needs the LVM root volume on / as xfs"
+                )
+        roots = [vol for vol in volumes if vol.get("mountpoint") == "/"]
+        if len(roots) == 1 and roots[0].get("fs_type") == "xfs":
+            return
+        raise RuntimeError(
+            "root image install needs exactly one LVM root volume on / as xfs; "
+            "disk_config mounts / from no such volume"
+        )
 
     for mod in disk_config.get("device_modifications") or []:
         for part in mod.get("partitions") or []:
@@ -723,12 +747,14 @@ def arch_install_system(ctx: InstallContext) -> None:
         info("› partitioning + formatting + encrypting")
         with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             # The btrfs archinstall makes here is overwritten by the root
-            # image a moment later, so it need not TRIM the device first.
+            # image a moment later, so it need not TRIM the device first. An
+            # LVM root's XFS stays: the image's tree is copied onto it.
+            lvm_root = bool((ctx.user_configuration.get("disk_config") or {}).get("lvm_config"))
             staged_root_only = ctx.defer_provisioning and _single_root_encrypted_partition(ctx, config)
             with arch.defer_argon2_keyslot(staged_keyslot=staged_root_only) as deferred_keyslots:
                 arch.perform_filesystem_operations(
                     config,
-                    throwaway_root_fs=True,
+                    throwaway_root_fs=not lvm_root,
                 )
             if deferred_keyslots:
                 ctx.state["luks_deferred_keyslots"] = deferred_keyslots
@@ -1125,23 +1151,26 @@ def _remount_option_string(options: str) -> str:
     return ",".join(opt for opt in options.split(",") if not opt.startswith("subvolid="))
 
 
-def _root_image_target_mounts(target: Path) -> tuple[list[dict], str]:
-    """The mount table under target, checked for what the image write needs:
-    target itself mounted, btrfs, on the @ subvolume. Returns the mounts and
-    the device backing the root."""
+def _root_image_target_mounts(target: Path) -> tuple[list[dict], str, str]:
+    """The mount table under target, checked for what the image placement
+    needs: target itself mounted, either btrfs on the @ subvolume (the image is
+    written over the device) or XFS (the image's tree is copied onto it).
+    Returns the mounts, the device backing the root, and its filesystem type."""
     mounts = _findmnt_mounts(target)
     if not mounts or Path(mounts[0]["target"]) != target:
         raise RuntimeError(f"{target} is not a mountpoint")
     root_mount = mounts[0]
-    if root_mount["fstype"] != "btrfs":
-        raise RuntimeError(f"root image install needs a btrfs target root, got {root_mount['fstype']}")
-    root_options = (root_mount["options"] or "").split(",")
-    if not any(opt in ("subvol=/@", "subvol=@") for opt in root_options):
-        raise RuntimeError(f"root image install needs the target root on the @ subvolume, got {root_mount['options']}")
+    fstype = root_mount["fstype"]
+    if fstype == "btrfs":
+        root_options = (root_mount["options"] or "").split(",")
+        if not any(opt in ("subvol=/@", "subvol=@") for opt in root_options):
+            raise RuntimeError(f"root image install needs the target root on the @ subvolume, got {root_mount['options']}")
+    elif fstype != "xfs":
+        raise RuntimeError(f"root image install needs a btrfs or xfs target root, got {fstype}")
     device = (root_mount["source"] or "").split("[")[0]
     if not device:
-        raise RuntimeError(f"could not determine the btrfs device backing {target}")
-    return mounts, device
+        raise RuntimeError(f"could not determine the device backing {target}")
+    return mounts, device, fstype
 
 
 def _wait_for_blkid_uuid(device: str, attempts: int = 50) -> None:
@@ -1340,15 +1369,22 @@ def _flock_whole_disk(device: str):
 
 
 def _place_root_image(ctx: InstallContext) -> None:
-    """Write the pre-built btrfs image onto the target root device, give it a
-    fresh fsid, grow it to the partition, and reshape it into the @ layout:
-    the same ~940 packages a pacstrap would install, at the speed of the
-    drive."""
+    """Place the pre-built root image on the target root: on btrfs, write it
+    over the device, give it a fresh fsid, grow it to the partition, and
+    reshape it into the @ layout; on XFS (LVM), copy the image's tree onto the
+    mounted logical volume. Either way the target gets the same ~940 packages
+    a pacstrap would install."""
     target = ctx.target
     container = _root_image()
-    mounts, device = _root_image_target_mounts(target)
+    mounts, device, fstype = _root_image_target_mounts(target)
 
     info(f"› writing root image from {container} ({container.stat().st_size >> 20} MiB)")
+
+    if fstype == "xfs":
+        # The root stays mounted: the image's tree is copied onto it.
+        _place_root_image_xfs(ctx, container, mounts)
+        _write_phase_progress(ctx, 1.0)
+        return
 
     with _time_step("F1.umount_target_tree"):
         _umount_tree(target)
@@ -1449,6 +1485,70 @@ def _place_root_image(ctx: InstallContext) -> None:
         _restore_image_files_onto(stage, target, fat_mounts)
 
     _write_phase_progress(ctx, 1.0)
+
+
+# The live system is mounted over the root image (initcpio/hooks/omarchy_try),
+# so the image's own files are readable here without mounting it again: a
+# second mount of the same btrfs image through another loop device is refused.
+LIVE_IMAGE_TREE = Path("/run/omarchy-root/image")
+
+
+def _place_root_image_xfs(ctx: InstallContext, container: Path, mounts: list[dict]) -> None:
+    """Copy the image's tree onto the mounted XFS target.
+
+    The image is a btrfs filesystem holding one subvolume; its files are
+    copied with cp -a, which keeps owners, modes, xattrs, ACLs and hardlinks.
+    Only the target's other mounts (the ESP) are unmounted while this runs, so
+    a FAT mountpoint is an ordinary directory during the copy; its files are
+    copied aside afterwards, the tree remounted, and they are put on the ESP
+    where a pacstrap install would have left them."""
+    target = ctx.target
+    stage = ctx.state_dir / "image-under-esp"
+    fat_mounts = _fat_mounts(mounts, target)
+
+    with _time_step("F1.umount_target_children"):
+        for mount in reversed(mounts[1:]):
+            subprocess.run(["umount", mount["target"]], check=True)
+
+    src = LIVE_IMAGE_TREE
+    mounted_here = not (src / "usr").is_dir()
+    if mounted_here:
+        # A dev tree or netboot without the live image mount (the unit tests).
+        image = _mount_root_image(container)
+        src = ctx.state_dir / "image-src"
+        src.mkdir(parents=True, exist_ok=True)
+        with _time_step("F1.mount_image_subvolume"):
+            subprocess.run(
+                ["mount", "-t", "btrfs", "-o", f"ro,loop,subvol={ROOT_IMAGE_SUBVOLUME}", str(image), str(src)],
+                check=True,
+            )
+    try:
+        with _time_step("F1.copy_image_tree"):
+            subprocess.run(["cp", "-a", f"{src}/.", str(target)], check=True)
+    finally:
+        if mounted_here:
+            subprocess.run(["umount", str(src)], check=False)
+            _umount_root_image()
+
+    shutil.rmtree(stage, ignore_errors=True)
+    for rel in fat_mounts:
+        content = target / rel
+        if content.is_dir():
+            _copy_tree_except(content, stage / rel, set(), frozenset())
+            _remove_tree_except(content, set())
+
+    with _time_step("F1.remount_subvols_on_target"):
+        # The root itself is still mounted; only its children were unmounted.
+        for mount in mounts[1:]:
+            mountpoint = Path(mount["target"])
+            mountpoint.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["mount", "-o", mount["options"] or "", (mount["source"] or "").split("[")[0], str(mountpoint)],
+                check=True,
+            )
+
+    with _time_step("F1.restore_image_files_onto_the_esp"):
+        _restore_image_files_onto(stage, target, fat_mounts)
 
 
 def _install_root_image(ctx: InstallContext) -> None:
@@ -1577,10 +1677,12 @@ def _finish_root_image(ctx: InstallContext) -> None:
     # and ACLs on first boot.
     journal_dir = target / "var" / "log" / "journal"
     journal_dir.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(["chattr", "+C", str(journal_dir)], check=False, capture_output=True, text=True)
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
-        info(f"› could not set NOCOW on {journal_dir}: {detail}")
+    # NOCOW is a btrfs property; XFS has no equivalent to set here.
+    if _findmnt_value(target, "FSTYPE") == "btrfs":
+        result = subprocess.run(["chattr", "+C", str(journal_dir)], check=False, capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+            info(f"› could not set NOCOW on {journal_dir}: {detail}")
 
 
 # Transient systemd unit that initialises the target's pacman keyring.
@@ -2258,6 +2360,27 @@ def _boot_loader(ctx: InstallContext) -> str:
     return loader
 
 
+def _root_layout_is_btrfs(ctx: InstallContext) -> bool:
+    """Whether the layout this install will create puts / on btrfs, which
+    systemd-boot's boot store (a btrfs subvolume) needs. The LVM-on-LUKS
+    default is XFS on a logical volume, and boots Limine."""
+    disk_config = (getattr(ctx, "user_configuration", None) or {}).get("disk_config") or {}
+    if not disk_config:
+        # Nothing says otherwise (an install always carries one).
+        return True
+    if disk_config.get("lvm_config"):
+        return False
+    if disk_config.get("config_type") == "pre_mounted_config":
+        # A protected target keeps its already-made filesystems; they are
+        # btrfs (its fstab and boot-store rows are written for btrfs).
+        return True
+    for mod in disk_config.get("device_modifications") or []:
+        for part in (mod or {}).get("partitions") or []:
+            if any((sv or {}).get("mountpoint") == "/" for sv in (part or {}).get("btrfs") or []):
+                return True
+    return False
+
+
 def _systemd_boot_possible(ctx: InstallContext) -> bool:
     """Everything systemd-boot needs that doesn't depend on whose partitions
     these are (see _boot_loader)."""
@@ -2265,7 +2388,8 @@ def _systemd_boot_possible(ctx: InstallContext) -> bool:
     boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
     target = getattr(ctx, "target", None)
     return (
-        boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
+        _root_layout_is_btrfs(ctx)
+        and boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
         and platform.machine() in ("x86_64", "aarch64")
         and (
             (isinstance(target, Path) and _target_has_installed_package(target, SYSTEMD_BOOT_STACK))
@@ -3325,6 +3449,17 @@ def _is_mountpoint(path: Path) -> bool:
 
 def _btrfs_root_device(ctx: InstallContext) -> str:
     return _storage_intent(ctx).get("root_mapper") or "/dev/mapper/omarchy_root"
+
+
+def _target_root_on_lvm(ctx: InstallContext) -> bool:
+    """Whether the target's root device sits on an LVM logical volume, read
+    from the mounted target's ancestry (lsblk repeats a device under each
+    parent, so the type list is deduplicated)."""
+    source = (_findmnt_value(ctx.target, "SOURCE") or "").split("[")[0]
+    if not source.startswith("/dev/"):
+        return False
+    types = capture(["lsblk", "-nso", "TYPE", source]).stdout.split()
+    return "lvm" in types
 
 
 def _blkid_uuid(device: str) -> str:
@@ -5567,6 +5702,12 @@ def _prebuilt_initramfs_for_systemd_boot(
         info("› omarchy-boot-switch lacks --initramfs; building boot images on this machine")
         return None
 
+    # The image's UKI has no lvm2 hook, so it could not assemble a root
+    # volume group: an LVM install always builds its images here.
+    if _target_root_on_lvm(ctx):
+        info("› the root is on LVM; building boot images on this machine so the initramfs carries lvm2")
+        return None
+
     # Only splash pre-built UKIs derive their hooks from 00-omarchy-hooks.conf
     # (including omarchy-snapshot-overlay and omarchy-restore). Legacy Plymouth
     # UKIs lack omarchy-restore, so systemd-boot builds on the machine there.
@@ -6012,8 +6153,13 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
             info(f"› hardware setup added driver blacklists ({'; '.join(missing_blacklists)}); "
                  "building the UKI on this machine instead of using the pre-built one")
 
+    lvm_root = _target_root_on_lvm(ctx)
+    if prebuilt_uki.is_file() and lvm_root:
+        info("› the root is on LVM; building the UKI on this machine so the initramfs carries lvm2")
+
     skip_prebuilt = (
         not uki_enabled
+        or lvm_root
         or prebuilt_kernel_unreadable
         or prebuilt_kernel_removed
         or bool(added_modules)

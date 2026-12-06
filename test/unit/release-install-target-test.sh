@@ -68,6 +68,8 @@ new_box() { # -> sets BOX to a fresh sandbox with default (nothing to do) state
   : >"$BOX/sources"      # findmnt -o SOURCE -R <target>
   : >"$BOX/mapper_mounts" # findmnt -o TARGET -S /dev/mapper/<name>
   : >"$BOX/uuids"        # "<mapper> <dm uuid>" per line; absent = no such mapper
+  : >"$BOX/vg"           # the volume group pvs reports, if any
+  : >"$BOX/ancestry"     # lsblk -s ancestry; empty = the device itself
   echo 1 >"$BOX/mounted_rc"
   echo 0 >"$BOX/umount_rc"
   echo 0 >"$BOX/close_rc"
@@ -140,6 +142,21 @@ EOF
   cat >"$BOX/bin/fuser" <<'EOF'
 #!/bin/bash
 echo "                     USER        PID ACCESS COMMAND"
+EOF
+  cat >"$BOX/bin/lsblk" <<'EOF'
+#!/bin/bash
+echo "lsblk $*" >>"$BOX/calls"
+if [[ -s $BOX/ancestry ]]; then cat "$BOX/ancestry"; else printf '%s\n' "${*: -1}"; fi
+EOF
+  cat >"$BOX/bin/pvs" <<'EOF'
+#!/bin/bash
+echo "pvs $*" >>"$BOX/calls"
+[[ -s $BOX/vg ]] && printf '  %s\n' "$(cat "$BOX/vg")"
+exit 0
+EOF
+  cat >"$BOX/bin/vgchange" <<'EOF'
+#!/bin/bash
+echo "vgchange $*" >>"$BOX/calls"
 EOF
   chmod +x "$BOX"/bin/*
   TARGET="$BOX/mnt"
@@ -264,6 +281,20 @@ run_release omarchy_root
 check "a stage mount outside the target is unmounted" 0 "$RC" \
   "umount -R /run/omarchy-install/image-top" "$CALLS"
 call_order "the stage mount goes before the close" '^umount -R /run' '^cryptsetup close'
+
+# ── The volume group over the target is deactivated before the close ─────────
+# The mount table names the LVM logical volume, not the LUKS mapper under it:
+# the ancestry walk is what finds the volume group from there.
+new_box
+echo 0 >"$BOX/mounted_rc"
+echo "/dev/mapper/omarchy_root[/@]" >"$BOX/sources"
+echo "omarchy_root CRYPT-LUKS2-2b0e-omarchy_root" >"$BOX/uuids"
+printf '%s\n' /dev/mapper/omarchy-root /dev/dm-0 /dev/mapper/omarchy_root /dev/vda2 /dev/vda >"$BOX/ancestry"
+echo omarchy >"$BOX/vg"
+run_release
+check "a target over a volume group is released" 0 "$RC"
+check "the volume group over the target is deactivated" 0 0 "vgchange -an omarchy" "$CALLS"
+call_order "the volume group goes before the close" '^vgchange -an omarchy' '^cryptsetup close omarchy_root'
 
 if (( fails )); then
   echo "omarchy-release-install-target: FAILED"

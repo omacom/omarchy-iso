@@ -85,7 +85,8 @@ warm_installer_tools() {
   [[ -n $mem_avail_kb ]] || return 0
   ((mem_avail_kb > 2097152)) || return 0
   for bin in omarchy-image-write cryptsetup parted sfdisk wipefs mkfs.fat mkfs.btrfs \
-    btrfs tar zstd efibootmgr genfstab arch-chroot cp chown du ldconfig lsblk blkid \
+    btrfs mkfs.xfs xfs_growfs lvm pvcreate vgcreate lvcreate \
+    tar zstd efibootmgr genfstab arch-chroot cp chown du ldconfig lsblk blkid \
     systemd-machine-id-setup; do
     path=$(command -v "$bin" 2>/dev/null) || continue
     cat -- "$path" >/dev/null 2>&1 || true

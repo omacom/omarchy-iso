@@ -85,11 +85,35 @@ fi
 # stage-mounts the same filesystem under /run/omarchy-install during some
 # phases, and a mid-phase failure can leave one behind — the close would
 # then fail silently on a device the target-tree unmount never saw.
+#
+# A volume group built on the mapper holds it open just the same, so it is
+# deactivated first. lvm2 may not be on the image at all (a btrfs root has no
+# volume group), which is no error.
+deactivate_vg_over() {
+  local mapper=$1 dev vg
+  command -v pvs >/dev/null && command -v vgchange >/dev/null || return 0
+  # The caller may name the LVM logical volume (/dev/mapper/omarchy-root)
+  # rather than the LUKS mapper under it, and pvs on an LV finds no volume
+  # group. The physical volume is the cleartext mapper, which is a parent of
+  # the LV but a child of the LUKS mapper, so walk both directions (-s up,
+  # plain down the tree) and ask each device once.
+  while IFS= read -r dev; do
+    [[ -n $dev ]] || continue
+    # Trim only the spaces around each name: tr -d would eat the final
+    # newline, and `while read` would never run vgchange for the last VG.
+    while IFS= read -r vg; do
+      [[ -n $vg ]] || continue
+      vgchange -an "$vg" >/dev/null 2>&1 || true
+    done < <(pvs --noheadings -o vg_name "$dev" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)
+  done < <((lsblk -nspo NAME "/dev/mapper/$mapper"; lsblk -npo NAME "/dev/mapper/$mapper") 2>/dev/null | awk 'NF && !seen[$0]++')
+}
+
 close_failed=0
 for mapper in "${mappers[@]}"; do
   while IFS= read -r mountpoint; do
     umount -R "$mountpoint" 2>/dev/null
   done < <(findmnt -rn -o TARGET -S "/dev/mapper/$mapper" 2>/dev/null)
+  deactivate_vg_over "$mapper"
   # Crypt mappings only — a foreign mapper under the target (or a stale name
   # passed as an argument) is not ours to tear down, and cryptsetup would
   # remove it without complaint. A missing mapper falls out here too, which

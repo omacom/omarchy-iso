@@ -557,6 +557,27 @@ def target_package_names(target: Path) -> set[str]:
     return {entry.name.rsplit("-", 2)[0] for entry in local_db.iterdir() if (entry / "desc").is_file()}
 
 
+# The runtime's /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf replaces HOOKS
+# wholesale, so inserting lvm2 into installer._hooks in memory does not reach
+# the built initramfs. This drop-in sorts after it (zz) and is sourced by
+# mkinitcpio in turn: it puts lvm2 immediately before filesystems, after
+# encrypt/sd-encrypt, so boot can activate the root volume group.
+MKINITCPIO_LVM_DROPIN = Path("etc/mkinitcpio.conf.d/zz-omarchy-lvm.conf")
+MKINITCPIO_LVM_DROPIN_TEXT = """\
+# The runtime's 00-omarchy-hooks.conf replaces HOOKS, so lvm2 is added back
+# here: before filesystems (after encrypt/sd-encrypt), so the root volume
+# group can be activated at boot.
+_omarchy_lvm_hooks=()
+for _omarchy_hook in "${HOOKS[@]}"; do
+  [[ $_omarchy_hook == lvm2 ]] && continue
+  [[ $_omarchy_hook == filesystems ]] && _omarchy_lvm_hooks+=(lvm2)
+  _omarchy_lvm_hooks+=("$_omarchy_hook")
+done
+HOOKS=("${_omarchy_lvm_hooks[@]}")
+unset _omarchy_lvm_hooks _omarchy_hook
+"""
+
+
 def install_base_delta(
     installer: Installer,
     arch_config: ArchConfig,
@@ -573,27 +594,50 @@ def install_base_delta(
     ends up as that call would leave it: filesystem/encryption preparation
     (which also decides the mkinitcpio hooks), microcode detection, pacman.conf
     handling, vconsole, hostname, locale, and the helper flags later Installer
-    methods look at. LVM layouts are not supported by the image path."""
+    methods look at. LVM layouts prepare the logical volumes' filesystems, put
+    lvm2 before encrypt in the hooks as minimal_installation does, and persist
+    that hook in a mkinitcpio drop-in because the runtime's own drop-in
+    replaces HOOKS."""
     disk_config = installer._disk_config
-    if disk_config.lvm_config:
-        raise RuntimeError("root image install does not support LVM layouts")
 
     # Each framework call below has its own [step] timer: the function takes
     # 0.8 s with no package to install, and the timers show where.
     from .phases_impl import _time_step
 
     with _time_step("DELTA.prepare_fs_and_encrypt"):
-        for mod in disk_config.device_modifications:
-            for part in mod.partitions:
-                if part.fs_type is None:
-                    continue
-                # 4.5 dropped the mountpoint, which 4.4 took and never used.
-                if _method_accepts(installer._prepare_fs_type, "mountpoint"):
-                    installer._prepare_fs_type(part.fs_type, part.mountpoint)
-                else:
-                    installer._prepare_fs_type(part.fs_type)
-                if part in installer._disk_encryption.partitions:
-                    installer._prepare_encrypt()
+        if disk_config.lvm_config:
+            from archinstall.lib.models.device import EncryptionType
+
+            installer.add_additional_packages("lvm2")
+            if "lvm2" not in installer._hooks and "filesystems" in installer._hooks:
+                installer._hooks.insert(installer._hooks.index("filesystems") - 1, "lvm2")
+            dropin = installer.target / MKINITCPIO_LVM_DROPIN
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(MKINITCPIO_LVM_DROPIN_TEXT)
+            for vg in disk_config.lvm_config.vol_groups:
+                for vol in vg.volumes:
+                    if vol.fs_type is None:
+                        continue
+                    if _method_accepts(installer._prepare_fs_type, "mountpoint"):
+                        installer._prepare_fs_type(vol.fs_type, vol.mountpoint)
+                    else:
+                        installer._prepare_fs_type(vol.fs_type)
+            if installer._disk_encryption.encryption_type in (
+                EncryptionType.LVM_ON_LUKS, EncryptionType.LUKS_ON_LVM,
+            ):
+                installer._prepare_encrypt("lvm2")
+        else:
+            for mod in disk_config.device_modifications:
+                for part in mod.partitions:
+                    if part.fs_type is None:
+                        continue
+                    # 4.5 dropped the mountpoint, which 4.4 took and never used.
+                    if _method_accepts(installer._prepare_fs_type, "mountpoint"):
+                        installer._prepare_fs_type(part.fs_type, part.mountpoint)
+                    else:
+                        installer._prepare_fs_type(part.fs_type)
+                    if part in installer._disk_encryption.partitions:
+                        installer._prepare_encrypt()
 
     with _time_step("DELTA.microcode"):
         if ucode := installer._get_microcode():

@@ -82,11 +82,28 @@ class VerifyRootImageLayoutTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "must be mounted at"):
                 phases_impl.verify_root_image_layout(with_subvolumes(*extra))
 
-    def test_lvm_rejected(self):
-        layout = btrfs_root_layout()
-        layout["lvm_config"] = {"config_type": "default", "vol_groups": []}
-        with self.assertRaisesRegex(RuntimeError, "LVM"):
-            phases_impl.verify_root_image_layout(layout)
+    def test_lvm_root_volume_must_be_xfs(self):
+        def lvm_layout(fs_type, mountpoint="/", extra=()):
+            return {"lvm_config": {"config_type": "default", "vol_groups": [
+                {"volumes": [{"mountpoint": mountpoint, "fs_type": fs_type}, *extra]}]}}
+
+        phases_impl.verify_root_image_layout(lvm_layout("xfs"))
+        # A separate volume mounted under / comes back empty after the XFS
+        # placement, losing the image's files under it: refused up front.
+        with self.assertRaisesRegex(RuntimeError, "mounted at /var"):
+            phases_impl.verify_root_image_layout(
+                lvm_layout("xfs", extra=[{"mountpoint": "/var", "fs_type": "xfs"}])
+            )
+        # No mountpoint (swap) is not in the image's way.
+        phases_impl.verify_root_image_layout(
+            lvm_layout("xfs", extra=[{"mountpoint": None, "fs_type": "swap"}])
+        )
+        with self.assertRaisesRegex(RuntimeError, "LVM root volume"):
+            phases_impl.verify_root_image_layout(lvm_layout("btrfs"))
+        with self.assertRaisesRegex(RuntimeError, "LVM root volume"):
+            phases_impl.verify_root_image_layout(lvm_layout("xfs", mountpoint="/home"))
+        with self.assertRaisesRegex(RuntimeError, "LVM root volume"):
+            phases_impl.verify_root_image_layout({"lvm_config": {"config_type": "default", "vol_groups": []}})
 
     def test_root_not_on_at_subvolume_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "@ subvolume"):
@@ -371,7 +388,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         patch = mock.patch.object(
             phases_impl, "_root_image_target_mounts",
-            side_effect=lambda *a: self.calls.append("_root_image_target_mounts") or ([], "/dev/vda2"),
+            side_effect=lambda *a: self.calls.append("_root_image_target_mounts") or ([], "/dev/vda2", "btrfs"),
         )
         patch.start()
         self.addCleanup(patch.stop)
@@ -442,7 +459,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         patch = mock.patch.object(phases_impl, "_root_image_target_mounts",
-                                  return_value=([], self.DEVICE))
+                                  return_value=([], self.DEVICE, "btrfs"))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -524,6 +541,7 @@ class FinishRootImageTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.ctx = types.SimpleNamespace(target=Path(self.tmp.name) / "mnt")
         self.packages = {"limine", "omarchy-keyring", "omarchy"}
+        self.fstype = "btrfs"
         self.calls = []
         def fake_run(cmd, **kw):
             self.calls.append(cmd)
@@ -534,6 +552,7 @@ class FinishRootImageTest(unittest.TestCase):
                               return_value=["limine", "omarchy-keyring", "omarchy"]),
             mock.patch.object(phases_impl.arch, "target_package_names", create=True,
                               side_effect=lambda target: self.packages),
+            mock.patch.object(phases_impl, "_findmnt_value", side_effect=lambda *a: self.fstype),
             mock.patch.object(phases_impl.subprocess, "run", side_effect=fake_run),
         ):
             patch.start()
@@ -548,6 +567,13 @@ class FinishRootImageTest(unittest.TestCase):
         journal_dir = self.ctx.target / "var" / "log" / "journal"
         self.assertTrue(journal_dir.is_dir())
         self.assertIn(["chattr", "+C", str(journal_dir)], self.calls)
+
+    def test_xfs_journal_directory_has_no_nocow(self):
+        # NOCOW is a btrfs property; on XFS chattr +C would only fail.
+        self.fstype = "xfs"
+        phases_impl._finish_root_image(self.ctx)
+        self.assertTrue((self.ctx.target / "var" / "log" / "journal").is_dir())
+        self.assertFalse(any(c[0] == "chattr" for c in self.calls), self.calls)
 
     def test_missing_required_package_fails_before_anything_else(self):
         self.packages.discard("omarchy")
@@ -894,6 +920,26 @@ class ReflinkSkelCreateUsers(unittest.TestCase):
             self.assertEqual(runs[0][:4], ["cp", "-a", "--reflink=auto", "--"])
             self.assertEqual(runs[0][-1], f"{home}/")
             self.assertEqual(runs[1], ["chown", "-hR", "1001:1001", str(home)])
+
+
+class RootLayoutBtrfsTest(unittest.TestCase):
+    """systemd-boot's boot store is a btrfs subvolume, so a layout without a
+    btrfs root boots Limine."""
+
+    def ctx(self, disk_config):
+        return types.SimpleNamespace(user_configuration={"disk_config": disk_config})
+
+    def test_an_lvm_root_is_not_btrfs(self):
+        self.assertFalse(phases_impl._root_layout_is_btrfs(self.ctx({
+            "config_type": "default_layout",
+            "lvm_config": {"config_type": "default", "vol_groups": []},
+        })))
+
+    def test_a_btrfs_root_is_btrfs(self):
+        self.assertTrue(phases_impl._root_layout_is_btrfs(self.ctx(btrfs_root_layout())))
+
+    def test_an_unknown_layout_keeps_the_old_answer(self):
+        self.assertTrue(phases_impl._root_layout_is_btrfs(self.ctx({})))
 
 
 if __name__ == "__main__":

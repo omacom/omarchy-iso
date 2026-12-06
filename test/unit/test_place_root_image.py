@@ -89,7 +89,7 @@ class InstallRootImageDdTest(unittest.TestCase):
         self.fail_on = fail_on
         self.dd_fails = dd_fails
         with mock.patch.object(phases_impl, "ROOT_IMAGE", self.image), \
-             mock.patch.object(phases_impl, "_root_image_target_mounts", return_value=(self.mounts, DEVICE)), \
+             mock.patch.object(phases_impl, "_root_image_target_mounts", return_value=(self.mounts, DEVICE, "btrfs")), \
              mock.patch.object(phases_impl, "_umount_tree",
                                side_effect=lambda t: self.calls.append(["umount-tree", str(t)])), \
              mock.patch.object(phases_impl, "_mount_root_image",
@@ -478,6 +478,98 @@ class FinalizeBootAndUserTest(unittest.TestCase):
         saved = (target / "var" / "log" / "omarchy-install.log").read_text()
         self.assertEqual(saved, "boot phase line\nuser script failed\n")
         self.assertEqual(out.getvalue(), b"user script failed\n")
+
+
+class PlaceRootImageXfsTest(unittest.TestCase):
+    """On XFS the image's tree is copied onto the mounted root, and the ESP's
+    files are moved aside and put back after the ESP is mounted again."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.target = self.tmp / "mnt"
+        self.target.mkdir()
+        self.image = self.tmp / "omarchy-root.sfs"
+        self.image.write_bytes(b"\0" * 4096)
+        self.raw = self.tmp / "root-image" / "omarchy-root.img"
+        self.raw.parent.mkdir()
+        self.raw.write_bytes(b"\0" * 4096)
+        self.ctx = types.SimpleNamespace(target=self.target, state_dir=self.tmp / "state")
+        self.mounts = [
+            {"target": str(self.target), "source": "/dev/mapper/omarchy-root", "fstype": "xfs",
+             "options": "rw,noatime"},
+            {"target": str(self.target / "boot"), "source": "/dev/vda1", "fstype": "vfat",
+             "options": "rw,umask=0077"},
+        ]
+        self.calls = []
+
+    def fake_run(self, argv, **kwargs):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        if argv[0] == "mount" and any(a.startswith("ro,loop,subvol=") for a in argv):
+            # The image's subvolume, mounted for the copy.
+            src = Path(argv[-1])
+            (src / "etc").mkdir(parents=True)
+            (src / "etc/os-release").write_text("NAME=Omarchy\n")
+            (src / "boot").mkdir()
+            (src / "boot/vmlinuz-linux").write_text("kernel\n")
+        elif argv[:2] == ["cp", "-a"]:
+            shutil.copytree(argv[2].removesuffix("/."), argv[3], symlinks=True, dirs_exist_ok=True)
+        elif argv[:2] == ["cp", "-r"]:
+            shutil.copytree(argv[2].removesuffix("/."), argv[3], symlinks=True, dirs_exist_ok=True)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def test_copies_the_tree_and_puts_the_esp_files_back(self):
+        with mock.patch.object(phases_impl, "ROOT_IMAGE", self.image), \
+             mock.patch.object(phases_impl, "LIVE_IMAGE_TREE", self.tmp / "no-live-tree"), \
+             mock.patch.object(phases_impl, "_root_image_target_mounts",
+                               return_value=(self.mounts, "/dev/mapper/omarchy-root", "xfs")), \
+             mock.patch.object(phases_impl, "_mount_root_image", return_value=self.raw), \
+             mock.patch.object(phases_impl, "_umount_root_image"), \
+             mock.patch.object(phases_impl, "_write_phase_progress"), \
+             mock.patch.object(phases_impl, "info"), \
+             mock.patch.object(phases_impl.subprocess, "run", side_effect=self.fake_run):
+            phases_impl._place_root_image(self.ctx)
+
+        # Only the ESP was unmounted (the XFS root stayed mounted to copy
+        # onto) and remounted, never the root itself, and the temporary image
+        # mount was released.
+        self.assertEqual(
+            [c for c in self.calls if c[0] == "umount"],
+            [["umount", str(self.target / "boot")], ["umount", str(self.ctx.state_dir / "image-src")]],
+        )
+        self.assertEqual([c for c in self.calls if c[0] == "mount" and c[-1] == str(self.target)], [])
+        # The whole image tree landed on the XFS root.
+        self.assertEqual((self.target / "etc/os-release").read_text(), "NAME=Omarchy\n")
+        # The ESP's files were staged out of the tree and copied back after
+        # the ESP was mounted over their directory.
+        esp_mount = next(i for i, c in enumerate(self.calls)
+                         if c[0] == "mount" and c[-1] == str(self.target / "boot"))
+        restore = next(i for i, c in enumerate(self.calls) if c[:2] == ["cp", "-r"])
+        self.assertLess(esp_mount, restore)
+        self.assertEqual((self.target / "boot/vmlinuz-linux").read_text(), "kernel\n")
+        # Nothing btrfs ran on the XFS target.
+        self.assertFalse(any(c[0] in ("btrfstune", "btrfs") for c in self.calls), self.calls)
+
+    def test_the_live_image_tree_is_copied_without_mounting_it_again(self):
+        live = self.tmp / "live-image"
+        (live / "usr").mkdir(parents=True)
+        (live / "usr/marker").write_text("live\n")
+        with mock.patch.object(phases_impl, "ROOT_IMAGE", self.image), \
+             mock.patch.object(phases_impl, "LIVE_IMAGE_TREE", live), \
+             mock.patch.object(phases_impl, "_root_image_target_mounts",
+                               return_value=(self.mounts, "/dev/mapper/omarchy-root", "xfs")), \
+             mock.patch.object(phases_impl, "_mount_root_image") as mount_image, \
+             mock.patch.object(phases_impl, "_umount_root_image") as umount_image, \
+             mock.patch.object(phases_impl, "_write_phase_progress"), \
+             mock.patch.object(phases_impl, "info"), \
+             mock.patch.object(phases_impl.subprocess, "run", side_effect=self.fake_run):
+            phases_impl._place_root_image(self.ctx)
+
+        mount_image.assert_not_called()
+        umount_image.assert_not_called()
+        self.assertEqual((self.target / "usr/marker").read_text(), "live\n")
 
 
 if __name__ == "__main__":

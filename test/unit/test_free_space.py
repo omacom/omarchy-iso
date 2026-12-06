@@ -443,7 +443,7 @@ class PhasesIntegrationTests(unittest.TestCase):
             ctx = make_ctx(Path(tmpdir), None)
             ctx.omarchy_install["storage"]["luks_uuid"] = "dead-beef"
             order = []
-            with mock.patch.object(phases, "verify_protected_mounts", side_effect=lambda _: order.append("mounts")),                     mock.patch.object(phases, "_root_image_target_mounts", return_value=([], "/dev/mapper/omarchy_root")),                     mock.patch.object(phases, "verify_pre_mounted_root_empty", side_effect=lambda *_: order.append("empty")),                     mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")):
+            with mock.patch.object(phases, "verify_protected_mounts", side_effect=lambda _: order.append("mounts")),                     mock.patch.object(phases, "_root_image_target_mounts", return_value=([], "/dev/mapper/omarchy_root", "btrfs")),                     mock.patch.object(phases, "verify_pre_mounted_root_empty", side_effect=lambda *_: order.append("empty")),                     mock.patch.object(phases, "verify_install_medium", side_effect=lambda _: order.append("medium")):
                 phases.prepare_install_target(ctx)
             self.assertEqual(order, ["mounts", "empty", "medium"])
 

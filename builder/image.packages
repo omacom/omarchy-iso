@@ -4,13 +4,16 @@
 # of the image and is installed per machine; see per_machine_packages in
 # build-iso.sh.
 
-# archinstall's base set (Installer.__packages__) and what it adds for a btrfs
-# root with zram swap.
+# archinstall's base set (Installer.__packages__) and what it adds for the
+# default LVM-on-LUKS root with XFS and zram swap. btrfs-progs stays because
+# the installer's root image is btrfs even when its tree is copied onto XFS.
 base
 sudo
 linux-firmware
 mkinitcpio
 btrfs-progs
+xfsprogs
+lvm2
 dosfstools
 zram-generator
 

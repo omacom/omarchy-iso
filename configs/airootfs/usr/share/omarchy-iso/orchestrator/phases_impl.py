@@ -232,13 +232,13 @@ def _root_image() -> Path:
         raise RuntimeError(f"root image missing: {ROOT_IMAGE}")
     return ROOT_IMAGE
 
-# Packages the image must carry for the rest of the install to work: Limine
-# setup reads the settings package's limine config, useradd copies the skel the
-# settings and nvim packages populate, and the target-side setup commands come
-# from the runtime package. Checked right after the image is written so a
-# mismatched image fails here with a clear message instead of three phases
-# later.
-ROOT_IMAGE_REQUIRED_PACKAGES = ("limine", "omarchy-keyring")
+# Packages the image must carry for the rest of the install to work: useradd
+# copies the skel the settings and nvim packages populate, the target-side setup
+# commands come from the runtime package, and a boot stack (omarchy-boot-systemd
+# or limine) is checked alongside them in _finish_root_image. Checked right
+# after the image is written so a mismatched image fails here with a clear
+# message instead of three phases later.
+ROOT_IMAGE_REQUIRED_PACKAGES = ("omarchy-keyring",)
 
 
 def _root_image_required_packages() -> list[str]:
@@ -1565,6 +1565,8 @@ def _finish_root_image(ctx: InstallContext) -> None:
     target = ctx.target
     installed = arch.target_package_names(target)
     missing = [pkg for pkg in _root_image_required_packages() if pkg not in installed]
+    if "limine" not in installed and SYSTEMD_BOOT_STACK not in installed:
+        missing.append(f"limine or {SYSTEMD_BOOT_STACK}")
     if missing:
         raise RuntimeError(f"root image lacks required packages: {', '.join(missing)}")
     subprocess.run(["systemd-machine-id-setup", f"--root={target}"], check=True, capture_output=True)
@@ -2219,6 +2221,7 @@ def _write_phase_progress(ctx: InstallContext, fraction: float) -> None:
 
 SYSTEMD_BOOT_LABEL = "Omarchy Boot"
 SYSTEMD_BOOT_STACK = "omarchy-boot-systemd"
+LIMINE_BOOT_STACK = "omarchy-boot"
 
 
 def _boot_loader(ctx: InstallContext) -> str:
@@ -2237,8 +2240,8 @@ def _boot_loader(ctx: InstallContext) -> str:
     starts from. omarchy_install.boot.loader = "systemd-boot" asks for it
     anyway.
     omarchy_install.boot.loader = "limine" or OMARCHY_ISO_BOOT_LOADER=limine
-    keeps a UEFI install on Limine, and an ISO whose mirror has no
-    omarchy-boot-systemd has no other choice. Decided once per install."""
+    keeps a UEFI install on Limine, and an ISO with no omarchy-boot-systemd in
+    its root image or mirror has no other choice. Decided once per install."""
     state = getattr(ctx, "state", None)
     loader = state.get("boot_loader") if isinstance(state, dict) else None
     if loader is None:
@@ -2260,10 +2263,14 @@ def _systemd_boot_possible(ctx: InstallContext) -> bool:
     these are (see _boot_loader)."""
     kernels = (getattr(ctx, "user_configuration", None) or {}).get("kernels") or []
     boot = (getattr(ctx, "omarchy_install", None) or {}).get("boot") or {}
+    target = getattr(ctx, "target", None)
     return (
         boot.get("loader", os.environ.get("OMARCHY_ISO_BOOT_LOADER", "systemd-boot")) != "limine"
         and platform.machine() in ("x86_64", "aarch64")
-        and any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
+        and (
+            (isinstance(target, Path) and _target_has_installed_package(target, SYSTEMD_BOOT_STACK))
+            or any(not p.name.endswith(".sig") for p in OFFLINE_MIRROR.glob(f"{SYSTEMD_BOOT_STACK}-[0-9]*.pkg.tar.*"))
+        )
         and arch.has_uefi()
         and "linux-t2" not in kernels
         and not _is_apple_t2_hardware()
@@ -2349,14 +2356,15 @@ def _target_has_installed_package(target: Path, name: str) -> bool:
 
 
 def _install_systemd_boot_stack(ctx: InstallContext) -> None:
-    """The image boots through omarchy-boot, Limine's stack. omarchy-boot-systemd
-    replaces it and conflicts with its packages (omarchy-boot,
-    limine-mkinitcpio-hook, limine-snapper-sync, limine); --ask=4 answers
-    pacman's "remove them?" with yes. Mask the deferred boot hooks plus the
-    chroot/cache hooks that removing limine-snapper-sync triggers for nothing
-    (no daemon runs in /mnt, _mark_updates_applied disarms ConditionNeedsUpdate,
-    and limine-snapper-restore.desktop has no MimeType). Older omarchy-boot-systemd
-    builds that do not conflict with limine still have limine removed afterwards."""
+    """Ensure omarchy-boot-systemd is installed in the target. x86_64 ISOs bake
+    it into the root image so UEFI installs skip pacman entirely; aarch64 and
+    Limine-baked ISOs swap omarchy-boot for it from the offline mirror."""
+    if (
+        _target_has_installed_package(ctx.target, SYSTEMD_BOOT_STACK)
+        and not _target_has_installed_package(ctx.target, "limine")
+    ):
+        info("› omarchy-boot-systemd already installed in root image")
+        return
     with _time_step("BOOT.install omarchy-boot-systemd (replaces the Limine stack)"):
         _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
         with tempfile.TemporaryDirectory(prefix="omarchy-boot-swap-hooks-") as hookdir:
@@ -2374,6 +2382,24 @@ def _install_systemd_boot_stack(ctx: InstallContext) -> None:
                 )
 
 
+def _install_limine_boot_stack(ctx: InstallContext) -> None:
+    """When the root image carries omarchy-boot-systemd, swap it back to
+    omarchy-boot (Limine's stack) for BIOS, Intel Macs, protected-mode
+    installs, or explicit Limine overrides."""
+    if not _target_has_installed_package(ctx.target, SYSTEMD_BOOT_STACK):
+        return
+    with _time_step("BOOT.install omarchy-boot (replaces omarchy-boot-systemd)"):
+        _sync_offline_target_db(OFFLINE_MIRROR, ctx.target)
+        with tempfile.TemporaryDirectory(prefix="omarchy-boot-swap-hooks-") as hookdir:
+            for name in LIMINE_BOOT_SWAP_MASKED_HOOKS:
+                (Path(hookdir) / name).symlink_to("/dev/null")
+            subprocess.run(
+                ["pacman", "--root", str(ctx.target), "--cachedir", str(ctx.target / "var/cache/pacman/pkg"),
+                 "--hookdir", hookdir, "--noconfirm", "--ask=4", "-S", LIMINE_BOOT_STACK],
+                check=True,
+            )
+
+
 def _configure_limine_boot(ctx: InstallContext, installer, config) -> None:
     if not arch.bootloader_enabled(config):
         return
@@ -2385,6 +2411,7 @@ def _configure_limine_boot(ctx: InstallContext, installer, config) -> None:
         _install_systemd_boot_stack(ctx)
     else:
         info("› installing bootloader (Limine)")
+        _install_limine_boot_stack(ctx)
     if arch.is_pre_mount(config):
         _install_pre_mounted_limine(ctx)
     else:
@@ -3060,15 +3087,21 @@ DEFERRED_BOOT_HOOKS = (
     "90-limine-mkinitcpio-remove-post.hook",
     "90-mkinitcpio-install.hook",
 )
-# Masked during _install_systemd_boot_stack via --hookdir: no daemon runs in
-# the target, _mark_updates_applied disarms ConditionNeedsUpdate before the
-# factory snapshot, and removing limine-snapper-sync only drops its own icon
-# and MimeType-less .desktop file.
-SYSTEMD_BOOT_SWAP_MASKED_HOOKS = DEFERRED_BOOT_HOOKS + (
+# Masked during _install_limine_boot_stack via --hookdir: no daemon runs in the
+# target and _mark_updates_applied disarms ConditionNeedsUpdate, while
+# gtk-update-icon-cache.hook stays live so limine-snapper-sync's icon lands in
+# hicolor/icon-theme.cache.
+LIMINE_BOOT_SWAP_MASKED_HOOKS = DEFERRED_BOOT_HOOKS + (
     "10-limine-snapper-lock.hook",
     "30-systemd-daemon-reload-system.hook",
     "30-systemd-daemon-reload-user.hook",
     "35-systemd-update.hook",
+)
+# Masked during _install_systemd_boot_stack via --hookdir: no daemon runs in
+# the target, _mark_updates_applied disarms ConditionNeedsUpdate before the
+# factory snapshot, and removing limine-snapper-sync only drops its own icon
+# and MimeType-less .desktop file.
+SYSTEMD_BOOT_SWAP_MASKED_HOOKS = LIMINE_BOOT_SWAP_MASKED_HOOKS + (
     "gtk-update-icon-cache.hook",
     "update-desktop-database.hook",
 )

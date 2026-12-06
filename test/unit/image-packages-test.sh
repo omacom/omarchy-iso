@@ -94,3 +94,16 @@ if printf '%s\n' "${missing_pair_image[@]}" | grep -qxF xpadneo; then
   exit 1
 fi
 echo "ok: linux-omarchy images bake in linux-omarchy-xpadneo and xpadneo when in the mirror"
+
+# x86_64 default systemd-boot builds bake omarchy-boot-systemd into the root
+# image in place of limine so UEFI installs skip the pacman boot-stack swap.
+mapfile -t baked_sdboot_image < <(bake_systemd_boot=1 image_package_list)
+printf '%s\n' "${baked_sdboot_image[@]}" | grep -qxF omarchy-boot-systemd || {
+  echo "bake_systemd_boot=1 root image lacks omarchy-boot-systemd"
+  exit 1
+}
+if printf '%s\n' "${baked_sdboot_image[@]}" | grep -qxF limine; then
+  echo "bake_systemd_boot=1 root image still included limine"
+  exit 1
+fi
+echo "ok: bake_systemd_boot=1 bakes omarchy-boot-systemd in place of limine"

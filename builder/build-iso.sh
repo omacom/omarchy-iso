@@ -1196,6 +1196,14 @@ else
   without_swap "no repository offers omarchy-boot-systemd"
 fi
 
+# On x86_64, UEFI installs default to systemd-boot: bake omarchy-boot-systemd
+# into the root image and ship omarchy-boot (Limine) in the offline mirror for
+# BIOS, Intel Macs, and protected-mode installs so UEFI skips the pacman swap.
+bake_systemd_boot=0
+if [[ $OMARCHY_ARCH == x86_64 && $boot_swap_package == omarchy-boot-systemd ]]; then
+  bake_systemd_boot=1
+fi
+
 # The online transaction intentionally excludes packages built from the local
 # checkouts. Add those exact artifacts back to the keep-set after verifying
 # that the local build left exactly one file for each selected package name.
@@ -1289,7 +1297,14 @@ image_package_list() {
       grep -hv '^#\|^$' "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.packages"
     fi
     printf '%s\n' "$OMARCHY_RUNTIME_PACKAGE" "$OMARCHY_SETTINGS_PACKAGE" "$OMARCHY_NVIM_PACKAGE"
-  } | sort -u
+    if (( ${bake_systemd_boot:-0} )); then
+      printf '%s\n' omarchy-boot-systemd
+    fi
+  } | if (( ${bake_systemd_boot:-0} )); then
+    grep -Fxv -e limine -e limine-mkinitcpio-hook -e limine-snapper-sync -e omarchy-boot || true
+  else
+    cat
+  fi | sort -u
 }
 mapfile -t image_packages < <(image_package_list)
 
@@ -1373,21 +1388,23 @@ if ! installable_files="$(
 fi
 # The boot swap package is never in the image, and what it adds to it ships.
 if [[ -n $boot_swap_package ]]; then
-  if [[ -n ${LOCAL_OMARCHY_BUILD:-} && " ${local_packages[*]} " == *" omarchy-boot-systemd "* ]]; then
+  mirror_swap_package=$boot_swap_package
+  (( ${bake_systemd_boot:-0} )) && mirror_swap_package=omarchy-boot
+  if [[ -n ${LOCAL_OMARCHY_BUILD:-} && " ${local_packages[*]} " == *" $mirror_swap_package "* ]]; then
     # What it depends on, as built: the channel's database doesn't know it.
     swap_depends=()
-    for archive in "$offline_mirror_dir"/omarchy-boot-systemd-[0-9]*.pkg.tar.*; do
+    for archive in "$offline_mirror_dir/$mirror_swap_package"-[0-9]*.pkg.tar.*; do
       [[ $archive == *.sig ]] && continue
       installable_files+=$'\n'"${archive##*/}"
       mapfile -t -O "${#swap_depends[@]}" swap_depends < <(bsdtar -xOf "$archive" .PKGINFO | sed -n 's/^depend = //p')
     done
-    (( ${#swap_depends[@]} )) || { echo "ERROR: the omarchy-boot-systemd build names no dependencies" >&2; exit 1; }
+    (( ${#swap_depends[@]} )) || { echo "ERROR: the $mirror_swap_package build names no dependencies" >&2; exit 1; }
   else
-    swap_depends=(omarchy-boot-systemd)
+    swap_depends=("$mirror_swap_package")
   fi
   if ! swap_files="$(pacman --config "$online_pacman_conf" --noconfirm \
     --dbpath /tmp/offlinedb -S --print --print-format '%f' "${swap_depends[@]}")"; then
-    echo "ERROR: could not resolve the systemd-boot stack UEFI installs switch to" >&2
+    echo "ERROR: could not resolve the boot stack ($mirror_swap_package)" >&2
     exit 1
   fi
   installable_files+=$'\n'"$swap_files"

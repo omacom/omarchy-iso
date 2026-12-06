@@ -86,9 +86,20 @@ EXPECTED_LOADER="${BOOT_LOADER:-${OMARCHY_INTEGRATION_EXPECTED_LOADER:-}}"
 # prompt runs from (upstream omarchy#8196); it needs a non-us value here to
 # assert anything.
 KB_LAYOUT="${OMARCHY_INTEGRATION_KB_LAYOUT:-us}"
-# Extra QEMU -cpu flags appended to `-cpu host` (e.g. `-aes` to test LUKS
-# Adiantum on a CPU without AES-NI).
+# QEMU -cpu model (default host) and extra flags appended to it (e.g. `-aes`
+# to test LUKS Adiantum without AES-NI, or `qemu64` when spoofing an Intel
+# CPUID on an AMD host).
+CPU_MODEL="${OMARCHY_INTEGRATION_CPU_MODEL:-host}"
 CPU_FLAGS="${OMARCHY_INTEGRATION_CPU_FLAGS:-}"
+# Fake hardware presented to the guest (see test/fake-pci.md and
+# bin/omarchy-iso-test): comma-separated VENDOR:DEVICE:CLASS PCI specs via
+# vfio-user-pci, DMI type-1 fields (QEMU -smbios type=1,... syntax), an ACPI
+# battery/lid SSDT, and comma-separated ACPI _HID devices.
+FAKE_PCI="${OMARCHY_INTEGRATION_FAKE_PCI:-}"
+SMBIOS="${OMARCHY_INTEGRATION_SMBIOS:-}"
+BATTERY="${OMARCHY_INTEGRATION_BATTERY:-false}"
+ACPI_HIDS="${OMARCHY_INTEGRATION_ACPI_HIDS:-}"
+FAKE_PCI_PIDS=()
 
 # type_text sends key positions over QMP and the guest reads them through its
 # own keymap: KB_LAYOUT at the installed system's console, LUKS prompt and
@@ -269,27 +280,34 @@ capture_vm_state() {
 }
 
 stop_vm() {
-  vm_running || return 0
+  if vm_running; then
+    if ! ssh_guest "echo $GUEST_PASSWORD | sudo -S systemctl poweroff" >/dev/null 2>&1; then
+      qmp '"system_powerdown"' >/dev/null
+    fi
 
-  if ! ssh_guest "echo $GUEST_PASSWORD | sudo -S systemctl poweroff" >/dev/null 2>&1; then
-    qmp '"system_powerdown"' >/dev/null
+    local waited=0
+    while vm_running && ((waited < 15)); do
+      sleep 1
+      ((waited += 1))
+    done
+
+    if vm_running; then
+      qmp '"quit"' >/dev/null
+      sleep 1
+    fi
+
+    if vm_running; then
+      kill "$(cat "$PIDFILE")" 2>/dev/null || true
+      sleep 1
+    fi
   fi
 
-  local waited=0
-  while vm_running && ((waited < 15)); do
-    sleep 1
-    ((waited += 1))
+  local pid
+  for pid in "${FAKE_PCI_PIDS[@]+"${FAKE_PCI_PIDS[@]}"}"; do
+    kill "$pid" 2>/dev/null || true
   done
-
-  if vm_running; then
-    qmp '"quit"' >/dev/null
-    sleep 1
-  fi
-
-  if vm_running; then
-    kill "$(cat "$PIDFILE")" 2>/dev/null || true
-    sleep 1
-  fi
+  FAKE_PCI_PIDS=()
+  [[ -z ${QMP_SOCK:-} ]] || rm -f "${QMP_SOCK%.sock}".fakepci*.sock
 }
 
 open_screenshots() {
@@ -343,7 +361,7 @@ start_vm() {
   fi
 
   local qemu_bin=qemu-system-x86_64
-  local machine_args=(-cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine "q35,accel=kvm")
+  local machine_args=(-cpu "${CPU_MODEL:-host}${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine "q35,accel=kvm")
   local input_gpu_args=(-device virtio-vga -display none -usb -device usb-tablet)
   if [[ ${HOST_ARCH:-$(uname -m)} == aarch64 ]]; then
     qemu_bin=qemu-system-aarch64
@@ -351,10 +369,88 @@ start_vm() {
     input_gpu_args=(-device virtio-gpu-pci -display none -device qemu-xhci -device usb-kbd -device usb-tablet)
   fi
 
-  "$qemu_bin" \
+  local fake_args=() fake_pci_specs=() acpi_hids=() spec sock vendor device class index=0 pid
+  for pid in "${FAKE_PCI_PIDS[@]+"${FAKE_PCI_PIDS[@]}"}"; do kill "$pid" 2>/dev/null || true; done
+  FAKE_PCI_PIDS=()
+  [[ -z ${QMP_SOCK:-} ]] || rm -f "${QMP_SOCK%.sock}".fakepci*.sock
+
+  if [[ -n ${FAKE_PCI:-} ]]; then
+    IFS=, read -ra fake_pci_specs <<<"$FAKE_PCI"
+    for spec in "${fake_pci_specs[@]}"; do
+      [[ -n $spec ]] || continue
+      IFS=: read -r vendor device class <<<"$spec"
+      [[ $vendor =~ ^[0-9a-fA-F]{4}$ && $device =~ ^[0-9a-fA-F]{4}$ && $class =~ ^[0-9a-fA-F]{6}$ ]] || {
+        echo "invalid OMARCHY_INTEGRATION_FAKE_PCI spec: $spec (expected VENDOR:DEVICE:CLASS hex)" >&2
+        return 1
+      }
+    done
+  fi
+
+  if [[ -n ${ACPI_HIDS:-} ]]; then
+    IFS=, read -ra acpi_hids <<<"$ACPI_HIDS"
+  fi
+  if [[ ${BATTERY:-false} == true ]] || ((${#acpi_hids[@]})); then
+    local dsl="$RUN_DIR/fake-acpi.dsl" i=0 hid
+    {
+      echo 'DefinitionBlock ("", "SSDT", 2, "OMARCH", "FAKEHW", 1) { Scope (\_SB) {'
+      if [[ ${BATTERY:-false} == true ]]; then cat <<'DSL'
+  Device (BAT0) { Name (_HID, EisaId ("PNP0C0A")) Name (_UID, One)
+    Method (_STA, 0) { Return (0x1F) }
+    Method (_BIF, 0) { Return (Package () { 1, 60000, 60000, 1, 12000, 3000, 300, 100, 100, "FAKE-BAT", "0001", "LION", "Omarchy" }) }
+    Method (_BST, 0) { Return (Package () { 0, 10000, 48000, 12000 }) }
+    Method (_PCL, 0) { Return (Package () { \_SB }) } }
+  Device (LID0) { Name (_HID, EisaId ("PNP0C0D")) Method (_LID, 0) { Return (One) } Method (_STA, 0) { Return (0x0F) } }
+DSL
+      fi
+      for hid in "${acpi_hids[@]}"; do
+        [[ -n $hid ]] || continue
+        printf '  Device (FHD%d) { Name (_HID, "%s") Name (_UID, Zero) Method (_STA, 0) { Return (0x0F) } }\n' "$i" "$hid"
+        i=$((i + 1))
+      done
+      echo "} }"
+    } >"$dsl"
+    if ! iasl -p "${dsl%.dsl}" "$dsl" >"$RUN_DIR/fake-acpi.log" 2>&1; then
+      cat "$RUN_DIR/fake-acpi.log" >&2
+      echo "iasl could not compile $dsl" >&2
+      return 1
+    fi
+    fake_args+=(-acpitable "file=${dsl%.dsl}.aml")
+    log "Fake ACPI: battery=${BATTERY:-false} hids=${acpi_hids[*]:-none}"
+  fi
+
+  if [[ -n ${SMBIOS:-} ]]; then
+    fake_args+=(-smbios "type=1,$SMBIOS")
+    log "Fake DMI identity: $SMBIOS"
+  fi
+
+  for spec in "${fake_pci_specs[@]}"; do
+    [[ -n $spec ]] || continue
+    IFS=: read -r vendor device class <<<"$spec"
+    sock="${QMP_SOCK%.sock}.fakepci$index.sock"
+    rm -f "$sock"
+    "${VFIO_USER_SERVER:-gpio-pci-idio-16}" "$sock" >/dev/null 2>>"$RUN_DIR/fakepci.log" &
+    FAKE_PCI_PIDS+=($!)
+    for _ in $(seq 1 50); do [[ -S $sock ]] && break; sleep 0.1; done
+    if [[ ! -S $sock ]]; then
+      for pid in "${FAKE_PCI_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+      FAKE_PCI_PIDS=()
+      rm -f "${QMP_SOCK%.sock}".fakepci*.sock
+      echo "the vfio-user server did not come up for $spec (see test/fake-pci.md)" >&2
+      return 1
+    fi
+    fake_args+=(-device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"path\":\"$sock\",\"type\":\"unix\"},\"x-pci-vendor-id\":$((16#$vendor)),\"x-pci-device-id\":$((16#$device)),\"x-pci-class-code\":$((16#$class))}")
+    index=$((index + 1))
+  done
+  if ((index > 0)); then
+    fake_args+=(-object "memory-backend-memfd,id=fakepcimem,size=${MEMORY}M,share=on" -numa "node,memdev=fakepcimem")
+    log "Fake PCI hardware: ${fake_pci_specs[*]}"
+  fi
+
+  if ! "$qemu_bin" \
     "${machine_args[@]}" \
     -smp "$(nproc)" \
     -m "$MEMORY" \
+    "${fake_args[@]}" \
     "${firmware_args[@]}" \
     -drive "file=$disk,format=qcow2,if=none,id=drive0${DISK_CACHE:+,cache=$DISK_CACHE}${OMARCHY_DISK_DRIVE_OPTS:+,$OMARCHY_DISK_DRIVE_OPTS}" \
     -device virtio-blk-pci,drive=drive0,bootindex=1 \
@@ -365,7 +461,12 @@ start_vm() {
     -serial "file:$serial" \
     -pidfile "$PIDFILE" \
     -daemonize \
-    "$@"
+    "$@"; then
+    for pid in "${FAKE_PCI_PIDS[@]+"${FAKE_PCI_PIDS[@]}"}"; do kill "$pid" 2>/dev/null || true; done
+    FAKE_PCI_PIDS=()
+    [[ -z ${QMP_SOCK:-} ]] || rm -f "${QMP_SOCK%.sock}".fakepci*.sock
+    return 1
+  fi
 }
 
 # Boot a throwaway overlay of the installed base. The disk gets a per-run

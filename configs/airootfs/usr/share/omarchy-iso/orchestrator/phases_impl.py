@@ -725,17 +725,24 @@ def arch_install_system(ctx: InstallContext) -> None:
             # The btrfs archinstall makes here is overwritten by the root
             # image a moment later, so it need not TRIM the device first.
             staged_root_only = ctx.defer_provisioning and _single_root_encrypted_partition(ctx, config)
+            skip_root_btrfs = arch.has_single_throwaway_root_btrfs(config)
             with arch.defer_argon2_keyslot(staged_keyslot=staged_root_only) as deferred_keyslots:
                 arch.perform_filesystem_operations(
                     config,
                     throwaway_root_fs=True,
+                    skip_root_btrfs=skip_root_btrfs,
                 )
             if deferred_keyslots:
                 ctx.state["luks_deferred_keyslots"] = deferred_keyslots
+            if skip_root_btrfs:
+                planned_target = arch.plan_throwaway_root_mounts(config, ctx.target)
+                if planned_target is None:
+                    raise RuntimeError("skipped throwaway mkfs.btrfs but could not plan root image mounts")
+                ctx.state["root_image_target"] = planned_target
 
     info("› opening installer context")
     with arch.open_installer(config, ctx.target, silent=True) as installer:
-        if not pre_mounted:
+        if not pre_mounted and "root_image_target" not in ctx.state:
             with _time_step("STEP.mount_ordered_layout"):
                 installer.mount_ordered_layout()
 
@@ -1346,12 +1353,16 @@ def _place_root_image(ctx: InstallContext) -> None:
     drive."""
     target = ctx.target
     container = _root_image()
-    mounts, device = _root_image_target_mounts(target)
-
+    state = getattr(ctx, "state", None)
+    planned = state.pop("root_image_target", None) if isinstance(state, dict) else None
+    if planned is not None:
+        mounts, device = planned
+    else:
+        mounts, device = _root_image_target_mounts(target)
     info(f"› writing root image from {container} ({container.stat().st_size >> 20} MiB)")
-
-    with _time_step("F1.umount_target_tree"):
-        _umount_tree(target)
+    if planned is None:
+        with _time_step("F1.umount_target_tree"):
+            _umount_tree(target)
 
     # How much of the image the write had to read off the medium rather than
     # the page cache: near zero when the verify left it all cached, up to the
@@ -1443,7 +1454,12 @@ def _place_root_image(ctx: InstallContext) -> None:
             mountpoint.mkdir(parents=True, exist_ok=True)
             opts = _remount_option_string(mount["options"] or "")
             source = (mount["source"] or "").split("[")[0]
-            subprocess.run(["mount", "-o", opts, source, str(mountpoint)], check=True)
+            fstype = mount.get("fstype") or ""
+            cmd = ["mount", "-o", opts]
+            if fstype and not fstype.startswith("fuse"):
+                cmd += ["-t", fstype]
+            cmd += [source, str(mountpoint)]
+            subprocess.run(cmd, check=True)
 
     with _time_step("F1.restore_image_files_onto_the_esp"):
         _restore_image_files_onto(stage, target, fat_mounts)

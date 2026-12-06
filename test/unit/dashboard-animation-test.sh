@@ -124,8 +124,8 @@ handoff_end=$(grep -n '^write_user_files$' "$CONFIGURATOR" | head -n1 | cut -d: 
 if [[ -z $handoff_start || -z $handoff_end ]] || (( handoff_start >= handoff_end )); then
   echo "FAIL: configurator handoff block (select_installation..write_user_files) not found"
   fails=1
-elif sed -n "${handoff_start},${handoff_end}p" "$CONFIGURATOR" \
-  | grep -Eq '^[[:space:]]*(command[[:space:]]+)?clear([[:space:]]|$)'; then
+elif grep -Eq '^[[:space:]]*(command[[:space:]]+)?clear([[:space:]]|$)' \
+  < <(sed -n "${handoff_start},${handoff_end}p" "$CONFIGURATOR"); then
   echo "FAIL: configurator still clears unconditionally in dashboard handoff block"
   fails=1
 else

@@ -10,7 +10,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 configurator="$ROOT/configs/airootfs/root/configurator"
 free_space="$ROOT/configs/airootfs/usr/share/omarchy-iso/orchestrator/free_space.py"
 
-if grep -vE '^\s*#' "$configurator" | grep -qE '\bmkfs\.btrfs\b'; then
+if grep -qE '\bmkfs\.btrfs\b' < <(grep -vE '^\s*#' "$configurator"); then
   echo "configurator must remain plan-only and not run mkfs.btrfs directly" >&2
   exit 1
 fi

@@ -115,6 +115,7 @@ fi
 
 # Nobody reads documentation or compiles against headers in the installer, and
 # it speaks English only. Drop build-time pacman.log and ldconfig aux-cache too.
+# shellcheck disable=SC2114 # runs inside the live ISO airootfs chroot to trim headers
 rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include \
   /var/log/pacman.log /var/cache/ldconfig/aux-cache \
   /etc/brlapi.key /etc/iscsi/initiatorname.iscsi /etc/nvme/hostid /etc/nvme/hostnqn

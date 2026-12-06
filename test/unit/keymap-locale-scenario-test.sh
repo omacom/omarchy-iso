@@ -59,7 +59,7 @@ initramfs() { # path keymap
 # limine-entry-tool's entry for a BIOS install: a kernel and its initramfs,
 # then the snapshot entries.
 bios_boot() { # keymap
-  rm -rf "$work/root"
+  rm -rf "${work:?}/root"
   initramfs "$work/root/boot/f00d/linux-omarchy/initramfs-linux-omarchy" "$1"
   initramfs "$work/root/boot/f00d/limine_history/initramfs-linux-omarchy" us
   cat >"$work/root/boot/limine.conf" <<'EOF'
@@ -86,7 +86,7 @@ verify() { # firmware: run the scenario's checks, the failures into $FAILURES
   verify_keymap_and_locale &>"$work/out" || { cat "$work/out"; exit 1; }
 }
 
-rm -rf "$work/root"
+rm -rf "${work:?}/root"
 initramfs "$work/root/boot/EFI/Linux/omarchy_linux-omarchy.efi" uk
 verify uefi
 ((FAILURES == 0)) || fail "a UEFI install with the layout in its UKI failed: $(grep 'not ok' "$work/out")"

@@ -171,6 +171,9 @@ write_user_files() {{ echo '{{"users":[]}}' >user_credentials.json; }}
             self.assertEqual(lvm["name"], "omarchy")
             self.assertEqual(lvm["volumes"][0]["fs_type"], "xfs")
             self.assertEqual(lvm["volumes"][0]["mountpoint"], "/")
+            # logbsize is the one XFS mount option that measurably helps
+            # metadata performance; discard stays off (periodic fstrim).
+            self.assertEqual(lvm["volumes"][0]["mount_options"], ["noatime", "logbsize=256k"])
             pv = config["disk_config"]["device_modifications"][0]["partitions"][1]["obj_id"]
             self.assertEqual(lvm["lvm_pvs"], [pv])
             self.assertEqual(config["disk_config"]["disk_encryption"]["partitions"], [pv])

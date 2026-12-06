@@ -1606,7 +1606,7 @@ disk_encryption_config=$(cat <<-_EOF_
                                 "value": $main_partition_size
                             },
                             "mountpoint": "/",
-                            "mount_options": [ "noatime" ],
+                            "mount_options": [ "noatime", "logbsize=256k" ],
                             "btrfs": []
                         }
                     ]

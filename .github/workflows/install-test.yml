@@ -290,6 +290,17 @@ jobs:
             scenarios: noop
             memory: 4096
             env: OMARCHY_ISO_THROTTLE_BPS=31457280
+          # Emulated 2026 Dell XPS 16 (Panther Lake GPU + SOF DSP + CPU model
+          # 204 + battery/lid + OVTI08F4 IPU7 camera + Dell SKU 0DBA): exercises
+          # intel-ptl-ipu7.layer, pre-built UKI/initramfs reuse, zero deferred
+          # pacman installs, and dell-xps-2026 speaker tuning end to end.
+          # 8086:b0ff (Panther Lake in hwdata, class 038000 display) and
+          # 8086:fffe (class 040380 SOF DSP) have no kernel driver alias, so
+          # xe and snd_sof_pci_intel_ptl never bind and hang probing stub BARs.
+          - variant: dell-xps-16
+            scenarios: boot
+            vfio_user: true
+            env: OMARCHY_INTEGRATION_FAKE_PCI=8086:b0ff:038000,8086:fffe:040380 OMARCHY_INTEGRATION_CPU_MODEL=qemu64 OMARCHY_INTEGRATION_CPU_FLAGS=+aes,+ssse3,+sse4.1,+sse4.2,+popcnt,vendor=GenuineIntel,family=6,model=204 OMARCHY_INTEGRATION_BATTERY=true OMARCHY_INTEGRATION_ACPI_HIDS=OVTI08F4 OMARCHY_INTEGRATION_SMBIOS='manufacturer=Dell Inc.,sku=0DBA'
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -342,6 +353,42 @@ jobs:
               bin/omarchy-iso-test-ventoy-disk release/*.iso ventoy/ventoy.img
             '
 
+      # Fake PCI devices attach via QEMU's vfio-user-pci to libvfio-user's
+      # gpio-pci-idio-16 sample server (see test/fake-pci.md). Build it once
+      # inside the Arch image at a pinned commit and cache the binary so only
+      # fake-hardware variants pay the one-time compile cost.
+      - name: Cache vfio-user server
+        id: cache-vfio-user
+        if: matrix.vfio_user
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/vfio-user
+          key: vfio-user-arch-x86_64-9d0916ca667df86cd4a398dc3d0f2eca39a47fc0
+
+      - name: Build vfio-user server
+        if: matrix.vfio_user && steps.cache-vfio-user.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/vfio-user"
+          docker run --rm -v "${{ runner.temp }}/vfio-user:/out" \
+            ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+              if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                chmod 0755 /usr/local/bin/pacman
+              fi
+              sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+              for attempt in 1 2 3; do
+                pacman -Syu --noconfirm --needed git meson ninja gcc pkgconf json-c cmocka >/dev/null && break
+                [ "$attempt" -lt 3 ] || { echo "::error::could not install libvfio-user build tools"; exit 1; }
+                echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
+              done
+              git clone --filter=blob:none --no-checkout https://github.com/nutanix/libvfio-user.git /tmp/libvfio-user
+              git -C /tmp/libvfio-user checkout 9d0916ca667df86cd4a398dc3d0f2eca39a47fc0
+              meson setup /tmp/libvfio-user/build /tmp/libvfio-user -Ddefault_library=static >/dev/null
+              ninja -C /tmp/libvfio-user/build samples/gpio-pci-idio-16 >/dev/null
+              install -Dm755 /tmp/libvfio-user/build/samples/gpio-pci-idio-16 /out/gpio-pci-idio-16
+            '
+          sudo chown -R "$(id -u):$(id -g)" "${{ runner.temp }}/vfio-user"
+
       # The harness runs in an Arch container: Arch's current QEMU and OVMF
       # (QEMU 11) instead of the runner's older one, at the paths the
       # harness expects, the same as on an Omarchy workstation.
@@ -372,7 +419,11 @@ jobs:
             echo "Scenarios: $SCENARIOS"
           fi
           variant_env=()
-          for setting in $VARIANT_ENV; do variant_env+=(-e "$setting"); done
+          if [[ -n $VARIANT_ENV ]]; then
+            while IFS= read -r -d "" setting; do
+              variant_env+=(-e "$setting")
+            done < <(python3 -c 'import os, shlex, sys; [sys.stdout.write(s + "\0") for s in shlex.split(os.environ["VARIANT_ENV"])]')
+          fi
           # Edge and the rehearsal always ship omarchy-boot-systemd, so a UEFI
           # install that lands on Limine there is a regression; stable and rc
           # may predate it.
@@ -382,7 +433,11 @@ jobs:
           if [[ -f ventoy/ventoy.img ]]; then
             variant_env+=(-e OMARCHY_INTEGRATION_VENTOY_DISK=/w/ventoy/ventoy.img)
           fi
-          docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+          extra_mounts=()
+          if [[ -x "${RUNNER_TEMP}/vfio-user/gpio-pci-idio-16" ]]; then
+            extra_mounts+=(-v "${RUNNER_TEMP}/vfio-user/gpio-pci-idio-16:/usr/local/bin/gpio-pci-idio-16:ro")
+          fi
+          docker run --rm --device /dev/kvm -v "$PWD:/w" "${extra_mounts[@]}" -w /w \
             -e OMARCHY_INTEGRATION_DISK_CACHE=none -e OMARCHY_INTEGRATION_DISCARD_DISKS=1 \
             -e OMARCHY_INTEGRATION_VARIANT="$VARIANT" -e SCENARIOS -e LIVE -e OPTIONS -e MEMORY \
             "${variant_env[@]}" \
@@ -397,9 +452,13 @@ jobs:
               # after it. A mirror that drops one file must not fail the test:
               # try again.
               sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+              extra_pkgs=()
+              if [[ ${OMARCHY_INTEGRATION_BATTERY:-false} == true || -n ${OMARCHY_INTEGRATION_ACPI_HIDS:-} ]]; then
+                extra_pkgs+=(acpica)
+              fi
               for attempt in 1 2 3; do
                 pacman -Syu --noconfirm --needed qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-vga qemu-img edk2-ovmf seabios swtpm socat \
-                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn acpica cpio zstd file jq openssh openssl python curl >/dev/null && break
+                  imagemagick tesseract tesseract-data-eng mtools dosfstools e2fsprogs parted libisoburn cpio zstd file jq openssh openssl python curl "${extra_pkgs[@]}" >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                 echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
               done

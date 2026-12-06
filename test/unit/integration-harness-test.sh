@@ -536,7 +536,7 @@ for case in booted hidden; do
   : >"$work/typed"
   run bootstrap_live_root_ssh
   ((status == 0)) || fail "the live root login failed after a $case menu: $(cat "$work/out")"
-  sed '/^(login prompt)$/q' "$work/pressed" | grep -qx ret &&
+  grep -qx ret < <(sed '/^(login prompt)$/q' "$work/pressed") &&
     fail "Return was pressed before the login prompt after a $case menu: $(paste -sd' ' "$work/pressed")"
 done
 echo "ok - no Return is pressed once GRUB has booted, or when its menu is hidden"

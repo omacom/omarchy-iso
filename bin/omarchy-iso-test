@@ -443,7 +443,7 @@ ocr_screen() {
 wait_for_screen() {
   local text="$1" timeout="$2" waited=0 slug
 
-  until ocr_screen | grep -qi "$text"; do
+  until grep -qi "$text" <<<"$(ocr_screen)"; do
     if ! vm_running; then
       echo "VM exited while waiting for screen: $text" >&2
       return 1
@@ -926,7 +926,7 @@ drive_configurator() {
     # Jumps to the overwrite confirm. The VM's one disk is no choice, but an
     # ISO from before that (a stable release) lists it first.
     wait_for_screen "install disk\|recovery possible" 60
-    if ocr_screen | grep -qi "install disk"; then
+    if grep -qi "install disk" <<<"$(ocr_screen)"; then
       press ret
     fi
     wait_for_screen "recovery possible" 60
@@ -982,7 +982,7 @@ drive_configurator() {
   # The VM's one virtio disk is taken without a disk list, except by an ISO
   # from before that (a stable release), which lists it first.
   wait_for_screen "install disk\|installation mode\|recovery possible" 60
-  if ocr_screen | grep -qi "install disk"; then
+  if grep -qi "install disk" <<<"$(ocr_screen)"; then
     press ret
   fi
   if $FREE_SPACE; then
@@ -1002,7 +1002,7 @@ drive_configurator() {
     return 0
   fi
   wait_for_screen "installation mode\|recovery possible" 60
-  if ocr_screen | grep -qi "installation mode"; then
+  if grep -qi "installation mode" <<<"$(ocr_screen)"; then
     capture_console "success-installer-11-install-mode"
     press ret # a blank disk: "Full disk install" comes first
   fi
@@ -1245,7 +1245,7 @@ wait_for_install() {
     # Deferred-provisioning installs skip the celebration and reboot on their own
     # (no Reboot Now prompt); the first-boot greeter tagline appearing means the
     # install finished and rebooted into setup.
-    if $PROVISION && OCR_THRESHOLD=$GREETER_OCR_THRESHOLD ocr_screen | grep -qi "$GREETER_TEXT"; then
+    if $PROVISION && grep -qi "$GREETER_TEXT" <<<"$(OCR_THRESHOLD=$GREETER_OCR_THRESHOLD ocr_screen)"; then
       log "Install finished and auto-rebooted into first-boot setup."
       capture_console "success-installer-15-autoreboot"
       return 0
@@ -1300,7 +1300,7 @@ unlock_luks() {
 
     press ctrl-alt-f3
     sleep 3
-    if ocr_screen | grep -qi "login:"; then
+    if grep -qi "login:" <<<"$(ocr_screen)"; then
       return 0
     fi
 
@@ -1320,7 +1320,7 @@ wait_for_first_boot_login() {
   log "Waiting for the installed system's console login"
 
   local waited=0
-  until ocr_screen | grep -qi "$GUEST_HOSTNAME login:"; do
+  until grep -qi "$GUEST_HOSTNAME login:" <<<"$(ocr_screen)"; do
     if ! vm_running; then
       echo "VM exited before the installed system reached a login" >&2
       return 1

@@ -259,7 +259,7 @@ systemctl reset-failed omarchy-mirror-verify.service omarchy-root-image-verify.s
 systemctl --no-wall soft-reboot"
 [[ $(<"$work/t/calls") == "$expected" ]] || fail "omarchy-try ran:
 $(cat "$work/t/calls")"
-grep -v '^\s*#' "$TRY" | grep -Eq 'kexec|systemctl (reboot|kexec)' && fail "omarchy-try reboots another way than a soft reboot"
+grep -Eq 'kexec|systemctl (reboot|kexec)' < <(grep -v '^\s*#' "$TRY") && fail "omarchy-try reboots another way than a soft reboot"
 [[ ! -s $work/t/err ]] || fail "an empty PCI bus printed: $(cat "$work/t/err")"
 pass "the Try layer and a tmpfs go over the image at /run/nextroot, the installer's background work stops, and the soft reboot starts it"
 

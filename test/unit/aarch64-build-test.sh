@@ -306,7 +306,7 @@ uki="$ROOT/builder/qualcomm/live-uki.sh"
 bash -n "$uki"
 grep -Fq '    arch_packages+=(systemd-ukify systemd-stub-omarchy linux-firmware-qcom qcom-firmware-extract)' "$ROOT/builder/build-iso.sh" \
   || fail "the Snapdragon live image lacks ukify or the Snapdragon firmware tools"
-grep -E '^  arch_packages=\("\$OMARCHY_KERNEL" archlinuxarm-keyring ' "$ROOT/builder/build-iso.sh" | grep -Eq 'qcom|ukify|systemd-stub' \
+grep -Eq 'qcom|ukify|systemd-stub' < <(grep -E '^  arch_packages=\("\$OMARCHY_KERNEL" archlinuxarm-keyring ' "$ROOT/builder/build-iso.sh") \
   && fail "the plain aarch64 live image carries the Snapdragon firmware or tools"
 # Each Snapdragon block, from its if to the fi at the same indentation.
 snapdragon_blocks=$(awk '
@@ -354,10 +354,11 @@ fi
 grep -Fq 'chainloader /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" && fail "GRUB still chainloads omarchy-live.efi instead of linux + initrd (breaks Ventoy)"
 grep -Fq "linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi" "$ROOT/configs/grub/grub.cfg" || fail "GRUB grub.cfg does not boot omarchy-live.efi with linux"
 grep -Fq "initrd /%INSTALL_DIR%/boot/%ARCH%/initramfs-%KERNEL%-qcom.img" "$ROOT/configs/grub/grub.cfg" || fail "GRUB grub.cfg does not load the Qualcomm initramfs separately"
-grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'omarchy.qcom_early=1' || fail "the live UKI does not enable early Qualcomm startup"
-grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq 'modprobe.blacklist=qcom_q6v5_pas' || fail "the live UKI must protect the legacy path from automatic DSP startup"
-grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq ' iommu.passthrough=0 ' || fail "the live UKI entry leaves device memory access untranslated"
-grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg" | grep -Fq '%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS%' || fail "the live UKI entry does not pin the panel console"
+live_uki_line=$(grep -F 'linux /%INSTALL_DIR%/boot/%ARCH%/omarchy-live.efi' "$ROOT/configs/grub/grub.cfg")
+grep -Fq 'omarchy.qcom_early=1' <<<"$live_uki_line" || fail "the live UKI does not enable early Qualcomm startup"
+grep -Fq 'modprobe.blacklist=qcom_q6v5_pas' <<<"$live_uki_line" || fail "the live UKI must protect the legacy path from automatic DSP startup"
+grep -Fq ' iommu.passthrough=0 ' <<<"$live_uki_line" || fail "the live UKI entry leaves device memory access untranslated"
+grep -Fq '%BOOT_SPLASH_KERNEL_OPTIONS%%KERNEL_OPTIONS%' <<<"$live_uki_line" || fail "the live UKI entry does not pin the panel console"
 grep -Fqx 'dtb_dir=/boot/dtbs/$1/qcom' "$uki" || fail "the live UKI does not take the device trees the kernel keeps under its own name"
 # mkarchiso copies the UKI onto the ISO only with this patch, applied after the GRUB one.
 if have_archiso; then

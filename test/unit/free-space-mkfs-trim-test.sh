@@ -1,9 +1,8 @@
 #!/bin/bash
 #
-# The free-space install creates a throwaway btrfs filesystem before the root
-# image is written over it. mkfs.btrfs discards the whole partition first unless
-# given -K, which through dm-crypt costs seconds on a 1 TB SSD. Assert the
-# configurator no longer runs mkfs.btrfs and orchestrator/free_space.py passes -K.
+# The free-space install writes the root image straight onto the LUKS mapper
+# instead of formatting a throwaway btrfs filesystem first. Assert neither
+# configurator nor orchestrator/free_space.py runs mkfs.btrfs.
 
 set -euo pipefail
 
@@ -11,7 +10,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 configurator="$ROOT/configs/airootfs/root/configurator"
 free_space="$ROOT/configs/airootfs/usr/share/omarchy-iso/orchestrator/free_space.py"
 
-if grep -vE '^\s*#' "$configurator" | grep -qE '\bmkfs\.btrfs\b'; then
+if grep -qE '\bmkfs\.btrfs\b' < <(grep -vE '^\s*#' "$configurator"); then
   echo "configurator must remain plan-only and not run mkfs.btrfs directly" >&2
   exit 1
 fi
@@ -35,10 +34,8 @@ for node in ast.walk(tree):
         if elems and elems[0] == "mkfs.btrfs":
             mkfs_lists.append(elems)
 
-if len(mkfs_lists) != 1:
-    sys.exit(f"expected exactly one mkfs.btrfs command in {path}, found {len(mkfs_lists)}")
-if "-K" not in mkfs_lists[0]:
-    sys.exit(f"the free-space mkfs.btrfs runs without -K and TRIMs the whole partition: {mkfs_lists[0]}")
+if mkfs_lists:
+    sys.exit(f"orchestrator/free_space.py must not run a throwaway mkfs.btrfs: {mkfs_lists}")
 EOF
 
-echo "ok: the free-space mkfs.btrfs in orchestrator/free_space.py skips whole-device TRIM"
+echo "ok: free-space install skips throwaway mkfs.btrfs"

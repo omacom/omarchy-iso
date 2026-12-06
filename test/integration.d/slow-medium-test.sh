@@ -173,7 +173,7 @@ install_from_slow_medium() {
 screen_shows() {
   local pattern="$1" deadline=$((SECONDS + 20))
 
-  until ocr_screen | grep -qiE "$pattern"; do
+  until grep -qiE "$pattern" <<<"$(ocr_screen)"; do
     ((SECONDS >= deadline)) && return 1
     sleep 2
   done

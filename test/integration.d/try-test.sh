@@ -27,7 +27,7 @@ installer_greets_without_a_key() {
 # nothing picks Try, or Install, by itself.
 welcome_waits() {
   sleep 15
-  OCR_KMSCON=1 ocr_screen | grep -qi "Linux by DHH"
+  grep -qi "Linux by DHH" <<<"$(OCR_KMSCON=1 ocr_screen)"
 }
 
 # Space on the welcome, as a key through QEMU: Linux reads it, where the
@@ -56,7 +56,7 @@ network_up() {
 # screendump instead.
 wait_for_desktop() {
   local shot="$RUN_DIR/.desktop.ppm" waited=0
-  until screendump "$shot" && tesseract "$shot" - 2>/dev/null | grep -qi "Keybindings\|Setup Git\|Update System"; do
+  until screendump "$shot" && grep -qi "Keybindings\|Setup Git\|Update System" <<<"$(tesseract "$shot" - 2>/dev/null)"; do
     if ! vm_running || ((waited >= 300)); then
       capture_console "failure-try-desktop"
       return 1

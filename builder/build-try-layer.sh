@@ -560,11 +560,21 @@ ln -sf /dev/null "$merged/etc/systemd/system-generators/systemd-gpt-auto-generat
 install -d "$merged/etc/udev/rules.d"
 ln -sf /dev/null "$merged/etc/udev/rules.d/64-md-raid-assembly.rules"
 ln -sf /dev/null "$merged/etc/udev/rules.d/69-dm-lvm.rules"
-#   Omarchy's Hyprland autostart runs `udiskie --automount`, and a command
-#   line option beats udiskie's config file. /usr/local/bin is ahead of
-#   /usr/bin on PATH, so this wrapper turns it into --no-automount: Try mounts
-#   nothing on its own and never asks to unlock a disk.
-install -Dm755 /dev/stdin "$merged/usr/local/bin/udiskie" <<'EOF'
+#   Hyprland autostart runs omarchy-drive-automount via uwsm-app, with
+#   /usr/share/omarchy/bin prepended ahead of /usr/local/bin on PATH. Replace
+#   the script with a no-op so Try neither mounts/unlocks drives nor leaves an
+#   idle watcher or failed transient unit behind.
+for target in "$merged/usr/bin/omarchy-drive-automount" "$merged/usr/share/omarchy/bin/omarchy-drive-automount"; do
+  [[ -f $target && ! -L $target ]] || continue
+  install -Dm755 /dev/stdin "$target" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+done
+#   Older runtimes before omarchy-drive-automount ran `udiskie --automount`,
+#   where a command line option beats udiskie's config file.
+if [[ -x $merged/usr/bin/udiskie ]]; then
+  install -Dm755 /dev/stdin "$merged/usr/local/bin/udiskie" <<'EOF'
 #!/bin/bash
 args=()
 for arg in "$@"; do
@@ -575,6 +585,7 @@ for arg in "$@"; do
 done
 exec /usr/bin/udiskie "${args[@]}"
 EOF
+fi
 
 # The audio firmware an install adds only where the sound hardware needs it
 # (per_machine_packages in build-iso.sh), so the image leaves it out. A Try

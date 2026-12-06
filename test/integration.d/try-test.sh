@@ -121,6 +121,15 @@ head -c $((64 << 20)) /dev/urandom >"$RUN_DIR/machine.raw"
 qemu-img convert -f raw -O qcow2 "$RUN_DIR/machine.raw" "$disk"
 rm "$RUN_DIR/machine.raw"
 cp "$disk" "$RUN_DIR/machine-pristine.qcow2"
+# An attached removable FAT32 USB stick: UDisks2 marks removable USB media
+# HintAuto=true by default, so Try must neither auto-mount nor alter it.
+usb_disk="$RUN_DIR/usb-data.qcow2"
+truncate -s 64M "$RUN_DIR/usb-data.raw"
+printf 'label: dos\n2048,,c\n' | sfdisk -q "$RUN_DIR/usb-data.raw" >/dev/null
+mkfs.vfat -F 32 -n TRYDATA --offset=2048 "$RUN_DIR/usb-data.raw" >/dev/null
+qemu-img convert -f raw -O qcow2 "$RUN_DIR/usb-data.raw" "$usb_disk"
+rm "$RUN_DIR/usb-data.raw"
+cp "$usb_disk" "$RUN_DIR/usb-data-pristine.qcow2"
 if [[ $FIRMWARE == uefi ]]; then
   cp "$OVMF_VARS_TEMPLATE" "$RUN_DIR/OVMF_VARS.4m.fd"
   ACTIVE_OVMF="$RUN_DIR/OVMF_VARS.4m.fd"
@@ -136,6 +145,9 @@ NIC_EXTRA=",id=nic0"
 start_vm "$disk" "$RUN_DIR/serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
   -device ide-cd,drive=cdrom0,bootindex=2 \
+  -device qemu-xhci,id=xhci0 \
+  -drive "file=$usb_disk,format=qcow2,if=none,id=usbdata" \
+  -device usb-storage,drive=usbdata,bus=xhci0.0,removable=on \
   -device intel-hda -device hda-duplex,audiodev=noaudio -audiodev none,id=noaudio
 nic_link false ||
   { echo "Could not take the NIC's link down" >&2; exit 1; }
@@ -223,6 +235,10 @@ check "Bluetooth is enabled for the live desktop" try_ssh "systemctl is-enabled 
 check "disk and host-hibernate units are masked" try_ssh \
   'for u in systemd-hibernate-clear.service lvm2-monitor.service lvm2-lvmpolld.socket systemd-boot-random-seed.service; do [ "$(systemctl is-enabled "$u" 2>/dev/null || true)" = masked ] || exit 1; done'
 check "nothing on the machine's disk is mounted" try_ssh '! lsblk -nro MOUNTPOINTS /dev/vda | grep -q .'
+check "nothing on the attached removable USB drive is mounted" try_ssh \
+  '[ -b /dev/disk/by-label/TRYDATA ] && mounts=$(lsblk -nro MOUNTPOINTS /dev/disk/by-label/TRYDATA) && [ -z "$mounts" ]'
+check "omarchy-drive-automount is not running in Try" try_ssh \
+  '! pgrep -f "[/]omarchy-drive-automount"'
 # The session has no password, so nothing may ask for one.
 # Try asks no questions, so it keeps its clock right by itself: NTP, and the
 # timezone geo.omarchy.org gives for this network. It never writes the
@@ -247,4 +263,5 @@ check "pacman installs a package" try_ssh "sudo pacman -S --noconfirm --needed c
 
 stop_vm
 check "the machine's disk is unchanged" qemu-img compare -q "$RUN_DIR/machine-pristine.qcow2" "$disk"
+check "the removable USB drive is unchanged" qemu-img compare -q "$RUN_DIR/usb-data-pristine.qcow2" "$usb_disk"
 finish

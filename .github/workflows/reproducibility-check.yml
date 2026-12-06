@@ -1,7 +1,7 @@
 name: Reproducibility check
 
-# Manual two-build ISO SHA-256 check against a frozen package channel (rc or
-# stable). Builds the same ISO twice on two independent Namespace runners with
+# Manual two-build ISO SHA-256 check against a package channel (rc, stable, or
+# edge). Builds the same ISO twice on two independent Namespace runners with
 # one SOURCE_DATE_EPOCH (from the mirror's /lastsync), verifies both builds
 # saw identical repository database hashes, prints both SHA-256s, and fails if
 # they differ.
@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Frozen package channel to build from"
+        description: "Package channel to build from"
         type: choice
-        options: [rc, stable]
+        options: [rc, stable, edge]
         default: rc
       arch:
         description: "Target architecture"
@@ -54,7 +54,11 @@ jobs:
 
           entries=()
           for a in "${arches[@]}"; do
-            host="${CHANNEL}-mirror.omarchy.org"
+            if [[ $CHANNEL == edge ]]; then
+              host="mirror.omarchy.org"
+            else
+              host="${CHANNEL}-mirror.omarchy.org"
+            fi
             [[ $a != aarch64 ]] || host="arm-${host}"
             epoch=$(curl -fsSL --retry 3 "https://${host}/lastsync" | tr -d '[:space:]')
             [[ $epoch =~ ^[0-9]+$ ]] || { echo "::error::invalid /lastsync from ${host}: ${epoch}"; exit 1; }
@@ -95,15 +99,21 @@ jobs:
         run: |
           set -euo pipefail
           hash_repo_dbs() {
-            local repo url sha
+            local repo url sha host
             local -a urls=("https://pkgs.omarchy.org/${CHANNEL}/${ARCH}/omarchy.db")
+            if [[ $CHANNEL == edge ]]; then
+              host="mirror.omarchy.org"
+            else
+              host="${CHANNEL}-mirror.omarchy.org"
+            fi
             if [[ $ARCH == aarch64 ]]; then
+              host="arm-${host}"
               for repo in core extra alarm aur; do
-                urls+=("https://arm-${CHANNEL}-mirror.omarchy.org/aarch64/${repo}/${repo}.db")
+                urls+=("https://${host}/aarch64/${repo}/${repo}.db")
               done
             else
               for repo in core extra multilib; do
-                urls+=("https://${CHANNEL}-mirror.omarchy.org/${repo}/os/x86_64/${repo}.db")
+                urls+=("https://${host}/${repo}/os/x86_64/${repo}.db")
               done
             fi
             for url in "${urls[@]}"; do
@@ -116,7 +126,10 @@ jobs:
           hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs"
 
           args=(--arch "$ARCH" --no-cache --no-boot-offer)
-          [[ $CHANNEL != rc ]] || args+=(--rc)
+          case "$CHANNEL" in
+            rc) args+=(--rc) ;;
+            edge) args+=(--edge) ;;
+          esac
           [[ $FAST != true ]] || args+=(--fast)
           ./bin/omarchy-iso-make "${args[@]}"
 

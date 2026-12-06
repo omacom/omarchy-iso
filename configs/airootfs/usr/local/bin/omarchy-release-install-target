@@ -94,7 +94,9 @@ deactivate_vg_over() {
   command -v pvs >/dev/null && command -v vgchange >/dev/null || return 0
   # The caller may name the LVM logical volume (/dev/mapper/omarchy-root)
   # rather than the LUKS mapper under it, and pvs on an LV finds no volume
-  # group: walk the named device's ancestry and ask each device once.
+  # group. The physical volume is the cleartext mapper, which is a parent of
+  # the LV but a child of the LUKS mapper, so walk both directions (-s up,
+  # plain down the tree) and ask each device once.
   while IFS= read -r dev; do
     [[ -n $dev ]] || continue
     # Trim only the spaces around each name: tr -d would eat the final
@@ -103,7 +105,7 @@ deactivate_vg_over() {
       [[ -n $vg ]] || continue
       vgchange -an "$vg" >/dev/null 2>&1 || true
     done < <(pvs --noheadings -o vg_name "$dev" 2>/dev/null | sed 's/^ *//; s/ *$//' || true)
-  done < <(lsblk -nspo NAME "/dev/mapper/$mapper" 2>/dev/null | awk '!seen[$0]++')
+  done < <((lsblk -nspo NAME "/dev/mapper/$mapper"; lsblk -npo NAME "/dev/mapper/$mapper") 2>/dev/null | awk 'NF && !seen[$0]++')
 }
 
 close_failed=0

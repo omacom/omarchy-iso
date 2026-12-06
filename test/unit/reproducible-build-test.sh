@@ -209,13 +209,48 @@ if [[ -f "$ROOT/archiso/archiso/mkarchiso" ]]; then
   echo "ok - archiso submodule _build_iso_image anchor present"
 fi
 
-# 8. builder/build-root-image.sh keeps a unique Btrfs UUID so concurrent builds
-# sharing SOURCE_DATE_EPOCH never collide when mounting or deduplicating images.
-grep -qF 'mkfs.btrfs -q -L omarchy-root-image "$loop"' "$ROOT/builder/build-root-image.sh" ||
-  fail "build-root-image.sh must keep a unique UUID during mkfs.btrfs"
-! grep -qE '(mkfs\.btrfs|btrfstune).*[[:space:]]-U[[:space:]]' "$ROOT/builder/build-root-image.sh" ||
-  fail "build-root-image.sh must not assign a shared Btrfs UUID across concurrent builds"
-echo "ok - build-root-image.sh keeps a unique Btrfs UUID for concurrent builds"
+# 8. builder/build-root-image.sh builds the root Btrfs image offline via
+# mkfs.btrfs --rootdir --shrink with a deterministic UUIDv5 (root_image_uuid)
+# and DETERMINISTIC_SEED=1, and build-iso.sh probes/patches mkfs.btrfs for
+# reproducible --subvol support.
+grep -qF -- '--rootdir "$stage_parent" --shrink --subvol "rw:$IMAGE_SUBVOLUME" --compress "$IMAGE_COMPRESS"' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must populate the root image offline with mkfs.btrfs --rootdir --shrink"
+grep -qF 'SOURCE_DATE_EPOCH="$mkfs_epoch" DETERMINISTIC_SEED=1 "$mkfs_btrfs" "${mkfs_args[@]}" "$backing"' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must pass SOURCE_DATE_EPOCH=mkfs_epoch and DETERMINISTIC_SEED=1 to mkfs.btrfs"
+grep -qF 'ensure_reproducible_mkfs_btrfs' "$ROOT/builder/build-iso.sh" ||
+  fail "build-iso.sh must run ensure_reproducible_mkfs_btrfs"
+[[ -s "$ROOT/builder/btrfs-progs-v7.3-reproducible-subvol.patch" ]] ||
+  fail "missing builder/btrfs-progs-v7.3-reproducible-subvol.patch"
+mkdir -p "$work/uuid-a/var/lib/pacman/local/foo-1.0-1" "$work/uuid-a/var/lib/pacman/local/bar-2.0-1"
+mkdir -p "$work/uuid-b/var/lib/pacman/local/bar-2.0-1" "$work/uuid-b/var/lib/pacman/local/foo-1.0-1"
+mkdir -p "$work/uuid-c/var/lib/pacman/local/foo-1.0-2" "$work/uuid-c/var/lib/pacman/local/bar-2.0-1"
+(
+  fn_body=$(sed -n '/^root_image_uuid() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")
+  [[ -n $fn_body ]] || exit 1
+  eval "$fn_body"
+  u1=$(SOURCE_DATE_EPOCH="$EPOCH" root_image_uuid "$work/uuid-a")
+  u2=$(SOURCE_DATE_EPOCH="$EPOCH" root_image_uuid "$work/uuid-b")
+  u3=$(SOURCE_DATE_EPOCH="$EPOCH" root_image_uuid "$work/uuid-c")
+  u4=$(SOURCE_DATE_EPOCH=$((EPOCH + 1)) root_image_uuid "$work/uuid-a")
+  [[ $u1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || exit 2
+  [[ $u1 == "$u2" ]] || exit 3
+  [[ $u1 != "$u3" ]] || exit 4
+  [[ $u1 != "$u4" ]] || exit 5
+) || fail "root_image_uuid did not produce deterministic distinct UUIDv5 values"
+mkdir -p "$work/epoch-old" "$work/epoch-new"
+printf 'old\n' >"$work/epoch-old/a"
+printf 'pkg\n' >"$work/epoch-new/a"
+touch -d '@1699999000' "$work/epoch-old/a" "$work/epoch-old"
+touch -d '@1700000500' "$work/epoch-new/a"
+touch -d '@1700000000' "$work/epoch-new"
+(
+  fn_body=$(sed -n '/^mkfs_root_epoch() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")
+  [[ -n $fn_body ]] || exit 1
+  eval "$fn_body"
+  [[ $(SOURCE_DATE_EPOCH="$EPOCH" mkfs_root_epoch "$work/epoch-old") == "$EPOCH" ]] || exit 2
+  [[ $(SOURCE_DATE_EPOCH="$EPOCH" mkfs_root_epoch "$work/epoch-new") == 1700000500 ]] || exit 3
+) || fail "mkfs_root_epoch did not preserve packaged mtimes newer than SOURCE_DATE_EPOCH"
+echo "ok - build-root-image.sh uses offline mkfs.btrfs --rootdir with deterministic UUIDv5 and epoch"
 
 # 9. builder/build-root-image.sh rebuild_icon_caches() force-rebuilds every
 # icon theme cache with index.theme and skips directories without one.
@@ -252,7 +287,7 @@ echo "ok - rebuild_icon_caches force-rebuilds icon theme caches"
 
 # 10. builder/build-root-image.sh clamp_root_mtimes() clamps entries written
 # during the build to SOURCE_DATE_EPOCH while preserving packaged file mtimes.
-grep -qF 'clamp_root_mtimes "$mnt/$IMAGE_SUBVOLUME" "$build_start_epoch"' "$ROOT/builder/build-root-image.sh" ||
+grep -qF 'clamp_root_mtimes "$stage" "$build_start_epoch"' "$ROOT/builder/build-root-image.sh" ||
   fail "build-root-image.sh must call clamp_root_mtimes with build_start_epoch before shrinking"
 mkdir -p "$work/clamp/sub"
 printf 'old\n' >"$work/clamp/old.txt"
@@ -279,3 +314,43 @@ for p in "$work/clamp" "$work/clamp/sub" "$work/clamp/sub/new.txt" "$work/clamp/
     fail "clamp_root_mtimes did not clamp $p to $EPOCH (got $(stat -c %Y "$p"))"
 done
 echo "ok - clamp_root_mtimes clamps build-time root mtimes without altering packaged files"
+
+# 11. customize_airootfs.sh removes per-host NVMe identifiers (/etc/nvme/hostnqn
+# derives from the build host's DMI product_uuid).
+grep -qF '/etc/nvme/hostnqn' "$ROOT/configs/airootfs/root/customize_airootfs.sh" ||
+  fail "customize_airootfs.sh must remove /etc/nvme/hostnqn"
+echo "ok - customize_airootfs.sh strips per-host /etc/nvme/hostnqn"
+
+# 12. mkfs.btrfs --rootdir --shrink --subvol --compress preserves hardlinks,
+# symlinks, permissions (including setuid), mtimes, and xattrs.
+if command -v mkfs.btrfs >/dev/null && command -v btrfs >/dev/null; then
+  rm -rf "$work/meta-root" "$work/meta.img"
+  mkdir -p "$work/meta-root/omarchy-root/dir"
+  printf 'payload\n' >"$work/meta-root/omarchy-root/dir/a.txt"
+  chmod 0755 "$work/meta-root/omarchy-root/dir/a.txt"
+  ln "$work/meta-root/omarchy-root/dir/a.txt" "$work/meta-root/omarchy-root/dir/a-hard.txt"
+  ln -s a.txt "$work/meta-root/omarchy-root/dir/a-sym.txt"
+  printf 'suid\n' >"$work/meta-root/omarchy-root/dir/suid"
+  chmod 4755 "$work/meta-root/omarchy-root/dir/suid"
+  touch -h -d '@1699999000' "$work/meta-root/omarchy-root/dir/a.txt" \
+    "$work/meta-root/omarchy-root/dir/a-sym.txt" "$work/meta-root/omarchy-root/dir/suid"
+  has_xattr=0
+  if python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.omarchy", b"test")' \
+      "$work/meta-root/omarchy-root/dir/a.txt" 2>/dev/null; then
+    has_xattr=1
+  fi
+  : >"$work/meta.img"
+  SOURCE_DATE_EPOCH="$EPOCH" DETERMINISTIC_SEED=1 mkfs.btrfs -q -f -L omarchy-root-image \
+    -U 00000000-0000-5000-8000-000000000002 \
+    --rootdir "$work/meta-root" --shrink --subvol rw:omarchy-root --compress zstd:1 "$work/meta.img"
+  tree_dump=$(btrfs inspect-internal dump-tree "$work/meta.img")
+  grep -qF 'name: omarchy-root' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not create omarchy-root subvolume"
+  grep -qF 'mode 100755 links 2' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve hardlink nlink=2 and mode 0755"
+  grep -qF 'mode 104755 links 1' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve setuid mode 4755"
+  grep -qF 'mode 120777 links 1' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve symlink"
+  grep -qF 'mtime 1699999000.0' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve packaged mtime"
+  if (( has_xattr )); then
+    grep -qF 'name: user.omarchy' <<<"$tree_dump" || fail "mkfs.btrfs --rootdir did not preserve xattr"
+  fi
+  echo "ok - mkfs.btrfs --rootdir preserves subvolume, hardlinks, symlinks, modes, mtimes, and xattrs"
+fi

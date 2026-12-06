@@ -213,7 +213,7 @@ grep -Fq 'OMARCHY_HARDWARE_LAYERS="$build_cache_dir/airootfs/usr/share/omarchy-i
   fail "build-iso.sh does not pass the hardware layers to build-root-image.sh"
 cleanup=$(grep -n "^  # Only this build uses these; the installed system has no use for them.$" "$builder" | cut -d: -f1)
 packed=$(grep -n '^  build_hardware_layers$' "$builder" | cut -d: -f1)
-populated=$(grep -n '^  echo "Populating btrfs root image with' "$builder" | cut -d: -f1)
+populated=$(grep -n '^echo "Populating btrfs root image with' "$builder" | cut -d: -f1)
 [[ -n $cleanup && -n $packed && -n $populated ]] || fail "cannot find the build steps in build-root-image.sh"
 ((cleanup < packed && packed < populated)) || fail "the layers are not packed between the image's cleanup and its btrfs copy"
 echo "ok - build-iso.sh passes the layers, and they are packed from the image's final tree"

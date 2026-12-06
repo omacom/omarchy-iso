@@ -72,11 +72,10 @@ class CatalogTest(unittest.TestCase):
         self.catalogs = catalogs()
         self.english = self.catalogs["en"]
 
-    def test_translations_only_carry_english_keys_with_their_placeholders(self):
-        # A missing key is allowed and shows in English, so a new string never waits on 35 translations.
+    def test_translations_match_english_keys_and_placeholders(self):
         for code, catalog in self.catalogs.items():
             with self.subTest(code=code):
-                self.assertLessEqual(set(catalog), set(self.english))
+                self.assertEqual(set(catalog), set(self.english))
                 for key, text in catalog.items():
                     self.assertEqual(sorted(PLACEHOLDER.findall(text)), sorted(PLACEHOLDER.findall(self.english[key])), key)
 

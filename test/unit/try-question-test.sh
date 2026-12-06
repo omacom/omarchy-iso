@@ -139,6 +139,7 @@ console="$work/tty7"
   t() { printf '%s' "Starting"; }
   display_width() { printf '%s' "${#1}"; }
   i18n_console_font() { :; }
+  i18n_needs_kmscon() { return 1; }
   stty() {
     local n
     n=$(($(cat "$WORK/stty-calls" 2>/dev/null || echo 0) + 1))
@@ -168,6 +169,7 @@ rm -f "$work/stty-calls"
   t() { printf '%s' "Starting"; }
   display_width() { printf '%s' "${#1}"; }
   i18n_console_font() { :; }
+  i18n_needs_kmscon() { return 1; }
   stty() {
     local n
     n=$(($(cat "$WORK/stty-calls" 2>/dev/null || echo 0) + 1))
@@ -179,6 +181,28 @@ rm -f "$work/stty-calls"
   try_console
 ) 2>/dev/null || fail "try_console said the screen did not switch after it had"
 pass "a draw that fails after the switch still counts as on the starting console"
+
+# The starting console is a plain Linux VT with Terminus, not kmscon, so a
+# kmscon-only language (such as the cn preset) must fall back to English there
+# while keeping its loaded catalog in the caller for kmscon screens.
+console="$work/tty7-cjk"
+: >"$console"
+(
+  export WORK=$work PATH="$work/bin:$PATH" OMARCHY_KMSCON=1
+  # shellcheck disable=SC2034 # used by the try_console under test
+  LOGO_PATH="$work/logo.txt" LOGO_WIDTH=4 TRY_VT=7 TRY_CONSOLE=$console TRY_SCREEN="$work/run-cjk/console" language=zh-CN
+  # shellcheck source=../../configs/airootfs/usr/share/omarchy-iso/i18n.sh
+  source "$ROOT/configs/airootfs/usr/share/omarchy-iso/i18n.sh"
+  i18n_load zh-CN
+  i18n_console_font() { :; }
+  stty() { echo "24 80"; }
+  sleep() { :; }
+  eval "$try_console_source"
+  try_console
+  [[ $(t start.failed) == "无法启动 Omarchy 试用。未安装任何内容。" ]] || exit 9
+) || fail "try_console broke the caller catalog for a CJK language"
+grep -q "Starting Omarchy from this drive\.\.\." "$console" || fail "try_console drew non-ASCII CJK text onto the plain Linux VT: $(cat "$console")"
+pass "the starting console stays English for kmscon-only languages without resetting the caller catalog"
 
 # The welcome comes back after a Try that could not start, and only Install
 # carries on to the language. OEM media skip the welcome, and a cidata drive

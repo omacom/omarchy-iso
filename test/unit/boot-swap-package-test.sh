@@ -96,13 +96,27 @@ printf 'pkgname = omarchy-boot-systemd\ndepend = systemd\ndepend = systemd-ukify
 bsdtar -C "$work/pkg" --zstd -cf "$work/mirror/omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst" .PKGINFO
 touch "$work/mirror/omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst.sig"
 pacman() { echo "resolved:${*: -4}"; }
-boot_swap_package=omarchy-boot-systemd LOCAL_OMARCHY_BUILD=1 local_packages=(omarchy omarchy-boot-systemd)
+bake_systemd_boot=0 boot_swap_package=omarchy-boot-systemd LOCAL_OMARCHY_BUILD=1 local_packages=(omarchy omarchy-boot-systemd)
 offline_mirror_dir=$work/mirror online_pacman_conf=/dev/null installable_files=base-1-1-any.pkg.tar.zst
 eval "$shipping"
 [[ $installable_files == $'base-1-1-any.pkg.tar.zst\nomarchy-boot-systemd-1-1-x86_64.pkg.tar.zst\nresolved:systemd systemd-ukify efibootmgr some-new-dependency>=2' ]] ||
   fail "a local omarchy-boot-systemd does not ship with what it depends on: $installable_files"
 unset -f pacman
 echo "ok - a local omarchy-boot-systemd ships with every dependency it was built with"
+
+# When x86_64 bakes omarchy-boot-systemd into the root image, the offline mirror
+# ships omarchy-boot (Limine) instead for BIOS, Intel Macs, and protected mode.
+mkdir -p "$work/limine-pkg" "$work/limine-mirror"
+printf 'pkgname = omarchy-boot\ndepend = limine\ndepend = limine-mkinitcpio-hook\ndepend = limine-snapper-sync\ndepend = snapper\n' >"$work/limine-pkg/.PKGINFO"
+bsdtar -C "$work/limine-pkg" --zstd -cf "$work/limine-mirror/omarchy-boot-1-1-x86_64.pkg.tar.zst" .PKGINFO
+pacman() { echo "resolved:${*: -4}"; }
+bake_systemd_boot=1 boot_swap_package=omarchy-boot-systemd LOCAL_OMARCHY_BUILD=1 local_packages=(omarchy omarchy-boot omarchy-boot-systemd)
+offline_mirror_dir=$work/limine-mirror online_pacman_conf=/dev/null installable_files=base-1-1-any.pkg.tar.zst
+eval "$shipping"
+[[ $installable_files == $'base-1-1-any.pkg.tar.zst\nomarchy-boot-1-1-x86_64.pkg.tar.zst\nresolved:limine limine-mkinitcpio-hook limine-snapper-sync snapper' ]] ||
+  fail "a baked systemd-boot x86_64 ISO does not ship a local omarchy-boot with its Limine deps: $installable_files"
+unset -f pacman
+echo "ok - a baked systemd-boot x86_64 ISO ships omarchy-boot and its Limine dependencies in the offline mirror"
 
 # ------------------------------------------------------- the release rehearsal
 mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs" "$work/home" "$work/omarchy" "$work/pkgs"

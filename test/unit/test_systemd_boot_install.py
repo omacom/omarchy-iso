@@ -1,12 +1,14 @@
 """UEFI x86_64 installs boot through systemd-boot.
 
-The image carries Limine's stack (omarchy-boot), which BIOS installs keep. A
-UEFI install swaps it for omarchy-boot-systemd, puts systemd-boot on the ESP
-with an "Omarchy Boot" entry, writes the cmdline where systemd-boot's boot
-images read it, and has omarchy-boot-switch install build those images at the
-end. validate_boot checks what the firmware will find. Tested against a
-synthesised target and ESP, with pacman, arch-chroot and efibootmgr recorded
-instead of run.
+x86_64 ISOs bake omarchy-boot-systemd into the root image so UEFI installs skip
+pacman, while BIOS, Intel Mac, protected-mode, and explicit Limine installs swap
+it back to omarchy-boot from the offline mirror. Limine-baked ISOs (aarch64 and
+older channels) swap omarchy-boot for omarchy-boot-systemd on UEFI. Setup puts
+systemd-boot on the ESP with an "Omarchy Boot" entry, writes the cmdline where
+systemd-boot's boot images read it, and has omarchy-boot-switch install build
+those images at the end. validate_boot checks what the firmware will find.
+Tested against a synthesised target and ESP, with pacman, arch-chroot and
+efibootmgr recorded instead of run.
 """
 
 import hashlib
@@ -249,6 +251,30 @@ class SystemdBootInstallTest(unittest.TestCase):
             phases._install_systemd_boot_stack(self.ctx)
 
         self.assertEqual(db_seen_by_pacman, [b"recompressed-db-bytes"])
+
+    def test_baked_systemd_boot_in_root_image_skips_pacman_on_uefi_and_swaps_to_limine_when_needed(self):
+        # Root image already carries omarchy-boot-systemd and the offline mirror
+        # carries omarchy-boot instead of omarchy-boot-systemd.
+        (self.mirror / "omarchy-boot-systemd-1-1-x86_64.pkg.tar.zst").unlink()
+        self.write("var/lib/pacman/local/omarchy-boot-systemd-4.6.0-1/desc", "%NAME%\nomarchy-boot-systemd\n")
+        self.assertEqual(phases._boot_loader(self.ctx), "systemd-boot")
+
+        phases._install_systemd_boot_stack(self.ctx)
+        self.assertEqual(self.commands, [])
+
+        # On a Limine install (BIOS, Intel Mac, or explicit override), swap back
+        # from omarchy-boot-systemd to omarchy-boot.
+        phases._install_limine_boot_stack(self.ctx)
+        self.assertEqual(len(self.commands), 1)
+        swap = self.commands[0]
+        self.assertEqual(swap[:3], ["pacman", "--root", str(self.root)])
+        self.assertIn("--ask=4", swap)
+        self.assertIn("--hookdir", swap)
+        self.assertEqual(swap[-2:], ["-S", "omarchy-boot"])
+
+    def test_install_limine_boot_stack_is_a_noop_when_root_image_already_has_limine(self):
+        phases._install_limine_boot_stack(self.ctx)
+        self.assertEqual(self.commands, [])
 
     def test_the_loader_goes_on_the_esp_with_an_omarchy_boot_entry(self):
         self.write("usr/lib/systemd/boot/efi/systemd-bootx64.efi", "loader")

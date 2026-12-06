@@ -85,11 +85,26 @@ fi
 # stage-mounts the same filesystem under /run/omarchy-install during some
 # phases, and a mid-phase failure can leave one behind — the close would
 # then fail silently on a device the target-tree unmount never saw.
+#
+# A volume group built on the mapper holds it open just the same, so it is
+# deactivated first. lvm2 may not be on the image at all (a btrfs root has no
+# volume group), which is no error.
+deactivate_vg_over() {
+  local mapper=$1 vg
+  [[ -e /dev/mapper/$mapper ]] || return 0
+  command -v pvs >/dev/null && command -v vgchange >/dev/null || return 0
+  while read -r vg; do
+    [[ -n $vg ]] || continue
+    vgchange -an "$vg" >/dev/null 2>&1 || true
+  done < <(pvs --noheadings -o vg_name "/dev/mapper/$mapper" 2>/dev/null | tr -d '[:space:]' || true)
+}
+
 close_failed=0
 for mapper in "${mappers[@]}"; do
   while IFS= read -r mountpoint; do
     umount -R "$mountpoint" 2>/dev/null
   done < <(findmnt -rn -o TARGET -S "/dev/mapper/$mapper" 2>/dev/null)
+  deactivate_vg_over "$mapper"
   # Crypt mappings only — a foreign mapper under the target (or a stale name
   # passed as an argument) is not ours to tear down, and cryptsetup would
   # remove it without complaint. A missing mapper falls out here too, which

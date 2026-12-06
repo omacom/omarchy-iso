@@ -165,8 +165,15 @@ write_user_files() {{ echo '{{"users":[]}}' >user_credentials.json; }}
             target = config["disk_config"]["device_modifications"][0]
             self.assertEqual(target["device"], "/dev/nvme0n1")
             self.assertTrue(target["wipe"])
-            self.assertEqual(config["disk_config"]["disk_encryption"]["encryption_type"], "luks")
+            self.assertEqual(config["disk_config"]["disk_encryption"]["encryption_type"], "lvm_on_luks")
             self.assertNotIn("encryption_password", config["disk_config"]["disk_encryption"])
+            lvm = config["disk_config"]["lvm_config"]["vol_groups"][0]
+            self.assertEqual(lvm["name"], "omarchy")
+            self.assertEqual(lvm["volumes"][0]["fs_type"], "xfs")
+            self.assertEqual(lvm["volumes"][0]["mountpoint"], "/")
+            pv = config["disk_config"]["device_modifications"][0]["partitions"][1]["obj_id"]
+            self.assertEqual(lvm["lvm_pvs"], [pv])
+            self.assertEqual(config["disk_config"]["disk_encryption"]["partitions"], [pv])
             self.assertEqual(config["hostname"], "omarchy")
             self.assertEqual(config["timezone"], "UTC")
 

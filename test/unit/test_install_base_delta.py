@@ -115,6 +115,38 @@ class InstallBaseDeltaTest(unittest.TestCase):
         self.assertNotIn("vconsole", [c[0] for c in installer.calls if isinstance(c, tuple)])
         self.assertNotIn("kb", [c[0] for c in installer.calls if isinstance(c, tuple)])
 
+    def test_lvm_root_prepares_the_volume_filesystem_and_the_lvm_hook(self):
+        # An LVM-on-LUKS layout has no root partition to prepare: the root is
+        # the logical volume, and lvm2 goes before encrypt in the hooks.
+        class EncryptionType:
+            LVM_ON_LUKS = "lvm_on_luks"
+            LUKS_ON_LVM = "luks_on_lvm"
+
+        installer = Installer45(self.target(), [])
+        installer._hooks = ["base", "udev", "encrypt", "filesystems", "fsck"]
+        installer.add_additional_packages = lambda package: installer.calls.append(("add", package))
+        installer._prepare_encrypt = lambda before="filesystems": installer.calls.append(("encrypt", before))
+        volume = types.SimpleNamespace(fs_type="xfs", mountpoint=Path("/"))
+        installer._disk_config = types.SimpleNamespace(
+            lvm_config=types.SimpleNamespace(vol_groups=[types.SimpleNamespace(volumes=[volume])]),
+            device_modifications=[],
+        )
+        installer._disk_encryption = types.SimpleNamespace(partitions=[], encryption_type="lvm_on_luks")
+
+        arch = self.enterContext(adapter({
+            "archinstall.lib.pacman.config": {"PacmanConfig": PacmanConfig},
+            "archinstall.lib.models.device": {"EncryptionType": EncryptionType},
+        }, version="4.5"))
+        timer = types.SimpleNamespace(_time_step=lambda name: nullcontext())
+        self.enterContext(mock.patch.dict(sys.modules, {"orchestrator.phases_impl": timer}))
+        config = types.SimpleNamespace(mirror_config=None, pacman_config=None)
+        arch.install_base_delta(installer, config, hostname=None, locale_config=None)
+
+        self.assertIn(("add", "lvm2"), installer.calls)
+        self.assertIn(("prepare", "xfs"), installer.calls)
+        self.assertIn(("encrypt", "lvm2"), installer.calls)
+        self.assertIn("lvm2", installer._hooks)
+
     def test_non_prebuilt_locale_falls_through_to_set_locale(self):
         target = self.target()
         (target / "etc").mkdir()

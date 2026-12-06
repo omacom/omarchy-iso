@@ -29,6 +29,9 @@ Phase ordering (full-disk and protected/pre-mounted):
                              that at least one UEFI boot route exists, and
                              that the target keyring trusts its packages
     create_factory_snapshot→ joins the keyring unit, then snapshots @ as @factory
+    enroll_tpm2_disk_unlock→ on TPM2 hardware (non-deferred installs), enrolls
+                             automatic TPM2+PIN LUKS2 unlock and stages the
+                             first-login recovery key after @factory is taken
 """
 
 from __future__ import annotations
@@ -4168,8 +4171,12 @@ def _single_root_encrypted_partition(ctx: InstallContext, config) -> bool:
 
 
 def _provision_encryption_password(ctx: InstallContext) -> str | None:
-    disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
-    return disk_encryption.get("encryption_password") or ctx.user_credentials.get("encryption_password")
+    user_credentials = getattr(ctx, "user_credentials", None) or {}
+    if user_credentials.get("encryption_password"):
+        return user_credentials["encryption_password"]
+    user_configuration = getattr(ctx, "user_configuration", None) or {}
+    disk_encryption = (user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
+    return disk_encryption.get("encryption_password")
 
 
 def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> None:
@@ -7243,6 +7250,8 @@ FACTORY_SCRUB_PATHS = (
     "var/lib/omarchy/provisioning/authorized_keys",
     "var/lib/omarchy/provisioning/luks-key",
     "var/lib/omarchy/provisioning/luks-calibration.json",
+    "var/lib/omarchy/tpm2",
+    "var/lib/omarchy/tpm2.pending",
     "etc/omarchy/provisioning.key",
     "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf",
     "etc/cmdline.d/99-omarchy-provisioning-unlock.conf",
@@ -7256,6 +7265,329 @@ FACTORY_SCRUB_PATHS = (
 def _scrub_factory_snapshot(factory: Path) -> None:
     for rel in FACTORY_SCRUB_PATHS:
         (factory / rel).unlink(missing_ok=True)
+
+
+TPM2_SYSFS_DIR = Path("/sys/class/tpmrm")
+TPM2_CHIP_SYSFS_DIR = Path("/sys/class/tpm")
+TPM2_DEV_DIR = Path("/dev")
+
+
+def _has_tpm2_device() -> bool:
+    for base in (TPM2_SYSFS_DIR, TPM2_DEV_DIR):
+        try:
+            if any(base.glob("tpmrm*")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _tpm2_driver_modules() -> set[str]:
+    """Return kernel module names driving live TPM devices.
+
+    On Linux, /sys/class/tpmrm/tpmrmN/device points to the tpmN chip node,
+    whereas /sys/class/tpm/tpmN/device is the underlying bus device whose
+    driver/module symlink names the loadable kernel module (built-in drivers
+    have no module symlink and need no initramfs module).
+    """
+    mods: set[str] = set()
+    try:
+        entries = list(TPM2_CHIP_SYSFS_DIR.glob("tpm*"))
+    except OSError:
+        return mods
+    for entry in entries:
+        mod_link = entry / "device" / "driver" / "module"
+        try:
+            if mod_link.exists():
+                mods.add(mod_link.resolve().name.replace("-", "_"))
+        except OSError:
+            continue
+    return mods
+
+
+def _read_builtin_module_file(path: Path) -> set[str]:
+    mods: set[str] = set()
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line:
+                mods.add(Path(line).stem.replace("-", "_"))
+    except OSError:
+        return set()
+    return mods
+
+
+def _target_builtin_modules(target: Path, kver: str | None = None) -> set[str]:
+    modules_dir = target / "usr" / "lib" / "modules"
+    if kver:
+        return _read_builtin_module_file(modules_dir / kver / "modules.builtin")
+    try:
+        paths = sorted(modules_dir.glob("*/modules.builtin"))
+    except OSError:
+        return set()
+    if not paths:
+        return set()
+    # When an image does not declare a specific kernel release, treat a driver
+    # as built-in only if every installed kernel builds it in (fail closed).
+    per_kernel = [_read_builtin_module_file(path) for path in paths]
+    return set.intersection(*per_kernel)
+
+
+def _limine_omarchy_initrd_paths(esp: Path) -> list[tuple[Path, str | None]]:
+    """Extract initramfs module paths from Omarchy Linux entries in limine.conf."""
+    limine_conf = esp / "limine.conf"
+    if not limine_conf.is_file():
+        return []
+    entries: list[list[str]] = []
+    in_omarchy = False
+    current: list[str] | None = None
+    for line in limine_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+        header = re.match(r"^\s*(/+)(.*)$", line)
+        if header:
+            depth = len(header.group(1))
+            if depth == 1:
+                in_omarchy = header.group(2).lstrip("+ ").startswith("Omarchy")
+            current = [] if in_omarchy and depth == 2 else None
+            if current is not None:
+                entries.append(current)
+        elif current is not None:
+            current.append(line)
+
+    found: list[tuple[Path, str | None]] = []
+    seen: set[Path] = set()
+    for entry in map("\n".join, entries):
+        if not re.search(r"(?m)^\s*protocol:\s*linux\s*$", entry):
+            continue
+        for ref in re.findall(r"(?m)^\s*module_path:\s*(\S+)\s*$", entry):
+            rel = ref.removeprefix("boot():").split("#", 1)[0].lstrip("/")
+            candidate = esp / rel
+            if candidate.is_file() and candidate not in seen:
+                seen.add(candidate)
+                found.append((candidate, None))
+    return found
+
+
+def _target_boot_initrd_paths(ctx: InstallContext) -> list[tuple[Path, str | None]]:
+    """Locate the deployed boot image(s) (initramfs or UKI) and optional kernel
+    release paired with each image on the target."""
+    if _boot_loader(ctx) == "systemd-boot":
+        esp = ctx.target / _systemd_boot_esp_mount(ctx).lstrip("/")
+        images = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
+        search_roots = (images, esp) if images != esp else (esp,)
+
+        loader_conf = esp / "loader" / "loader.conf"
+        default_entry = None
+        if loader_conf.is_file():
+            for line in loader_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0] == "default":
+                    default_entry = parts[1].strip()
+        if default_entry:
+            entry_file = next(
+                (root / "loader" / "entries" / default_entry for root in search_roots
+                 if (root / "loader" / "entries" / default_entry).is_file()),
+                None,
+            )
+            if entry_file is not None:
+                kver: str | None = None
+                refs: list[str] = []
+                for line in entry_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) != 2:
+                        continue
+                    key, val = parts[0], parts[1].strip()
+                    if key == "version":
+                        kver = val
+                    elif key in ("initrd", "efi"):
+                        refs.append(val.lstrip("/"))
+                found: list[tuple[Path, str | None]] = []
+                for rel in refs:
+                    for root in search_roots:
+                        candidate = root / rel
+                        if candidate.is_file():
+                            found.append((candidate, kver))
+                            break
+                if found:
+                    return found
+
+        for root in search_roots:
+            ukis = _systemd_boot_ukis(ctx, root)
+            if ukis:
+                return [(uki, None) for uki in ukis]
+        return []
+
+    esp = ctx.target / _boot_intent(ctx)["esp_mount"].lstrip("/")
+    limine_initrds = _limine_omarchy_initrd_paths(esp)
+    if limine_initrds:
+        return limine_initrds
+    ukis = sorted((esp / "EFI" / "Linux").glob("*.efi"))
+    if ukis:
+        return [(uki, None) for uki in ukis]
+    return [(img, None) for img in sorted(esp.glob("initramfs-*.img"))]
+
+
+def _initramfs_members(image: Path) -> set[str] | None:
+    """List archive member paths inside a deployed initramfs or UKI (.efi)."""
+    if image.suffix == ".efi":
+        from .uki_cmdline import _HEADER_READ, _parse_pe_sections
+
+        try:
+            with image.open("rb") as fh:
+                parsed = _parse_pe_sections(fh.read(_HEADER_READ))
+                if parsed is None:
+                    return None
+                _, _, sections = parsed
+                initrd_sec = next((s for s in sections if s[0] == b".initrd"), None)
+                if initrd_sec is None:
+                    return None
+                _, virt_size, _, raw_size, raw_offset = initrd_sec
+                size = virt_size if 0 < virt_size <= raw_size else raw_size
+                if size <= 0:
+                    return None
+                fh.seek(raw_offset)
+                blob = fh.read(size)
+        except OSError:
+            return None
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="omarchy-tpm2-initrd-", suffix=".img", delete=False) as tmp:
+                tmp.write(blob)
+                tmp_path = Path(tmp.name)
+            res = subprocess.run(["lsinitcpio", "-l", str(tmp_path)], capture_output=True, text=True, check=False)
+        except OSError:
+            return None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+    else:
+        try:
+            res = subprocess.run(["lsinitcpio", "-l", str(image)], capture_output=True, text=True, check=False)
+        except OSError:
+            return None
+
+    if res.returncode != 0:
+        return None
+    return {line.strip().lstrip("/") for line in res.stdout.splitlines() if line.strip()}
+
+
+def _initramfs_module_names(members: set[str]) -> set[str]:
+    names: set[str] = set()
+    for member in members:
+        name = Path(member).name
+        for ext in (".zst", ".xz", ".gz"):
+            if name.endswith(ext):
+                name = name[: -len(ext)]
+                break
+        if name.endswith(".ko"):
+            names.add(name[:-3].replace("-", "_"))
+    return names
+
+
+def _runtime_supports_nosplash_tpm2_console(target: Path) -> bool:
+    plymouth = target / "usr" / "share" / "omarchy" / "default" / "splash" / "plymouth"
+    try:
+        return "OMARCHY_TPM2_TOKEN_PLUGIN" in plymouth.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def _deployed_initramfs_supports_tpm2(ctx: InstallContext) -> tuple[bool, str]:
+    if not _runtime_supports_nosplash_tpm2_console(ctx.target):
+        return False, "target runtime lacks no-splash TPM2 console fallback"
+
+    images = _target_boot_initrd_paths(ctx)
+    if not images:
+        return False, "no deployed boot image found"
+
+    live_drivers = _tpm2_driver_modules()
+    required_files = (
+        "usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so",
+        "usr/lib/omarchy-splash/answer",
+        "usr/lib/omarchy-splash/plymouth",
+    )
+
+    for image, kver in images:
+        members = _initramfs_members(image)
+        if members is None:
+            return False, f"could not inspect deployed boot image {image.name}"
+        missing_files = [path for path in required_files if path not in members]
+        if missing_files:
+            return False, f"deployed boot image {image.name} lacks {missing_files[0]}"
+        needed_drivers = live_drivers - _target_builtin_modules(ctx.target, kver)
+        if needed_drivers:
+            present_mods = _initramfs_module_names(members)
+            missing_mods = sorted(needed_drivers - present_mods)
+            if missing_mods:
+                return False, f"deployed boot image {image.name} lacks TPM driver {', '.join(missing_mods)}"
+
+    return True, ""
+
+
+def should_enroll_tpm2_disk_unlock(ctx: InstallContext) -> bool:
+    if getattr(ctx, "defer_provisioning", False):
+        return False
+    # Never wipe keyslots on caller-supplied pre_mounted_config LUKS volumes;
+    # only enroll volumes freshly formatted by this installer (full-disk or free-space).
+    if getattr(ctx, "is_protected", False) and free_space_plan(ctx) is None:
+        return False
+    if not getattr(ctx, "username", None):
+        return False
+    if not _provision_encryption_password(ctx):
+        return False
+    return _has_tpm2_device()
+
+
+def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
+    """Enroll automatic hardware-bound TPM2+PIN LUKS2 unlock and stage the
+    first-login recovery key for normal (non-deferred) installs on TPM2
+    hardware. Deferred installs enroll in omarchy-provision-owner at first boot.
+
+    Best-effort: omarchy-luks-tpm2 rolls back atomically on failure and keeps
+    the passphrase slot intact, so a skip or failure never aborts the install.
+    """
+    if not should_enroll_tpm2_disk_unlock(ctx):
+        return
+
+    tool = ctx.target / "usr" / "bin" / "omarchy-luks-tpm2"
+    if not (tool.is_file() or tool.is_symlink()):
+        info("› target runtime has no omarchy-luks-tpm2; keeping passphrase unlock")
+        return
+
+    try:
+        ok, reason = _deployed_initramfs_supports_tpm2(ctx)
+    except OSError as exc:
+        ok, reason = False, f"could not inspect boot images ({exc})"
+    if not ok:
+        info(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
+        return
+
+    _join_luks_keyslot_enroll(ctx)
+
+    password = _provision_encryption_password(ctx)
+    if not password:
+        return
+
+    payload = f"{password}\0{password}\0".encode("utf-8")
+    res = subprocess.run(
+        [
+            "arch-chroot",
+            str(ctx.target),
+            "env",
+            "OMARCHY_PATH=/usr/share/omarchy",
+            "/usr/bin/omarchy-luks-tpm2",
+            "enroll",
+            "--stage-for",
+            ctx.username,
+        ],
+        input=payload,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        info("› enrolled hardware-bound TPM2+PIN disk unlock and staged recovery key")
+    else:
+        info(f"› TPM2+PIN disk unlock skipped (exit {res.returncode}); keeping passphrase unlock")
 
 
 def _findmnt_value(path: Path, column: str) -> str | None:

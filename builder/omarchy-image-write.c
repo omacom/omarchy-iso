@@ -896,7 +896,7 @@ int main(int argc, char **argv)
 		return seal(argv[2], argv[4]);
 	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "write-squashfs")) {
 		long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-		int threads = cpus < 1 ? 1 : cpus > 16 ? 16 : cpus;
+		int threads = cpus < 4 ? 4 : cpus > 16 ? 16 : cpus;
 
 		if (argc == 5) {
 			char *end;

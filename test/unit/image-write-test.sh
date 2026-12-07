@@ -852,6 +852,32 @@ if grep -q "^drop" "$faulted_log"; then
 fi
 pass "a fully cached write leaves the page cache alone"
 
+# Default worker count floors at 4 threads (to overlap O_DIRECT writes and
+# serialized source reads on 1-2 core machines) and caps at 16, while an
+# explicit thread argument still overrides the default.
+cache all "$disk/image.sfs"
+while IFS=' ' read -r ncpus want; do
+  target "$work/target" 0
+  status=0
+  FAULT_NCPUS="$ncpus" LD_PRELOAD="$work/faults.so" timeout 30     "$plain" write-squashfs "$disk/image.sfs" "$work/target" 2>"$work/stderr" || status=$?
+  [[ $status == 0 ]] && cmp -s "$work/target" "$raw" && grep -q ", $want threads)" "$work/stderr" ||
+    fail "default thread count for $ncpus CPUs is $want" "status $status: $(cat "$work/stderr")"
+done <<'NCPUS'
+1 4
+2 4
+4 4
+8 8
+32 16
+NCPUS
+for explicit in 1 2; do
+  target "$work/target" 0
+  status=0
+  FAULT_NCPUS=2 LD_PRELOAD="$work/faults.so" timeout 30     "$plain" write-squashfs "$disk/image.sfs" "$work/target" "$explicit" 2>"$work/stderr" || status=$?
+  [[ $status == 0 ]] && cmp -s "$work/target" "$raw" && grep -q ", $explicit threads)" "$work/stderr" ||
+    fail "explicit $explicit threads overrides the default floor" "status $status: $(cat "$work/stderr")"
+done
+pass "default thread count floors at 4 and caps at 16, and explicit counts override it"
+
 # --- fuzz ----------------------------------------------------------------------
 # The parser on mutated images (image-write-fuzz.c): small ones, with 4 KiB
 # blocks, so that a run takes microseconds.

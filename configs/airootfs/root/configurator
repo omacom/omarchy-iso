@@ -704,6 +704,24 @@ user_step() {
   done
 }
 
+# STEP 2b: ENCRYPTION
+
+# Sets encrypt_disk (true|false); encrypted is the first choice, so Enter keeps
+# it. Returns gum's status: OMARCHY_FORM_BACK for Esc, OMARCHY_FORM_SIGNAL for
+# Ctrl+C. Deferred provisioning never asks: first boot re-keys the LUKS volume
+# with the new owner's password, so that install is always encrypted.
+encryption_form() {
+  local choice
+  step "$(t encryption.title)"
+  say "$(t encryption.detail)"
+  say --foreground 8 "$(t encryption.plain)"
+  echo
+  choice=$(gum choose --label-delimiter $'\t' --header "$(t encryption.header)" \
+    "$(t encryption.on)"$'\t'"true" \
+    "$(t encryption.off)"$'\t'"false") || return $?
+  encrypt_disk=$choice
+}
+
 # STEP 3: DISK
 
 get_disk_info() {
@@ -979,9 +997,12 @@ _EOF_
   password_hash_escaped=$(echo -n "$password_hash" | jq -Rsa)
   username_escaped=$(echo -n "$username" | jq -Rsa)
 
+  local encryption_password_line=""
+  $encrypt_disk && encryption_password_line="
+    \"encryption_password\": $password_escaped,"
+
   cat <<-_EOF_ >user_credentials.json
-{
-    "encryption_password": $password_escaped,
+{$encryption_password_line
     "root_enc_password": $password_hash_escaped,
     "users": [
         {
@@ -1043,8 +1064,9 @@ largest_free_region() {
       }'
 }
 
-# Confirm the install. Every install is encrypted: a machine that should boot
-# with nobody there turns on Passwordless Login (Setup > Security) instead.
+# Confirm the install. Encrypted unless the encryption step said otherwise: a
+# machine that should boot with nobody there can also keep encryption and turn
+# on Passwordless Login (Setup > Security).
 # Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
 confirm_install() {
   local heading="$1" prompt="$2" notice="${3:-}" warning_heading="${4:-}" warning_detail="${5:-}" confirm_status
@@ -1201,6 +1223,7 @@ write_free_space_config() {
         "input_xkb_layout": "${keyboard_xkb_layout:-}",
         "language": "$language",
         "mode": "protected",
+        "encrypt": $encrypt_disk,
         "target_mount": "/mnt",
         "boot": {
             "esp_mount": "/boot",
@@ -1503,11 +1526,17 @@ if [[ -z $resume_stage ]]; then
 fi
 
 # Normal install: keyboard (loaded above, so the LUKS passphrase is typed under
-# the right layout) → user → disk → install mode. The user step can unwind to
-# the language screen and arm deferral there, hence the second check.
-if ! $defer_provisioning; then
+# the right layout) → user → encryption → disk → install mode. The user step can
+# unwind to the language screen and arm deferral there, hence the checks after
+# it. Esc on the encryption screen goes back to the user step.
+encrypt_disk=true
+while ! $defer_provisioning; do
   user_step
-fi
+  $defer_provisioning && break
+  encryption_form && break
+  (( $? == OMARCHY_FORM_BACK )) || abort
+done
+$defer_provisioning && encrypt_disk=true
 
 if $defer_provisioning; then
   # Deferred provisioning: no user setup, and the keyboard is deferred to the machine's first
@@ -1584,6 +1613,9 @@ else
   encryption_password_line=",
             \"encryption_password\": $(echo -n "$password" | jq -Rsa)"
 fi
+if ! $encrypt_disk; then
+  disk_encryption_config=""
+else
 disk_encryption_config=$(cat <<-_EOF_
 ,
         "disk_encryption": {
@@ -1594,6 +1626,7 @@ disk_encryption_config=$(cat <<-_EOF_
         }
 _EOF_
 )
+fi
 
 cat <<-_EOF_ >user_configuration.json
 {
@@ -1609,6 +1642,7 @@ cat <<-_EOF_ >user_configuration.json
         "language": "$language",
         "mode": "full_disk",
         "defer_provisioning": $defer_provisioning,
+        "encrypt": $encrypt_disk,
         "target_mount": "/mnt",
         "boot": {
             "esp_mount": "/boot",

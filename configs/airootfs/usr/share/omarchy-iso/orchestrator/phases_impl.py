@@ -359,7 +359,7 @@ def prepare_install_target(ctx: InstallContext) -> None:
         validate_free_space_plan(ctx)
         return
     if ctx.is_protected:
-        if not _storage_intent(ctx).get("luks_uuid"):
+        if _encrypted(ctx) and not _storage_intent(ctx).get("luks_uuid"):
             raise RuntimeError(
                 "every install is encrypted, but this pre-mounted target names no LUKS volume "
                 "(omarchy_install.storage.luks_uuid)"
@@ -376,12 +376,22 @@ def prepare_install_target(ctx: InstallContext) -> None:
         _release_install_disk(ctx)
 
 
+def _encrypted(ctx) -> bool:
+    """Whether this install's root is LUKS. Encrypted unless the configurator
+    chose otherwise (omarchy_install.encrypt: false)."""
+    return getattr(ctx, "encrypt", True)
+
+
 def verify_disk_encryption(ctx: InstallContext) -> None:
-    """Every install is encrypted. A full-disk install is one archinstall
-    encrypts, so its JSON must ask for LUKS and its credentials carry the
-    passphrase: archinstall reads it from user_credentials.json, and a
-    disk_encryption block without one there formats no LUKS at all."""
+    """An encrypted full-disk install is one archinstall encrypts, so its JSON
+    must ask for LUKS and its credentials carry the passphrase: archinstall
+    reads it from user_credentials.json, and a disk_encryption block without
+    one there formats no LUKS at all. An unencrypted one must ask for none."""
     disk_encryption = (ctx.user_configuration.get("disk_config") or {}).get("disk_encryption") or {}
+    if not _encrypted(ctx):
+        if disk_encryption:
+            raise RuntimeError("this install is unencrypted, but user_configuration.json asks for disk_encryption")
+        return
     if disk_encryption.get("encryption_type") != "luks" or not disk_encryption.get("partitions"):
         raise RuntimeError(
             "every install is encrypted, but user_configuration.json has no LUKS "
@@ -3408,6 +3418,8 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
 
 
 def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
+    if not _encrypted(ctx):
+        return
     luks_uuid = _storage_intent(ctx)["luks_uuid"]
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,discard,no-read-workqueue\n")
@@ -3429,6 +3441,13 @@ CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
     storage = _storage_intent(ctx)
+    if not _encrypted(ctx):
+        # The partition itself, by its filesystem UUID: /dev/sdX names can
+        # change between boots, and there is no mapper to name.
+        return (
+            f"root=UUID={_blkid_uuid(_btrfs_root_device(ctx))} zswap.enabled=0 "
+            "rootflags=subvol=@ rw rootfstype=btrfs"
+        )
     return (
         f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
@@ -6367,9 +6386,12 @@ def configure_login(ctx: InstallContext) -> None:
     if not ctx.defer_provisioning:
         # The target's own, run from here on its tree rather than in a chroot.
         # Uncaptured, so a refusal ("no such user") shows in the install log.
+        # On an encrypted install the LUKS prompt is where the owner signs in,
+        # so the session starts by itself after it. Without one, nothing would
+        # stand between power-on and the desktop: the login screen asks.
         subprocess.run(
             [str(ctx.target / "usr" / "bin" / "omarchy-system-login"), "--root", str(ctx.target),
-             ctx.username, "--autologin"],
+             ctx.username, *(["--autologin"] if _encrypted(ctx) else [])],
             check=True,
         )
 
@@ -6693,6 +6715,8 @@ def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) 
             missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
             if missing:
                 raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
+    if not _encrypted(ctx):
+        return
     if not all("cryptdevice=" in cmdline for cmdline in cmdlines):
         raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
     # Where the install knows its LUKS volume, every image unlocks that one and
@@ -6722,7 +6746,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
 
     # cryptdevice= has to reach the next limine-mkinitcpio rebuild: through
     # the entry in limine.conf, or through /etc/kernel/cmdline.
-    if "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
+    if _encrypted(ctx) and "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
         raise RuntimeError(f"Encrypted install but neither {limine_conf} nor {kernel_cmdline} has cryptdevice=")
 
     default_limine = ctx.target / "etc" / "default" / "limine"
@@ -6736,7 +6760,7 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
             raise RuntimeError(f"{limine_binary} missing or empty")
 
         if not _limine_uki_enabled(config_text):
-            _validate_linux_boot_entry(esp_mount, limine_conf_text)
+            _validate_linux_boot_entry(esp_mount, limine_conf_text, encrypted=_encrypted(ctx))
         else:
             # Hardware packages (omarchy-hw-intel-ptl, …) can swap the configured
             # kernel out mid-install, so trust what's on disk over what we asked
@@ -6896,8 +6920,9 @@ def _validate_platform_boot_entries(limine_conf_text: str, arm_platform: str, ke
             )
 
 
-def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
-    """Check the kernel and initramfs that limine-entry-tool copied to the ESP."""
+def _validate_linux_boot_entry(esp_mount: Path, config_text: str, *, encrypted: bool = True) -> None:
+    """Check the kernel and initramfs that limine-entry-tool copied to the ESP.
+    On an encrypted install the entry has to unlock the root as well."""
     # limine-entry-tool writes an indented //<kernel> entry per kernel under
     # /+Omarchy; deeper entries belong to snapshots.
     entries: list[list[str]] = []
@@ -6921,7 +6946,7 @@ def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
         cmdline = re.search(r"(?m)^\s*cmdline:\s*(.*)$", entry)
         if not cmdline or not re.search(r"(?:^|\s)root=\S+", cmdline.group(1)):
             continue
-        if not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
+        if encrypted and not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
             continue
         kernel = re.findall(r"(?m)^\s*path:\s*(\S+)\s*$", entry)
         modules = re.findall(r"(?m)^\s*module_path:\s*(\S+)\s*$", entry)
@@ -7160,6 +7185,8 @@ def _validate_pre_mounted_filesystems(ctx: InstallContext) -> None:
     else:
         row(boot["esp_mount"], f"UUID={_blkid_uuid(_esp_device(ctx))}", "vfat")
 
+    if not _encrypted(ctx):
+        return
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     if not crypttab.exists():
         raise RuntimeError(f"{crypttab} missing")
@@ -7546,6 +7573,8 @@ def should_enroll_tpm2_disk_unlock(ctx: InstallContext) -> bool:
     # Never wipe keyslots on caller-supplied pre_mounted_config LUKS volumes;
     # only enroll volumes freshly formatted by this installer (full-disk or free-space).
     if getattr(ctx, "is_protected", False) and free_space_plan(ctx) is None:
+        return False
+    if not _encrypted(ctx):
         return False
     if not getattr(ctx, "username", None):
         return False

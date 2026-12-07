@@ -47,6 +47,8 @@ def build_phases(ctx: InstallContext):
         run_oem_setup,
         validate_boot,
         create_factory_snapshot,
+        should_enroll_tpm2_disk_unlock,
+        enroll_tpm2_disk_unlock,
     )
 
     return [
@@ -73,6 +75,10 @@ def build_phases(ctx: InstallContext):
         *([("Running OEM setup", run_oem_setup)] if oem_scripts(ctx) else []),
         ("Validating boot setup",      validate_boot),
         ("Creating factory snapshot",  create_factory_snapshot),
+        # Enrolled after @factory so the factory snapshot never carries this
+        # owner's /var/lib/omarchy/tpm2 state. Deferred installs enroll in
+        # omarchy-provision-owner on first boot instead.
+        *([("Securing disk unlock", enroll_tpm2_disk_unlock)] if should_enroll_tpm2_disk_unlock(ctx) else []),
     ]
 
 

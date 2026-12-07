@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Deterministic override for Arch's /usr/lib/initcpio/install/microcode:
+# upstream runs `find` without sorting, so GenuineIntel.bin and
+# AuthenticAMD.bin concatenate firmware blobs in host readdir() order and
+# differ across XFS, Btrfs, and ext4 (including distinct ext4 hash seeds).
+
+build() {
+    local vendor fwpath
+    local -A ucode_dir=([intel]=intel-ucode [amd]=amd-ucode)
+    local -A ucode_img=([intel]=intel-ucode.img [amd]=amd-ucode.img)
+    local -A ucode_bin=([intel]=GenuineIntel.bin [amd]=AuthenticAMD.bin)
+    local -A ucode_glob=([intel]='??-??-??' [amd]='*.bin')
+    local -a ucode_files
+
+    [[ $(uname -m) == @(i?86|x86_64) ]] || return 0
+
+    for vendor in intel amd; do
+        # shellcheck disable=SC2154 # _d_fwpath and EARLYROOT are set by mkinitcpio
+        for fwpath in "${_d_fwpath[@]}"; do
+            [[ ! -e "${EARLYROOT}/kernel/x86/microcode/${ucode_bin[$vendor]}" ]] || break
+            [[ -d "${fwpath}/${ucode_dir[$vendor]}" ]] || continue
+            mapfile -d '' -t ucode_files < <(set -o pipefail; LC_ALL=C.UTF-8 find "${fwpath}/${ucode_dir[$vendor]}" -maxdepth 1 -name "${ucode_glob[$vendor]}" -print0 | LC_ALL=C.UTF-8 sort -z)
+            wait "$!" || return 1
+            (( ${#ucode_files[@]} )) || continue
+            cat "${ucode_files[@]}" | add_file_early - "/kernel/x86/microcode/${ucode_bin[$vendor]}" 644
+            break
+        done
+
+        if [[ ! -e "${EARLYROOT}/kernel/x86/microcode/${ucode_bin[$vendor]}" && -r "/boot/${ucode_img[$vendor]}" ]]; then
+            LC_ALL=C.UTF-8 bsdtar -xOf "/boot/${ucode_img[$vendor]}" "kernel/x86/microcode/${ucode_bin[$vendor]}" | \
+                add_file_early - "/kernel/x86/microcode/${ucode_bin[$vendor]}" 644
+        fi
+    done
+}
+
+help() {
+    cat <<HELPEOF
+Adds Intel and AMD early microcode blobs to the live initramfs in sorted order.
+HELPEOF
+}

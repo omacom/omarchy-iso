@@ -354,3 +354,178 @@ if command -v mkfs.btrfs >/dev/null && command -v btrfs >/dev/null; then
   fi
   echo "ok - mkfs.btrfs --rootdir preserves subvolume, hardlinks, symlinks, modes, mtimes, and xattrs"
 fi
+
+# 13. Squashfs, dedup-airootfs, and hardware-layer tarballs exclude host xattrs
+# (XFS trusted.SGI_ACL_* and SELinux security.selinux) while preserving
+# security.capability and trusted.overlay.opaque.
+sed "s|/usr/bin/mksquashfs|echo|; s|^  bash .*dedup-airootfs.*|  :|" \
+  "$ROOT/builder/mksquashfs-shim/mksquashfs" >"$work/shim-mksquashfs"
+mkdir -p "$work/xattr-check/airootfs"
+shim_cmd=$(OMARCHY_ROOT_IMAGE=x bash "$work/shim-mksquashfs" "$work/xattr-check/airootfs" "$work/xattr-check/out.sfs")
+[[ $shim_cmd == *" -xattrs-exclude "* ]] || fail "mksquashfs-shim did not pass -xattrs-exclude"
+shim_regex=${shim_cmd##* -xattrs-exclude }
+shim_regex=${shim_regex%% *}
+try_regex=$(sed -n "s/.*-xattrs-exclude '\([^']*\)'.*/\1/p" "$ROOT/builder/build-try-layer.sh" | head -n1)
+[[ -n $try_regex ]] || fail "build-try-layer.sh did not pass -xattrs-exclude"
+
+for rx in "$shim_regex" "$try_regex"; do
+  for x in system.posix_acl_access system.posix_acl_default trusted.SGI_ACL_FILE trusted.SGI_ACL_DEFAULT security.selinux; do
+    grep -Eq "$rx" <<<"$x" || fail "regex '$rx' failed to exclude $x"
+  done
+  for x in security.capability trusted.overlay.opaque security.selinux_extra; do
+    grep -Eq "$rx" <<<"$x" && fail "regex '$rx' wrongly excluded $x"
+  done
+done
+for x in trusted.overlay.origin trusted.overlay.uuid trusted.overlay.impure; do
+  grep -Eq "$try_regex" <<<"$x" || fail "build-try-layer.sh regex '$try_regex' failed to exclude $x"
+done
+grep -Eq "$try_regex" <<<"trusted.overlay.origin2" && fail "build-try-layer.sh regex '$try_regex' was not anchored"
+
+if command -v mksquashfs >/dev/null; then
+  printf 'ok\n' >"$work/xattr-check/airootfs/file"
+  mksquashfs "$work/xattr-check/airootfs" "$work/xattr-check/shim.sfs" -noappend -quiet -xattrs-exclude "$shim_regex" >/dev/null ||
+    fail "mksquashfs rejected mksquashfs-shim regex: $shim_regex"
+  mksquashfs "$work/xattr-check/airootfs" "$work/xattr-check/try.sfs" -noappend -quiet -xattrs-exclude "$try_regex" >/dev/null ||
+    fail "mksquashfs rejected build-try-layer.sh regex: $try_regex"
+fi
+
+grep -qF -- "--xattrs-exclude='trusted.SGI_ACL_*'" "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh hardware-layer tar must exclude trusted.SGI_ACL_*"
+grep -qF -- "--xattrs-exclude='security.selinux'" "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh hardware-layer tar must exclude security.selinux"
+grep -qF 'trusted.SGI_ACL_' "$ROOT/builder/dedup-airootfs.sh" ||
+  fail "dedup-airootfs.sh xattrs() must ignore trusted.SGI_ACL_*"
+grep -qF 'security.selinux' "$ROOT/builder/dedup-airootfs.sh" ||
+  fail "dedup-airootfs.sh xattrs() must ignore security.selinux"
+echo "ok - squashfs, dedup-airootfs, and hardware-layer tarballs exclude XFS and SELinux host xattrs"
+
+# 14. build-iso.sh patches mkarchiso's unsorted readdir() paths (modalias.gz
+# and efiboot.img mcopy -s) so multi-kernel x86_64 ISOs match across XFS and ext4.
+grep -qF 'patch --batch --forward --fuzz=0 "$mkarchiso_command" </builder/archiso-reproducible-order.patch' "$ROOT/builder/build-iso.sh" ||
+  fail "build-iso.sh must apply archiso-reproducible-order.patch"
+cat >"$work/mkarchiso-v92" <<'EOF'
+_f_modalias() {
+    if [[ -e "${isofs_dir}/boot/syslinux/hdt.c32" ]]; then
+        install -d -m 0755 -- "${isofs_dir}/boot/syslinux/hdt"
+        if [[ -e "${pacstrap_dir}/usr/share/hwdata/pci.ids" ]]; then
+            gzip -cn9 "${pacstrap_dir}/usr/share/hwdata/pci.ids" > \
+                "${isofs_dir}/boot/syslinux/hdt/pciids.gz"
+        fi
+        find "${pacstrap_dir}/usr/lib/modules" -name 'modules.alias' -print -exec gzip -cn9 '{}' ';' -quit > \
+            "${isofs_dir}/boot/syslinux/hdt/modalias.gz"
+    fi
+
+    # Add other aditional/extra files to ${install_dir}/boot/
+}
+_f_efiboot() {
+    # Create a FAT image for the EFI system partition
+    _make_efibootimg
+
+    # Copy GRUB and the UEFI shell to the EFI system partition (the El Torito UEFI boot image).
+    # These files will actually be used by the firmware to launch the boot loader.
+    mcopy -s -i "${efibootimg}" "${efiboot_files[@]}" '::/'
+
+    _msg_info "Done! GRUB set up for UEFI booting successfully."
+}
+EOF
+patch --batch --forward --fuzz=0 "$work/mkarchiso-v92" <"$ROOT/builder/archiso-reproducible-order.patch" >/dev/null ||
+  fail "archiso-reproducible-order.patch did not apply cleanly"
+bash -O extglob -n "$work/mkarchiso-v92" || fail "patched mkarchiso fixture failed bash -n"
+
+# Execute both patched functions to verify deterministic LC_ALL=C ordering.
+mkdir -p "$work/m14/pacstrap/usr/lib/modules/6.1-t2" \
+         "$work/m14/pacstrap/usr/lib/modules/6.1-omarchy" \
+         "$work/m14/isofs/boot/syslinux" \
+         "$work/m14/isofs/EFI/BOOT"
+: >"$work/m14/isofs/boot/syslinux/hdt.c32"
+printf 'alias omarchy-first\n' >"$work/m14/pacstrap/usr/lib/modules/6.1-omarchy/modules.alias"
+printf 'alias t2-second\n' >"$work/m14/pacstrap/usr/lib/modules/6.1-t2/modules.alias"
+printf 'x64\n' >"$work/m14/isofs/EFI/BOOT/BOOTx64.EFI"
+printf 'ia32\n' >"$work/m14/isofs/EFI/BOOT/BOOTIA32.EFI"
+printf 'shell\n' >"$work/m14/isofs/shellx64.efi"
+(
+  # shellcheck source=/dev/null
+  source "$work/mkarchiso-v92"
+  # shellcheck disable=SC2034 # consumed by sourced _f_modalias
+  pacstrap_dir="$work/m14/pacstrap"
+  isofs_dir="$work/m14/isofs"
+  # shellcheck disable=SC2034 # consumed by sourced _f_efiboot
+  efibootimg="$work/m14/efiboot.img"
+  # shellcheck disable=SC2034 # consumed by sourced _f_efiboot
+  efiboot_files=("$isofs_dir/EFI" "$isofs_dir/shellx64.efi")
+  _make_efibootimg() { :; }
+  _msg_info() { :; }
+  mmd() { printf 'mmd %s\n' "$3" >>"$work/m14/fat.log"; }
+  mcopy() { printf 'mcopy %s\n' "$4" >>"$work/m14/fat.log"; }
+  _f_modalias
+  _f_efiboot
+)
+gzip -t "$work/m14/isofs/boot/syslinux/hdt/modalias.gz" || fail "patched modalias.gz is not valid gzip"
+[[ $(gzip -dc "$work/m14/isofs/boot/syslinux/hdt/modalias.gz") == "alias omarchy-first" ]] ||
+  fail "patched modalias.gz did not pick LC_ALL=C-first modules.alias"
+expected_fat=$(printf '%s\n' \
+  "mmd ::/EFI" \
+  "mmd ::/EFI/BOOT" \
+  "mcopy ::/EFI/BOOT/BOOTIA32.EFI" \
+  "mcopy ::/EFI/BOOT/BOOTx64.EFI" \
+  "mcopy ::/shellx64.efi")
+[[ $(cat "$work/m14/fat.log") == "$expected_fat" ]] ||
+  fail "patched efiboot copy order was not LC_ALL=C sorted: $(cat "$work/m14/fat.log")"
+echo "ok - archiso-reproducible-order.patch sorts modalias.gz and efiboot.img deterministically"
+
+# 15. sanitize_pacman_log normalizes host kernel versions (kernel-modules-hook)
+# and the non-Landlock pacman wrapper argv across different build hosts.
+mkdir -p "$work/paclog"
+cat >"$work/paclog/host-a.log" <<'EOF'
+[2026-12-07T01:30:00+0000] [PACMAN] Running '/usr/bin/pacman --disable-sandbox -b /tmp/omarchy-root-image.AAAAAA/rootdir/omarchy-root//var/lib/pacman/ --config=/tmp/pacman.conf.111111 -Sy base'
+[2026-12-07T01:30:01+0000] [ALPM-SCRIPTLET] /tmp/alpm_AAA111/.INSTALL: line 2: ok
+[2026-12-07T01:30:02+0000] [ALPM-SCRIPTLET] + KVER=7.0.0-42-generic
+[2026-12-07T01:30:02+0000] [ALPM-SCRIPTLET] + test -e /usr/lib/modules/backup/7.0.0-42-generic
+[2026-12-07T01:30:02+0000] [ALPM-SCRIPTLET] PKVER=1.2.3
+EOF
+cat >"$work/paclog/host-b.log" <<'EOF'
+[2026-12-07T02:45:12+0000] [PACMAN] Running 'pacman -b /tmp/omarchy-root-image.BBBBBB/rootdir/omarchy-root//var/lib/pacman/ --config=/tmp/pacman.conf.222222 -Sy base'
+[2026-12-07T02:45:13+0000] [ALPM-SCRIPTLET] /tmp/alpm_BBB222/.INSTALL: line 2: ok
+[2026-12-07T02:45:14+0000] [ALPM-SCRIPTLET] + KVER=6.12.5-arch1-1
+[2026-12-07T02:45:14+0000] [ALPM-SCRIPTLET] + test -e /usr/lib/modules/backup/6.12.5-arch1-1
+[2026-12-07T02:45:14+0000] [ALPM-SCRIPTLET] PKVER=1.2.3
+EOF
+(
+  eval "$(sed -n '/^sanitize_pacman_log()/,/^}/p' "$ROOT/builder/build-root-image.sh")"
+  SOURCE_DATE_EPOCH="$EPOCH" sanitize_pacman_log "$work/paclog/host-a.log" /tmp/omarchy-root-image.AAAAAA
+  SOURCE_DATE_EPOCH="$EPOCH" sanitize_pacman_log "$work/paclog/host-b.log" /tmp/omarchy-root-image.BBBBBB
+)
+cmp -s "$work/paclog/host-a.log" "$work/paclog/host-b.log" ||
+  fail "sanitize_pacman_log output differed across host kernels/Landlock wrappers"
+grep -qF '+ KVER=host-kernel' "$work/paclog/host-a.log" ||
+  fail "sanitize_pacman_log did not normalize KVER="
+grep -qF '/usr/lib/modules/backup/host-kernel' "$work/paclog/host-a.log" ||
+  fail "sanitize_pacman_log did not normalize /usr/lib/modules/backup/<kver>"
+grep -qF "Running 'pacman -b " "$work/paclog/host-a.log" ||
+  fail "sanitize_pacman_log did not normalize Landlock pacman wrapper argv"
+echo "ok - sanitize_pacman_log normalizes host kernel and Landlock pacman wrapper"
+grep -qF 'PKVER=1.2.3' "$work/paclog/host-a.log" ||
+  fail "sanitize_pacman_log over-matched PKVER="
+
+# 16. Live initramfs microcode override concatenates firmware blobs in sorted order.
+mkdir -p "$work/ucode/fw/intel-ucode" "$work/ucode/fw/amd-ucode" "$work/ucode/early/kernel/x86/microcode"
+printf 'B-intel' >"$work/ucode/fw/intel-ucode/06-8e-09"
+printf 'A-intel' >"$work/ucode/fw/intel-ucode/06-55-07"
+printf 'B-amd' >"$work/ucode/fw/amd-ucode/microcode_amd_fam19h.bin"
+printf 'A-amd' >"$work/ucode/fw/amd-ucode/microcode_amd.bin"
+(
+  shopt -s extglob
+  # shellcheck source=configs/airootfs/etc/initcpio/install/microcode
+  source "$ROOT/configs/airootfs/etc/initcpio/install/microcode"
+  # shellcheck disable=SC2034 # read by sourced microcode build()
+  _d_fwpath=("$work/ucode/fw")
+  EARLYROOT="$work/ucode/early"
+  uname() { printf 'x86_64\n'; }
+  add_file_early() { cat >"$EARLYROOT/$2"; }
+  build
+)
+[[ $(cat "$work/ucode/early/kernel/x86/microcode/GenuineIntel.bin") == "A-intelB-intel" ]] ||
+  fail "microcode hook did not concatenate Intel blobs in LC_ALL=C order"
+[[ $(cat "$work/ucode/early/kernel/x86/microcode/AuthenticAMD.bin") == "A-amdB-amd" ]] ||
+  fail "microcode hook did not concatenate AMD blobs in LC_ALL=C order"
+echo "ok - live initramfs microcode hook concatenates blobs in sorted order"

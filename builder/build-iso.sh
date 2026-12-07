@@ -250,6 +250,9 @@ else
   mkarchiso_command=/tmp/mkarchiso-x86_64
   cp "$(command -v mkarchiso)" "$mkarchiso_command"
   patch --batch --forward --fuzz=0 "$mkarchiso_command" </builder/archiso-valid-gpt.patch
+  # mkarchiso relies on unsorted readdir() order for modalias.gz (find ... -quit)
+  # and efiboot.img (mcopy -s), which differs between XFS and ext4 build hosts.
+  patch --batch --forward --fuzz=0 "$mkarchiso_command" </builder/archiso-reproducible-order.patch
   chmod 0755 "$mkarchiso_command"
 fi
 

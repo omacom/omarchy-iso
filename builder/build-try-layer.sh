@@ -659,9 +659,10 @@ try_mksquashfs_opts=(-processors "$try_mksquashfs_procs" -mem "$try_mksquashfs_m
 # a 0:0 character device; both must survive for the layer to hide what it
 # deleted. $upper is unmounted and read-only now, so packing omarchy-try.sfs
 # can overlap with the read-only driver_layer overlays below.
-# Drop kernel-generated build-host overlayfs tracking xattrs (origin/uuid/impure)
-# while keeping trusted.overlay.opaque and capability xattrs.
-try_mksquashfs_opts+=(-xattrs-exclude '^trusted\.overlay\.(origin|uuid|impure)$')
+# Drop build-host overlayfs tracking xattrs (origin/uuid/impure), POSIX ACLs,
+# XFS SGI ACL xattrs, and SELinux labels while keeping trusted.overlay.opaque
+# and capability xattrs.
+try_mksquashfs_opts+=(-xattrs-exclude '^(trusted\.overlay\.(origin|uuid|impure)$|system\.posix_acl_|trusted\.SGI_ACL_|security\.selinux$)')
 mksquashfs "$upper" "$output" -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet &
 try_sfs_pid=$!
 try_bg_pids+=("$try_sfs_pid")

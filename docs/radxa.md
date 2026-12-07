@@ -27,7 +27,7 @@ Update the board to Radxa EDK2 BIOS `1.3.3` or newer on Orion O6 (`1.3.1` or new
    ```
 
 2. Plug the stick into the board, power it on, open the EDK2 boot manager and pick the USB stick. It boots straight into the installer on DisplayPort/HDMI.
-3. Complete the installer as usual, including full-disk encryption, remove the stick when prompted and reboot into the Omarchy desktop.
+3. Complete the installer as usual, with disk encryption on (the default), remove the stick when prompted and reboot into the Omarchy desktop.
 
 ## Boot menus
 

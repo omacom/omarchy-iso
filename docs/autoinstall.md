@@ -62,6 +62,6 @@ qm start 101
 
 Boot order is disk first: the empty disk falls through to the ISO on the first boot, and the installed system boots from disk afterwards. The machine reboots into Omarchy on its own when the install finishes.
 
-An autoinstall is not fully unattended: the LUKS passphrase prompt still needs someone at every boot. A machine that must boot by itself turns on Passwordless Login (Setup > Security, or `omarchy-setup-security-passwordless-login`), which puts a key in the initramfs.
+An encrypted autoinstall is not fully unattended: the LUKS passphrase prompt still needs someone at every boot. A machine that must boot by itself turns on Passwordless Login (Setup > Security, or `omarchy-setup-security-passwordless-login`), which puts a key in the initramfs.
 
 `omarchy_install.language` in `user_configuration.json` takes a code from Omarchy's language registry, like `da` or `ja`, and becomes the installed system's language. Leave it out, or set `en`, for English.

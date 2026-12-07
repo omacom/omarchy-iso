@@ -12,6 +12,7 @@
  *   FAULT="alloc 3"                the fourth malloc, calloc, realloc or posix_memalign fails
  *   FAULT_LOG=FILE                 appends "open FLAGS", "pwrite", "fsync" and "drop OFFSET SIZE"
  *                                  (POSIX_FADV_DONTNEED on the image) as they happen
+ *   FAULT_TRACE=FILE               appends "fadvise ADVICE" and "pread OFFSET" on the image
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -30,22 +31,37 @@
 
 #define REAL(name) ((__typeof__(&name))dlsym(RTLD_NEXT, #name))
 
-static void record(const char *fmt, ...)
+static void record_to(const char *env, const char *fmt, va_list ap)
 {
-	const char *path = getenv("FAULT_LOG");
+	const char *path = getenv(env);
 	char line[64];
-	va_list ap;
 	int fd, n;
 
 	if (!path)
 		return;
-	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
 	fd = REAL(open)(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
 	if (fd < 0 || write(fd, line, n) != n)
 		abort();
 	close(fd);
+}
+
+static void record(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	record_to("FAULT_LOG", fmt, ap);
+	va_end(ap);
+}
+
+static void trace(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	record_to("FAULT_TRACE", fmt, ap);
+	va_end(ap);
 }
 
 /* The fault for this call of `call`, NULL for none. */
@@ -97,6 +113,8 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off)
 	static atomic_int count;
 	const char *kind = fault("pread", &count);
 
+	if (getenv("FAULT_TRACE") && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
+		trace("pread %lld\n", (long long)off);
 	if (!kind)
 		return REAL(pread)(fd, buf, n, off);
 	if (!strcmp(kind, "zero"))
@@ -167,8 +185,16 @@ int mincore(void *addr, size_t n, unsigned char *vec)
 
 int posix_fadvise(int fd, off_t off, off_t n, int advice)
 {
-	if (advice == POSIX_FADV_DONTNEED && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
-		record("drop %lld %lld\n", (long long)off, (long long)n);
+	if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+		if (advice == POSIX_FADV_DONTNEED) {
+			record("drop %lld %lld\n", (long long)off, (long long)n);
+			trace("fadvise DONTNEED\n");
+		} else if (advice == POSIX_FADV_RANDOM) {
+			trace("fadvise RANDOM\n");
+		} else if (advice == POSIX_FADV_SEQUENTIAL) {
+			trace("fadvise SEQUENTIAL\n");
+		}
+	}
 	return REAL(posix_fadvise)(fd, off, n, advice);
 }
 

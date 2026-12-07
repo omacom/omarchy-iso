@@ -581,11 +581,12 @@ static uint64_t target_size(int fd, const char *path)
 /*
  * The order to write the frames in: the ones whose compressed bytes the page
  * cache already holds first, then the rest in file order. On a machine whose
- * RAM cannot hold the whole image, the boot-time verify leaves only part of it
- * cached; written in file order, the reads of the uncached frames would evict
- * those pages before their turn came, and the medium would be read twice over.
- * The uncached frames are then read sequentially, so the kernel reads ahead
- * and drops each page once it has been decoded.
+ * RAM cannot hold the whole image, the boot-time verify leaves only the tail
+ * cached; walking those cached frames newest-first (descending) without
+ * sequential readahead avoids evicting the warm tail from its oldest LRU edge
+ * if startup allocations already trimmed the front of it. The uncached frames
+ * are then read sequentially, so the kernel reads ahead and drops each page
+ * once it has been decoded.
  */
 static int frame_cached(const unsigned char *vec, const struct frame *f, size_t page)
 {
@@ -629,6 +630,13 @@ static void plan_order(unsigned char *vec)
 			if (frame_cached(vec, &frames[k], page))
 				order[n++] = k;
 		cached_frames = n;
+		if (cached_frames > 0 && cached_frames < nframes) {
+			for (k = 0; k < cached_frames / 2; k++) {
+				size_t tmp = order[k];
+				order[k] = order[cached_frames - 1 - k];
+				order[cached_frames - 1 - k] = tmp;
+			}
+		}
 		for (k = 0; k < nframes; k++)
 			if (!frame_cached(vec, &frames[k], page))
 				order[n++] = k;
@@ -752,7 +760,6 @@ static int write_image(const char *path, const char *target, int threads)
 	 */
 	munmap((void *)image, size);
 	image = NULL;
-	posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
 	/*
 	 * O_DIRECT, so the data goes straight to the drive instead of piling up
@@ -782,13 +789,13 @@ static int write_image(const char *path, const char *target, int threads)
 		 * under read_mu while workers decode and pwrite() in parallel.
 		 */
 		if (cached_frames > 0) {
+			posix_fadvise(src_fd, 0, 0, POSIX_FADV_RANDOM);
 			started = run_stage(threads, 0, cached_frames, 0, progress);
-			if (!atomic_load(&failed)) {
+			if (!atomic_load(&failed))
 				posix_fadvise(src_fd, 0, 0, POSIX_FADV_DONTNEED);
-				posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-			}
 		}
 		if (!atomic_load(&failed)) {
+			posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 			int s2 = run_stage(threads, cached_frames, nframes, 1, progress);
 
 			if (s2 > started)

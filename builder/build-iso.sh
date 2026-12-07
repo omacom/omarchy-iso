@@ -16,12 +16,20 @@ export SOURCE_DATE_EPOCH
 OMARCHY_ISO_REF="${OMARCHY_ISO_REF:-quattro}"
 OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
-OMARCHY_KERNEL="${OMARCHY_KERNEL:-linux-omarchy}"
 # A Snapdragon image (--snapdragon) is the aarch64 image plus what only the
 # Snapdragon laptops need: the live UKI with their device trees, the Qualcomm
 # firmware and its tools, and every OEM's signed firmware package, over 1 GiB.
 # The plain aarch64 image, for NVIDIA and Raspberry Pi boards, carries none of it.
 OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}"
+# A CIX Sky1 image (--cix) boots linux-omarchy-cix for Radxa Orion O6 / O6N and
+# keeps board-specific display handoff, CMA/clock flags, and Mali firmware off
+# the plain aarch64 image while Sky1 remains out-of-tree.
+OMARCHY_CIX="${OMARCHY_CIX:-}"
+if [[ -n $OMARCHY_CIX ]]; then
+  OMARCHY_KERNEL="${OMARCHY_KERNEL:-linux-omarchy-cix}"
+else
+  OMARCHY_KERNEL="${OMARCHY_KERNEL:-linux-omarchy}"
+fi
 # profiledef.sh reads these in the mkarchiso environment.
 export OMARCHY_ARCH OMARCHY_KERNEL OMARCHY_OEM_INSTALL OMARCHY_PRESET OMARCHY_FAST_COMPRESSION
 
@@ -74,8 +82,14 @@ case "$OMARCHY_ARCH" in
     ;;
   aarch64)
     online_pacman_conf="/configs/pacman-online-aarch64-${OMARCHY_MIRROR}.conf"
-    # One image serves every board, on one kernel.
-    if [[ $OMARCHY_KERNEL != linux-omarchy ]]; then
+    # Each aarch64 variant boots one fixed kernel: linux-omarchy-cix on --cix,
+    # linux-omarchy everywhere else.
+    if [[ -n $OMARCHY_CIX ]]; then
+      if [[ $OMARCHY_KERNEL != linux-omarchy-cix ]]; then
+        echo "ERROR: CIX builds boot linux-omarchy-cix (got '$OMARCHY_KERNEL')" >&2
+        exit 1
+      fi
+    elif [[ $OMARCHY_KERNEL != linux-omarchy ]]; then
       echo "ERROR: aarch64 builds boot linux-omarchy (got '$OMARCHY_KERNEL')" >&2
       exit 1
     fi
@@ -95,6 +109,14 @@ case "$OMARCHY_ARCH" in
 esac
 if [[ -n $OMARCHY_SNAPDRAGON && $OMARCHY_ARCH != aarch64 ]]; then
   echo "ERROR: a Snapdragon image is an aarch64 image (got '$OMARCHY_ARCH')" >&2
+  exit 1
+fi
+if [[ -n $OMARCHY_CIX && $OMARCHY_ARCH != aarch64 ]]; then
+  echo "ERROR: a CIX image is an aarch64 image (got '$OMARCHY_ARCH')" >&2
+  exit 1
+fi
+if [[ -n $OMARCHY_SNAPDRAGON && -n $OMARCHY_CIX ]]; then
+  echo "ERROR: OMARCHY_SNAPDRAGON and OMARCHY_CIX cannot be combined" >&2
   exit 1
 fi
 
@@ -443,7 +465,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   rm -f "$build_cache_dir/airootfs/etc/mkinitcpio.d/linux.preset" "$build_cache_dir/airootfs/etc/mkinitcpio.d/linux-t2.preset"
   # Drops the x86-only microcode/memdisk hooks and adds the Tegra/MediaTek
   # I2C-HID keyboard modules.
-  configure_archiso_aarch64_mkinitcpio "$build_cache_dir/airootfs/etc/mkinitcpio.conf.d/archiso.conf"
+  configure_archiso_aarch64_mkinitcpio "$build_cache_dir/airootfs/etc/mkinitcpio.conf.d/archiso.conf" "$OMARCHY_CIX"
   # The initramfs waits for the live medium only on x86_64 (configs/airootfs/
   # etc/initcpio/hooks/udev); the aarch64 boards keep the full settle, which
   # the Qualcomm firmware staging before media discovery was proven with.
@@ -473,6 +495,9 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
     install -Dm0755 /builder/qualcomm/early-startup "$build_cache_dir/airootfs/usr/lib/initcpio/hooks/qcom_early_startup"
     install -Dm0644 /builder/qualcomm/early-firmware.py "$build_cache_dir/airootfs/usr/lib/initcpio/qcom-early-firmware.py"
   fi
+  if [[ -n $OMARCHY_CIX ]]; then
+    install -Dm0755 /builder/radxa/live-display-install "$build_cache_dir/airootfs/usr/lib/initcpio/install/omarchy-radxa-orion-live"
+  fi
   install -Dm0755 /builder/qualcomm/quiet-efivars-install "$build_cache_dir/airootfs/usr/lib/initcpio/install/omarchy_quiet_efivars"
   rm -rf "$build_cache_dir/syslinux" "$build_cache_dir/efiboot"
 else
@@ -493,7 +518,7 @@ fi
 # (and without one Plymouth would show the boot log, so it is off), no boot
 # messages, and no console cursor blinking in the corner.
 for grub_config in "$build_cache_dir/grub/grub.cfg" "$build_cache_dir/grub/loopback.cfg"; do
-  configure_grub_platform "$grub_config" "$OMARCHY_ARCH"
+  configure_grub_platform "$grub_config" "$OMARCHY_ARCH" "$OMARCHY_CIX"
   sed -i \
     -e "s|%KERNEL%|$OMARCHY_KERNEL|g" \
     -e "s|%BOOT_SPLASH_KERNEL_OPTIONS%|$boot_splash_kernel_options|g" \
@@ -722,6 +747,9 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   if [[ -n $OMARCHY_SNAPDRAGON ]]; then
     required_platform_files+=(install/hardware/qualcomm/dtb-uki.sh install/omarchy-aarch64-qualcomm.packages)
   fi
+  if [[ -n $OMARCHY_CIX ]]; then
+    required_platform_files+=(install/hardware/radxa/orion.sh install/omarchy-other-aarch64.packages)
+  fi
   for required in "${required_platform_files[@]}"; do
     if [[ -d /omarchy-source ]]; then
       [[ -f /omarchy-source/$required ]]
@@ -767,6 +795,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   mkdir -p "$platform_base_dir"
   for platform_list in "$pkglist_dir"/omarchy-aarch64-*.packages; do
     [[ -f $platform_list && $platform_list != */omarchy-aarch64-apple.packages ]] || continue
+    [[ -z ${OMARCHY_CIX:-} ]] || continue
     [[ -n ${OMARCHY_SNAPDRAGON:-} || $platform_list != */omarchy-aarch64-qualcomm.packages ]] || continue
     platform_lists+=("$platform_list")
     platform=${platform_list##*/omarchy-}
@@ -1054,9 +1083,9 @@ if [[ -n $OMARCHY_SNAPDRAGON ]]; then
   mapfile -t target_packages < <(printf '%s\n' "${target_packages[@]}" "${qcom_oem_firmware[@]}" | sort -u)
 fi
 mapfile -t offered < <(pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb -Slq | sort -u)
-mapfile -t missing_required < <(printf '%s\n' "${offered[@]}" | missing_required_packages "$OMARCHY_ARCH")
+mapfile -t missing_required < <(printf '%s\n' "${offered[@]}" | missing_required_packages "$OMARCHY_ARCH" "$OMARCHY_KERNEL")
 if (( ${#missing_required[@]} )); then
-  echo "ERROR: no configured repository offers ${missing_required[*]}, which every $OMARCHY_ARCH image must carry" >&2
+  echo "ERROR: no configured repository offers ${missing_required[*]}, which this $OMARCHY_ARCH image ($OMARCHY_KERNEL) must carry" >&2
   exit 1
 fi
 mapfile -t unresolved < <(comm -23 <(printf '%s\n' "${all_packages[@]}" | sort -u) <(printf '%s\n' "${offered[@]}"))
@@ -1424,6 +1453,17 @@ if (( shipped_count == 0 || shipped_count >= mirror_count )); then
   echo "ERROR: the shipped-mirror selection looks wrong: $shipped_count of $mirror_count packages" >&2
   exit 1
 fi
+mapfile -t missing_shipped < <(
+  {
+    cut -f1 <<<"$image_resolved"
+    awk -F'\t' 'NR == FNR { shipped[$1] = 1; next } $3 in shipped { print $1 }' \
+      "$shipped_list" <(mirror_package_index)
+  } | sort -u | missing_required_packages "$OMARCHY_ARCH" "$OMARCHY_KERNEL"
+)
+if (( ${#missing_shipped[@]} )); then
+  echo "ERROR: final $OMARCHY_ARCH image/offline mirror ($OMARCHY_KERNEL) is missing required package(s): ${missing_shipped[*]}" >&2
+  exit 1
+fi
 echo "Shipping $shipped_count of $mirror_count mirror packages; the root image provides the rest."
 
 # The shipped mirror's own checksums, for omarchy-mirror-verify.service: the
@@ -1519,7 +1559,7 @@ run_root_image_build() {
     OMARCHY_TRY_LAYER="$try_layer" OMARCHY_TRY_CHANNEL="$OMARCHY_MIRROR" \
     OMARCHY_TRY_NODE_DIR="$build_cache_dir/airootfs/opt/packages" \
     OMARCHY_RENAMED_PACKAGES="$renamed_list" OMARCHY_UNRESOLVED_PACKAGES="$unresolved_list" \
-    OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}" \
+    OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}" OMARCHY_CIX="${OMARCHY_CIX:-}" \
     OMARCHY_HARDWARE_LAYERS="$build_cache_dir/airootfs/usr/share/omarchy-iso/hardware-layers" \
     bash /builder/build-root-image.sh "$image_pacman_conf" "$root_image" "${image_packages[@]}"
   echo "[timing] root image end $(date +%s)"

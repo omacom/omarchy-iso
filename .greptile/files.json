@@ -56,6 +56,23 @@
       ]
     },
     {
+      "path": "docs/radxa.md",
+      "description": "Radxa Orion O6 and Orion O6N (CIX Sky1) --cix image: linux-omarchy-cix kernel, early display handoff, CMA/clock boot parameters, Mali firmware, required offline packages, BIOS settings, and serial debug notes.",
+      "scope": [
+        "bin/omarchy-iso-make",
+        "builder/aarch64-package-filter.sh",
+        "builder/archiso-aarch64-mkinitcpio.sh",
+        "builder/build-iso.sh",
+        "builder/build-root-image.sh",
+        "builder/grub-platform.sh",
+        "builder/linux-omarchy-cix.preset",
+        "builder/radxa/**",
+        "builder/required-packages.sh",
+        "configs/airootfs/root/customize_airootfs.sh",
+        "configs/grub/**"
+      ]
+    },
+    {
       "path": "docs/translations.md",
       "description": "Installer i18n: en.json source strings, %1/%2 placeholders, language-defaults.json, kmscon vs Terminus font coverage, and keyboard/CJK reload flow.",
       "scope": [

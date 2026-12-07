@@ -28,6 +28,7 @@ bash -n "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
   "$ROOT/builder/aarch64-package-filter.sh" "$ROOT/builder/qcom-oem-firmware.sh" "$ROOT/builder/grub-platform.sh" \
   "$ROOT/builder/archiso-aarch64-mkinitcpio.sh" "$ROOT/builder/archiso-aarch64-grub-modules.sh" \
   "$ROOT/builder/node-release.sh" "$ROOT/builder/arm64-kernel-image.sh" \
+  "$ROOT/builder/radxa/live-display-install" \
   "$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh" "$ROOT/configs/airootfs/root/.automated_script.sh"
 
 grep -Eq '^ *CONTAINER_IMAGE=ghcr\.io/menci/archlinuxarm@sha256:[0-9a-f]{64}$' "$ROOT/bin/omarchy-iso-make" || fail "aarch64 container is not pinned by digest on ghcr.io"
@@ -43,6 +44,11 @@ for required in install/hardware/qualcomm/dtb-uki.sh install/omarchy-aarch64-qua
   grep -Fq -- "$required" <<<"${required_lines%%if *}" && fail "the plain aarch64 image requires the Snapdragon setup $required"
   grep -Fq -- "$required" <<<"$required_lines" || fail "a Snapdragon image takes a runtime without $required"
 done
+# The Radxa Orion setup is required only of the runtime a --cix image installs.
+for required in install/hardware/radxa/orion.sh install/omarchy-other-aarch64.packages; do
+  grep -Fq -- "$required" <<<"${required_lines%%if *}" && fail "the plain aarch64 image requires the CIX setup $required"
+  grep -Fq -- "$required" <<<"$required_lines" || fail "a --cix image takes a runtime without $required"
+done
 grep -Fq 'sha256sum --check --strict --quiet SHA256SUMS' "$ROOT/bin/omarchy-iso-make" || fail "bundle checksums are not verified on the host"
 grep -Fq -- '-v "$PACKAGE_DIR:/packages:ro"' "$ROOT/bin/omarchy-iso-make" || fail "bundle is not mounted read-only at /packages"
 grep -Fq '/var/cache/pacman/pkg:/var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" && fail "host pacman cache would leak into builds"
@@ -52,6 +58,8 @@ grep -Fq 'OMARCHY_KERNEL=linux-omarchy' "$ROOT/bin/omarchy-iso-make" || fail "an
 grep -Fq -- '--kernel' "$ROOT/bin/omarchy-iso-make" && fail "an aarch64 build still offers a choice of kernel"
 grep -Fq 'OMARCHY_ARM_PLATFORM' "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" && fail "an aarch64 build still asks which board it is for"
 grep -Fq "ALL_kver='/boot/vmlinuz-linux-omarchy'" "$ROOT/builder/linux-omarchy.preset" || fail "the live preset does not boot linux-omarchy"
+grep -Fq "ALL_kver='/boot/vmlinuz-linux-omarchy-cix'" "$ROOT/builder/linux-omarchy-cix.preset" || fail "the CIX live preset does not boot linux-omarchy-cix"
+grep -Fq "archiso_image='/boot/initramfs-linux-omarchy-cix.img'" "$ROOT/builder/linux-omarchy-cix.preset" || fail "the CIX live preset writes the wrong initramfs path"
 grep -Fq 'echo "$OMARCHY_KERNEL" > "$build_cache_dir/airootfs/root/omarchy_kernel"' "$ROOT/builder/build-iso.sh" || fail "the installer is not told which kernel to install"
 
 # --- builder wiring -----------------------------------------------------------
@@ -129,6 +137,8 @@ for cfg in grub.cfg loopback.cfg; do
     fi
     if [[ $platform == aarch64 ]]; then
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" || fail "the aarch64 menu lost the RTX Spark recovery entry in $cfg"
+      grep -Eq 'orion|clk_ignore_unused.*cma=|earlymodules=' "$fixture/$platform-$cfg" \
+        && fail "CIX Orion boot options leaked into plain aarch64 $cfg"
       # No T2 Mac is arm64. Ventoy hooks the initramfs it finds by literal
       # path here; without the hook an arm64 boot from its stick can't find
       # the ISO and drops to a shell.
@@ -142,6 +152,7 @@ for cfg in grub.cfg loopback.cfg; do
       fi
     else
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" && fail "recovery entry leaked into the $platform $cfg"
+      grep -Fq 'orion' "$fixture/$platform-$cfg" && fail "Orion boot logic leaked into the $platform $cfg"
       grep -Fq 'omarchy-live.efi' "$fixture/$platform-$cfg" && fail "Snapdragon entry leaked into the $platform $cfg"
       grep -Fq 'initramfs-linux-omarchy-qcom.img' "$fixture/$platform-$cfg" && fail "Qualcomm initramfs leaked into the $platform $cfg"
       grep -Fq "if [ \"\${sys_vendor}\" == 'Apple Inc.' ]; then" "$fixture/$platform-$cfg" || fail "the x86_64 $cfg no longer boots linux-t2 on a Mac"
@@ -160,13 +171,32 @@ for cfg in grub.cfg loopback.cfg; do
         [[ $chosen == "/arch/boot/x86_64/initramfs-$kernel.img" ]] || fail "the x86_64 $cfg loads '$chosen' for $kernel"
       done
     fi
-    grep -Eq '^%(AARCH64|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
+    grep -Eq '^%(AARCH64|CIX|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
     # Every platform boots its default at once: the installer asks whether to
     # install or try Omarchy, where Linux drives the keyboard.
     grep -Fqx 'timeout_style=hidden' "$fixture/$platform-$cfg" || fail "$cfg ($platform) shows the boot menu"
     grep -Fqx 'timeout=0' "$fixture/$platform-$cfg" || fail "$cfg ($platform) waits at the boot menu"
     grep -Fq 'omarchy.try' "$fixture/$platform-$cfg" && fail "$cfg ($platform) still has a Try Omarchy entry"
   done
+  # The --cix aarch64 image boots linux-omarchy-cix with Orion SMBIOS gating and
+  # omits Snapdragon and RTX Spark entries.
+  cp "$src" "$fixture/cix-$cfg"
+  configure_grub_platform "$fixture/cix-$cfg" aarch64 1
+  sed -i -e 's|%KERNEL%|linux-omarchy-cix|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
+    -e 's|%KERNEL_OPTIONS%|console=tty0 acpi=nospcr initramfs_async=0|g' \
+    -e 's|%INSTALL_DIR%|arch|g' -e 's|%ARCH%|aarch64|g' -e 's|%ARCHISO_UUID%|x|g' "$fixture/cix-$cfg"
+  grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
+  if command -v grub-script-check >/dev/null; then
+    grub-script-check "$fixture/cix-$cfg" || fail "$cfg (cix) is not valid GRUB script"
+  fi
+  grep -Fq 'orion-serial-debug' "$fixture/cix-$cfg" || fail "the --cix $cfg lost the Orion serial debug entry"
+  grep -Fq 'clk_ignore_unused cma=512M fbcon=nodefer earlymodules=pwm_bl,linlon_dp,trilin_dpsub' "$fixture/cix-$cfg" \
+    || fail "the --cix $cfg lost the Orion early display and clock options"
+  grep -Fq 'vmlinuz-linux-omarchy-cix ' "$fixture/cix-$cfg" || fail "the --cix $cfg does not boot linux-omarchy-cix"
+  grep -E '^\s*initrd\s' "$fixture/cix-$cfg" | grep -Ev '^\s*initrd /arch/boot/aarch64/initramfs-linux-omarchy-cix\.img$' \
+    && fail "a --cix $cfg entry loads an unexpected initramfs"
+  grep -Fq 'n1x-recovery' "$fixture/cix-$cfg" && fail "RTX Spark recovery leaked into the --cix $cfg"
+  grep -Fq 'omarchy-live.efi' "$fixture/cix-$cfg" && fail "Snapdragon UKI leaked into the --cix $cfg"
 done
 
 # --- arm64 archiso patch still applies to the pinned submodule ---------------
@@ -194,6 +224,14 @@ result=$(filter_aarch64_packages linux-omarchy linux-omarchy linux-omarchy-heade
 # it is an any-architecture package, so the mirror must carry it.
 result=$(filter_aarch64_packages linux-omarchy dell-xps-touchpad-haptics 2>/dev/null)
 [[ $result == dell-xps-touchpad-haptics ]] || fail "the RTX Spark haptic touchpad package is dropped from aarch64: '$result'"
+# CIX builds swap linux-omarchy for linux-omarchy-cix and drop packages locked
+# to linux-omarchy while keeping panfrost Vulkan support.
+result=$(filter_aarch64_packages linux-omarchy-cix linux-omarchy linux-omarchy-headers linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support vulkan-panfrost 2>/dev/null | paste -sd' ')
+[[ $result == "linux-omarchy-cix linux-omarchy-cix-headers vulkan-panfrost" ]] \
+  || fail "CIX manifest filter produced: $result"
+result=$(filter_aarch64_packages linux-omarchy linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support 2>/dev/null | paste -sd' ')
+[[ $result == "linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support" ]] \
+  || fail "plain aarch64 manifest filter dropped linux-omarchy packages: $result"
 
 grep -Fq -- '-e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"' "$ROOT/bin/omarchy-iso-make" \
   || fail "the Omarchy package pair cannot be overridden for a --local-source build"
@@ -295,6 +333,9 @@ make_refuses() { # expected message, then arguments
 }
 make_refuses 'package directory not found' --arch aarch64 --rc --package-dir /nonexistent
 make_refuses 'package directory not found' --arch aarch64 --edge --package-dir /nonexistent
+make_refuses 'package directory not found' --cix --edge --package-dir /nonexistent
+make_refuses '--cix builds an aarch64 image' --cix --arch x86_64
+make_refuses 'cannot be combined' --snapdragon --cix
 make_refuses 'Unknown option: --kernel' --arch aarch64 --edge --kernel linux-aarch64
 make_refuses 'only valid with --arch aarch64' --package-dir /tmp
 make_refuses 'Unknown option: --platform' --arch aarch64 --platform n1x --edge
@@ -319,6 +360,14 @@ for gated in 'live-uki.sh "$build_cache_dir' 'early-startup "$build_cache_dir' '
   (( $(grep -Fc -- "$gated" "$ROOT/builder/build-iso.sh") == $(grep -Fc -- "$gated" <<<"$snapdragon_blocks") )) \
     || fail "$gated also runs outside the Snapdragon image"
 done
+# The Orion live display hook is staged only inside OMARCHY_CIX blocks.
+cix_blocks=$(awk '
+  !indent && /^ *if \[\[ -n \$OMARCHY_CIX \]\]; then$/ { match($0, /^ */); indent = RLENGTH + 1 }
+  indent { print; if ($0 ~ "^ {" indent - 1 "}fi$") indent = 0 }
+' "$ROOT/builder/build-iso.sh")
+(( $(grep -Fc -- 'radxa/live-display-install' <<<"$cix_blocks") > 0 )) || fail "Orion live display hook is not gated on OMARCHY_CIX"
+(( $(grep -Fc -- 'radxa/live-display-install' "$ROOT/builder/build-iso.sh") == $(grep -Fc -- 'radxa/live-display-install' <<<"$cix_blocks") )) \
+  || fail "Orion live display hook runs outside OMARCHY_CIX"
 # The UKI is built in the image's customize step, once pacstrap has made the
 # kernel and initramfs it wraps: the builder's own lines, run against the live
 # root's customize_airootfs.sh.
@@ -468,6 +517,19 @@ composed=$(
 )
 [[ $composed == $'omarchy-base.aarch64-n1x.packages\n--\nomarchy-aarch64-n1x.packages' ]] \
   || fail "the plain aarch64 image carries the Snapdragon set: $composed"
+# The --cix image installs CIX Sky1 boards only, so it omits N1x/GB10/Qualcomm
+# platform sets while keeping omarchy-aarch64.packages and omarchy-other-aarch64.packages.
+# shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists
+composed=$(
+  base_pkg_lists=("$fixture/lists/omarchy-base.packages")
+  OMARCHY_ARCH=aarch64 OMARCHY_CIX=1
+  eval "$(sed -n '/^# aarch64 takes the runtime/,/^fi$/p' "$ROOT/builder/build-iso.sh")" 2>/dev/null
+  ls "$platform_base_dir"
+  echo "--"
+  printf '%s\n' "${platform_lists[@]}"
+)
+[[ $composed == $'\n--' || $composed == '--' ]] \
+  || fail "the --cix image carried non-CIX platform sets: $composed"
 # shellcheck disable=SC2034 # read by the builder lines run through eval
 composed=$(
   rm "$fixture/lists"/omarchy-aarch64*.packages "$fixture/lists/omarchy-x86_64-only.packages"
@@ -528,6 +590,48 @@ done
 # init_functions, and must match the line mkinitcpio actually writes.
 live_hooks=$(sed -n 's/^HOOKS=(\(.*\))$/\1/p' "$fixture/archiso.conf")
 [[ " $live_hooks " == *" base "*" omarchy_quiet_efivars "* ]] || fail "the efivarfs mount is not quieted after base: $live_hooks"
+[[ " $live_hooks " != *" omarchy-radxa-orion-live "* ]] || fail "Orion live display hook leaked into plain aarch64 initramfs: $live_hooks"
+for module in pwm_bl linlon_dp trilin_dpsub; do
+  [[ " $live_modules " != *" $module"* ]] || fail "Orion driver $module leaked into plain aarch64 live MODULES"
+done
+# The --cix live initramfs adds omarchy-radxa-orion-live (still keeping Orion
+# drivers out of unconditional MODULES) and omits Snapdragon platform modules.
+cp "$ROOT/configs/airootfs/etc/mkinitcpio.conf.d/archiso.conf" "$fixture/archiso-cix.conf"
+configure_archiso_aarch64_mkinitcpio "$fixture/archiso-cix.conf" 1
+cix_hooks=$(sed -n 's/^HOOKS=(\(.*\))$/\1/p' "$fixture/archiso-cix.conf")
+cix_modules=$(sed -n 's/^MODULES=(\(.*\))$/\1/p' "$fixture/archiso-cix.conf")
+[[ " $cix_hooks " == *" base "*" omarchy-radxa-orion-live omarchy_quiet_efivars "* ]] \
+  || fail "the --cix live hook order is wrong: $cix_hooks"
+for module in pwm_bl linlon_dp trilin_dpsub gcc-x1e80100; do
+  [[ " $cix_modules " != *" $module"* ]] || fail "unexpected module $module in --cix live MODULES: $cix_modules"
+done
+orion_hook_bundled=$(
+  # shellcheck disable=SC2329 # invoked indirectly by sourced build()
+  add_module() { printf 'mod:%s\n' "$1"; }
+  # shellcheck source=/dev/null
+  source "$ROOT/builder/radxa/live-display-install"
+  build
+)
+[[ $orion_hook_bundled == $'mod:pwm_bl?\nmod:linlon_dp?\nmod:trilin_dpsub?' ]] \
+  || fail "the Orion live install hook bundled unexpected items: $orion_hook_bundled"
+# Live firmware pruning drops arm/ on plain aarch64 and keeps only arm/mali on --cix.
+arm_fw_block=$(sed -n '/^  if \[\[ -d \$fw\/arm \]\]; then$/,/^  fi$/p' "$ROOT/configs/airootfs/root/customize_airootfs.sh")
+[[ -n $arm_fw_block ]] || fail "could not find arm firmware pruning block in customize_airootfs.sh"
+mkdir -p "$fixture/fw-plain/arm/mali/arch12.8" "$fixture/fw-plain/arm/other"
+: >"$fixture/fw-plain/arm/mali/arch12.8/mali_csffw.bin"
+: >"$fixture/fw-plain/arm/other/unused.bin"
+printf 'linux-omarchy\n' >"$fixture/kernel-plain"
+# shellcheck disable=SC2034 # read by the firmware pruning block run through eval
+(fw="$fixture/fw-plain" OMARCHY_ISO_KERNEL_FILE="$fixture/kernel-plain"; eval "$arm_fw_block")
+[[ ! -e "$fixture/fw-plain/arm" ]] || fail "plain aarch64 live firmware pruning kept arm/"
+mkdir -p "$fixture/fw-cix/arm/mali/arch12.8" "$fixture/fw-cix/arm/other"
+: >"$fixture/fw-cix/arm/mali/arch12.8/mali_csffw.bin"
+: >"$fixture/fw-cix/arm/other/unused.bin"
+printf 'linux-omarchy-cix\n' >"$fixture/kernel-cix"
+# shellcheck disable=SC2034 # read by the firmware pruning block run through eval
+(fw="$fixture/fw-cix" OMARCHY_ISO_KERNEL_FILE="$fixture/kernel-cix"; eval "$arm_fw_block")
+[[ -f "$fixture/fw-cix/arm/mali/arch12.8/mali_csffw.bin" && ! -e "$fixture/fw-cix/arm/other" ]] \
+  || fail "--cix live firmware pruning did not preserve arm/mali while dropping other arm/ blobs"
 mkdir -p "$fixture/buildroot"
 if [[ -f /usr/lib/initcpio/init_functions ]]; then
   cp /usr/lib/initcpio/init_functions "$fixture/buildroot/init_functions"

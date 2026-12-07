@@ -89,8 +89,18 @@ if [[ -d $fw ]]; then
     "$fw"/dpaa2 "$fw"/cxgb3 "$fw"/cxgb4 "$fw"/mellanox "$fw"/netronome "$fw"/liquidio \
     "$fw"/qed "$fw"/cavium "$fw"/intel/ice \
     "$fw"/dvb-* "$fw"/v4l-* "$fw"/intel/ipu* "$fw"/intel/vsc "$fw"/intel/irci* \
-    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/arm "$fw"/powervr "$fw"/nvidia/tegra* \
+    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/powervr "$fw"/nvidia/tegra* \
     "$fw"/amlogic "$fw"/cnm "$fw"/cadence "$fw"/ti-keystone "$fw"/microchip
+  if [[ -d $fw/arm ]]; then
+    # On --cix images (linux-omarchy-cix), keep arm/mali so panthor can load
+    # mali_csffw.bin after linlon_dp takes over the display; other images drop
+    # all of arm/.
+    if [[ $(cat "${OMARCHY_ISO_KERNEL_FILE:-/root/omarchy_kernel}" 2>/dev/null || true) == linux-omarchy-cix ]]; then
+      find "$fw/arm" -mindepth 1 -maxdepth 1 ! -name mali -exec rm -rf -- {} +
+    else
+      rm -rf "$fw/arm"
+    fi
+  fi
   if [[ -d $fw/qcom ]]; then
     zap_keep_list=${OMARCHY_QCOM_ZAP_MANIFEST:-/usr/share/omarchy-iso/qcom-live-zap.list}
     zap_keep_args=()

@@ -357,7 +357,11 @@ try_console() {
   i18n_console_font "$TRY_CONSOLE"
   size=$(stty size 2>/dev/null <"$TRY_CONSOLE") || return 1
   logo_h=$(wc -l <"$LOGO_PATH")
-  text=$(t start.starting)
+  if i18n_needs_kmscon "${language:-en}"; then
+    text=$(i18n_load en; t start.starting)
+  else
+    text=$(t start.starting)
+  fi
   # The kernel's framebuffer console takes a console over only once the screen
   # shows it in text mode, which is this switch (fbcon's deferred takeover),
   # and sets its own grid then. The size read before can be the placeholder

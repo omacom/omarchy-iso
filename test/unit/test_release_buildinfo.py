@@ -63,6 +63,7 @@ class ReleaseWorkflowReproTest(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(bad.returncode, 0, "mirror_host must reject unknown channels")
+        self.assertIn("unsupported channel: bogus", bad.stderr)
 
     def test_build_job_pins_epoch_writes_and_uploads_buildinfo(self) -> None:
         self.assertRegex(self.text, r"(?m)^\s+SOURCE_DATE_EPOCH:\s*\$\{\{.*needs\.prepare\.outputs\.epoch_")
@@ -144,7 +145,8 @@ curl() {{ return 22; }}
 hash_repo_dbs
 """
             bad = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True)
-            self.assertNotEqual(bad.returncode, 0, "hash_repo_dbs must fail when curl fails")
+            self.assertEqual(bad.returncode, 22, "hash_repo_dbs must propagate curl exit status")
+            self.assertEqual(bad.stdout, "")
 
 
     def test_iso_make_clears_stale_sidecars_on_rename(self) -> None:
@@ -158,6 +160,7 @@ hash_repo_dbs
             text=True,
         )
         self.assertNotEqual(bad.returncode, 0, "repo_db_urls must reject unknown arch")
+        self.assertIn("unsupported arch: riscv64", bad.stderr)
 
 
 if __name__ == "__main__":

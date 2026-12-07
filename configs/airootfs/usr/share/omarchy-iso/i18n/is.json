@@ -114,5 +114,9 @@
   "failure.pressEnter": "Ýttu á Enter til að halda áfram…",
   "failure.noUploader": "Ekkert tól til að senda annál er til staðar hér.",
   "failure.installLog": "Uppsetningarannáll: %1",
-  "failure.targetLog": "Annáll markkerfis: %1"
+  "failure.targetLog": "Annáll markkerfis: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

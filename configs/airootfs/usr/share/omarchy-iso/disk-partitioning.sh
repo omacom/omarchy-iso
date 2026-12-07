@@ -136,11 +136,15 @@ install_disk_candidates() {
 # common case; the overwrite confirmation that follows it names the disk
 # before anything is erased. $1 is whether the free-space mode is on offer at
 # all (UEFI, a partition table and room for Omarchy), $2 whether there is
-# another disk to choose.
+# another disk to choose, $3 whether a multi-disk install is on offer (UEFI,
+# more than one disk).
 install_mode_choices() {
   printf '%s\n' full_disk
   if [[ $1 == true ]]; then
     printf '%s\n' free_space
+  fi
+  if [[ ${3:-false} == true ]]; then
+    printf '%s\n' multi_disk
   fi
   if [[ ${2:-true} == true ]]; then
     printf '%s\n' other_disk

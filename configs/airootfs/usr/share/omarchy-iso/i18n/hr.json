@@ -114,5 +114,9 @@
   "failure.pressEnter": "Pritisnite Enter za nastavak…",
   "failure.noUploader": "U ovom okruženju nema alata za slanje zapisnika.",
   "failure.installLog": "Zapisnik instalacije: %1",
-  "failure.targetLog": "Zapisnik ciljnog sustava: %1"
+  "failure.targetLog": "Zapisnik ciljnog sustava: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

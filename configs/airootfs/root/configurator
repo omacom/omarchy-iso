@@ -1267,6 +1267,98 @@ $archinstall_custom_servers
 _EOF_
 }
 
+# Multi-disk full install: the same pre-mounted handover as the free-space
+# install, with a multi_disk_plan instead of a free-space one. The orchestrator
+# wipes every named disk, makes one encrypted root partition per disk and one
+# Btrfs filesystem across them; the configurator writes no partitions itself.
+write_multi_disk_config() {
+  local kernel_choice disks_json esp_size_b=$((2 * 1024 * 1024 * 1024))
+  kernel_choice=$(detect_kernel)
+  disks_json=$(printf '%s\n' "$disk" "${multi_disk_disks[@]}" | jq -R . | jq -sc .)
+
+  if [[ "${1:-}" == "dry" ]]; then
+    say "[dry] would wipe and partition: $disk ${multi_disk_disks[*]}"
+    say "[dry] one Btrfs filesystem across them, RAID0, LUKS per disk"
+    say "[dry] kernel=$kernel_choice"
+  fi
+
+  # enable_fallback keeps the removable-media loader on every ESP the install
+  # mirrors, so firmware that drops the NVRAM entry still finds one.
+  cat <<-_EOF_ >user_configuration.json
+{
+    "app_config": null,
+    "archinstall-language": "English",
+    "auth_config": {},
+    "audio_config": { "audio": "pipewire" },
+    "bootloader_config": { "bootloader": "Limine", "uki": false, "removable": false },
+    "custom_commands": [],
+    "omarchy_install": {
+        "input_method": "${keyboard_input_method:-none}",
+        "input_xkb_layout": "${keyboard_xkb_layout:-}",
+        "language": "$language",
+        "mode": "protected",
+        "target_mount": "/mnt",
+        "boot": {
+            "esp_mount": "/boot",
+            "esp_path": "/EFI/limine",
+            "efi_binary": "$limine_efi_binary",
+            "loader": "systemd-boot",
+            "enable_fallback": true
+        },
+        "storage": {
+            "kernel": "$kernel_choice"
+        },
+        "multi_disk_plan": {
+            "disks": $disks_json,
+            "raid_profile": "raid0",
+            "esp_size_b": $esp_size_b,
+            "encrypt": true,
+            "esp_mirror": true
+        }
+    },
+    "disk_config": {
+        "config_type": "pre_mounted_config",
+        "mountpoint": "/mnt"
+    },
+    "hostname": "$hostname",
+    "kernels": [ "$kernel_choice" ],
+    "network_config": { "type": "iso" },
+    "ntp": true,
+    "parallel_downloads": 8,
+    "script": null,
+    "services": [],
+    "swap": true,
+    "timezone": "$timezone",
+    "locale_config": {
+        "kb_layout": "$keyboard",
+        "sys_enc": "UTF-8",
+        "sys_lang": "en_US.UTF-8"
+    },
+    "mirror_config": {
+        "custom_repositories": [],
+        "custom_servers": [
+$archinstall_custom_servers
+        ],
+        "mirror_regions": {},
+        "optional_repositories": []
+    },
+    "packages": [
+        "base-devel",
+        "git",
+        "omarchy-keyring",
+        "$OMARCHY_SETTINGS_PACKAGE",
+        "$OMARCHY_RUNTIME_PACKAGE"
+    ],
+    "profile_config": {
+        "gfx_driver": null,
+        "greeter": null,
+        "profile": {}
+    },
+    "version": "3.0.9"
+}
+_EOF_
+}
+
 disk_form() {
   # Don't offer the install media as an option (Arch ISO mounts it here)
   local boot_source
@@ -1350,7 +1442,7 @@ requires_full_disk_install() {
 # Returns gum's status: OMARCHY_FORM_BACK for Esc, OMARCHY_FORM_SIGNAL for
 # Ctrl+C.
 install_mode_form() {
-  local free_space_offered=false other_disk_offered=true choice choices=()
+  local free_space_offered=false other_disk_offered=true multi_disk_offered=false choice choices=()
 
   # The free-space/protected path registers an EFI boot entry and is UEFI-only.
   # Full-disk installs still support BIOS through the orchestrator's BIOS branch.
@@ -1358,10 +1450,15 @@ install_mode_form() {
     free_space_offered=true
   fi
   $only_disk && other_disk_offered=false
-  local -A labels=([full_disk]="$(t mode.fullDisk)" [free_space]="$(t mode.freeSpace)" [other_disk]="$(t mode.otherDisk)")
+  # A multi-disk install boots a FAT ESP on every disk, so it needs UEFI and
+  # at least one other disk.
+  if [[ -d /sys/firmware/efi ]] && ! $only_disk; then
+    multi_disk_offered=true
+  fi
+  local -A labels=([full_disk]="$(t mode.fullDisk)" [free_space]="$(t mode.freeSpace)" [multi_disk]="$(t mode.multiDisk)" [other_disk]="$(t mode.otherDisk)")
   while read -r choice; do
     choices+=("${labels[$choice]}"$'\t'"$choice")
-  done < <(install_mode_choices "$free_space_offered" "$other_disk_offered")
+  done < <(install_mode_choices "$free_space_offered" "$other_disk_offered" "$multi_disk_offered")
 
   # A single choice is no choice: the overwrite confirmation names the disk.
   install_mode_asked=false
@@ -1402,7 +1499,40 @@ confirm_disk_overwrite() {
   confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
 }
 
-# Decide what and how to install: sets install_target (full_disk|free_space).
+# Pick more disks to span a full-disk install over. Every selected disk is
+# wiped: each gets an ESP and an encrypted root partition, and one Btrfs
+# filesystem is made across them with RAID0. UEFI only, since the layout boots
+# from a FAT ESP on each disk. Sets multi_disk_disks and returns 0 when the
+# user accepted, 1 when they backed out.
+multi_disk_form() {
+  local exclude_disk candidates options selected device
+
+  multi_disk_disks=()
+  exclude_disk=$(get_root_disk "$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)")
+  candidates=$(install_disk_candidates "$exclude_disk" | grep -vx -- "$disk" || true)
+  [[ -n $candidates ]] || return 1
+
+  options=""
+  while read -r device; do
+    [[ -n $device ]] || continue
+    options+="$(get_disk_info "$device")"$'\n'
+  done <<<"$candidates"
+
+  step "$(t multi.header)"
+  selected=$(printf '%s' "$options" | gum choose --no-limit --header "$(t multi.header)") || return 1
+  [[ -n $selected ]] || return 1
+
+  while read -r device; do
+    [[ -n $device ]] && multi_disk_disks+=("$device")
+  done < <(awk '{print $1}' <<<"$selected")
+
+  confirm_install \
+    "$(t multi.confirmTitle "$disk ${multi_disk_disks[*]}")" \
+    "$(t multi.confirmPrompt)" || return 1
+  return 0
+}
+
+# Decide what and how to install: sets install_target (full_disk|free_space|multi_disk).
 # Nothing is written to disk yet — the configurator
 # only emits user_configuration.json for the orchestrator. (Deferred
 # provisioning never reaches here; it is always a full-disk install.)
@@ -1445,6 +1575,12 @@ select_installation() {
           disk_form
         fi
         ;;
+      multi_disk)
+        if multi_disk_form; then
+          install_target="multi_disk"
+          return 0
+        fi
+        ;;
       free_space)
         if run_partition_decide; then
           install_target="free_space"
@@ -1464,6 +1600,7 @@ defer_provisioning=false
 install_target="full_disk"
 only_disk=false
 oem_install=false
+multi_disk_disks=()
 if [[ ${1:-} == "--oem" ]]; then
   [[ -f /usr/share/omarchy-iso/oem-install ]] || { echo "OEM install requires an OEM ISO" >&2; exit 1; }
   oem_install=true
@@ -1554,6 +1691,15 @@ write_user_files
 
 if [[ $install_target == "free_space" ]]; then
   write_free_space_config "$@"
+
+  if [[ ${1:-} == "dry" ]]; then
+    print_dry_run_files
+  fi
+  exit 0
+fi
+
+if [[ $install_target == "multi_disk" ]]; then
+  write_multi_disk_config "$@"
 
   if [[ ${1:-} == "dry" ]]; then
     print_dry_run_files

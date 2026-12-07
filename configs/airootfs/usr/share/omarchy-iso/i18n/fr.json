@@ -114,5 +114,9 @@
   "failure.pressEnter": "Appuyez sur Entrée pour continuer…",
   "failure.noUploader": "Aucun outil d'envoi de journal n'est disponible ici.",
   "failure.installLog": "Journal d'installation : %1",
-  "failure.targetLog": "Journal cible : %1"
+  "failure.targetLog": "Journal cible : %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

@@ -114,5 +114,9 @@
   "failure.pressEnter": "Prem Retorn per continuar…",
   "failure.noUploader": "Aquí no hi ha cap eina per enviar registres.",
   "failure.installLog": "Registre d'instal·lació: %1",
-  "failure.targetLog": "Registre de destinació: %1"
+  "failure.targetLog": "Registre de destinació: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

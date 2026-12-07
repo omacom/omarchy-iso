@@ -114,5 +114,9 @@
   "failure.pressEnter": "Prime Enter para continuar…",
   "failure.noUploader": "Não há nenhuma ferramenta de envio de registos disponível aqui.",
   "failure.installLog": "Registo da instalação: %1",
-  "failure.targetLog": "Registo de destino: %1"
+  "failure.targetLog": "Registo de destino: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

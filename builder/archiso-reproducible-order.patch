@@ -1,0 +1,36 @@
+--- mkarchiso
++++ mkarchiso
+@@ -536,8 +536,11 @@
+             gzip -cn9 "${pacstrap_dir}/usr/share/hwdata/pci.ids" > \
+                 "${isofs_dir}/boot/syslinux/hdt/pciids.gz"
+         fi
+-        find "${pacstrap_dir}/usr/lib/modules" -name 'modules.alias' -print -exec gzip -cn9 '{}' ';' -quit > \
+-            "${isofs_dir}/boot/syslinux/hdt/modalias.gz"
++        local _modalias
++        _modalias=$(set -o pipefail; find "${pacstrap_dir}/usr/lib/modules" -name 'modules.alias' | LC_ALL=C sort | sed -n 1p)
++        if [[ -n "${_modalias}" ]]; then
++            gzip -cn9 "${_modalias}" > "${isofs_dir}/boot/syslinux/hdt/modalias.gz"
++        fi
+     fi
+ 
+     # Add other aditional/extra files to ${install_dir}/boot/
+@@ -830,7 +833,18 @@
+ 
+     # Copy GRUB and the UEFI shell to the EFI system partition (the El Torito UEFI boot image).
+     # These files will actually be used by the firmware to launch the boot loader.
+-    mcopy -s -i "${efibootimg}" "${efiboot_files[@]}" '::/'
++    local _efi_src _efi_rel
++    local -a _efi_sorted
++    mapfile -d '' -t _efi_sorted < <(set -o pipefail; find "${efiboot_files[@]}" -print0 | LC_ALL=C sort -z)
++    wait "$!"
++    for _efi_src in "${_efi_sorted[@]}"; do
++        _efi_rel="${_efi_src#"${isofs_dir}/"}"
++        if [[ -d "${_efi_src}" ]]; then
++            mmd -i "${efibootimg}" "::/${_efi_rel}"
++        else
++            mcopy -i "${efibootimg}" "${_efi_src}" "::/${_efi_rel}"
++        fi
++    done
+ 
+     _msg_info "Done! GRUB set up for UEFI booting successfully."
+ }

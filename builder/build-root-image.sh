@@ -240,6 +240,8 @@ write_layer() {
     --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
     --numeric-owner --acls --xattrs --xattrs-include='*' \
     --xattrs-exclude='trusted.overlay.*' \
+    --xattrs-exclude='trusted.SGI_ACL_*' \
+    --xattrs-exclude='security.selinux' \
     --exclude=./boot --exclude=./dev --exclude=./proc --exclude=./sys \
     --exclude=./run --exclude=./tmp --exclude=./var/cache --exclude=./var/log \
     --exclude=./var/tmp --exclude=./var/lib/pacman/sync \
@@ -972,6 +974,23 @@ rebuild_icon_caches() {
   done
 }
 
+# Normalize build-host details in the root image's pacman.log (timestamps,
+# temp paths, Landlock wrapper argv, and kernel-modules-hook's uname -r trace)
+# so builds on different host kernels produce identical logs.
+sanitize_pacman_log() {
+  local log=$1 work_dir=$2 log_ts
+  [[ -f $log && -n ${SOURCE_DATE_EPOCH:-} ]] || return 0
+  log_ts=$(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%dT%H:%M:%S+0000')
+  sed -i -E \
+    -e "s|^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}\]|[$log_ts]|" \
+    -e "s|$work_dir|/tmp/omarchy-root-image|g" \
+    -e 's|/tmp/pacman\.conf\.[A-Za-z0-9]+|/tmp/pacman.conf|g' \
+    -e 's|/tmp/alpm_[A-Za-z0-9]+/|/tmp/alpm/|g' \
+    -e "s|Running '/usr/bin/pacman --disable-sandbox |Running 'pacman |" \
+    -e 's#(\[ALPM-SCRIPTLET\] \+ KVER=|\[ALPM-SCRIPTLET\] \+ test -e /usr/lib/modules/backup/)[^[:space:]/]+#\1host-kernel#' \
+    "$log"
+}
+
 # Clamp entries created or modified during this build to SOURCE_DATE_EPOCH
 # before shrinking so build-time files and directories carry deterministic
 # mtimes without altering packaged files' .MTREE mtimes (pacman -Qkk).
@@ -1156,10 +1175,7 @@ rm -rf "$root/etc/pacman.d/gnupg"
 # pacman.log into that subvolume so the installed system keeps its history;
 # everything else from the build is noise.
 find "$root/var/log" -mindepth 1 ! -name pacman.log -delete
-if [[ -f "$root/var/log/pacman.log" && -n ${SOURCE_DATE_EPOCH:-} ]]; then
-  log_ts=$(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%dT%H:%M:%S+0000')
-  sed -i -E "s|^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}\]|[$log_ts]|; s|$work|/tmp/omarchy-root-image|g; s|/tmp/pacman\.conf\.[A-Za-z0-9]+|/tmp/pacman.conf|g; s|/tmp/alpm_[A-Za-z0-9]+/|/tmp/alpm/|g" "$root/var/log/pacman.log"
-fi
+sanitize_pacman_log "$root/var/log/pacman.log" "$work"
 
 # Nothing downloaded, nothing to keep; no build-host resolv.conf or ldconfig
 # aux-cache (its inode/timestamp entries vary across builds).

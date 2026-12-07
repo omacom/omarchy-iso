@@ -142,6 +142,7 @@ echo "==> multi-disk selection"
 # other disks, then one confirmation for all of them.
 eval "$(awk '/^multi_disk_form\(\) \{/,/^\}/' "$CONFIGURATOR")"
 confirm_install() { return 0; }
+shared_esp_warning() { return 0; }
 LSBLK_DISKS=$'/dev/nvme0n1 disk 1000204886016 0 nvme\n/dev/sda disk 512110190592 0 sata\n/dev/sdb disk 107374182400 0 sata'
 disk=/dev/nvme0n1
 CHOSEN=$'/dev/sda 512GB\n/dev/sdb 100GB'

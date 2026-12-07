@@ -124,7 +124,7 @@ class InstallRootImageDdTest(unittest.TestCase):
         top = self.index(["mount", "-o", "subvolid=5", DEVICE])
         first_add = self.index(["btrfs", "device", "add", "-f", "/dev/mapper/omarchy_root1"])
         second_add = self.index(["btrfs", "device", "add", "-f", "/dev/mapper/omarchy_root2"])
-        balance = self.index(["btrfs", "balance", "start", "-dconvert=raid0", "-mconvert=raid0"])
+        balance = self.index(["btrfs", "balance", "start", "-f", "-dconvert=raid0", "-mconvert=raid0"])
         top_unmount = max(i for i, call in enumerate(self.calls) if call[:1] == ["umount"])
         self.assertLess(top, first_add)
         self.assertLess(first_add, second_add)

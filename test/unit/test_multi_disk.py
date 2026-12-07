@@ -123,6 +123,10 @@ class ValidateTest(MultiDiskTestCase):
         with self.assertRaisesRegex(RuntimeError, "at least 4"):
             md.validate_multi_disk_plan(self.ctx(good_plan(disks=self.plan_disks(0, 1), raid_profile="raid10")))
 
+    def test_one_disk_is_not_a_multi_disk_plan(self):
+        with self.assertRaisesRegex(RuntimeError, "at least two disks"):
+            md.validate_multi_disk_plan(self.ctx(good_plan(disks=self.plan_disks(0))))
+
     def test_unknown_profile_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "raid_profile"):
             md.validate_multi_disk_plan(self.ctx(good_plan(disks=self.plan_disks(0, 1), raid_profile="raid5")))
@@ -206,9 +210,10 @@ class ExecuteTest(MultiDiskTestCase):
 
         storage = ctx.omarchy_install["storage"]
         self.assertEqual(storage["root_mapper"], "/dev/mapper/omarchy_root0")
-        self.assertEqual(storage["root_mappers"], ["/dev/mapper/omarchy_root0", "/dev/mapper/omarchy_root1"])
+        self.assertEqual(storage["root_mappers"], ["omarchy_root0", "omarchy_root1"])
         self.assertEqual(storage["luks_uuids"], ["uuid-0", "uuid-1"])
         self.assertEqual(storage["esp_devices"], [f"{vda}1", f"{vdb}1"])
+        self.assertEqual((ctx.state_dir / "root_mappers").read_text(), "omarchy_root0\nomarchy_root1\n")
 
         self.assertIn(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", "/dev/mapper/omarchy_root0"], cmds)
         planned_mounts, planned_dev = ctx.state["root_image_target"]

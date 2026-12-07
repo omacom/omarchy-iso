@@ -149,6 +149,8 @@ def validate_multi_disk_plan(ctx) -> list[Path]:
             raise RuntimeError(f"multi_disk_plan names {device} twice")
         resolved.append(device)
 
+    if len(resolved) < 2:
+        raise RuntimeError("multi_disk_plan needs at least two disks")
     if len(resolved) < MIN_DEVICES[profile]:
         raise RuntimeError(
             f"multi_disk_plan RAID profile {profile} needs at least {MIN_DEVICES[profile]} disks, got {len(resolved)}"
@@ -351,11 +353,18 @@ def execute_multi_disk_plan(ctx) -> None:
             "root_device": root_devs[0],
             "root_devices": root_devs,
             "root_mapper": mapper_devs[0],
-            "root_mappers": mapper_devs,
+            # Bare mapper names: crypttab's first field and rd.luks.name= take
+            # these, and cleanup names them to omarchy-release-install-target.
+            "root_mappers": mappers,
             "luks_uuid": luks_uuids[0],
             "luks_uuids": luks_uuids,
         }
     )
+    # The dashboard's successful release only sees what findmnt shows (the
+    # first mapper), so name every member for it.
+    root_mappers_file = ctx.state_dir / "root_mappers"
+    root_mappers_file.parent.mkdir(parents=True, exist_ok=True)
+    root_mappers_file.write_text("\n".join(mappers) + "\n")
 
     info(
         f"› multi-disk layout ready: {len(disks)} disks, Btrfs {profile}, "
@@ -405,7 +414,7 @@ def mirror_boot_esps(ctx) -> None:
                 _mount(device, mountpoint, fstype="vfat")
                 _sync_fat_tree(primary_mount, mountpoint)
                 partuuids.append(capture(["lsblk", "-dno", "PARTUUID", device]).stdout.strip().lower())
-                subprocess.run(["sync", "-f", str(mountpoint)], check=False, capture_output=True)
+                subprocess.run(["sync", "-f", str(mountpoint)], check=True, capture_output=True)
             finally:
                 subprocess.run(["umount", str(mountpoint)], check=False, capture_output=True)
 

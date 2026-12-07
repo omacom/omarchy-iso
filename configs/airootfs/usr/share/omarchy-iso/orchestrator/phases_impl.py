@@ -1479,8 +1479,11 @@ def _place_root_image(ctx: InstallContext) -> None:
                 for device in extra_devices:
                     subprocess.run(["btrfs", "device", "add", "-f", device, str(top)], check=True)
             with _time_step(f"F1.btrfs_balance_{raid_profile}"):
+                # -f: converting the image's DUP metadata to a single-copy
+                # profile (raid0, single) lowers metadata redundancy, which
+                # btrfs refuses to do without it.
                 subprocess.run(
-                    ["btrfs", "balance", "start",
+                    ["btrfs", "balance", "start", "-f",
                      f"-dconvert={raid_profile}", f"-mconvert={raid_profile}", str(top)],
                     check=True,
                 )

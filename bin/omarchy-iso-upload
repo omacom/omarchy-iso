@@ -57,6 +57,9 @@ fi
 if [[ -f $1.sig ]]; then
   put "$1.sig" --ignore-existing || status=1
 fi
+if [[ -f $1.buildinfo ]]; then
+  put "$1.buildinfo" --checksum --immutable || status=1
+fi
 
 if [[ ! -f $1.sha256 ]]; then
   echo "Warning: no $1.sha256 to publish, so nobody can verify this download" >&2

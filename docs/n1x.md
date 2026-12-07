@@ -42,7 +42,7 @@ The first boot lands on the Omarchy login screen, drawn by the NVIDIA GPU.
 
 ## Boot menus
 
-The **USB stick** boots the installer without showing a menu. Press Esc while it starts for:
+The **USB stick** shows the boot menu briefly and boots **Install** automatically after a few seconds. On an RTX Spark image the menu also offers:
 
 - **RTX Spark recovery shell (hardware probe, no installer)**. Records the GPU, display, input and network state to `/var/log/omarchy-n1x-live-probe.log` and leaves you at a root prompt, without touching the disk.
 

@@ -143,7 +143,7 @@ grep -q 'bsdtar:' "$fixture/err" || fail "missing bsdtar diagnostic on missing p
 # Intersecting platform packages with offline-mirror.shipped keeps only shipped
 # omarchy-platform-qualcomm packages and fails closed on db or list errors.
 mkdir -p "$fixture/combined" "$fixture/no-platform/linux-omarchy-7.3-19"
-cp -r "$fixture/db"/* "$fixture/other"/* "$fixture/combined/"
+cp -R "$fixture/db"/* "$fixture/other"/* "$fixture/combined/"
 (cd "$fixture/combined" && bsdtar -czf "$fixture/combined.db" -- *)
 cp "$fixture/db/linux-omarchy-7.3-19/desc" "$fixture/no-platform/linux-omarchy-7.3-19/desc"
 (cd "$fixture/no-platform" && bsdtar -czf "$fixture/no-platform.db" -- *)

@@ -1,10 +1,12 @@
 name: Build release ISOs
 
 # Manual 1-click build of all 6 release-compressed ISOs (x86_64, aarch64, and
-# Snapdragon, in both global and China presets) natively on Namespace. Uploads
-# each ISO privately to the Namespace workspace (never public GitHub artifacts,
-# no signing or R2 upload here) so an operator can download, sign, and publish
-# locally with 1Password.
+# Snapdragon, in both global and China presets) natively on Namespace. Resolves
+# SOURCE_DATE_EPOCH once from each architecture mirror's /lastsync, records
+# exact repository database hashes in <iso>.buildinfo alongside <iso>.sha256,
+# and uploads privately to the Namespace workspace (never public GitHub
+# artifacts, no signing or R2 upload here) so an operator can download, sign,
+# and publish locally with 1Password.
 
 on:
   workflow_dispatch:
@@ -27,8 +29,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Resolve /lastsync
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      epoch_x86_64: ${{ steps.resolve.outputs.epoch_x86_64 }}
+      epoch_aarch64: ${{ steps.resolve.outputs.epoch_aarch64 }}
+      mirror_x86_64: ${{ steps.resolve.outputs.mirror_x86_64 }}
+      mirror_aarch64: ${{ steps.resolve.outputs.mirror_aarch64 }}
+    steps:
+      - id: resolve
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          mirror_host() {
+            local channel=$1 arch=$2 prefix=""
+            [[ $arch != aarch64 ]] || prefix="arm-"
+            case "$channel" in
+              edge) printf '%smirror.omarchy.org\n' "$prefix" ;;
+              rc | stable) printf '%s%s-mirror.omarchy.org\n' "$prefix" "$channel" ;;
+              *) echo "::error::unsupported channel: $channel" >&2; return 1 ;;
+            esac
+          }
+
+          sync_tmp=$(mktemp)
+          trap 'rm -f "$sync_tmp"' EXIT
+          for arch in x86_64 aarch64; do
+            host=$(mirror_host "$CHANNEL" "$arch")
+            curl -fsSL --retry 3 -o "$sync_tmp" "https://${host}/lastsync"
+            epoch=$(tr -d '[:space:]' < "$sync_tmp")
+            [[ $epoch =~ ^[1-9][0-9]*$ ]] || {
+              echo "::error::invalid /lastsync from ${host}: ${epoch}"
+              exit 1
+            }
+            printf 'epoch_%s=%s\n' "$arch" "$epoch" >> "$GITHUB_OUTPUT"
+            printf 'mirror_%s=%s\n' "$arch" "$host" >> "$GITHUB_OUTPUT"
+          done
+
   build:
     name: "${{ matrix.name }} (${{ inputs.channel }})"
+    needs: prepare
     runs-on: ${{ matrix.arch == 'aarch64' && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-linux-amd64-16x32' }}
     timeout-minutes: 60
     strategy:
@@ -74,10 +116,50 @@ jobs:
       - name: Build the ISO
         env:
           CHANNEL: ${{ inputs.channel }}
+          ARCH: ${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           PRESET: ${{ matrix.preset }}
+          COMMIT: ${{ github.sha }}
+          MIRROR_HOST: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.mirror_aarch64 || needs.prepare.outputs.mirror_x86_64 }}
+          SOURCE_DATE_EPOCH: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.epoch_aarch64 || needs.prepare.outputs.epoch_x86_64 }}
+          TZ: UTC
+          LC_ALL: C.UTF-8
         run: |
           set -euo pipefail
+          repo_db_urls() {
+            local channel=$1 arch=$2 host=$3 repo
+            printf 'https://pkgs.omarchy.org/%s/%s/omarchy.db\n' "$channel" "$arch"
+            case "$arch" in
+              aarch64)
+                for repo in core extra alarm aur; do
+                  printf 'https://%s/aarch64/%s/%s.db\n' "$host" "$repo" "$repo"
+                done
+                ;;
+              x86_64)
+                for repo in core extra multilib; do
+                  printf 'https://%s/%s/os/x86_64/%s.db\n' "$host" "$repo" "$repo"
+                done
+                ;;
+              *) echo "::error::unsupported arch: $arch" >&2; return 1 ;;
+            esac
+          }
+
+          hash_repo_dbs() {
+            local url sha
+            local -a urls
+            mapfile -t urls < <(repo_db_urls "$CHANNEL" "$ARCH" "$MIRROR_HOST")
+            wait "$!"
+            for url in "${urls[@]}"; do
+              curl -fsSL --retry 3 -o "$db_work/db" "$url"
+              sha=$(sha256sum "$db_work/db" | awk '{print $1}')
+              printf 'db %s %s\n' "$url" "$sha"
+            done
+          }
+
+          db_work=$(mktemp -d)
+          trap 'rm -rf "$db_work"' EXIT
+          hash_repo_dbs > "$db_work/dbs.before"
+
           read -r -a args <<<"$PLATFORM"
           args+=(--no-cache --no-boot-offer)
           case "$CHANNEL" in
@@ -88,11 +170,34 @@ jobs:
           esac
           [[ -z $PRESET ]] || args+=(--preset "$PRESET")
           ./bin/omarchy-iso-make "${args[@]}"
+
+          hash_repo_dbs > "$db_work/dbs.after"
+          if ! diff -u "$db_work/dbs.before" "$db_work/dbs.after"; then
+            if [[ $CHANNEL == edge ]]; then
+              echo "::warning::${CHANNEL}/${ARCH} repository databases changed during build; buildinfo reflects pre-build snapshot"
+            else
+              echo "::error::${CHANNEL}/${ARCH} repository databases changed during build"
+              exit 1
+            fi
+          fi
+
           shopt -s nullglob
           isos=(release/*.iso)
           shopt -u nullglob
           [ "${#isos[@]}" -eq 1 ] || { echo "::error::expected one ISO in release/, found ${#isos[@]}"; exit 1; }
-          (cd release && sha256sum "${isos[0]##*/}") | tee "${isos[0]}.sha256"
+          iso_sha_line=$(cd release && sha256sum "${isos[0]##*/}")
+          printf '%s\n' "$iso_sha_line" | tee "${isos[0]}.sha256"
+          iso_sha=${iso_sha_line%% *}
+          {
+            printf 'commit=%s\n' "$COMMIT"
+            printf 'channel=%s\n' "$CHANNEL"
+            printf 'arch=%s\n' "$ARCH"
+            printf 'platform=%s\n' "$PLATFORM"
+            [[ -z $PRESET ]] || printf 'preset=%s\n' "$PRESET"
+            printf 'source_date_epoch=%s\n' "$SOURCE_DATE_EPOCH"
+            printf 'sha256=%s\n' "$iso_sha"
+            cat "$db_work/dbs.before"
+          } > "${isos[0]}.buildinfo"
 
       - name: Upload ISO to private Namespace storage
         uses: namespace-actions/upload-artifact@v1.0.3
@@ -102,6 +207,7 @@ jobs:
           path: |
             release/*.iso
             release/*.iso.sha256
+            release/*.iso.buildinfo
           compression-level: 0
           retention-days: 7
 
@@ -112,6 +218,8 @@ jobs:
           ARTIFACT_NAME: release-iso-${{ github.run_id }}-${{ matrix.name }}
           PLATFORM: ${{ matrix.platform }}
           PRESET: ${{ matrix.preset }}
+          COMMIT: ${{ github.sha }}
+          SOURCE_DATE_EPOCH: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.epoch_aarch64 || needs.prepare.outputs.epoch_x86_64 }}
         run: |
           set -euo pipefail
           ver="${VERSION:-<VERSION>}"
@@ -126,6 +234,8 @@ jobs:
           [[ -z $PRESET ]] || rel_flags+=(--preset "$PRESET")
           {
             echo "### ${{ matrix.name }} (${CHANNEL})"
+            echo ""
+            echo "Commit \`${COMMIT}\`, \`SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}\`."
             echo ""
             echo '```bash'
             echo "nsc artifact download --namespace github --resume --unpack \"${{ github.run_id }}/${{ github.run_attempt }}/${ARTIFACT_NAME}.zip\" release/"

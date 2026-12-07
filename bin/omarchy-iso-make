@@ -436,6 +436,7 @@ iso_name=omarchy
 latest_iso=$(\ls -t "$BUILD_RELEASE_PATH"/"$iso_name"-*.iso | head -n1)
 iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${CIX:+-cix}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
 mv -f "$latest_iso" "$iso_ref"
+rm -f "$iso_ref.sha256" "$iso_ref.buildinfo"
 
 if [[ -z "${NO_BOOT_OFFER:-}" ]]; then
   echo

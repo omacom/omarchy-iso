@@ -39,6 +39,21 @@ gpg --verify "$iso.sig" "$iso"
 
 The output must say `Good signature from "Omarchy <pkgs@omarchy.org>"` and show the key `40DFB630FF42BCFFB047046CF0134EE680CAC571`. A warning that the key is not certified with a trusted signature is expected. It means only that you have not signed the key yourself.
 
+### Reproduce a release ISO
+
+Release ISOs built by CI ship a `<iso>.buildinfo` sidecar recording the `omarchy-iso` commit, channel, platform flags, `SOURCE_DATE_EPOCH`, and repository database SHA-256 digests. While the channel's mirror snapshot still matches the `db` hashes in `.buildinfo`, anyone can rebuild the ISO and verify the exact same SHA-256:
+
+```bash
+curl -fsSLO "https://iso.omarchy.org/$iso.buildinfo"
+git checkout "$(awk -F= '$1=="commit"{print $2}' "$iso.buildinfo")"
+SOURCE_DATE_EPOCH="$(awk -F= '$1=="source_date_epoch"{print $2}' "$iso.buildinfo")" \
+  TZ=UTC LC_ALL=C.UTF-8 ./bin/omarchy-iso-make --arch x86_64 --no-cache --no-boot-offer
+rebuilt=$(ls -t release/omarchy-*.iso | head -n1)
+printf '%s  %s\n' "$(awk -F= '$1=="sha256"{print $2}' "$iso.buildinfo")" "$rebuilt" | sha256sum -c -
+```
+
+Pass `--rc` for a release candidate, `--arch aarch64` or `--snapdragon` for ARM images, and `--preset <code>` when `.buildinfo` lists a preset.
+
 ### More in the manual
 
 - [Getting started](https://omarchy.org/manual/getting-started/): the install step by step, and installing for another owner.
@@ -159,10 +174,10 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 ## Releasing and publishing
 
-- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
+- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
-- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig` and `.sha256` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
+- **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig`, `.sha256`, and optional `.buildinfo` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
 
 ### What is published, and where
 
@@ -174,7 +189,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 | VM image of the latest release | `https://nightly.omarchy.org/stable/<version>/<run>/omarchy-<version>.qcow2` | Once per release |
 | `latest.json` | `https://nightly.omarchy.org/<channel>/latest.json` (`edge`, `edge-aarch64`, `edge-snapdragon`, `stable`) | With each nightly build |
 
-Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.sig`; VM images have an `unpacked/` folder). On `nightly.omarchy.org`, published files are immutable; only `latest.json` updates, written last after CDN readback verification.
+Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.sig` and optional `.buildinfo`; VM images have an `unpacked/` folder). On `nightly.omarchy.org`, published files are immutable; only `latest.json` updates, written last after CDN readback verification.
 
 ### Nightly builds and `latest.json`
 

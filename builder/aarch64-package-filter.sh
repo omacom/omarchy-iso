@@ -23,7 +23,7 @@ filter_aarch64_packages() {
         [[ $package == "$kernel-headers" ]] || echo "aarch64: replacing $package with $kernel-headers" >&2
         printf '%s\n' "$kernel-headers"
         ;;
-      linux-omarchy-nvidia-open|linux-omarchy-v4l2loopback|microsoft-surface-laptop-8-support)
+      linux-omarchy-nvidia-open|linux-omarchy-v4l2loopback|linux-omarchy-xpadneo|microsoft-surface-laptop-8-support)
         if [[ $kernel == linux-omarchy ]]; then
           printf '%s\n' "$package"
         else

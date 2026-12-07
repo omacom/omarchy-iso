@@ -36,7 +36,7 @@ configure_archiso_aarch64_mkinitcpio() {
     # and only this driver binds that. Without it the image never finds the
     # stick it started from.
     dwc3-qcom-legacy?
-    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn?
+    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn? pwrseq-pcie-m2?
     # Boards without retimers (the X13s, the Zenbook 14 UX3480QA) switch their
     # USB-C SBU lines with GPIO muxes. When the early start brings up UCSI,
     # the Type-C ports and pmic_glink_altmode wait for them; without the

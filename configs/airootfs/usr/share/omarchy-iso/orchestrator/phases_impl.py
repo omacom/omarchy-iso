@@ -70,6 +70,14 @@ from .free_space import (
     rollback_free_space_parts,
     validate_free_space_plan,
 )
+from .multi_disk import (
+    execute_multi_disk_plan,
+    mirror_boot_esps,
+    multi_disk_plan,
+    rollback_multi_disk_parts,
+    validate_boot_mirrors,
+    validate_multi_disk_plan,
+)
 from .keyboard import configure_keyboard
 from .phases import record_step, time_substep, write_state
 from .region import GLOBAL
@@ -357,6 +365,10 @@ def prepare_install_target(ctx: InstallContext) -> None:
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
+        return
+    if multi_disk_plan(ctx) is not None:
+        verify_install_medium(ctx)
+        validate_multi_disk_plan(ctx)
         return
     if ctx.is_protected:
         if not _storage_intent(ctx).get("luks_uuid"):
@@ -712,6 +724,10 @@ def arch_install_system(ctx: InstallContext) -> None:
         info("› partitioning + formatting + encrypting (free space)")
         with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
             execute_free_space_plan(ctx)
+    elif multi_disk_plan(ctx) is not None:
+        info("› partitioning + encrypting + assembling Btrfs across disks")
+        with _time_step("STEP.perform_filesystem_operations"), time_substep(ctx, "Partition and format"):
+            execute_multi_disk_plan(ctx)
     elif not pre_mounted:
         replaced_guids: set[str] = set()
         if config.disk_config:
@@ -1358,6 +1374,10 @@ def _place_root_image(ctx: InstallContext) -> None:
     container = _root_image()
     state = getattr(ctx, "state", None)
     planned = state.pop("root_image_target", None) if isinstance(state, dict) else None
+    extra_devices = state.pop("root_image_extra_devices", None) if isinstance(state, dict) else None
+    raid_profile = state.pop("root_image_raid_profile", None) if isinstance(state, dict) else None
+    if extra_devices and not raid_profile:
+        raid_profile = "raid0"
     if planned is not None:
         mounts, device = planned
     else:
@@ -1448,6 +1468,27 @@ def _place_root_image(ctx: InstallContext) -> None:
 
         with _time_step("F1.stage_image_files_under_the_esp"):
             _stage_image_files_under(top, placed, fat_mounts, stage)
+
+        # Multi-disk installs: the image was written to the first encrypted
+        # partition alone, so the other disks join the filesystem now and a
+        # balance rewrites every chunk with the chosen RAID profile. Done
+        # while the top level is mounted, after the image's subvolumes are
+        # placed.
+        if extra_devices:
+            with _time_step("F1.btrfs_add_devices"):
+                for device in extra_devices:
+                    subprocess.run(["btrfs", "device", "add", "-f", device, str(top)], check=True)
+            with _time_step(f"F1.btrfs_balance_{raid_profile}"):
+                subprocess.run(
+                    ["btrfs", "balance", "start",
+                     f"-dconvert={raid_profile}", f"-mconvert={raid_profile}", str(top)],
+                    check=True,
+                )
+            usage = subprocess.run(["btrfs", "filesystem", "usage", str(top)],
+                                   capture_output=True, text=True, check=False)
+            for line in usage.stdout.splitlines():
+                if line.strip().startswith(("Device size", "Data,", "Metadata,", "System,")):
+                    info(f"› btrfs {line.strip()}")
     finally:
         subprocess.run(["umount", str(top)], check=False)
 
@@ -3408,9 +3449,27 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
 
 
 def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
-    luks_uuid = _storage_intent(ctx)["luks_uuid"]
+    storage = _storage_intent(ctx)
+    uuids = storage.get("luks_uuids") or [storage["luks_uuid"]]
+    mappers = storage.get("root_mappers") or ["omarchy_root"]
+    if len(mappers) != len(uuids):
+        raise RuntimeError(f"{len(mappers)} root mappers but {len(uuids)} LUKS UUIDs")
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
-    crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,discard,no-read-workqueue\n")
+    if len(mappers) == 1:
+        crypttab.write_text(f"omarchy_root  UUID={uuids[0]}  none  luks,discard,no-read-workqueue\n")
+        return
+    # A multi-disk root unlocks one LUKS volume per disk before Btrfs can
+    # mount; sd-encrypt reads these entries (the cmdline names the same
+    # devices so a pre-built systemd initramfs can unlock them too).
+    lines = [
+        "# Unlocked before the multi-disk root is mounted.",
+        "# <name>  <device>  <password>  <options>",
+        *[
+            f"{mapper}  UUID={uuid}  none  luks,discard,no-read-workqueue,password-cache=yes"
+            for mapper, uuid in zip(mappers, uuids)
+        ],
+    ]
+    crypttab.write_text("\n".join(lines) + "\n")
 
 
 # systemd (257 and later) asks the console for its size with ANSI escape
@@ -3429,6 +3488,22 @@ CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
     storage = _storage_intent(ctx)
+    uuids = storage.get("luks_uuids") or []
+    mappers = storage.get("root_mappers") or []
+    if len(uuids) > 1:
+        # sd-encrypt spelling, one unlock per disk: there is no single
+        # cryptdevice= the busybox encrypt hook could use, and the target's
+        # initramfs switches to systemd hooks when it sees several LUKS
+        # volumes (etc/mkinitcpio.conf.d/00-omarchy-hooks.conf).
+        unlocks = []
+        for mapper, uuid in zip(mappers, uuids):
+            unlocks.append(f"rd.luks.name={uuid}={mapper}")
+            unlocks.append(f"rd.luks.options={uuid}=discard,no-read-workqueue")
+        return (
+            " ".join(unlocks)
+            + f" root={_btrfs_root_device(ctx)} zswap.enabled=0"
+            + " rootflags=subvol=@ rw rootfstype=btrfs"
+        )
     return (
         f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
@@ -5366,6 +5441,9 @@ def finalize_boot(ctx: InstallContext) -> None:
         finalize_systemd_boot(ctx)
     else:
         finalize_limine_boot(ctx)
+    # Every boot file is written by now: copy the ESP onto the other disks'
+    # ESPs so any of them can boot the install.
+    mirror_boot_esps(ctx)
 
 
 def _skip_unused_t2_preset(ctx: InstallContext) -> None:
@@ -5584,6 +5662,13 @@ def _prebuilt_initramfs_for_systemd_boot(
     n1x_uki_candidate = prebuilt_dir / "prebuilt-uki-n1x.efi"
     qualcomm_uki_candidate = prebuilt_dir / "prebuilt-uki-qualcomm.efi"
     if not (prebuilt_uki.is_file() or n1x_uki_candidate.is_file() or qualcomm_uki_candidate.is_file()):
+        return None
+
+    # A multi-disk install unlocks several LUKS volumes, so its initramfs
+    # needs sd-encrypt and the files the hooks add for it. The image's
+    # pre-built busybox initramfs cannot do that: build here.
+    if multi_disk_plan(ctx) is not None:
+        info("› multi-disk install builds its own initramfs (several LUKS volumes)")
         return None
 
     if not _omarchy_boot_switch_supports_initramfs(ctx.target):
@@ -6044,6 +6129,9 @@ def finalize_limine_boot(ctx: InstallContext) -> None:
         or (bool(stale_keymap) and not keymap_fits)
         or splash_needs_rebuild
         or provisioning_key
+        # Several LUKS volumes need sd-encrypt and its files, which the
+        # image's busybox pre-built initramfs does not carry.
+        or multi_disk_plan(ctx) is not None
     )
 
     # A selected kernel other than the image's boots first, as in omarchy's own
@@ -6608,6 +6696,8 @@ def validate_boot(ctx: InstallContext) -> None:
     if ctx.is_protected:
         _validate_pre_mounted_filesystems(ctx)
 
+    validate_boot_mirrors(ctx)
+
     if ctx.defer_provisioning:
         _validate_provisioning_state(ctx)
 
@@ -6693,11 +6783,27 @@ def _check_uki_cmdlines(ctx: InstallContext, storage: dict, images_mount: Path) 
             missing = [param for param in N1X_REQUIRED_CMDLINE if param not in cmdline.split()]
             if missing:
                 raise RuntimeError(f"a boot image's cmdline lacks {' '.join(missing)}; its console would go to the SPCR serial port")
-    if not all("cryptdevice=" in cmdline for cmdline in cmdlines):
-        raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice=")
-    # Where the install knows its LUKS volume, every image unlocks that one and
-    # mounts its mapping, not merely some root.
-    if luks_uuid := storage.get("luks_uuid"):
+    if not all("cryptdevice=" in cmdline or "rd.luks.name=" in cmdline for cmdline in cmdlines):
+        raise RuntimeError("encrypted install but a boot image's cmdline has no cryptdevice= or rd.luks.name=")
+    # Where the install knows its LUKS volume(s), every image unlocks them and
+    # mounts the mapping, not merely some root. A multi-disk install names one
+    # rd.luks.name= per disk and roots on the first.
+    luks_uuids = storage.get("luks_uuids") or []
+    if len(luks_uuids) > 1:
+        mappers = storage.get("root_mappers") or []
+        root = storage.get("root_mapper") or "/dev/mapper/omarchy_root0"
+        for cmdline in cmdlines:
+            tokens = cmdline.split()
+            missing = [
+                f"{uuid}={mapper}"
+                for uuid, mapper in zip(luks_uuids, mappers)
+                if f"rd.luks.name={uuid}={mapper}" not in tokens
+            ]
+            if missing or f"root={root}" not in tokens:
+                raise RuntimeError(
+                    f"a boot image doesn't unlock every LUKS volume and mount {root}: {cmdline}"
+                )
+    elif luks_uuid := storage.get("luks_uuid"):
         root = storage.get("root_mapper") or "/dev/mapper/omarchy_root"
         unlock = f"cryptdevice=UUID={luks_uuid}:{Path(root).name}"
         for cmdline in cmdlines:
@@ -7163,8 +7269,10 @@ def _validate_pre_mounted_filesystems(ctx: InstallContext) -> None:
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
     if not crypttab.exists():
         raise RuntimeError(f"{crypttab} missing")
-    if storage["luks_uuid"] not in crypttab.read_text():
-        raise RuntimeError(f"{crypttab} missing LUKS UUID {storage['luks_uuid']}")
+    crypttab_text = crypttab.read_text()
+    missing = [uuid for uuid in (storage.get("luks_uuids") or [storage["luks_uuid"]]) if uuid not in crypttab_text]
+    if missing:
+        raise RuntimeError(f"{crypttab} missing LUKS UUID {', '.join(missing)}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -7755,7 +7863,8 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
     # with nothing in the mount table for the release to see. On failure the
     # script names the holders on stderr; surface that in the install log.
     result = subprocess.run(
-        ["omarchy-release-install-target", str(ctx.target), "omarchy_root"],
+        ["omarchy-release-install-target", str(ctx.target),
+         *dict.fromkeys(["omarchy_root", *(_storage_intent(ctx).get("root_mappers") or [])])],
         check=False,
         capture_output=True,
         text=True,
@@ -7764,3 +7873,4 @@ def cleanup_protected_state(ctx: InstallContext) -> None:
         info(f"release: {line}")
 
     rollback_free_space_parts(ctx)
+    rollback_multi_disk_parts(ctx)

@@ -836,6 +836,52 @@ FAULT_LOG="$work/half-drops" faulted "" half
   fail "a partly cached write drops the image from the cache" "status $status: $(uniq "$work/half-drops")"
 pass "a partly cached write drops the image from the cache"
 
+# On a partly cached image (e.g. after boot verification on 2 GiB RAM), stage 1
+# must disable readahead and walk cached frames newest-first (descending) so it
+# does not snowplow its own warm page cache from the oldest LRU edge. Stage 2
+# then re-enables sequential readahead and streams uncached frames ascending.
+# Uncached runs (cached_frames == 0) arm sequential readahead before stage 2
+# without RANDOM; fully cached runs stay ascending with no fadvise calls.
+rm -f "$work/trace-half" "$work/trace-all" "$work/trace-cold"
+FAULT_TRACE="$work/trace-half" faulted "" half 0 1
+[[ $status == 0 ]] && cmp -s "$work/target" "$raw" ||
+  fail "traced partly cached write succeeds" "status $status: $(cat "$work/stderr")"
+FAULT_TRACE="$work/trace-all" faulted "" all 0 1
+[[ $status == 0 ]] && cmp -s "$work/target" "$raw" ||
+  fail "traced fully cached write succeeds" "status $status: $(cat "$work/stderr")"
+FAULT_TRACE="$work/trace-cold" faulted "mincore 0 ENOMEM" all 0 1
+[[ $status == 0 ]] && cmp -s "$work/target" "$raw" ||
+  fail "traced uncached write succeeds" "status $status: $(cat "$work/stderr")"
+awk '
+  /^fadvise RANDOM$/     { if (stage != 0) exit 1; stage = 1; next }
+  /^fadvise DONTNEED$/   {
+    if (stage == 1 && s1 >= 2) { stage = 2; next }
+    if (stage == 3 && s2 >= 2) { stage = 4; next }
+    exit 1
+  }
+  /^fadvise SEQUENTIAL$/ { if (stage != 2) exit 1; stage = 3; next }
+  /^pread / {
+    off = $2 + 0
+    if (stage == 1) { if (s1 > 0 && off >= prev1) exit 1; prev1 = off; s1++; next }
+    if (stage == 3) { if (s2 > 0 && off <= prev2) exit 1; prev2 = off; s2++; next }
+    exit 1
+  }
+  END { if (stage != 4) exit 1 }
+' "$work/trace-half" || fail "partly cached stage 1 reads newest-first without sequential readahead" "$(cat "$work/trace-half")"
+awk '
+  /^fadvise / { exit 1 }
+  /^pread /   { off = $2 + 0; if (n > 0 && off <= prev) exit 1; prev = off; n++; next }
+  END { if (n < 2) exit 1 }
+' "$work/trace-all" || fail "fully cached write stays ascending with no fadvise calls" "$(cat "$work/trace-all")"
+awk '
+  /^fadvise RANDOM$/     { exit 1 }
+  /^fadvise SEQUENTIAL$/ { if (stage != 0) exit 1; stage = 1; next }
+  /^fadvise DONTNEED$/   { if (stage != 1 || n < 2) exit 1; stage = 2; next }
+  /^pread /              { if (stage != 1) exit 1; off = $2 + 0; if (n > 0 && off <= prev) exit 1; prev = off; n++; next }
+  END { if (stage != 2) exit 1 }
+' "$work/trace-cold" || fail "uncached write arms sequential readahead before ascending reads" "$(cat "$work/trace-cold")"
+pass "partly cached stage 1 reads newest-first without sequential readahead"
+
 # The drive has the data before the tool says so: the target is opened past the
 # page cache and for this tool alone, and synced once every write is done.
 faulted_log="$work/calls"

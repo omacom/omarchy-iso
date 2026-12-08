@@ -93,3 +93,10 @@ run_make >/dev/null && fail "the stub build succeeded"
 grep -qx 'OMARCHY_PACMAN_PROXY=' "$work/docker-args" || fail "without a proxy the container got one: $(grep PROXY "$work/docker-args")"
 ! grep -qx -- '--network' "$work/docker-args" || fail "without a proxy the container runs on the host's network"
 echo "ok - omarchy-iso-make hands the proxy to the build container on the host's network"
+
+# A release build does not take the proxy from the environment.
+printf '#!/bin/bash\necho "proxy=${OMARCHY_PACMAN_PROXY:-}" >"%s/release-env"\nexit 42\n' "$work" >"$work/bin/omarchy-iso-make"
+chmod +x "$work/bin/omarchy-iso-make"
+OMARCHY_PACMAN_PROXY=$P PATH="$work/bin:$PATH" bash "$ROOT/bin/omarchy-iso-release" 9.9.9 >/dev/null 2>&1 && fail "the stub release build succeeded"
+grep -qx 'proxy=' "$work/release-env" || fail "a release build got the proxy: $(cat "$work/release-env" 2>&1)"
+echo "ok - omarchy-iso-release builds without the proxy"

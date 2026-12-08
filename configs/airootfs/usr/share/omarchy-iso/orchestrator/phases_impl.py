@@ -1664,7 +1664,9 @@ def _install_staged_target_keyring(staged: Path, dest: Path) -> None:
     tmp_dest = dest.parent / f"{dest.name}.omarchy-tmp"
     shutil.rmtree(tmp_dest, ignore_errors=True)
     shutil.copytree(staged, tmp_dest, symlinks=True, ignore=_ignore_keyring_sockets)
-    os.chmod(tmp_dest, 0o700)
+    # Match pacman-key --init (0755) so non-root pacman/yay/checkupdates can
+    # read public keyring files (0644) while private material stays 0600/0700.
+    os.chmod(tmp_dest, 0o755)
     if dest.is_symlink() or dest.is_file():
         dest.unlink()
     elif dest.is_dir():
@@ -1715,7 +1717,7 @@ def _start_target_keyring_init(ctx: InstallContext, *, keyrings_dir: Path | None
     staged_q = shlex.quote(str(staged))
     keyrings_q = shlex.quote(str(keyrings))
     script = (
-        f"rm -rf {staged_q} && mkdir -m 700 -p {staged_q} && "
+        f"rm -rf {staged_q} && mkdir -m 755 -p {staged_q} && "
         f"pacman-key --gpgdir {staged_q} --init && "
         f"pacman-key --gpgdir {staged_q} --populate-from {keyrings_q} --populate {' '.join(_target_keyrings())}"
     )

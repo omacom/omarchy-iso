@@ -1094,7 +1094,10 @@ fi
 qcom_oem_firmware=()
 if [[ -n $OMARCHY_SNAPDRAGON ]]; then
   source /builder/qcom-oem-firmware.sh
-  mapfile -t qcom_oem_firmware < <(qcom_oem_firmware_packages /tmp/offlinedb/sync/*.db)
+  qcom_oem_firmware_output=$(qcom_oem_firmware_packages /tmp/offlinedb/sync/*.db)
+  if [[ -n $qcom_oem_firmware_output ]]; then
+    mapfile -t qcom_oem_firmware <<<"$qcom_oem_firmware_output"
+  fi
   echo "aarch64: adding ${#qcom_oem_firmware[@]} Snapdragon OEM firmware packages: ${qcom_oem_firmware[*]}" >&2
   mapfile -t all_packages < <(printf '%s\n' "${all_packages[@]}" "${qcom_oem_firmware[@]}" | sort -u)
   mapfile -t target_packages < <(printf '%s\n' "${target_packages[@]}" "${qcom_oem_firmware[@]}" | sort -u)
@@ -1687,16 +1690,24 @@ stage_snapdragon_firmware() {
     # Include shipped omarchy-platform-qualcomm board-support packages as well:
     # they can carry provided.d lists for boot-firmware-loaded blobs (e.g.
     # Glymur SOCCP) without providing qcom-firmware-<folder>.
-    mapfile -t qcom_provided_files < <(
+    local qcom_platform_files qcom_provided_output
+    qcom_platform_files=$(qcom_shipped_platform_package_files \
+      "$offline_mirror_dir/offline.db.tar.gz" "$shipped_list" "$offline_mirror_dir") || return
+    qcom_provided_output=$(
+      set -o pipefail
       {
-        (( ${#qcom_firmware_files[@]} )) && printf '%s\n' "${qcom_firmware_files[@]}"
-        while IFS= read -r file; do
-          [[ -n $file ]] && printf '%s\n' "$offline_mirror_dir/$file"
-        done < <(comm -12 \
-          <(qcom_platform_package_files "$offline_mirror_dir/offline.db.tar.gz") \
-          <(LC_ALL=C sort -u "$shipped_list"))
+        if (( ${#qcom_firmware_files[@]} )); then
+          printf '%s\n' "${qcom_firmware_files[@]}"
+        fi
+        if [[ -n $qcom_platform_files ]]; then
+          printf '%s\n' "$qcom_platform_files"
+        fi
       } | LC_ALL=C sort -u
-    )
+    ) || return
+    qcom_provided_files=()
+    if [[ -n $qcom_provided_output ]]; then
+      mapfile -t qcom_provided_files <<<"$qcom_provided_output"
+    fi
     stage_live_qcom_provided_lists "$provided_root" "${qcom_provided_files[@]}"
   fi
 }

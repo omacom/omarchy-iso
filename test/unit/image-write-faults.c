@@ -236,3 +236,15 @@ int posix_memalign(void **p, size_t align, size_t n)
 		return ENOMEM;
 	return 0;
 }
+
+/* Override _SC_NPROCESSORS_ONLN when FAULT_NCPUS is set, for default thread tests. */
+long sysconf(int name)
+{
+	if (name == _SC_NPROCESSORS_ONLN) {
+		const char *ncpus = getenv("FAULT_NCPUS");
+
+		if (ncpus)
+			return strtol(ncpus, NULL, 10);
+	}
+	return REAL(sysconf)(name);
+}

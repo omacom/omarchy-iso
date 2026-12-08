@@ -107,11 +107,8 @@ while [[ $# -gt 0 ]]; do
     shift
     ;;
   --pacman-proxy)
-    # A local pacoloco-style package cache (builder/pacman-proxy.sh names the
-    # repos it must carry) that every package download of the build tries
-    # first, e.g. http://127.0.0.1:9129/repo. The upstream servers stay
-    # behind it as the fallback, and the ISO is the same as without it.
-    # OMARCHY_PACMAN_PROXY sets the same.
+    # A local pacoloco-style cache the build's package downloads try first
+    # (README.md). OMARCHY_PACMAN_PROXY sets the same.
     PACMAN_PROXY="${2:-}"
     if [[ -z $PACMAN_PROXY ]]; then
       echo "Error: --pacman-proxy requires a URL, e.g. http://127.0.0.1:9129/repo" >&2
@@ -201,7 +198,7 @@ if [[ -n $SNAPDRAGON && -n $CIX ]]; then
 fi
 
 PACMAN_PROXY=${PACMAN_PROXY%/}
-if [[ -n $PACMAN_PROXY && ! $PACMAN_PROXY =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+if [[ -n $PACMAN_PROXY && ! $PACMAN_PROXY =~ ^https?://[^[:space:]]+$ ]]; then
   echo "Error: --pacman-proxy must be an http:// or https:// URL, e.g. http://127.0.0.1:9129/repo (got '$PACMAN_PROXY')" >&2
   exit 1
 fi
@@ -419,8 +416,7 @@ if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   DOCKER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
 fi
 
-# The proxy usually listens on this host (127.0.0.1) or its LAN, which the
-# container reaches, with the host's name resolution, only on the host's network.
+# A proxy on this host's 127.0.0.1 is reachable only on the host's network.
 if [[ -n $PACMAN_PROXY ]]; then
   DOCKER_ARGS+=(--network host)
 fi

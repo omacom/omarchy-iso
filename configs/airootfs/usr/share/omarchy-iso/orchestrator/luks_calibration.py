@@ -25,6 +25,7 @@ CACHE_WARM_UNIT = "omarchy-cache-warm.service"
 UNIT = "omarchy-luks-calibrate.service"
 ITER_TIME = 2000
 KEY_SIZE = 512
+MIN_ITERATIONS = 4  # cryptsetup's Argon2 floor
 MIN_MEMORY = 65536
 MAX_MEMORY = 1048576
 PRETOUCH_MEMORY = MAX_MEMORY + 128 * 1024  # 1152 MiB: clears 1 GiB + kswapd watermark headroom
@@ -173,11 +174,28 @@ def parse_benchmark(output: str) -> dict:
 
 
 def validate_cost(data: dict) -> None:
-    for key, lower, upper in (("iterations", 4, 2**32 - 1),
+    for key, lower, upper in (("iterations", MIN_ITERATIONS, 2**32 - 1),
                               ("memory", MIN_MEMORY, MAX_MEMORY),
                               ("parallel", 1, 4)):
         if type(data.get(key)) is not int or not lower <= data[key] <= upper:
             raise ValueError(f"invalid {key}")
+
+
+def reusable_cost(data: dict) -> bool:
+    """Whether a benchmark's Argon2id cost can stand in for the format's own.
+
+    cryptsetup's search raises the memory cost first, and the iterations only
+    once memory reaches the 1 GiB ceiling. It ends below that ceiling only
+    when 4 iterations (its floor) over 1 GiB outlast the 2 s target, and then
+    lowers the memory until 4 iterations take 2 s: a slow CPU (a Core 2 Duo
+    P8400 settles at about 175 MiB). On a machine with 4 GiB or more the
+    ceiling does not move between boot and format: cryptsetup caps Argon2
+    at half the physical RAM and only looks at free RAM below 4 GiB without
+    swap. So that cost belongs to the CPU, which the format meets again, and
+    the format would search for 7 s to find it. Any other cost below the
+    ceiling has no such explanation and is not reused.
+    """
+    return data["memory"] == MAX_MEMORY or data["iterations"] == MIN_ITERATIONS
 
 
 def calibrate() -> None:
@@ -196,9 +214,10 @@ def calibrate() -> None:
          "--key-size", str(KEY_SIZE)], check=True, capture_output=True, text=True,
         env={**os.environ, "LC_ALL": "C"}, timeout=60).stdout
     data = parse_benchmark(output)
-    # Only reuse the full default memory cost. A benchmark that reduced it
-    # (memory pressure or a slow CPU) is not evidence for a reusable policy.
-    if data["memory"] != MAX_MEMORY:
+    # Reuse the full default memory cost, or the lower one a slow CPU gets at
+    # 4 iterations (reusable_cost). Any other reduction is not evidence for a
+    # reusable policy.
+    if not reusable_cost(data):
         print("Skipping cached LUKS calibration: benchmark reduced the memory cost")
         return
     data.update(schema=1, iter_time=ITER_TIME, key_size=KEY_SIZE,
@@ -275,7 +294,7 @@ def cached_calibration(iter_time: int, key_size: int) -> dict | None:
         if (data.get("schema") != 1
                 or data.get("iter_time") != iter_time or data.get("key_size") != key_size
                 or data.get("cpus") != os.cpu_count()
-                or data["memory"] != MAX_MEMORY
+                or not reusable_cost(data)
                 or memory_total() < 4 * 1024 * 1024
                 or data["memory"] + 256 * 1024 > memory_available()):
             return None

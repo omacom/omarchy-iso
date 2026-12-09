@@ -1,7 +1,8 @@
 #!/bin/bash
 # Hold the live background warmup chain ((omarchy-luks-calibrate ->
 # omarchy-target-keyring-early) || (omarchy-mirror-verify ->
-# omarchy-root-image-verify) -> omarchy-cache-warm)
+# omarchy-root-image-verify) -> omarchy-cache-warm), and omarchy-cache-plan,
+# which the image verify and the warm-up both run after,
 # until the live greeter has drawn its logo (or a non-interactive boot starts).
 # Hashing the offline mirror from multi-user.target at ~2.7 s saturates the USB
 # stick through loop0 (where BFQ loses the idle I/O class) while udev, GPU

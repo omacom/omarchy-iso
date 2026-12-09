@@ -1,0 +1,29 @@
+[Unit]
+Description=Plan what the live system keeps and warms in page cache
+# One plan for both units that fill the page cache off the install medium:
+# how much of the root image omarchy-root-image-verify keeps cached ("verify" lines),
+# and what omarchy-cache-warm reads afterwards ("warm" lines), charged against the
+# kept head so the warm-up cannot evict it. No payload I/O here: it reads
+# MemAvailable and file sizes, before either of them moves a byte.
+# The verify only Wants= this unit: the plan decides what stays cached, never
+# whether the image is hashed; without a plan the verify drops nothing.
+# It plans right before the image hash, after the mirror's. Where the boot serializes LUKS
+# calibration before the verifiers (omarchy-luks-calibrate-order), it is
+# serialized before this unit too, so MemAvailable is not measured under the
+# 1 GiB Argon2id arena.
+After=omarchy-greeter-ready.service omarchy-mirror-verify.service
+Before=omarchy-root-image-verify.service omarchy-cache-warm.service
+ConditionPathExists=/run/archiso/bootmnt
+
+[Service]
+Type=oneshot
+# The plan stays at /run/omarchy-cache-plan/plan while the unit is active,
+# for both consumers and as the record of what was decided.
+RemainAfterExit=yes
+RuntimeDirectory=omarchy-cache-plan
+ExecStart=/usr/local/bin/omarchy-cache-plan ${RUNTIME_DIRECTORY}/plan
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

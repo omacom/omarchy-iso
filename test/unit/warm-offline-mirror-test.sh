@@ -2,14 +2,17 @@
 #
 # omarchy-cache-warm.service warms the page cache off the install medium while
 # the user is in the wizard, only after both boot-time verifiers and LUKS
-# Argon2id calibration finish. This verifies the systemd unit wiring and runs
-# omarchy-cache-warm against a systemctl stub that replays a boot as systemd
-# reports it, with a cat stub recording which phase each read landed in.
+# Argon2id calibration finish, reading what omarchy-cache-plan planned. This
+# verifies the systemd unit wiring and runs the real planner, then
+# omarchy-cache-warm on its plan against a systemctl stub that replays a boot
+# as systemd reports it, with a cat stub recording which phase each read
+# landed in.
 
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 TOOL="$ROOT/configs/airootfs/usr/local/bin/omarchy-cache-warm"
+PLANNER="$ROOT/configs/airootfs/usr/local/bin/omarchy-cache-plan"
 UNIT="$ROOT/configs/airootfs/etc/systemd/system/omarchy-cache-warm.service"
 WANTED="$ROOT/configs/airootfs/etc/systemd/system/multi-user.target.wants/omarchy-cache-warm.service"
 AUTO="$ROOT/configs/airootfs/root/.automated_script.sh"
@@ -26,6 +29,10 @@ grep -q '"/usr/local/bin/omarchy-cache-warm"\]="0:0:755"' "$ROOT/configs/profile
   || fail "omarchy-cache-warm is not marked executable in profiledef.sh"
 grep -q '^After=.*omarchy-mirror-verify\.service.*omarchy-root-image-verify\.service.*omarchy-luks-calibrate\.service' "$UNIT" \
   || fail "omarchy-cache-warm.service does not order after verify and calibration units"
+grep -qx 'Requires=omarchy-cache-plan.service' "$UNIT" \
+  || fail "omarchy-cache-warm.service does not require omarchy-cache-plan.service"
+grep -qx 'After=omarchy-cache-plan.service' "$UNIT" \
+  || fail "omarchy-cache-warm.service does not order after omarchy-cache-plan.service"
 grep -q '^Type=exec$' "$UNIT" || fail "omarchy-cache-warm.service must be Type=exec"
 grep -q '^ConditionKernelCommandLine=!omarchy\.no_prefetch$' "$UNIT" || fail "omarchy-cache-warm.service missing cmdline opt-out"
 grep -q '^Nice=19$' "$UNIT" || fail "omarchy-cache-warm.service missing Nice=19"
@@ -84,35 +91,45 @@ chmod +x "$fixture"/bin/*
 warm_reads() {
   printf '%s\n' "$@" >"$fixture/phases"
   rm -f "$fixture/now" "$fixture/reads"
+  rm -f "$fixture/plan"
   (
-    PATH="$fixture/bin:$PATH" \
-    OMARCHY_BOOTMNT="$fixture/medium" \
-    OMARCHY_OFFLINE_MIRROR="$fixture/mirror" \
-    OMARCHY_MEMINFO="$fixture/meminfo" \
-    OMARCHY_ORCHESTRATOR_DIR="$fixture/orch" \
-    bash "$TOOL"
-  ) || fail "omarchy-cache-warm failed"
+    # shellcheck disable=SC2030 # this run's PATH only
+    export PATH="$fixture/bin:$PATH" \
+      OMARCHY_BOOTMNT="$fixture/medium" \
+      OMARCHY_OFFLINE_MIRROR="$fixture/mirror" \
+      OMARCHY_MEMINFO="$fixture/meminfo" \
+      OMARCHY_ORCHESTRATOR_DIR="$fixture/orch" \
+      OMARCHY_ARCHINSTALL_GLOB="$fixture/no-archinstall"
+    bash "$PLANNER" "$fixture/plan" >/dev/null
+    bash "$TOOL" "$fixture/plan" >/dev/null
+  ) || fail "omarchy-cache-plan or omarchy-cache-warm failed"
   command cat "$fixture/reads" 2>/dev/null || true
 }
 
 # Each calibrate phase calls list-jobs (empty) and then is-active (0 = active).
 reads=$(warm_reads mirror mirror image image calibrate-queued calibrate calibrate calibrate calibrate finished finished)
-[[ $reads == $'finished omarchy-root.sfs\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+[[ $reads == $'finished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
   || fail "the warm-up read the medium before verify and LUKS calibration finished: $(paste -sd, <<<"$reads")"
 
 reads=$(warm_reads finished)
-[[ $reads == $'finished omarchy-root.sfs\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+[[ $reads == $'finished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
   || fail "the warm-up does not read the medium once the checks are done: $(paste -sd, <<<"$reads")"
+! grep -qx '.* omarchy-root.sfs' <<<"$reads" \
+  || fail "the warm-up re-read the root image the verify just cached: $(paste -sd, <<<"$reads")"
 
-# An 8 GiB machine (~7.3 GiB MemAvailable) must still cache a ~3.9 GiB image
-# (leaving 2 GiB headroom), while a 4 GiB machine (~3.5 GiB MemAvailable) must
-# skip it so it does not evict what verify just cached.
+# The verify has just read the root image and kept what fits of it in the
+# page cache, so the warm-up never reads it again. It still charges the image
+# to its budget: an 8 GiB machine (~7.3 GiB MemAvailable, 2 GiB headroom)
+# warms the mirror around a ~3.9 GiB image, but not a package that only fits
+# if the image's pages could be evicted, while a 4 GiB machine (~3.5 GiB
+# MemAvailable) warms nothing off the medium so it keeps the image's head.
 cat >"$fixture/bin/du" <<'EODU'
 #!/bin/bash
 while [[ ${1:-} == -* ]]; do shift; done
 for path in "$@"; do
   case "$path" in
     *omarchy-root.sfs) printf '3962000\t%s\n' "$path" ;;
+    *big-1-1-any.pkg.tar.zst) printf '1600000\t%s\n' "$path" ;;
     *) printf '64\t%s\n' "$path" ;;
   esac
 done
@@ -121,20 +138,32 @@ chmod +x "$fixture/bin/du"
 
 echo "MemAvailable:    7654604 kB" >"$fixture/meminfo"
 reads=$(warm_reads finished)
-[[ $reads == $'finished omarchy-root.sfs\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
-  || fail "8 GiB machine failed to warm a 3.8 GiB root image: $(paste -sd, <<<"$reads")"
+[[ $reads == $'finished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+  || fail "8 GiB machine did not warm the mirror around a 3.8 GiB root image: $(paste -sd, <<<"$reads")"
+
+head -c 65536 /dev/zero >"$fixture/mirror/big-1-1-any.pkg.tar.zst"
+reads=$(warm_reads finished)
+[[ $reads == $'finished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+  || fail "8 GiB machine warmed past the budget left after the root image: $(paste -sd, <<<"$reads")"
+rm -f "$fixture/mirror/big-1-1-any.pkg.tar.zst"
 
 echo "MemAvailable:    3670016 kB" >"$fixture/meminfo"
 reads=$(warm_reads finished)
 [[ $reads == "finished sample.py" ]] \
-  || fail "4 GiB machine warmed an image larger than its budget: $(paste -sd, <<<"$reads")"
+  || fail "4 GiB machine warmed the medium around an image larger than its budget: $(paste -sd, <<<"$reads")"
 
-# Hardware layers come right after the root image.
+# Hardware layers come first, still without the root image.
 echo "MemAvailable:    8388608 kB" >"$fixture/meminfo"
 head -c 65536 /dev/zero >"$fixture/medium/arch/$(uname -m)/omarchy-layer.intel-ptl-ipu7.tar.zst"
 reads=$(warm_reads finished)
-[[ $reads == $'finished omarchy-root.sfs\nfinished omarchy-layer.intel-ptl-ipu7.tar.zst\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
-  || fail "the root image and hardware layer were not warmed in order: $(paste -sd, <<<"$reads")"
+[[ $reads == $'finished omarchy-layer.intel-ptl-ipu7.tar.zst\nfinished linux-firmware-1-1-any.pkg.tar.zst\nfinished sample.py' ]] \
+  || fail "the hardware layer was not warmed before the mirror, or the root image was re-read: $(paste -sd, <<<"$reads")"
+
+# Without a plan the warm-up reads nothing and fails, rather than guessing.
+rm -f "$fixture/reads"
+rc=0
+env PATH="$fixture/bin:/usr/bin:/bin" bash "$TOOL" "$fixture/no-plan" >/dev/null 2>&1 || rc=$?
+[[ $rc != 0 && ! -e $fixture/reads ]] || fail "no plan: rc=$rc, reads $(command cat "$fixture/reads" 2>/dev/null | paste -sd,)"
 
 # OMARCHY_NO_PREFETCH=1 skips everything.
 reads=$(OMARCHY_NO_PREFETCH=1 warm_reads finished)

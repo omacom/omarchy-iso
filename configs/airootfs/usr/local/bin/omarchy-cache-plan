@@ -1,0 +1,153 @@
+#!/bin/bash
+#
+# Plan what the live system keeps and warms in page cache from the install
+# medium (omarchy-cache-plan.service). The plan is a file, written before the
+# first payload byte moves. Each line's verb names the one unit that reads it,
+# and each unit skips every other line:
+#
+#   verify <kb> <path>  omarchy-root-image-verify: hashes all of <path> and
+#                       keeps only its first <kb> KiB in page cache, dropping
+#                       the rest behind the hash. The line sets what stays
+#                       cached, never whether the image is hashed: without it
+#                       the whole image is hashed and stays cacheable.
+#   warm <kb> <path>    omarchy-cache-warm: reads <path>, <kb> KiB, in plan
+#                       order, once the boot checks are done. No warm line
+#                       names the root image.
+#
+# One plan, so the two cannot disagree: the warm-up's budget is charged with
+# what the verify keeps, and the warm-up never reads the root image (the
+# verify has just read it). The plan stays at its path while the unit is
+# active, and doubles as the record of what was decided and why.
+#
+# Planning does no payload I/O: it reads MemAvailable and file sizes. It runs
+# just before the verify, after LUKS calibration where the boot serializes the
+# two (omarchy-luks-calibrate-order), so MemAvailable is not measured while
+# the Argon2id arena holds 1 GiB.
+#
+# usage: omarchy-cache-plan <plan-file>
+
+set -euo pipefail
+
+plan_file=${1:-}
+[[ -n $plan_file ]] || { echo "usage: omarchy-cache-plan <plan-file>" >&2; exit 2; }
+
+bootmnt=${OMARCHY_BOOTMNT:-/run/archiso/bootmnt}
+mirror=${OMARCHY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
+meminfo=${OMARCHY_MEMINFO:-/proc/meminfo}
+orchestrator_dir=${OMARCHY_ORCHESTRATOR_DIR:-/usr/share/omarchy-iso/orchestrator}
+archinstall_glob=${OMARCHY_ARCHINSTALL_GLOB:-/usr/lib/python*/site-packages/archinstall}
+# The verify keeps up to 65% of MemAvailable less 512 MiB of the image's head.
+# The rest is left for the live desktop, the wizard and the kernel's
+# watermarks, which keep growing while the verify streams the image through
+# the cache. Under a flat 512 MiB reserve, lab machines with 1.6 and 3.2 GiB
+# available lost about a third of the kept head to reclaim.
+keep_share_pct=65
+keep_reserve_kb=524288
+# Left for the live system, wizard and installer by the warm-up.
+warm_reserve_kb=2097152
+warm_floor_kb=262144
+
+arch_dir=${OMARCHY_ROOT_IMAGE_DIR:-$bootmnt/arch/$(uname -m)}
+image="$arch_dir/omarchy-root.sfs"
+
+# Size of a file in KiB, rounded up: what reading it puts in the page cache.
+# Apparent, not allocated, size, which a sparse or compressed file would
+# understate.
+size_kb() {
+  [[ -f $1 ]] || return 1
+  du -k --apparent-size -- "$1" 2>/dev/null | cut -f1
+}
+
+mem_avail_kb=$(awk '/^MemAvailable:/ { print $2; exit }' "$meminfo" 2>/dev/null || true)
+[[ $mem_avail_kb =~ ^[0-9]+$ ]] || mem_avail_kb=""
+
+tmp=$(mktemp "$plan_file.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+exec 3>"$tmp"
+# The same key, in the plan itself, for whoever reads /run/omarchy-cache-plan/plan.
+echo "# verify <kb> <path>: omarchy-root-image-verify keeps the first <kb> KiB of <path> cached" >&3
+echo "# warm <kb> <path>: omarchy-cache-warm reads <path>" >&3
+
+if [[ -z $mem_avail_kb ]]; then
+  # Without MemAvailable there is no budget: an empty plan, under which the
+  # verify keeps the whole image cacheable as before and nothing is warmed.
+  echo "# no MemAvailable in $meminfo: nothing kept back, nothing warmed" >&3
+  echo "plan: no MemAvailable, empty plan"
+else
+  echo "# MemAvailable ${mem_avail_kb}K" >&3
+
+  # The root image: the verify reads all of it, and keeps as much of its head
+  # as fits in its share of MemAvailable less the reserve, in whole MiB.
+  image_kb=0 keep_kb=0
+  if image_kb=$(size_kb "$image"); then
+    keep_kb=$((mem_avail_kb * keep_share_pct / 100 - keep_reserve_kb))
+    if ((keep_kb > 0)); then
+      keep_kb=$((keep_kb / 1024 * 1024))
+    else
+      keep_kb=0
+    fi
+    ((keep_kb < image_kb)) || keep_kb=$image_kb
+    echo "verify $keep_kb $image" >&3
+  else
+    image_kb=0
+  fi
+
+  # The warm-up: MemAvailable less 2 GiB, or half of it on small machines.
+  budget_kb=$((mem_avail_kb - warm_reserve_kb))
+  ((budget_kb > mem_avail_kb / 2)) || budget_kb=$((mem_avail_kb / 2))
+  spent_kb=0 medium_kb=0
+  if ((budget_kb <= warm_floor_kb)); then
+    echo "plan: warm budget ${budget_kb}K is under the 256 MiB floor, nothing to warm from the medium"
+  elif ((image_kb > budget_kb)); then
+    # The kept head fills the budget: anything warmed now would evict it.
+    echo "plan: the ${image_kb}K root image fills the ${budget_kb}K warm budget, nothing else warmed from the medium"
+  else
+    spent_kb=$image_kb
+    # Hardware/platform layers first, so tar reads them from RAM.
+    for path in "$arch_dir"/omarchy-layer.*.tar.zst; do
+      kb=$(size_kb "$path") || continue
+      ((spent_kb + kb > budget_kb)) && continue
+      echo "warm $kb $path" >&3
+      spent_kb=$((spent_kb + kb)) medium_kb=$((medium_kb + kb))
+    done
+    # Then the mirror, largest first: when the budget cannot cover all of it
+    # this still front-loads the bytes that dominate.
+    if [[ -d $mirror ]]; then
+      while read -r kb path; do
+        ((spent_kb + kb > budget_kb)) && continue
+        echo "warm $kb $path" >&3
+        spent_kb=$((spent_kb + kb)) medium_kb=$((medium_kb + kb))
+      done < <(du -k --apparent-size -- "$mirror"/*.pkg.tar.zst 2>/dev/null | sort -rn)
+    fi
+  fi
+
+  # The live installer's binaries and Python, cold on the medium with
+  # copytoram=n. Small, and only on machines with room to spare.
+  tools_kb=0
+  if ((mem_avail_kb > warm_reserve_kb)); then
+    for bin in omarchy-image-write cryptsetup parted sfdisk wipefs mkfs.fat mkfs.btrfs \
+      btrfs tar zstd efibootmgr genfstab arch-chroot cp chown du ldconfig lsblk blkid \
+      systemd-machine-id-setup; do
+      path=$(command -v "$bin" 2>/dev/null) || continue
+      kb=$(size_kb "$path") || continue
+      echo "warm $kb $path" >&3
+      tools_kb=$((tools_kb + kb))
+    done
+    while IFS= read -r -d '' path; do
+      kb=$(size_kb "$path") || continue
+      echo "warm $kb $path" >&3
+      tools_kb=$((tools_kb + kb))
+    done < <(
+      shopt -s nullglob
+      for path in "$orchestrator_dir"/*.py; do printf '%s\0' "$path"; done
+      # shellcheck disable=SC2086 # the glob is the point
+      find $archinstall_glob -type f \( -name '*.py' -o -name '*.pyc' \) -print0 2>/dev/null
+    )
+  fi
+
+  echo "plan: verify keeps ${keep_kb}K of the ${image_kb}K root image; warm ${medium_kb}K of the medium within a ${budget_kb}K budget, and ${tools_kb}K of installer tools"
+fi
+
+exec 3>&-
+mv -f -- "$tmp" "$plan_file"
+trap - EXIT

@@ -75,4 +75,6 @@ mkdir -p "$normal_dir/omarchy-luks-calibrate.service.d"
 cat >"$normal_dir/omarchy-luks-calibrate.service.d/10-serialize-verify.conf" <<'DROPIN'
 [Unit]
 Before=omarchy-mirror-verify.service omarchy-root-image-verify.service
+# MemAvailable for the cache plan, measured after the Argon2id arena is freed.
+Before=omarchy-cache-plan.service
 DROPIN

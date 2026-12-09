@@ -5,7 +5,10 @@ Description=Warm the install medium and live installer into page cache
 # the 1 GiB Argon2id benchmark. Managed as a Type=exec unit so it never delays
 # multi-user.target and so luks_calibration and omarchy-try can stop it cleanly
 # before formatting or soft-rebooting; pages already read stay warm in RAM.
+# What it reads is omarchy-cache-plan.service's plan, which it only executes.
 After=omarchy-mirror-verify.service omarchy-root-image-verify.service omarchy-luks-calibrate.service
+After=omarchy-cache-plan.service
+Requires=omarchy-cache-plan.service
 ConditionPathExists=/run/archiso/bootmnt
 ConditionKernelCommandLine=!omarchy.no_prefetch
 

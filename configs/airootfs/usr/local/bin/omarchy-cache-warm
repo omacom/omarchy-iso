@@ -1,7 +1,11 @@
 #!/bin/bash
 #
 # Warm the install medium and live installer into the page cache while the
-# wizard is open (omarchy-cache-warm.service).
+# wizard is open (omarchy-cache-warm.service), as the cache plan says.
+#
+# omarchy-cache-plan.service decides what to warm and writes it down before
+# any payload is read. This reads only the plan's "warm <kb> <path>" lines,
+# in order, reading each <path> whole, and skips every other line.
 #
 # Runs only after the boot-time medium verifiers and LUKS Argon2id calibration
 # finish, so warm-up never seeks against verification or drives page-cache
@@ -10,15 +14,14 @@
 # it cleanly; any pages already read stay warm in RAM.
 #
 # Disable via kernel cmdline omarchy.no_prefetch or OMARCHY_NO_PREFETCH=1.
+#
+# usage: omarchy-cache-warm [<plan-file>]
 
 set -euo pipefail
 
 [[ ${OMARCHY_NO_PREFETCH:-} == 1 ]] && exit 0
 
-bootmnt=${OMARCHY_BOOTMNT:-/run/archiso/bootmnt}
-mirror=${OMARCHY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
-meminfo=${OMARCHY_MEMINFO:-/proc/meminfo}
-orchestrator_dir=${OMARCHY_ORCHESTRATOR_DIR:-/usr/share/omarchy-iso/orchestrator}
+plan=${1:-/run/omarchy-cache-plan/plan}
 
 wait_for_boot_checks() {
   # The service orders After= all three units (all Type=oneshot, so systemd
@@ -31,72 +34,15 @@ wait_for_boot_checks() {
   done
 }
 
-warm_offline_mirror() {
-  local arch_dir image mem_avail_kb half_kb headroom_kb budget_kb spent_kb=0 size_kb path
-  arch_dir="$bootmnt/arch/$(uname -m)"
-  image="$arch_dir/omarchy-root.sfs"
-  [[ -f $image || -d $mirror ]] || return 0
-
-  # Reserve 2 GiB for the live system, wizard, and installer; fall back to
-  # half of available RAM on small machines.
-  mem_avail_kb=$(awk '/^MemAvailable:/ { print $2 }' "$meminfo")
-  [[ -n $mem_avail_kb ]] || return 0
-  half_kb=$((mem_avail_kb / 2))
-  headroom_kb=$((mem_avail_kb - 2097152))
-  budget_kb=$((headroom_kb > half_kb ? headroom_kb : half_kb))
-  ((budget_kb > 262144)) || return 0
-
-  # The root image first, and only when all of it fits: a second read of pages
-  # the verify just cached keeps them cached through the install. When it does
-  # not fit, leave the cache alone so we do not evict what verify left behind.
-  if [[ -f $image ]]; then
-    size_kb=$(du -k -- "$image" | cut -f1)
-    ((size_kb > budget_kb)) && return 0
-    cat -- "$image" >/dev/null 2>&1 || true
-    spent_kb=$size_kb
-  fi
-
-  # Warm hardware/platform layers on the medium so tar reads them from RAM
-  # on a fresh boot instead of cold from USB.
-  for path in "$arch_dir"/omarchy-layer.*.tar.zst; do
-    [[ -f $path ]] || continue
-    size_kb=$(du -k -- "$path" | cut -f1)
-    ((spent_kb + size_kb > budget_kb)) && continue
-    cat -- "$path" >/dev/null 2>&1 || true
-    spent_kb=$((spent_kb + size_kb))
-  done
-
-  [[ -d $mirror ]] || return 0
-
-  # Then the mirror, largest first: when the budget cannot cover all of it
-  # this still front-loads the bytes that dominate.
-  while read -r size_kb path; do
-    ((spent_kb + size_kb > budget_kb)) && continue
-    cat -- "$path" >/dev/null 2>&1 || true
-    spent_kb=$((spent_kb + size_kb))
-  done < <(du -k "$mirror"/*.pkg.tar.zst 2>/dev/null | sort -rn)
-}
-
-# Read live installer binaries and Python modules from airootfs.sfs into page
-# cache while the wizard is open (copytoram=n leaves them cold on USB).
-warm_installer_tools() {
-  local mem_avail_kb bin path
-  mem_avail_kb=$(awk '/^MemAvailable:/ { print $2 }' "$meminfo")
-  [[ -n $mem_avail_kb ]] || return 0
-  ((mem_avail_kb > 2097152)) || return 0
-  for bin in omarchy-image-write cryptsetup parted sfdisk wipefs mkfs.fat mkfs.btrfs \
-    btrfs tar zstd efibootmgr genfstab arch-chroot cp chown du ldconfig lsblk blkid \
-    systemd-machine-id-setup; do
-    path=$(command -v "$bin" 2>/dev/null) || continue
-    cat -- "$path" >/dev/null 2>&1 || true
-  done
-  if [[ -d $orchestrator_dir ]]; then
-    cat -- "$orchestrator_dir"/*.py >/dev/null 2>&1 || true
-  fi
-  find /usr/lib/python*/site-packages/archinstall -type f \( -name "*.py" -o -name "*.pyc" \) \
-    -exec cat {} + >/dev/null 2>&1 || true
-}
+[[ -f $plan ]] || { echo "no cache plan at $plan" >&2; exit 1; }
 
 wait_for_boot_checks
-warm_offline_mirror
-warm_installer_tools
+
+warmed_kb=0 reads=0
+while read -r verb kb path; do
+  [[ $verb == warm && $kb =~ ^[0-9]+$ && -n $path ]] || continue
+  # A file can be gone by now; what is read stays warm regardless.
+  cat -- "$path" >/dev/null 2>&1 || true
+  warmed_kb=$((warmed_kb + kb)) reads=$((reads + 1))
+done <"$plan"
+echo "warmed ${warmed_kb}K in $reads reads"

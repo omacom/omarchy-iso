@@ -496,7 +496,14 @@ run_sb6a() {
   boot_sb "$RUN_DIR/sb6a.qcow2" "$RUN_DIR/sb6a-vars.fd" secboot sb6a-off
   check "SB-6a: disable --yes succeeds with SecureBoot=0" ssh_sudo "omarchy-boot-secure disable --yes"
   check "SB-6a: state is secure_boot=off" ssh_sudo "grep -q \"^secure_boot=off$\" /var/lib/omarchy/boot/state"
-  check "SB-6a: /etc/initcpio/post/sbctl guard removed" ssh_sudo "test ! -e /etc/initcpio/post/sbctl"
+  # omarchy-boot-secure >= 1.1.6 (with guard-sbctl) keeps the managed guard on
+  # disable; no-arg invocation prints usage to stderr and exits 2.
+  if ssh_guest '{ omarchy-boot-secure 2>&1 || true; } | grep -qw guard-sbctl'; then
+    check "SB-6a: managed /etc/initcpio/post/sbctl guard preserved" \
+      ssh_sudo "test -x /etc/initcpio/post/sbctl && grep -qxF '# omarchy-boot-secure managed sbctl post hook' /etc/initcpio/post/sbctl"
+  else
+    check "SB-6a: /etc/initcpio/post/sbctl guard removed" ssh_sudo "test ! -e /etc/initcpio/post/sbctl"
+  fi
   check "SB-6a: UKI restored under /boot/EFI/Linux/" ssh_sudo "ls /boot/EFI/Linux/*.efi >/dev/null 2>&1"
   ssh_sudo "sync"
   boot_sb "$RUN_DIR/sb6a.qcow2" "$RUN_DIR/sb6a-vars.fd" secboot sb6a-uki-reboot

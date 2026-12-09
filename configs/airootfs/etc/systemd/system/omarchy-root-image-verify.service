@@ -25,9 +25,13 @@ RemainAfterExit=yes
 # erroring would otherwise hang the hash, and the install waiting on it,
 # forever. On timeout Result=timeout tells the wait helper to report a slow
 # medium rather than a corrupt one.
-# exec keeps sha256sum the unit's MainPID, whose read offset on the stream
-# omarchy-wait-root-image-verify reports as progress. $$ is a literal $.
-ExecStart=/bin/sh -c 'cd "/run/archiso/bootmnt/arch/$$(uname -m)" && exec /usr/bin/sha256sum --check --strict --quiet omarchy-root.sfs.sha256'
+# The script reads the image with dd into sha256sum: the head, as much as the
+# cache plan says, with the page cache, and the rest with iflag=nocache, so
+# when RAM cannot hold the image its head stays cached rather than its tail.
+# The reader is not the MainPID: omarchy-wait-root-image-verify and the
+# orchestrator report the read offset of whichever process in this unit's
+# cgroup has the image or a layer open.
+ExecStart=/usr/local/bin/omarchy-root-image-verify
 # Background work: never compete with the console or anything interactive.
 Nice=19
 IOSchedulingClass=idle

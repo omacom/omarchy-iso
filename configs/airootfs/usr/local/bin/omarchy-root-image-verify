@@ -1,0 +1,100 @@
+#!/bin/bash
+# Hash the root image and the platform layers beside it against
+# omarchy-root.sfs.sha256 (omarchy-root-image-verify.service).
+#
+# Two dd calls feed the image to one sha256sum. The first reads the head and
+# leaves it in page cache; the second reads the rest with iflag=nocache, which
+# drops each block from the cache once it is read. When RAM cannot hold the
+# image (a 4 GB image on a 2-4 GB machine), one plain stream would evict the
+# head, and the live system's own pages with it, and leave only the tail. This
+# way the writer reads the head from RAM and streams the rest from the medium.
+#
+# The head is the "verify <kb> <path>" line for the image in the cache plan
+# (omarchy-cache-plan.service, ordered before this unit). This reads only that
+# line and skips every other line. Without the plan or that line, the head is
+# the whole image and nothing is dropped. Either way the whole image is hashed:
+# the plan only decides what stays cached, never the verdict.
+#
+# Progress: omarchy-wait-root-image-verify and the orchestrator read the
+# fdinfo offset of whichever process in this unit's cgroup has the image or a
+# layer open: a dd for the image (skip_bytes seeks, so the second dd's offset
+# counts from the start of the image), then sha256sum for the layers.
+#
+# Fails closed: a sums file without one well-formed line for the image, a dd
+# that fails, or a digest that differs fails the unit, and so does any layer
+# sha256sum --check --strict rejects.
+
+set -uo pipefail
+
+dir=${OMARCHY_ROOT_IMAGE_DIR:-/run/archiso/bootmnt/arch/$(uname -m)}
+plan=${OMARCHY_CACHE_PLAN:-/run/omarchy-cache-plan/plan}
+
+name=omarchy-root.sfs
+sums=$name.sha256
+MIB=1048576
+
+cd "$dir" || exit 1
+# Physical path, to match the plan's path with -ef.
+image=$(pwd -P)/$name
+
+# Prints the bytes to keep cached, from the plan's verify line for the image.
+keep_bytes() {
+  local verb kb path
+  [[ -r $plan ]] || { echo "no cache plan at $plan: the whole image stays cacheable" >&2; return; }
+  while read -r verb kb path; do
+    [[ $verb == verify && $kb =~ ^[0-9]+$ && $path -ef $image ]] && { echo $((kb * 1024)); return; }
+  done <"$plan"
+}
+
+# The image's line ("<hash>  name", or "<hash> *name" in binary mode), and
+# every other line: the layers.
+# shellcheck disable=SC2016 # awk's $2, not the shell's
+mine='$2 == n || $2 == "*" n'
+expected=$(awk -v n="$name" "$mine" "$sums") || exit 1
+layers=$(awk -v n="$name" "!($mine)" "$sums") || exit 1
+if [[ ! $expected =~ ^[0-9a-f]{64}\ [\ *]$name$ ]]; then
+  echo "$sums: no single well-formed line for $name" >&2
+  exit 1
+fi
+expected=${expected%% *}
+
+size=$(stat -c %s -- "$name") || exit 1
+keep=$(keep_bytes)
+if [[ -n $keep ]] && ((keep < size)); then
+  echo "keeping the first $((keep / MIB)) MiB of the $((size / MIB)) MiB root image in page cache"
+else
+  keep=$size
+fi
+
+# Writes the whole image to stdout: the head with plain reads, so it stays in
+# page cache, then the rest with nocache. Fails if either dd fails.
+read_image() {
+  dd if="$name" bs=4M iflag=count_bytes count="$keep" status=none || return
+  ((keep < size)) || return 0
+  dd if="$name" bs=4M iflag=skip_bytes,nocache skip="$keep" status=none
+}
+
+# pipefail: a failed read_image fails the pipeline even if sha256sum succeeds.
+actual=$(read_image | sha256sum)
+rc=$?
+actual=${actual%% *}
+# The messages below copy sha256sum --check's on purpose, though sha256sum
+# no longer prints them: omarchy-wait-root-image-verify and the corrupt-image
+# integration test match this text to tell a corrupt image from a slow one.
+if ((rc != 0)) || [[ ! $actual =~ ^[0-9a-f]{64}$ ]]; then
+  echo "$name: FAILED open or read"
+  echo "sha256sum: WARNING: $name could not be read" >&2
+  exit 1
+fi
+if [[ $actual != "$expected" ]]; then
+  echo "$name: FAILED"
+  echo "sha256sum: WARNING: 1 computed checksum did NOT match" >&2
+  exit 1
+fi
+
+# The layers: every line of the sums file except the image's. sha256sum reads
+# those files itself. Skipped when there are none, because sha256sum --check
+# fails on input with no checksum lines.
+if [[ -n $layers ]]; then
+  sha256sum --check --strict --quiet <<<"$layers" || exit 1
+fi

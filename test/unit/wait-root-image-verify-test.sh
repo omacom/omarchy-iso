@@ -38,12 +38,14 @@ run_helper() { # loadstate, active_seq, start_rc, [result]  ->  sets RC and OUT
   : >"$box/medium/arch/x86_64/omarchy-root.sfs"
   : >"$box/medium/arch/x86_64/omarchy-root.sfs.sha256"
 
-  # WITH_HASHER_PROC=1: a fake hasher (pid 4242) holds the image at pos 512
-  # of 1024 bytes. The shim rewrites /proc to the sandbox, so hash_where reads
-  # this fixture for stall detection.
-  local mainpid=0
+  # WITH_HASHER_PROC=1: a fake reader (pid 4242, a dd) holds the image at pos
+  # 512 of 1024 bytes. The unit's cgroup lists the verify script (pid 4241,
+  # holding only the sums file) first, so hash_where must look past the
+  # MainPID. The shim rewrites /proc and /sys/fs/cgroup to the sandbox, so
+  # hash_where reads this fixture for stall detection.
+  local hasher=""
   if [[ -n ${WITH_HASHER_PROC:-} ]]; then
-    mainpid=4242
+    hasher=1
     head -c 1024 /dev/zero >"$box/medium/arch/x86_64/omarchy-root.sfs"
     mkdir -p "$box/proc/4242/fd" "$box/proc/4242/fdinfo"
     ln -s "$box/medium/arch/x86_64/omarchy-root.sfs" "$box/proc/4242/fd/7"
@@ -52,12 +54,18 @@ run_helper() { # loadstate, active_seq, start_rc, [result]  ->  sets RC and OUT
   # WITH_LAYER_HASHER=1: past the 1024-byte image, the hasher holds the RTX Spark's
   # 1024-byte platform layer at pos 512.
   if [[ -n ${WITH_LAYER_HASHER:-} ]]; then
-    mainpid=4242
+    hasher=1
     head -c 1024 /dev/zero >"$box/medium/arch/x86_64/omarchy-root.sfs"
     head -c 1024 /dev/zero >"$box/medium/arch/x86_64/omarchy-layer.aarch64-n1x.tar.zst"
     mkdir -p "$box/proc/4242/fd" "$box/proc/4242/fdinfo"
     ln -s "$box/medium/arch/x86_64/omarchy-layer.aarch64-n1x.tar.zst" "$box/proc/4242/fd/7"
     printf 'pos:\t512\nflags:\t0100000\n' >"$box/proc/4242/fdinfo/7"
+  fi
+  if [[ -n $hasher ]]; then
+    mkdir -p "$box/proc/4241/fd" "$box/proc/4241/fdinfo" "$box/cgroup/system.slice/omarchy-root-image-verify.service"
+    ln -s "$box/medium/arch/x86_64/omarchy-root.sfs.sha256" "$box/proc/4241/fd/3"
+    printf 'pos:\t0\nflags:\t0100000\n' >"$box/proc/4241/fdinfo/3"
+    printf '%s\n' 4241 4242 >"$box/cgroup/system.slice/omarchy-root-image-verify.service/cgroup.procs"
   fi
   echo "none mq-deadline kyber [bfq]" >"$box/sys/block/sdz/queue/scheduler"
   printf '%s\n' "$active_seq" >"$box/active_seq"
@@ -67,10 +75,9 @@ run_helper() { # loadstate, active_seq, start_rc, [result]  ->  sets RC and OUT
     "0000  linux-t2.pkg.tar.zst" "0000  offline.db.tar.gz" >"$box/sums"
   # WITH_MIRROR_HASHER=1: the mirror hasher (pid 4343) holds a mirror package
   # open at pos 100.
-  local mirror_pid=0
   if [[ -n ${WITH_MIRROR_HASHER:-} ]]; then
-    mirror_pid=4343
-    mkdir -p "$box/mirror" "$box/proc/4343/fd" "$box/proc/4343/fdinfo"
+    mkdir -p "$box/mirror" "$box/proc/4343/fd" "$box/proc/4343/fdinfo" "$box/cgroup/system.slice/omarchy-mirror-verify.service"
+    echo 4343 >"$box/cgroup/system.slice/omarchy-mirror-verify.service/cgroup.procs"
     : >"$box/mirror/linux-t2.pkg.tar.zst"
     ln -s "$box/mirror/linux-t2.pkg.tar.zst" "$box/proc/4343/fd/5"
     printf 'pos:\t100\nflags:\t0100000\n' >"$box/proc/4343/fdinfo/5"
@@ -103,12 +110,12 @@ EOF
   # systemctl show -p LoadState|ActiveState --value ; systemctl start ...
   cat >"$box/bin/systemctl" <<EOF
 #!/bin/bash
-box="$box"; start_rc=$start_rc; loadstate="$loadstate"; result="$result"; mainpid=$mainpid
+box="$box"; start_rc=$start_rc; loadstate="$loadstate"; result="$result"
 if [[ \$1 == show && \$* == *omarchy-mirror-verify* ]]; then
   case "\$*" in
     *LoadState*)  echo loaded ;;
     *Result*)     echo "${MIRROR_RESULT:-exit-code}" ;;
-    *MainPID*)    echo $mirror_pid ;;
+    *ControlGroup*) echo /system.slice/omarchy-mirror-verify.service ;;
     *ActiveState*)
       mapfile -t seq <"\$box/mirror_seq"
       echo "\${seq[0]}"
@@ -125,7 +132,7 @@ if [[ \$1 == show ]]; then
       if ((\${#seq[@]} > 1)); then printf '%s\n' "\${seq[@]:1}" >"\$box/load_seq"; fi
       ;;
     *Result*)     echo "\$result" ;;
-    *MainPID*)    echo "\$mainpid" ;;
+    *ControlGroup*) echo /system.slice/omarchy-root-image-verify.service ;;
     *ActiveState*)
       # pop the first remaining line; keep the last forever
       mapfile -t seq <"\$box/active_seq"
@@ -148,6 +155,7 @@ EOF
   sed -e "s#/run/archiso/bootmnt#$box/medium#g" \
       -e "s#/sys/block#$box/sys/block#g" \
       -e "s#/proc/#$box/proc/#g" \
+      -e "s#/sys/fs/cgroup#$box/cgroup#g" \
       -e "s#/usr/share/omarchy-iso/offline-mirror.sha256#$box/sums#g" \
       -e "s#/var/cache/omarchy/mirror/offline#$box/mirror#g" \
       "$HELPER" >"$shim"

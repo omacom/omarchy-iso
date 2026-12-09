@@ -196,8 +196,15 @@ class VerifyRootImageTest(unittest.TestCase):
 class PublishVerifyProgressTest(unittest.TestCase):
     """_publish_verify_progress mirrors the hasher's fdinfo read position into
     phase_progress while the unit is activating. Our own unbuffered fd on a
-    temp stream stands in for sha256sum's, with MainPID pointed at this
-    process."""
+    temp stream stands in for the reader's (dd's or sha256sum's), with the
+    unit's cgroup listing PID 1 (whose fds we cannot read) and this process."""
+
+    def cgroup(self, tmp):
+        """A cgroup tree under tmp whose unit cgroup lists PID 1 and us."""
+        procs = Path(tmp) / "cgroup" / "system.slice" / "verify.service" / "cgroup.procs"
+        procs.parent.mkdir(parents=True)
+        procs.write_text(f"1\n{os.getpid()}\n")
+        return mock.patch.object(phases_impl, "CGROUP_ROOT", Path(tmp) / "cgroup")
 
     def test_mirrors_hasher_read_position(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,13 +213,14 @@ class PublishVerifyProgressTest(unittest.TestCase):
             states = iter(["activating", "active"])
 
             def unit_property(prop, unit=None):
-                return next(states) if prop == "ActiveState" else str(os.getpid())
+                return next(states) if prop == "ActiveState" else "/system.slice/verify.service"
 
             fractions = []
             fd = os.open(stream, os.O_RDONLY)
             try:
                 os.read(fd, 1024)
                 with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                     self.cgroup(tmp), \
                      mock.patch.object(phases_impl, "_verify_unit_property",
                                        side_effect=unit_property), \
                      mock.patch.object(phases_impl, "_write_phase_progress",
@@ -242,9 +250,9 @@ class PublishVerifyProgressTest(unittest.TestCase):
             stage = {"unit": None}
 
             def unit_property(prop, unit=phases_impl.ROOT_IMAGE_VERIFY_UNIT):
-                if prop == "MainPID":
+                if prop == "ControlGroup":
                     stage["unit"] = unit
-                    return str(os.getpid())
+                    return "/system.slice/verify.service"
                 return next(mirror_states if unit == phases_impl.MIRROR_VERIFY_UNIT else image_states)
 
             fractions = []
@@ -254,6 +262,7 @@ class PublishVerifyProgressTest(unittest.TestCase):
                 os.read(package, 500)
                 os.read(image, 1024)
                 with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                     self.cgroup(tmp), \
                      mock.patch.object(phases_impl, "MIRROR_SUMS", sums), \
                      mock.patch.object(phases_impl, "OFFLINE_MIRROR", mirror), \
                      mock.patch.object(phases_impl, "_verify_unit_property",
@@ -266,6 +275,33 @@ class PublishVerifyProgressTest(unittest.TestCase):
                 os.close(package)
                 os.close(image)
             self.assertEqual(fractions, [1500 / 6096, 3024 / 6096])
+
+    def test_tail_reader_offset_counts_from_the_image_start(self):
+        # The second dd seeks past the cached head (skip_bytes) before it
+        # reads: its offset is already the image's, not bytes it has read.
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = (Path(tmp) / "omarchy-root.sfs").resolve()
+            stream.write_bytes(b"\0" * 4096)
+            fd = os.open(stream, os.O_RDONLY)
+            try:
+                os.lseek(fd, 3072, os.SEEK_SET)
+                os.read(fd, 512)
+                with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                     self.cgroup(tmp), \
+                     mock.patch.object(phases_impl, "_verify_unit_property",
+                                       return_value="/system.slice/verify.service"):
+                    self.assertEqual(phases_impl._hasher_read_pos(), 3584)
+            finally:
+                os.close(fd)
+
+    def test_no_cgroup_is_no_position(self):
+        with mock.patch.object(phases_impl, "_verify_unit_property", return_value=""):
+            self.assertEqual(phases_impl._hasher_positions(), {})
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(phases_impl, "CGROUP_ROOT", Path(tmp)), \
+             mock.patch.object(phases_impl, "_verify_unit_property",
+                               return_value="/system.slice/gone.service"):
+            self.assertEqual(phases_impl._hasher_positions(), {})
 
     def test_missing_image_is_a_no_op(self):
         with mock.patch.object(phases_impl, "ROOT_IMAGE",

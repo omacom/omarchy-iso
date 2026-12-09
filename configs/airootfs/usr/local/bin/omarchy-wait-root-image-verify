@@ -51,22 +51,27 @@ unit_prop() {
   printf '%s\n' "$value"
 }
 
-# Where the unit's hasher is: the file it has open on the medium (the image,
-# a platform layer, or a mirror package) and its byte offset in it, from the fdinfo of the
-# unit's MainPID (sha256sum while it runs; the same source the orchestrator
-# mirrors into the dashboard). Fails silently between opens or once the unit
-# is done; callers just skip that sample.
+# Where the unit's hasher is: the file a process in the unit's cgroup has open
+# on the medium (the image, a platform layer, or a mirror package) and its
+# byte offset in it, from that process's fdinfo. The reader is a dd for the
+# image and sha256sum for the layers and the mirror, so this follows the
+# cgroup, not the MainPID; the orchestrator reads the same source for the
+# dashboard. Fails silently between opens or once the unit is done; callers
+# just skip that sample.
 hash_where() {
-  local pid fd path pos
-  pid=$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null)
-  [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]] || return 1
-  for fd in /proc/"$pid"/fd/*; do
-    path=$(readlink "$fd" 2>/dev/null) || continue
-    # shellcheck disable=SC2053 # LAYER_GLOB is a pattern on purpose
-    [[ $path == "$IMAGE" || $path == $LAYER_GLOB || $path == "$MIRROR_DIR"/* ]] || continue
-    pos=$(awk '/^pos:/ {print $2; exit}' "/proc/$pid/fdinfo/${fd##*/}" 2>/dev/null)
-    [[ -n $pos ]] && { printf '%s\t%s\n' "$path" "$pos"; return 0; }
-  done
+  local cg procs pid fd path pos
+  cg=$(systemctl show "$UNIT" -p ControlGroup --value 2>/dev/null)
+  procs=/sys/fs/cgroup$cg/cgroup.procs
+  [[ -n $cg && -r $procs ]] || return 1
+  while read -r pid; do
+    for fd in /proc/"$pid"/fd/*; do
+      path=$(readlink "$fd" 2>/dev/null) || continue
+      # shellcheck disable=SC2053 # LAYER_GLOB is a pattern on purpose
+      [[ $path == "$IMAGE" || $path == $LAYER_GLOB || $path == "$MIRROR_DIR"/* ]] || continue
+      pos=$(awk '/^pos:/ {print $2; exit}' "/proc/$pid/fdinfo/${fd##*/}" 2>/dev/null)
+      [[ -n $pos ]] && { printf '%s\t%s\n' "$path" "$pos"; return 0; }
+    done
+  done <"$procs"
   return 1
 }
 

@@ -633,16 +633,34 @@ def _verify_unit_property(prop: str, unit: str = ROOT_IMAGE_VERIFY_UNIT) -> str:
     return res.stdout.strip()
 
 
-def _hasher_positions(unit: str = ROOT_IMAGE_VERIFY_UNIT) -> dict[Path, int]:
-    """Read offset of every file the unit's hasher has open: its MainPID is
-    sha256sum while it runs, and fdinfo's pos is how far it has read."""
-    pid = _verify_unit_property("MainPID", unit)
-    positions: dict[Path, int] = {}
-    if not pid.isdigit() or pid == "0":
-        return positions
-    fd_dir = Path("/proc") / pid / "fd"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def _unit_pids(unit: str) -> list[str]:
+    """The processes in the unit's cgroup; empty once it has none."""
+    cgroup = _verify_unit_property("ControlGroup", unit)
+    if not cgroup:
+        return []
     try:
-        for fd in fd_dir.iterdir():
+        procs = (CGROUP_ROOT / cgroup.lstrip("/") / "cgroup.procs").read_text()
+    except OSError:
+        return []
+    return [pid for pid in procs.split() if pid.isdigit()]
+
+
+def _hasher_positions(unit: str = ROOT_IMAGE_VERIFY_UNIT) -> dict[Path, int]:
+    """Read offset of every file a process in the unit's cgroup has open:
+    fdinfo's pos is how far it has read. The reader is not the MainPID: the
+    root image verify reads the image with dd (skip_bytes seeks, so the offset
+    counts from the image's start) and the layers with sha256sum."""
+    positions: dict[Path, int] = {}
+    for pid in _unit_pids(unit):
+        fd_dir = Path("/proc") / pid / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd in fds:
             try:
                 path = fd.resolve()
                 fdinfo = (fd_dir.parent / "fdinfo" / fd.name).read_text()
@@ -651,8 +669,6 @@ def _hasher_positions(unit: str = ROOT_IMAGE_VERIFY_UNIT) -> dict[Path, int]:
             for line in fdinfo.splitlines():
                 if line.startswith("pos:"):
                     positions[path] = int(line.split()[1])
-    except OSError:
-        pass
     return positions
 
 

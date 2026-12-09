@@ -42,6 +42,9 @@ class InstallContext:
     arch_config_path: Path
     omarchy_install: dict[str, Any]
     defer_provisioning: bool = False
+    # Whether the root is formatted as LUKS2. On unless the configurator (or an
+    # autoinstall config) sets omarchy_install.encrypt to false.
+    encrypt: bool = True
     # An OEM's bundle (omarchy-iso-make --oem-config, --oem-script). Its
     # branding and agreement are for the owner a deferred install hands the
     # machine to, so no other install takes it.
@@ -92,6 +95,9 @@ class InstallContext:
         # region this ISO lacks fails without wiping anything. A deferred
         # install's timezone is a placeholder, so it takes the media's region
         # and its owner's timezone settles it at first boot.
+        encrypt = _encryption_choice(omarchy_install, user_configuration, defer_provisioning)
+        omarchy_install["encrypt"] = encrypt
+
         region = resolve_region(omarchy_install, None if defer_provisioning else user_configuration.get("timezone"))
 
         if creds_path.exists():
@@ -154,6 +160,7 @@ class InstallContext:
             arch_config_path=arch_config_path,
             omarchy_install=omarchy_install,
             defer_provisioning=defer_provisioning,
+            encrypt=encrypt,
             oem_dir=_optional_path(os.environ.get("OMARCHY_INSTALL_OEM_DIR")) if defer_provisioning else None,
             region=region,
             state_dir=state_dir,
@@ -223,6 +230,24 @@ def _canonicalize_install_devices(arch_configuration: dict) -> None:
         if not canonical.is_block_device():
             raise RuntimeError(f"install device is not a block device: {device} -> {canonical}")
         modification["device"] = str(canonical)
+
+
+def _encryption_choice(omarchy_install: dict, user_configuration: dict, defer_provisioning: bool) -> bool:
+    """Read omarchy_install.encrypt, checked before any disk is touched.
+
+    An unencrypted install must not also ask archinstall for LUKS, and a
+    deferred-provisioning install is always encrypted: first boot re-keys the
+    LUKS volume with the password the new owner picks."""
+    encrypt = omarchy_install.get("encrypt", True)
+    if not isinstance(encrypt, bool):
+        raise RuntimeError(f"omarchy_install.encrypt must be true or false, not {encrypt!r}")
+    if encrypt:
+        return True
+    if defer_provisioning:
+        raise RuntimeError("a deferred-provisioning install is always encrypted; omarchy_install.encrypt cannot be false")
+    if (user_configuration.get("disk_config") or {}).get("disk_encryption"):
+        raise RuntimeError("omarchy_install.encrypt is false, but disk_config.disk_encryption asks for LUKS")
+    return False
 
 
 def _inject_provisioning_encryption_password(user_configuration: dict, user_credentials: dict) -> None:

@@ -198,5 +198,61 @@ class FormatCoverage(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
 
+class MirrorCacheHeadroom(unittest.TestCase):
+    ACTIVE = dict(LoadState='loaded', ActiveState='active', Result='success')
+
+    def run_check(self, airootfs_mib, root_mib, root_size_mib, mem_free_mib, verify_status=None):
+        status = self.ACTIVE if verify_status is None else verify_status
+        with tempfile.TemporaryDirectory() as tmp:
+            arch_dir = Path(tmp) / guest.os.uname().machine
+            arch_dir.mkdir(parents=True)
+            airootfs = arch_dir / 'airootfs.sfs'
+            root_img = arch_dir / 'omarchy-root.sfs'
+            airootfs.write_bytes(b'x')
+            with root_img.open('wb') as f:
+                f.truncate(root_size_mib * 1024 * 1024)
+            cal = types.SimpleNamespace(
+                FREE_HEADROOM=1408 * 1024,
+                memory_free=lambda: mem_free_mib * 1024,
+            )
+
+            def fake_cmd(argv, **_):
+                if argv[0] == 'systemctl':
+                    return shown(status)
+                if argv[0] == 'fincore':
+                    mib = airootfs_mib if argv[-1].endswith('airootfs.sfs') else root_mib
+                    return types.SimpleNamespace(stdout=f'{mib * 1024 * 1024}\n'), 0
+                raise AssertionError(argv)
+
+            report = {}
+            with (
+                mock.patch.object(guest, 'BOOTMNT_ARCH_DIR', Path(tmp)),
+                mock.patch.object(guest, 'command', side_effect=fake_cmd),
+            ):
+                guest.check_mirror_cache_dropped(cal, report)
+            return report
+
+    def test_dropped_airootfs_with_headroom_and_cached_root_passes(self):
+        report = self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1984)
+        self.assertEqual(report['mirror_cache']['airootfs_cached_bytes'], 4 * 1024 * 1024)
+        self.assertEqual(report['mirror_cache']['mem_free_kib'], 1984 * 1024)
+
+    def test_undropped_airootfs_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'airootfs.sfs backing cache'):
+            self.run_check(airootfs_mib=1204, root_mib=3867, root_size_mib=3867, mem_free_mib=1984)
+
+    def test_low_memfree_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'FREE_HEADROOM'):
+            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=688)
+
+    def test_evicted_root_image_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'omarchy-root.sfs evicted'):
+            self.run_check(airootfs_mib=4, root_mib=3204, root_size_mib=3867, mem_free_mib=1984)
+
+    def test_failed_verify_unit_fails(self):
+        bad = {**self.ACTIVE, 'ActiveState': 'failed', 'Result': 'exit-code'}
+        with self.assertRaisesRegex(AssertionError, 'Verify unit'):
+            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1984, verify_status=bad)
+
 if __name__ == '__main__':
     unittest.main()

@@ -114,5 +114,9 @@
   "failure.pressEnter": "Pokračujte stisknutím Enter…",
   "failure.noUploader": "V tomto prostředí není k dispozici nástroj pro odeslání protokolu.",
   "failure.installLog": "Protokol instalace: %1",
-  "failure.targetLog": "Protokol cílového systému: %1"
+  "failure.targetLog": "Protokol cílového systému: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

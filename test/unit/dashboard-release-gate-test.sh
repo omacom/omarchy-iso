@@ -106,6 +106,7 @@ scenario() { # function-to-call, release_rc  ->  sets TTY_OUT, LOG_OUT, CALLS
   reader=$!
   (
     export BOX
+    export OMARCHY_ROOT_MAPPERS_FILE="${ROOT_MAPPERS_FILE:-/nonexistent}"
     PATH="$BOX/bin:$PATH"
     exec 9>"$BOX/tty.fifo"
     # The definitions run from $BOX, so the catalog is not next to them.
@@ -131,6 +132,11 @@ scenario release_target 0
 check "a clean sweep leaves the target released" "yes" "$RELEASED"
 check_has "the helper is given the target from the state file" "release-helper $BOX/mnt" "$CALLS"
 check_absent "a clean sweep logs no failure" "could not release" "$LOG_OUT"
+
+# A multi-disk install leaves several mappers open; the dashboard names them all.
+printf 'omarchy_root0\nomarchy_root1\n' >"$BOX/root_mappers"
+ROOT_MAPPERS_FILE="$BOX/root_mappers" scenario release_target 0
+check_has "every root mapper is named to the release" "release-helper $BOX/mnt omarchy_root0 omarchy_root1" "$CALLS"
 
 scenario release_target 1
 check "a failed sweep withdraws the release" "no" "$RELEASED"

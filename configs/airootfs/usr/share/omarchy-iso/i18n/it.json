@@ -114,5 +114,9 @@
   "failure.pressEnter": "Premi Invio per continuare…",
   "failure.noUploader": "Nessuno strumento di invio log disponibile qui.",
   "failure.installLog": "Log di installazione: %1",
-  "failure.targetLog": "Log di destinazione: %1"
+  "failure.targetLog": "Log di destinazione: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

@@ -114,5 +114,9 @@
   "failure.pressEnter": "Bonyeza Enter kuendelea…",
   "failure.noUploader": "Hakuna kipakiaji cha kumbukumbu katika mazingira haya.",
   "failure.installLog": "Kumbukumbu ya usakinishaji: %1",
-  "failure.targetLog": "Kumbukumbu ya mfumo mpya: %1"
+  "failure.targetLog": "Kumbukumbu ya mfumo mpya: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

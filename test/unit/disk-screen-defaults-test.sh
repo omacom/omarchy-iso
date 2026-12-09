@@ -98,6 +98,15 @@ check "the only disk: no other disk to choose" \
 check "the only disk, and no free-space mode: a single choice the picker skips" \
   "full_disk" \
   "$(install_mode_choices false false | paste -sd'|' -)"
+check "multi-disk on offer: after free space, before another disk" \
+  "full_disk|free_space|multi_disk|other_disk" \
+  "$(install_mode_choices true true true | paste -sd'|' -)"
+check "multi-disk on offer without free space" \
+  "full_disk|multi_disk|other_disk" \
+  "$(install_mode_choices false true true | paste -sd'|' -)"
+check "multi-disk needs another disk" \
+  "full_disk" \
+  "$(install_mode_choices false false false | paste -sd'|' -)"
 
 echo "==> one disk is no choice"
 # disk_form as the configurator defines it, with the screen it would draw
@@ -128,8 +137,27 @@ status=0
 check "no disk but the boot medium ends the install, saying why" "3 disk.none" \
   "$status $(cat "$SYSFS_BLOCK/aborted" 2>/dev/null)"
 
+echo "==> multi-disk selection"
+# multi_disk_form as the configurator defines it: a gum multiselect over the
+# other disks, then one confirmation for all of them.
+eval "$(awk '/^multi_disk_form\(\) \{/,/^\}/' "$CONFIGURATOR")"
+confirm_install() { return 0; }
+shared_esp_warning() { return 0; }
+LSBLK_DISKS=$'/dev/nvme0n1 disk 1000204886016 0 nvme\n/dev/sda disk 512110190592 0 sata\n/dev/sdb disk 107374182400 0 sata'
+disk=/dev/nvme0n1
+CHOSEN=$'/dev/sda 512GB\n/dev/sdb 100GB'
+multi_disk_disks=()
+multi_disk_form
+check "the multiselect keeps every chosen disk" "/dev/sda /dev/sdb" "${multi_disk_disks[*]}"
+
+CHOSEN=""
+multi_disk_disks=()
+status=0
+multi_disk_form || status=$?
+check "an empty multiselect goes back" "1 []" "$status [${multi_disk_disks[*]:-}]"
+
 echo "==> the configurator calls them"
-check "disk list from install_disk_candidates" "1" \
+check "disk list from install_disk_candidates (disk and multi-disk screens)" "2" \
   "$(grep -v '^\s*#' "$CONFIGURATOR" | grep -c 'install_disk_candidates "\$exclude_disk"')"
 check "mode list from install_mode_choices" "1" \
   "$(grep -v '^\s*#' "$CONFIGURATOR" | grep -c 'install_mode_choices "\$free_space_offered"')"

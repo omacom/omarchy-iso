@@ -114,5 +114,9 @@
   "failure.pressEnter": "Paspauskite Enter, kad tęstumėte…",
   "failure.noUploader": "Šioje aplinkoje nėra žurnalo įkėlimo įrankio.",
   "failure.installLog": "Diegimo žurnalas: %1",
-  "failure.targetLog": "Tikslinės sistemos žurnalas: %1"
+  "failure.targetLog": "Tikslinės sistemos žurnalas: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

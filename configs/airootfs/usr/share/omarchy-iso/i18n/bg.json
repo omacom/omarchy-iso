@@ -114,5 +114,9 @@
   "failure.pressEnter": "Натисни Enter, за да продължиш…",
   "failure.noUploader": "Тук няма инструмент за изпращане на журнала.",
   "failure.installLog": "Журнал на инсталацията: %1",
-  "failure.targetLog": "Журнал на новата система: %1"
+  "failure.targetLog": "Журнал на новата система: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

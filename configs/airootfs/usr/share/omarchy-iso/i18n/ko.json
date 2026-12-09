@@ -114,5 +114,9 @@
   "failure.pressEnter": "계속하려면 Enter를 누르세요…",
   "failure.noUploader": "이 환경에서는 로그를 업로드할 수 없습니다.",
   "failure.installLog": "설치 로그: %1",
-  "failure.targetLog": "대상 시스템 로그: %1"
+  "failure.targetLog": "대상 시스템 로그: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

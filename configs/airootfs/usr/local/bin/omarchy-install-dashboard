@@ -638,12 +638,18 @@ render_finish() {
 TARGET_RELEASED=yes
 
 release_target() {
-  local target out line
+  local target out line mappers=()
+  local mappers_file=${OMARCHY_ROOT_MAPPERS_FILE:-/run/omarchy-install/root_mappers}
   target=$(jq -r '.target // "/mnt"' "$STATE_FILE" 2>/dev/null) || target=/mnt
+  # A multi-disk install leaves one LUKS volume per disk open; findmnt only
+  # shows the one the root is mounted from, so the orchestrator lists them.
+  if [[ -r $mappers_file ]]; then
+    mapfile -t mappers < <(sed '/^[[:space:]]*$/d' "$mappers_file")
+  fi
   # Swapoff, umount, mapper close — shared with the orchestrator's failure
   # cleanup. On failure the script names the holders on stderr; forward that
   # into the install log, where the diagnosis is worth more than a shrug.
-  if ! out=$(omarchy-release-install-target "$target" 2>&1); then
+  if ! out=$(omarchy-release-install-target "$target" "${mappers[@]}" 2>&1); then
     dashboard_log "release: could not release $target"
     TARGET_RELEASED=no
   fi

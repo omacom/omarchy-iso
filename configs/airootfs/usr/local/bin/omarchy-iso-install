@@ -37,5 +37,38 @@ if [[ -n $all_cpus && $all_cpus == "$(cat /sys/devices/system/cpu/online 2>/dev/
   fi
 fi
 
+# When invoked from a Try live desktop session, expose the live ISO's
+# archinstall + partition tools, boot medium, and offline pacman.conf transparently.
+_try_cleanup_mounts=()
+_try_cleanup() {
+  local m
+  for m in "${_try_cleanup_mounts[@]}"; do
+    umount "$m" 2>/dev/null || true
+  done
+}
+if [[ -d /usr/local/lib/omarchy-live/usr ]]; then
+  export PATH="$PATH:/usr/local/lib/omarchy-live/usr/local/bin:/usr/local/lib/omarchy-live/usr/bin"
+  export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/omarchy-live/usr/lib"
+  for _pydir in /usr/local/lib/omarchy-live/usr/lib/python*/site-packages; do
+    [[ -d $_pydir ]] && export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$_pydir"
+  done
+  if [[ -f /run/omarchy-try/live-pacman.conf ]] && ! findmnt -rn /etc/pacman.conf >/dev/null 2>&1; then
+    mount --bind -o ro /run/omarchy-try/live-pacman.conf /etc/pacman.conf
+    _try_cleanup_mounts+=(/etc/pacman.conf)
+  fi
+  if [[ -d /usr/local/lib/omarchy-live/bootmnt ]] && ! mountpoint -q /run/archiso/bootmnt; then
+    mkdir -p /run/archiso/bootmnt
+    mount --bind -o ro /usr/local/lib/omarchy-live/bootmnt /run/archiso/bootmnt
+    _try_cleanup_mounts+=(/run/archiso/bootmnt)
+  fi
+  if ((${#_try_cleanup_mounts[@]} > 0)); then
+    trap _try_cleanup EXIT
+  fi
+fi
+
 cd /usr/share/omarchy-iso
-exec python -m orchestrator.main
+if ((${#_try_cleanup_mounts[@]} > 0)); then
+  python -m orchestrator.main
+else
+  exec python -m orchestrator.main
+fi

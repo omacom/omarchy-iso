@@ -51,14 +51,13 @@ unit_prop() {
   printf '%s\n' "$value"
 }
 
-# Where the unit's hasher is: the file it has open on the medium (the image,
-# a platform layer, or a mirror package) and its byte offset in it, from the fdinfo of the
-# unit's MainPID (sha256sum while it runs; the same source the orchestrator
-# mirrors into the dashboard). Fails silently between opens or once the unit
-# is done; callers just skip that sample.
-hash_where() {
-  local pid fd path pos
-  pid=$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null)
+# Where a hasher PID is: the file it has open on the medium (the image,
+# a platform layer, or a mirror package) and its byte offset in it, from fdinfo
+# (sha256sum while it runs; the same source the orchestrator mirrors into the
+# dashboard). Fails silently between opens or once the process exits; callers
+# just skip that sample.
+hash_where_pid() {
+  local pid=$1 fd path pos
   [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]] || return 1
   for fd in /proc/"$pid"/fd/*; do
     path=$(readlink "$fd" 2>/dev/null) || continue
@@ -68,6 +67,87 @@ hash_where() {
     [[ -n $pos ]] && { printf '%s\t%s\n' "$path" "$pos"; return 0; }
   done
   return 1
+}
+
+hash_where() {
+  local pid
+  pid=$(systemctl show "$UNIT" -p MainPID --value 2>/dev/null)
+  hash_where_pid "$pid"
+}
+
+# Terminate a direct sha256sum child without blocking indefinitely if the kernel
+# holds a read on a dead USB stick in uninterruptible sleep (D state).
+stop_hasher() {
+  local pid=$1
+  kill "$pid" 2>/dev/null || true
+  for _ in {1..10}; do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null || true; return 0; }
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# Run sha256sum --check --strict directly inside a Try session where the live
+# ISO's boot-time verify systemd units do not exist, enforcing the same 2 MiB/s
+# size-based timeout and read-stall watchdog as the systemd unit path.
+direct_verify() {
+  local dir=$1 sums=$2 what=$3
+  local total_bytes=0 timeout_sec err_file pid start_sec last_check last_move last_where where rc tail msg
+  if [[ -n ${OMARCHY_VERIFY_TIMEOUT_SECONDS:-} ]]; then
+    timeout_sec=$OMARCHY_VERIFY_TIMEOUT_SECONDS
+  else
+    if [[ $dir == "$MIRROR_DIR" ]]; then
+      total_bytes=$(du -sb "$dir" 2>/dev/null | awk '{print $1}')
+    else
+      total_bytes=$(stat -c '%s' "$IMAGE" 2>/dev/null || echo 0)
+      local layer
+      for layer in "${IMAGE%/*}"/omarchy-layer.*.tar.zst; do
+        [[ -f $layer ]] || continue
+        total_bytes=$((total_bytes + $(stat -c '%s' "$layer" 2>/dev/null || echo 0)))
+      done
+    fi
+    timeout_sec=$((${total_bytes:-0} / 2097152))
+    ((timeout_sec < 120)) && timeout_sec=120
+  fi
+
+  err_file=$(mktemp)
+  (cd "$dir" && exec sha256sum --check --strict --quiet "$sums") >"$err_file" 2>&1 &
+  pid=$!
+  start_sec=$SECONDS
+  last_check=$SECONDS
+  last_move=$SECONDS
+  last_where=""
+
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS - start_sec >= timeout_sec)); then
+      stop_hasher "$pid"
+      rm -f "$err_file"
+      fail "install medium is too slow: try another USB stick or port"$'\n'"reading $what did not finish within its size-based timeout"
+    fi
+    if ((SECONDS > last_check)); then
+      last_check=$SECONDS
+      if where=$(hash_where_pid "$pid"); then
+        if [[ $where != "$last_where" ]]; then
+          last_where=$where last_move=$SECONDS
+        elif ((SECONDS - last_move >= ${OMARCHY_VERIFY_STALL_SECONDS:-60})); then
+          stop_hasher "$pid"
+          rm -f "$err_file"
+          fail "install medium stopped responding: try another USB stick or port"$'\n'"reading $what made no progress for $((SECONDS - last_move)) s"
+        fi
+      fi
+    fi
+    sleep 0.1
+  done
+
+  rc=0
+  wait "$pid" || rc=$?
+  tail=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  if ((rc != 0)); then
+    msg="install medium is corrupt: re-flash it"$'\n'"sha256 mismatch on $what"
+    [[ -n $tail ]] && msg+=$'\n'"$tail"
+    fail "$msg"
+  fi
 }
 
 # --- boot medium + scheduler (absorbed from omarchy-iso-boot-medium) ---
@@ -98,7 +178,21 @@ await_verdict() {
   local where last_where="" last_move=$SECONDS last_check=-1 starting=""
   load_state=$(unit_prop LoadState)
   [[ -n $load_state ]] || fail "systemd is not answering about $UNIT; cannot verify $what"
-  [[ $load_state == loaded ]] || fail "$UNIT is not on this live system; cannot verify $what"
+  if [[ $load_state != loaded ]]; then
+    # Inside a Try desktop session soft-rebooted from the live ISO, the live
+    # ISO's boot-time verify units do not exist in systemd. Verify directly
+    # with strict, bounded sha256sum before touching any disk.
+    if [[ -d ${OMARCHY_LIVE_USR:-/usr/local/lib/omarchy-live/usr} ]]; then
+      if [[ $UNIT == "$MIRROR_UNIT" && -f $MIRROR_SUMS ]]; then
+        direct_verify "$MIRROR_DIR" "$MIRROR_SUMS" "$what"
+        return 0
+      elif [[ $UNIT == "omarchy-root-image-verify.service" && -f $CHECKSUM ]]; then
+        direct_verify "${IMAGE%/*}" "$CHECKSUM" "$what"
+        return 0
+      fi
+    fi
+    fail "$UNIT is not on this live system; cannot verify $what"
+  fi
 
   # inactive -> never started. `systemctl start` blocks until the oneshot
   # exits, so it runs in the background: the wait below must watch the hash

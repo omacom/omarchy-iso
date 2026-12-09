@@ -38,6 +38,12 @@ live_modules=${OMARCHY_TRY_LIVE_MODULES:-/usr/lib/modules}
 omarchy_path=${OMARCHY_PATH:-/usr/share/omarchy}
 offline_mirror=${OMARCHY_TRY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
 live_pacman_conf=${OMARCHY_TRY_PACMAN_CONF:-/etc/pacman.conf}
+live_usr=${OMARCHY_TRY_LIVE_USR:-/usr}
+live_bootmnt=${OMARCHY_TRY_BOOTMNT:-/run/archiso/bootmnt}
+live_share=${OMARCHY_TRY_LIVE_SHARE:-/usr/share/omarchy-iso}
+live_bin_dir=${OMARCHY_TRY_LIVE_BIN:-/usr/local/bin}
+live_opt_packages=${OMARCHY_TRY_OPT_PACKAGES:-/opt/packages}
+live_root=${OMARCHY_TRY_LIVE_ROOT:-/root}
 tty1=${OMARCHY_TRY_TTY1:-/dev/tty1}
 adopt=${OMARCHY_TRY_ADOPT:-/run/omarchy-splash-hold/adopt}
 
@@ -153,6 +159,43 @@ if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
     fail "could not give the session the offline repository"
   sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nCacheDir = /var/cache/pacman/pkg/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
+  cp "$live_pacman_conf" "$run/live-pacman.conf" || fail "could not copy the live pacman.conf"
+fi
+
+# Expose the live ISO's installer tooling and boot medium read-only inside the
+# Try session (outside /run so systemd soft-reboot preserves the mounts) so
+# users (or their coding agent) can perform custom or dual-boot installs
+# directly from Try Omarchy without rebooting out of the live desktop.
+if [[ -d $live_share ]]; then
+  mount_at --bind -o ro "$live_usr" "$nextroot/usr/local/lib/omarchy-live/usr" ||
+    fail "could not expose the live system's /usr into Try"
+  if mountpoint -q "$live_bootmnt"; then
+    mount_at --bind -o ro "$live_bootmnt" "$nextroot/usr/local/lib/omarchy-live/bootmnt" ||
+      fail "could not expose the boot medium into Try"
+  fi
+  mount_at --bind -o ro "$live_share" "$nextroot/usr/share/omarchy-iso" ||
+    fail "could not expose $live_share into Try"
+  if [[ -d $live_opt_packages ]]; then
+    mount_at --bind -o ro "$live_opt_packages" "$nextroot/opt/packages" ||
+      fail "could not expose $live_opt_packages into Try"
+  fi
+  mkdir -p "$nextroot/usr/local/bin" "$nextroot/root"
+  for live_bin in omarchy-iso-install omarchy-image-write \
+    omarchy-iso-cleanup-disk omarchy-install-diagnose-media \
+    omarchy-installer-cpus omarchy-release-install-target \
+    omarchy-wait-root-image-verify omarchy-install-dashboard; do
+    if [[ -x $live_bin_dir/$live_bin ]]; then
+      : >"$nextroot/usr/local/bin/$live_bin"
+      mount_at --bind -o ro "$live_bin_dir/$live_bin" "$nextroot/usr/local/bin/$live_bin" ||
+        fail "could not expose $live_bin into Try"
+    fi
+  done
+  for meta in omarchy_mirror omarchy_iso_ref omarchy_arch omarchy_kernel; do
+    if [[ -f $live_root/$meta ]]; then
+      cp "$live_root/$meta" "$nextroot/root/$meta" ||
+        fail "could not copy $live_root/$meta into Try"
+    fi
+  done
 fi
 
 # From here to the request, no signal: each step below is undone only on the

@@ -915,3 +915,121 @@ run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>
 grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
 grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
 echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"
+
+# ------------------------------------------ fake hardware in base-test.sh
+#
+# start_vm wires fake PCI devices (vfio-user-pci + shareable memfd), SMBIOS
+# type-1 overrides, and an iasl-compiled ACPI SSDT (battery/lid + _HIDs) when
+# the matching OMARCHY_INTEGRATION_* variables are set, leaves default VMs
+# untouched when unset, and stop_vm cleans up every spawned vfio-user server.
+
+(
+  sleep() { command sleep "$@"; }
+  take start_vm stop_vm
+  RUN_DIR="$work/fakehw"
+  mkdir -p "$RUN_DIR"
+  HOST_ARCH=x86_64 FIRMWARE=uefi OVMF_CODE="$work/code.fd" ACTIVE_OVMF="$work/vars.fd"
+  MEMORY=8192 DISK_CACHE="" OMARCHY_DISK_DRIVE_OPTS="" CPU_FLAGS=""
+  SSH_PORT=2322 NETDEV_EXTRA="" NIC_EXTRA="" QMP_SOCK="$RUN_DIR/qmp.sock" PIDFILE="$RUN_DIR/qemu.pid"
+  FAKE_PCI="" SMBIOS="" BATTERY=false ACPI_HIDS="" FAKE_PCI_PIDS=()
+
+  # Default (no fake hardware): none of the fake-hardware QEMU flags appear.
+  start_vm "$work/d.qcow2" "$RUN_DIR/s.log"
+  ! grep -qE "vfio-user-pci|memory-backend-memfd|-smbios|-acpitable" "$work/qemu-system-x86_64.args" ||
+    fail "start_vm emitted fake-hardware flags when none were configured"
+  trap 'stop_vm 2>/dev/null || true' EXIT
+
+  # Fake vfio-user server that binds a real Unix socket and waits until killed.
+  cat >"$work/bin/fake-vfio-server" <<'EOF'
+#!/bin/sh
+exec /usr/bin/python3 -c "import signal, socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.listen(1)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+while True:
+    time.sleep(10)
+" "$1"
+EOF
+  chmod +x "$work/bin/fake-vfio-server"
+
+  # Fake iasl that records the compiled DSL and creates the expected .aml output.
+  cat >"$work/bin/iasl" <<'EOF'
+#!/bin/sh
+prefix=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) prefix=$2; shift 2 ;;
+    *) dsl=$1; shift ;;
+  esac
+done
+cp "$dsl" "${prefix}.seen.dsl"
+printf "AML" >"${prefix}.aml"
+EOF
+  chmod +x "$work/bin/iasl"
+
+  VFIO_USER_SERVER="$work/bin/fake-vfio-server"
+  FAKE_PCI="8086:b0ff:038000,8086:fffe:040380"
+  CPU_MODEL="qemu64"
+  CPU_FLAGS="+aes,+ssse3,+sse4.1,+sse4.2,+popcnt,vendor=GenuineIntel,family=6,model=204"
+  SMBIOS="manufacturer=Dell Inc.,sku=0DBA"
+  BATTERY=true
+  ACPI_HIDS="OVTI08F4"
+
+  start_vm "$work/d.qcow2" "$RUN_DIR/s.log"
+  ((${#FAKE_PCI_PIDS[@]} == 2)) || fail "expected 2 FAKE_PCI_PIDS, got ${#FAKE_PCI_PIDS[@]}"
+  for pid in "${FAKE_PCI_PIDS[@]}"; do
+    kill -0 "$pid" 2>/dev/null || fail "vfio-user server PID $pid is not running"
+  done
+  args_file="$work/qemu-system-x86_64.args"
+  grep -qxF "qemu64,+aes,+ssse3,+sse4.1,+sse4.2,+popcnt,vendor=GenuineIntel,family=6,model=204" "$args_file" || fail "missing fake CPU ID in QEMU args"
+  grep -qxF "type=1,manufacturer=Dell Inc.,sku=0DBA" "$args_file" || fail "missing fake SMBIOS type=1 in QEMU args"
+  grep -qxF "memory-backend-memfd,id=fakepcimem,size=8192M,share=on" "$args_file" || fail "missing memfd backend"
+  grep -qxF "node,memdev=fakepcimem" "$args_file" || fail "missing numa memdev node"
+  grep -qF '"x-pci-vendor-id":32902,"x-pci-device-id":45311,"x-pci-class-code":229376' "$args_file" ||
+    fail "missing Panther Lake GPU vfio-user-pci device"
+  grep -qF '"x-pci-vendor-id":32902,"x-pci-device-id":65534,"x-pci-class-code":263040' "$args_file" ||
+    fail "missing Intel SOF vfio-user-pci device"
+  grep -qxF "file=$RUN_DIR/fake-acpi.aml" "$args_file" || fail "missing -acpitable fake-acpi.aml"
+  grep -qF "Device (BAT0)" "$RUN_DIR/fake-acpi.seen.dsl" || fail "SSDT missing BAT0"
+  grep -qF "Device (LID0)" "$RUN_DIR/fake-acpi.seen.dsl" || fail "SSDT missing LID0"
+  grep -qF 'Name (_HID, "OVTI08F4")' "$RUN_DIR/fake-acpi.seen.dsl" || fail "SSDT missing OVTI08F4"
+
+  # stop_vm must stop all FAKE_PCI_PIDS and remove sockets even if QEMU already exited.
+  saved_pids=("${FAKE_PCI_PIDS[@]}")
+  vm_running() { false; }
+  stop_vm
+  ((${#FAKE_PCI_PIDS[@]} == 0)) || fail "stop_vm did not clear FAKE_PCI_PIDS"
+  for pid in "${saved_pids[@]}"; do
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+    ! kill -0 "$pid" 2>/dev/null || fail "stop_vm left vfio-user server PID $pid running"
+  done
+  [[ ! -e "$RUN_DIR/qmp.fakepci0.sock" && ! -e "$RUN_DIR/qmp.fakepci1.sock" ]] ||
+    fail "stop_vm left fake PCI sockets behind"
+
+  # stop_vm succeeds under set -e even when QMP_SOCK is unset.
+  QMP_SOCK="" stop_vm
+  QMP_SOCK="$RUN_DIR/qmp.sock"
+
+  # Failed iasl aborts start_vm before spawning any vfio-user servers.
+  cat >"$work/bin/iasl" <<'EOF'
+#!/bin/sh
+echo "Error 6126 - syntax error" >&2
+exit 255
+EOF
+  chmod +x "$work/bin/iasl"
+  if start_vm "$work/d.qcow2" "$RUN_DIR/s.log" 2>"$work/fakehw-err"; then
+    fail "start_vm succeeded after iasl failed"
+  fi
+  grep -q "syntax error" "$work/fakehw-err" || fail "start_vm hid iasl error"
+  ((${#FAKE_PCI_PIDS[@]} == 0)) || fail "start_vm leaked FAKE_PCI_PIDS after iasl failure"
+
+  # Malformed FAKE_PCI spec is rejected before spawning any server.
+  FAKE_PCI="8086:b080:030000,bad-spec"
+  if start_vm "$work/d.qcow2" "$RUN_DIR/s.log" 2>"$work/fakehw-err"; then
+    fail "start_vm accepted malformed FAKE_PCI spec"
+  fi
+  grep -q "invalid OMARCHY_INTEGRATION_FAKE_PCI spec" "$work/fakehw-err" || fail "missing malformed spec error"
+  ((${#FAKE_PCI_PIDS[@]} == 0)) || fail "start_vm leaked FAKE_PCI_PIDS after malformed spec"
+)
+echo "ok - start_vm and stop_vm manage fake PCI, SMBIOS, and ACPI hardware cleanly"

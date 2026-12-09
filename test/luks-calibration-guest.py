@@ -105,7 +105,7 @@ def fincore_resident_bytes(path):
 def check_mirror_cache_dropped(calibration, report):
     """On an 8 GiB guest, verify omarchy-mirror-verify drops the duplicate
     airootfs.sfs backing cache so omarchy-root.sfs stays cached and MemFree
-    retains FREE_HEADROOM before luksFormat."""
+    retains room for Argon2id's 1 GiB arena (MAX_MEMORY) before luksFormat."""
     for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service'):
         wait_for_verify_unit(unit)
     arch_dir = BOOTMNT_ARCH_DIR / os.uname().machine
@@ -122,15 +122,15 @@ def check_mirror_cache_dropped(calibration, report):
         root_image_cached_bytes=root_res,
         root_image_size_bytes=root_size,
         mem_free_kib=mem_free_kib,
-        free_headroom_kib=calibration.FREE_HEADROOM,
+        max_memory_kib=calibration.MAX_MEMORY,
     )
     assert airootfs_res < 128 * 1024 * 1024, (
         f'airootfs.sfs backing cache was not dropped after mirror verify: '
         f'{airootfs_res // (1024 * 1024)} MiB resident'
     )
-    assert mem_free_kib >= calibration.FREE_HEADROOM, (
-        f'8 GiB guest MemFree {mem_free_kib // 1024} MiB < FREE_HEADROOM '
-        f'{calibration.FREE_HEADROOM // 1024} MiB before luksFormat'
+    assert mem_free_kib >= calibration.MAX_MEMORY, (
+        f'8 GiB guest MemFree {mem_free_kib // 1024} MiB < MAX_MEMORY '
+        f'{calibration.MAX_MEMORY // 1024} MiB before luksFormat'
     )
     assert root_res >= int(root_size * 0.98), (
         f'omarchy-root.sfs evicted before luksFormat: '

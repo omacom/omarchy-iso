@@ -212,7 +212,7 @@ class MirrorCacheHeadroom(unittest.TestCase):
             with root_img.open('wb') as f:
                 f.truncate(root_size_mib * 1024 * 1024)
             cal = types.SimpleNamespace(
-                FREE_HEADROOM=1408 * 1024,
+                MAX_MEMORY=1024 * 1024,
                 memory_free=lambda: mem_free_mib * 1024,
             )
 
@@ -233,26 +233,26 @@ class MirrorCacheHeadroom(unittest.TestCase):
             return report
 
     def test_dropped_airootfs_with_headroom_and_cached_root_passes(self):
-        report = self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1984)
+        report = self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1286)
         self.assertEqual(report['mirror_cache']['airootfs_cached_bytes'], 4 * 1024 * 1024)
-        self.assertEqual(report['mirror_cache']['mem_free_kib'], 1984 * 1024)
+        self.assertEqual(report['mirror_cache']['mem_free_kib'], 1286 * 1024)
 
     def test_undropped_airootfs_fails(self):
         with self.assertRaisesRegex(AssertionError, 'airootfs.sfs backing cache'):
-            self.run_check(airootfs_mib=1204, root_mib=3867, root_size_mib=3867, mem_free_mib=1984)
+            self.run_check(airootfs_mib=1204, root_mib=3867, root_size_mib=3867, mem_free_mib=1286)
 
     def test_low_memfree_fails(self):
-        with self.assertRaisesRegex(AssertionError, 'FREE_HEADROOM'):
+        with self.assertRaisesRegex(AssertionError, 'MAX_MEMORY'):
             self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=688)
 
     def test_evicted_root_image_fails(self):
         with self.assertRaisesRegex(AssertionError, 'omarchy-root.sfs evicted'):
-            self.run_check(airootfs_mib=4, root_mib=3204, root_size_mib=3867, mem_free_mib=1984)
+            self.run_check(airootfs_mib=4, root_mib=3204, root_size_mib=3867, mem_free_mib=1286)
 
     def test_failed_verify_unit_fails(self):
         bad = {**self.ACTIVE, 'ActiveState': 'failed', 'Result': 'exit-code'}
         with self.assertRaisesRegex(AssertionError, 'Verify unit'):
-            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1984, verify_status=bad)
+            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1286, verify_status=bad)
 
 if __name__ == '__main__':
     unittest.main()

@@ -5,7 +5,8 @@
 #   draws its logo (or a non-interactive boot starts), with a bounded fallback.
 # - /root/.zprofile skips /etc/zsh/zshrc (grml-zsh-config + compinit) on tty1
 #   autologin while keeping /root/.zlogin and full zsh on other VTs / SSH.
-# - build-iso.sh drops unused iwd.service and ModemManager.service from live
+# - build-iso.sh drops unused iwd.service, ModemManager.service, and
+#   pacman-init.service from live
 #   multi-user.target.wants.
 
 set -euo pipefail
@@ -49,6 +50,38 @@ grep -q '^Before=.*verify\.service' "$LUKS_UNIT" \
   && fail "omarchy-luks-calibrate.service must not unconditionally block verify units"
 grep -q '^After=omarchy-greeter-ready\.service$' "$MIRROR_UNIT" \
   || fail "omarchy-mirror-verify.service must order after greeter-ready"
+
+# 1a. Mirror verify drops the duplicate airootfs.sfs backing page cache once
+# hashing succeeds, leaving the decompressed mirror warm in squashfs without
+# wasting ~1.2 GiB of RAM that forces LUKS Argon2id to evict omarchy-root.sfs.
+post_line=$(grep -E '^ExecStartPost=-' "$MIRROR_UNIT" || true)
+[[ -n $post_line ]] || fail "omarchy-mirror-verify.service missing ExecStartPost=- to drop airootfs.sfs cache"
+# Every $ in a systemd Exec* line must be escaped as $$ so systemd does not expand it.
+stripped=${post_line//\$\$/}
+[[ $stripped != *\$* ]] || fail "omarchy-mirror-verify.service ExecStartPost has unescaped \$: $post_line"
+post_cmd=${post_line#ExecStartPost=-}
+post_cmd=${post_cmd//\$\$/\$}
+[[ $post_cmd == "/bin/sh -c '"*"'" ]] \
+  || fail "omarchy-mirror-verify.service ExecStartPost must wrap a single-quoted /bin/sh -c body: $post_cmd"
+post_body=${post_cmd#"/bin/sh -c '"}
+post_body=${post_body%"'"}
+mkdir -p "$fixture/fadvise-bootmnt/arch/$(uname -m)" "$fixture/fadvise-bin"
+expected_sfs="$fixture/fadvise-bootmnt/arch/$(uname -m)/airootfs.sfs"
+: >"$expected_sfs"
+cat >"$fixture/fadvise-bin/fadvise" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$fixture/fadvise-args"
+EOF
+chmod +x "$fixture/fadvise-bin/fadvise"
+run_body=${post_body//\/run\/archiso\/bootmnt/$fixture/fadvise-bootmnt}
+run_body=${run_body//\/usr\/bin\/fadvise/"\"$fixture/fadvise-bin/fadvise\""}
+/bin/sh -c "$run_body" || fail "ExecStartPost failed when airootfs.sfs exists"
+[[ -f $fixture/fadvise-args ]] || fail "ExecStartPost did not invoke fadvise on airootfs.sfs"
+[[ $(cat "$fixture/fadvise-args") == $'-a\ndontneed\n'"$expected_sfs" ]] \
+  || fail "ExecStartPost invoked fadvise with unexpected argv: $(paste -sd" " "$fixture/fadvise-args")"
+rm -f "$expected_sfs" "$fixture/fadvise-args"
+/bin/sh -c "$run_body" || fail "ExecStartPost failed when airootfs.sfs is absent (copytoram/PXE)"
+[[ ! -e $fixture/fadvise-args ]] || fail "ExecStartPost invoked fadvise when airootfs.sfs is absent"
 grep -q '^After=omarchy-greeter-ready\.service$' "$IMAGE_UNIT" \
   || fail "omarchy-root-image-verify.service must order after greeter-ready"
 
@@ -153,10 +186,12 @@ grep -q 'signal_greeter_ready' "$AUTO" || fail ".automated_script.sh never signa
 grep -q '== /dev/tty1' "$ZPROFILE" || fail ".zprofile does not scope NO_GLOBAL_RCS to /dev/tty1"
 grep -q 'setopt NO_GLOBAL_RCS' "$ZPROFILE" || fail ".zprofile does not set NO_GLOBAL_RCS"
 
-# 7. build-iso.sh drops iwd.service and ModemManager.service from live boot
+# 7. build-iso.sh drops iwd.service, ModemManager.service, and pacman-init.service from live boot
 grep -q 'multi-user\.target\.wants/iwd\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove iwd.service from live multi-user.target.wants"
 grep -q 'multi-user\.target\.wants/ModemManager\.service' "$BUILD_ISO" \
   || fail "build-iso.sh does not remove ModemManager.service from live multi-user.target.wants"
+grep -q 'multi-user\.target\.wants/pacman-init\.service' "$BUILD_ISO" \
+  || fail "build-iso.sh does not remove pacman-init.service from live multi-user.target.wants"
 
 echo "ok - live boot-to-logo optimizations verified"

@@ -47,6 +47,8 @@ def build_phases(ctx: InstallContext):
         run_oem_setup,
         validate_boot,
         create_factory_snapshot,
+        should_enroll_tpm2_disk_unlock,
+        enroll_tpm2_disk_unlock,
     )
 
     return [
@@ -63,8 +65,8 @@ def build_phases(ctx: InstallContext):
         ("Finalizing boot and user",   finalize_boot_and_user),
         ("Configuring login",          configure_login),
         *([("Configuring SSH access", configure_ssh_access)] if ctx.authorized_keys_path is not None else []),
-        # DEV ONLY (N1x bring-up): listed only on images that carry the script.
-        *([("DEV ONLY: N1x debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
+        # DEV ONLY (RTX Spark bring-up): listed only on images that carry the script.
+        *([("DEV ONLY: RTX Spark debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
         *([("Configuring Tailscale", configure_tailscale)] if ctx.tailscale_authkey_path is not None else []),
         ("Configuring DNS resolver",   configure_dns_resolver),
         # Listed only where an OEM ISO's build was given scripts. Last before
@@ -73,6 +75,10 @@ def build_phases(ctx: InstallContext):
         *([("Running OEM setup", run_oem_setup)] if oem_scripts(ctx) else []),
         ("Validating boot setup",      validate_boot),
         ("Creating factory snapshot",  create_factory_snapshot),
+        # Enrolled after @factory so the factory snapshot never carries this
+        # owner's /var/lib/omarchy/tpm2 state. Deferred installs enroll in
+        # omarchy-provision-owner on first boot instead.
+        *([("Securing disk unlock", enroll_tpm2_disk_unlock)] if should_enroll_tpm2_disk_unlock(ctx) else []),
     ]
 
 

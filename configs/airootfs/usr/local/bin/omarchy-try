@@ -38,6 +38,8 @@ live_modules=${OMARCHY_TRY_LIVE_MODULES:-/usr/lib/modules}
 omarchy_path=${OMARCHY_PATH:-/usr/share/omarchy}
 offline_mirror=${OMARCHY_TRY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
 live_pacman_conf=${OMARCHY_TRY_PACMAN_CONF:-/etc/pacman.conf}
+tty1=${OMARCHY_TRY_TTY1:-/dev/tty1}
+adopt=${OMARCHY_TRY_ADOPT:-/run/omarchy-splash-hold/adopt}
 
 mounted=()
 started=false
@@ -74,18 +76,13 @@ mount_at() {
   mount "$@"
 }
 
-# Which driver layer this machine takes: Omarchy's own NVIDIA detector, which
-# the live system has from the image, or the T2 bridge by the IDs
-# install/hardware/apple/fix-t2.sh checks. The NVIDIA layers hold modules for
-# the image's kernel only; a Mac boots linux-t2.
+# Which driver layer this machine takes: the T2 bridge by the IDs
+# install/hardware/apple/fix-t2.sh checks, or Omarchy's own NVIDIA detector,
+# which the live system has from the image. The NVIDIA layer holds modules for
+# the image's kernel only, while a T2 Mac needs its layer whether it boots
+# linux-t2 or the image's kernel.
 machine_driver() {
   local device
-  if [[ -d $image/usr/lib/modules/$(uname -r) ]]; then
-    if OMARCHY_PCI_DEVICES_PATH=$pci_devices "$omarchy_path/bin/omarchy-hw-nvidia-gsp"; then
-      echo nvidia-open
-    fi
-    return 0
-  fi
   for device in "$pci_devices"/*; do
     [[ -r $device/vendor && -r $device/device ]] || continue
     [[ $(<"$device/vendor") == "0x106b" ]] || continue
@@ -93,6 +90,11 @@ machine_driver() {
       0x1801 | 0x1802) echo t2; return 0 ;;
     esac
   done
+  if [[ -d $image/usr/lib/modules/$(uname -r) ]]; then
+    if OMARCHY_PCI_DEVICES_PATH=$pci_devices "$omarchy_path/bin/omarchy-hw-nvidia-gsp"; then
+      echo nvidia-open
+    fi
+  fi
 }
 
 [[ -f $medium/omarchy-try.sfs ]] || fail "this medium has no Try layer ($medium/omarchy-try.sfs)"
@@ -101,6 +103,9 @@ mountpoint -q "$image" || fail "the root image is not mounted at $image"
 if mountpoint -q "$nextroot"; then
   umount -R "$nextroot" || umount -R -l "$nextroot" || fail "$nextroot is mounted and could not be unmounted"
 fi
+# So is its screen's unit (below), whose stop draws nothing without the root.
+systemctl stop omarchy-try-screen.service 2>/dev/null || true
+systemctl reset-failed omarchy-try-screen.service 2>/dev/null || true
 
 mount_at -t squashfs -o ro,loop "$medium/omarchy-try.sfs" "$run/layer" ||
   fail "could not mount $medium/omarchy-try.sfs"
@@ -124,11 +129,18 @@ mount_at -t overlay omarchy-try \
   "$nextroot" || fail "could not mount the session root"
 
 # A kernel the image has no modules for (linux-t2, which a Mac boots) keeps the
-# live system's own.
+# live system's own. Mask xpadneo's udev rules when that kernel lacks its
+# module so Bluetooth Xbox controllers keep their working driver.
 kver=$(uname -r)
 if [[ ! -d $nextroot/usr/lib/modules/$kver && -d $live_modules/$kver ]]; then
   mount_at --bind "$live_modules/$kver" "$nextroot/usr/lib/modules/$kver" ||
     fail "could not give the session the live kernel's modules"
+  if [[ -f $nextroot/usr/lib/udev/rules.d/60-xpadneo.rules ]] &&
+    ! grep -q '/hid-xpadneo\.ko' "$live_modules/$kver/modules.dep" 2>/dev/null; then
+    mkdir -p "$nextroot/etc/udev/rules.d" &&
+      ln -sf /dev/null "$nextroot/etc/udev/rules.d/60-xpadneo.rules" ||
+      fail "could not mask xpadneo udev rules for $kver"
+  fi
 fi
 
 # The session runs the hardware setup an install runs for this machine
@@ -139,7 +151,7 @@ fi
 if [[ -d $offline_mirror && -f $live_pacman_conf ]]; then
   mount_at --bind -o ro "$offline_mirror" "$nextroot$offline_mirror" ||
     fail "could not give the session the offline repository"
-  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
+  sed -e "/^\[options\]/a CacheDir = $offline_mirror/\nCacheDir = /var/cache/pacman/pkg/\nHookDir = /etc/pacman.d/hooks/\nHookDir = /usr/local/lib/omarchy-try/pacman-hooks/" \
     "$live_pacman_conf" >"$run/pacman-offline.conf" || fail "could not write the session's offline pacman.conf"
 fi
 
@@ -180,7 +192,32 @@ for device in "$sysfs"/bus/pci/devices/*; do
   esac
 done
 
-if ! systemctl soft-reboot; then
+# The soft reboot ends on tty1 (the configurator's try_console), which
+# getty@tty1 resets as it stops, and the installer's session, kmscon and zsh,
+# writes on as it goes. So the starting screen goes on tty1 after both, from a
+# unit ordered before them, which stops after them, and tty1 then goes to
+# graphics mode with the session's own omarchy-try-kdmode: the switch to it
+# shows the same screen without drawing it again, and the new systemd's reset
+# of the console, which erased it from the cursor down, does not reach the
+# screen. With the screen kept, the flag Omarchy's session reads to adopt it
+# (AQ_SPLASH_ADOPT), which /run carries into Try; the session removes it once
+# up (omarchy-try-welcome). No default dependencies: their After=basic.target
+# closes a cycle with Before=user.slice once shutdown.target stops them all;
+# after journald, which then still takes what the stop says.
+# Only while the session root is mounted, so a
+# refused soft reboot leaves the installer's own reboot nothing to do, and the
+# unit goes either way, for a Try picked again to make it anew. No wall
+# message, which went to tty1 as well.
+if [[ -r $run/console ]]; then
+  systemd-run --quiet --unit=omarchy-try-screen.service --service-type=oneshot --remain-after-exit \
+    -p CollectMode=inactive-or-failed -p DefaultDependencies=no \
+    -p Conflicts=shutdown.target -p Before=shutdown.target -p After=systemd-journald.service \
+    -p Before=getty@tty1.service -p Before=user.slice \
+    -p "ExecStop=-/bin/sh -c \"mountpoint -q $nextroot && cat $run/console >$tty1 && $nextroot/usr/local/lib/omarchy-try/omarchy-try-kdmode $tty1 graphics && mkdir -p ${adopt%/*} && touch $adopt && echo Kept the starting screen on $tty1\"" \
+    /bin/true || true
+fi
+
+if ! systemctl --no-wall soft-reboot; then
   for device in "${released[@]}"; do
     printf '%s' "$device" >"$sysfs/bus/pci/drivers_probe" 2>/dev/null || true
   done

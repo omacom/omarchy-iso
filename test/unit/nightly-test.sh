@@ -354,9 +354,10 @@ cdn=$tmp/cdn
 mkdir -p "$cdn/bin" "$cdn/built/unpacked" "$cdn/count"
 head -c 300000 /dev/urandom >"$cdn/built/a.iso"
 head -c 300000 /dev/urandom >"$cdn/built/unpacked/vmlinuz"
-cp -r "$cdn/built" "$cdn/served"
+cp -R "$cdn/built" "$cdn/served"
 cat >"$cdn/bin/curl" <<'STUB'
 #!/bin/bash
+printf '%s\n' "$@" >"$CDN/args"
 file=${*: -1}
 file=${file#https://cdn.test/1/}
 count=$CDN/count/${file//\//_}
@@ -369,12 +370,18 @@ fi
 cat "$CDN/served/$file"
 STUB
 chmod +x "$cdn/bin/curl"
-checked() { rm -f "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
+checked() { rm -f "$cdn/args" "$cdn/count"/*; env PATH="$cdn/bin:$PATH" CDN="$cdn" NIGHTLY_CHECK_DELAY=0 "$@" "$checker" "$cdn/built" https://cdn.test/1; }
 fetches() { cat "$cdn/count/${1//\//_}"; }
+
+curl_opt() { awk -v opt="$1" '$0 == opt { if (getline > 0) print; exit }' "$cdn/args"; }
 
 out=$(checked)
 [[ $out == *"2 files published and checked"* ]] || fail "cdn: a clean publish did not pass: $out"
 [[ $out != *::warning::* ]] || fail "cdn: a clean publish was reported as a retry"
+equal "cdn: curl bounds connect time" "$(curl_opt --connect-timeout)" "30"
+equal "cdn: curl bounds total transfer time" "$(curl_opt --max-time)" "600"
+equal "cdn: curl keeps stall speed limit" "$(curl_opt --speed-limit)" "1024"
+equal "cdn: curl keeps stall speed time" "$(curl_opt --speed-time)" "60"
 
 out=$(checked CDN_BROKEN=unpacked/vmlinuz) || fail "cdn: a transfer that broke once failed the check"
 [[ $out == *"::warning::the CDN check needed a retry for 1 file(s): unpacked/vmlinuz"* ]] ||
@@ -392,6 +399,19 @@ grep -q 'a.iso serves' "$tmp/refused.err" || fail "cdn: a file with other bytes 
 cp "$cdn/built/a.iso" "$cdn/served/a.iso"
 
 refused "cdn: nothing to check" env PATH="$cdn/bin:$PATH" CDN="$cdn" "$checker" "$tmp/no-such-dir" https://cdn.test/1
+
+# publish runs on the amd64 Namespace runner: GitHub hosted runners crawl
+# fetching multi-gigabyte files back from Cloudflare's CDN.
+publish_runner=$(awk '
+  /^jobs:$/ { jobs = 1; next }
+  /^[^ #]/ { jobs = 0; in_publish = 0 }
+  jobs && /^  [A-Za-z0-9_-]+: *(#.*)?$/ { job = $1; sub(/:.*/, "", job); in_publish = (job == "publish") }
+  in_publish && /^    runs-on:/ {
+    sub(/^    runs-on: */, ""); sub(/ +#.*$/, ""); gsub(/["\047]/, "")
+    print; exit
+  }
+' "$ROOT/.github/workflows/nightly-build.yml")
+equal "publish runs on the amd64 Namespace runner" "$publish_runner" "namespace-profile-linux-amd64-16x32"
 
 # ------------------------------------------------------------ the install test
 # The harness is a script that starts a VM when it is read; take the two

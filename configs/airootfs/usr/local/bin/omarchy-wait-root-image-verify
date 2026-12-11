@@ -27,7 +27,7 @@ BOOT_MEDIUM_MOUNT=/run/archiso/bootmnt
 # archiso names the directory after the architecture, as uname -m does.
 IMAGE="$BOOT_MEDIUM_MOUNT/arch/$(uname -m)/omarchy-root.sfs"
 CHECKSUM="$IMAGE.sha256"
-# A platform layer beside the image (the N1x's) is in the same sums file, read
+# A platform layer beside the image (the RTX Spark's) is in the same sums file, read
 # right after the image, in this glob's order.
 LAYER_GLOB="${IMAGE%/*}/omarchy-layer.*.tar.zst"
 

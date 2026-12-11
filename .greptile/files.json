@@ -28,7 +28,7 @@
     },
     {
       "path": "docs/n1x.md",
-      "description": "NVIDIA N1x aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
+      "description": "NVIDIA RTX Spark aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
       "scope": [
         "bin/omarchy-iso-make",
         "builder/build-iso.sh",
@@ -53,6 +53,23 @@
         "configs/airootfs/root/configurator",
         "configs/airootfs/usr/share/omarchy-iso/oem-disk.py",
         "configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py"
+      ]
+    },
+    {
+      "path": "docs/radxa.md",
+      "description": "Radxa Orion O6 and Orion O6N (CIX Sky1) --cix image: linux-omarchy-cix kernel, early display handoff, CMA/clock boot parameters, Mali firmware, required offline packages, BIOS settings, and serial debug notes.",
+      "scope": [
+        "bin/omarchy-iso-make",
+        "builder/aarch64-package-filter.sh",
+        "builder/archiso-aarch64-mkinitcpio.sh",
+        "builder/build-iso.sh",
+        "builder/build-root-image.sh",
+        "builder/grub-platform.sh",
+        "builder/linux-omarchy-cix.preset",
+        "builder/radxa/**",
+        "builder/required-packages.sh",
+        "configs/airootfs/root/customize_airootfs.sh",
+        "configs/grub/**"
       ]
     },
     {

@@ -20,6 +20,13 @@ RemainAfterExit=yes
 # the root image (build-iso.sh writes 50-size-timeout.conf next to this unit).
 WorkingDirectory=/var/cache/omarchy/mirror/offline
 ExecStart=/usr/bin/sha256sum --check --strict --quiet /usr/share/omarchy-iso/offline-mirror.sha256
+# The mirror sits in airootfs.sfs (loop-mounted without direct I/O), so hashing
+# it caches ~1.2 GiB twice: once in squashfs's page cache and once in
+# airootfs.sfs on the medium. Drop the duplicate airootfs.sfs backing cache
+# once hashing succeeds; the decompressed mirror stays warm in squashfs, and
+# 8 GiB machines keep ~2 GiB free for LUKS Argon2id without evicting
+# omarchy-root.sfs.
+ExecStartPost=-/bin/sh -c 'f="/run/archiso/bootmnt/arch/$$(uname -m)/airootfs.sfs"; [ ! -f "$$f" ] || exec /usr/bin/fadvise -a dontneed "$$f"'
 # Background work: never compete with the console or anything interactive.
 Nice=19
 IOSchedulingClass=idle

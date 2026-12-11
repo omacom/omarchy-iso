@@ -39,9 +39,32 @@ SCENARIO="${SCENARIO:-$(basename "${0%-test.sh}")}"
 # BIOS exercises the Limine MBR boot path that only real hardware covered; set
 # it with OMARCHY_INTEGRATION_FIRMWARE=bios or the runner's --bios flag. The
 # base image and its caches are kept per-firmware so the two never collide.
+HOST_ARCH="${OMARCHY_INTEGRATION_ARCH:-$(uname -m)}"
 FIRMWARE="${OMARCHY_INTEGRATION_FIRMWARE:-uefi}"
-OVMF_CODE="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
-OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+if [[ $HOST_ARCH == aarch64 ]]; then
+  # shellcheck source=../../bin/lib/aarch64-firmware.sh
+  source "$ROOT/bin/lib/aarch64-firmware.sh"
+  aarch64_uefi_firmware || { echo "No aarch64 UEFI firmware found" >&2; exit 1; }
+  OVMF_CODE="$AARCH64_UEFI_CODE"
+  OVMF_VARS_TEMPLATE="$AARCH64_UEFI_VARS"
+  # shellcheck disable=SC2034 # read by scenarios that source this file
+  EFI_ARCH="aa64"
+  # shellcheck disable=SC2034
+  EFI_ARCH_UPPER="AA64"
+  # shellcheck disable=SC2034
+  SERIAL_DEV="/dev/ttyAMA0"
+  CDROM_DEVICE_ARGS=(-device virtio-scsi-pci -device "scsi-cd,drive=cdrom0,bootindex=2")
+else
+  OVMF_CODE="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+  OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+  # shellcheck disable=SC2034
+  EFI_ARCH="x64"
+  # shellcheck disable=SC2034
+  EFI_ARCH_UPPER="X64"
+  # shellcheck disable=SC2034
+  SERIAL_DEV="/dev/ttyS0"
+  CDROM_DEVICE_ARGS=(-device "ide-cd,drive=cdrom0,bootindex=2")
+fi
 
 # Variant knobs. One ISO can be installed several different ways, and each
 # way is a configuration users actually run; keeping them here means a variant
@@ -50,6 +73,13 @@ OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
+# limine asks the install config for Limine, which keeps its UEFI path tested.
+# The loader a UEFI install must end up on is that, or what the workflow knows
+# the ISO ships (systemd-boot on edge); unset, either passes, as an ISO from a
+# channel without omarchy-boot-systemd rightly installs Limine.
+BOOT_LOADER="${OMARCHY_INTEGRATION_BOOT_LOADER:-}"
+# shellcheck disable=SC2034 # read by the scenarios that source this file
+EXPECTED_LOADER="${BOOT_LOADER:-${OMARCHY_INTEGRATION_EXPECTED_LOADER:-}}"
 # The console keymap the autoinstall asks for. With the default, us, a dropped
 # layout looks the same as a kept one. keymap-locale-test.sh checks that the
 # chosen layout reaches the target and the initramfs the LUKS passphrase
@@ -107,6 +137,9 @@ fi
 BASE_DIR+="-luks"
 if [[ $UKI == true ]]; then
   BASE_DIR+="-uki"
+fi
+if [[ $BOOT_LOADER == limine ]]; then
+  BASE_DIR+="-limine"
 fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
@@ -309,16 +342,23 @@ start_vm() {
     )
   fi
 
-  qemu-system-x86_64 \
-    -cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine q35,accel=kvm \
+  local qemu_bin=qemu-system-x86_64
+  local machine_args=(-cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -enable-kvm -machine "q35,accel=kvm")
+  local input_gpu_args=(-device virtio-vga -display none -usb -device usb-tablet)
+  if [[ ${HOST_ARCH:-$(uname -m)} == aarch64 ]]; then
+    qemu_bin=qemu-system-aarch64
+    machine_args=(-cpu "host${CPU_FLAGS:+,$CPU_FLAGS}" -accel kvm -machine "${OMARCHY_INTEGRATION_MACHINE:-virt,gic-version=3,msi=gicv2m,acpi=on}")
+    input_gpu_args=(-device virtio-gpu-pci -display none -device qemu-xhci -device usb-kbd -device usb-tablet)
+  fi
+
+  "$qemu_bin" \
+    "${machine_args[@]}" \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
     -drive "file=$disk,format=qcow2,if=none,id=drive0${DISK_CACHE:+,cache=$DISK_CACHE}${OMARCHY_DISK_DRIVE_OPTS:+,$OMARCHY_DISK_DRIVE_OPTS}" \
     -device virtio-blk-pci,drive=drive0,bootindex=1 \
-    -device virtio-vga \
-    -display none \
-    -usb -device usb-tablet \
+    "${input_gpu_args[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22$NETDEV_EXTRA" \
     -device "virtio-net-pci,netdev=net0$NIC_EXTRA" \
     -qmp "unix:$QMP_SOCK,server,nowait" \
@@ -435,7 +475,7 @@ ocr_screen_once() {
 wait_for_screen() {
   local text="$1" timeout="$2" started=$SECONDS slug
 
-  until ocr_screen | grep -qi "$text"; do
+  until grep -qi "$text" <<<"$(ocr_screen)"; do
     if ! vm_running; then
       echo "VM exited while waiting for screen: $text" >&2
       return 1
@@ -752,7 +792,7 @@ EOF
     press ret
     sleep 2
     # The password is empty; login may still prompt for it.
-    ocr_screen | grep -qi "password" && { press ret; sleep 2; }
+    grep -qi "password" <<<"$(ocr_screen)" && { press ret; sleep 2; }
     # The shell prompt, root@archiso ~ #. OCR reads its red "root@" as
     # noise, so match the rest: the login banner, "archiso login:", has no #.
     if ! wait_for_screen "archiso [^l]*#" 30; then
@@ -861,6 +901,16 @@ $credentials_encryption
 }
 EOF
 
+  local efi_arch="x64" mirror_servers
+  if [[ ${HOST_ARCH:-$(uname -m)} == aarch64 ]]; then
+    efi_arch="aa64"
+    mirror_servers='            {"url": "https://arm-mirror.omarchy.org/$arch/$repo"}'
+  else
+    mirror_servers='            {"url": "https://mirror.omarchy.org/$repo/os/$arch"},
+            {"url": "https://mirror.rackspace.com/archlinux/$repo/os/$arch"},
+            {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
+  fi
+
   cat >"$dir/user_configuration.json" <<EOF
 {
     "app_config": null,
@@ -876,8 +926,8 @@ EOF
         "boot": {
             "esp_mount": "/boot",
             "esp_path": "/EFI/limine",
-            "efi_binary": "limine_x64.efi",
-            "enable_fallback": true
+            "efi_binary": "limine_${efi_arch}.efi",
+            "enable_fallback": true$([[ $BOOT_LOADER == limine ]] && printf ',\n            "loader": "limine"')
         },
         "storage": { "kernel": "$INSTALL_KERNEL" }
     },
@@ -936,9 +986,7 @@ EOF
     "mirror_config": {
         "custom_repositories": [],
         "custom_servers": [
-            {"url": "https://mirror.omarchy.org/\$repo/os/\$arch"},
-            {"url": "https://mirror.rackspace.com/archlinux/\$repo/os/\$arch"},
-            {"url": "https://geo.mirror.pkgbuild.com/\$repo/os/\$arch"}
+$mirror_servers
         ],
         "mirror_regions": {},
         "optional_repositories": []
@@ -969,7 +1017,7 @@ EOF
 }
 
 # The edge/dev/local ISO installs the -dev packages, as builder/build-iso.sh
-# picks them; a stable ISO the plain ones. An aarch64 image with the N1x debug
+# picks them; a stable ISO the plain ones. An aarch64 image with the RTX Spark debug
 # key says -devssh in its name, which is no channel.
 detect_packages() {
   local name
@@ -1198,7 +1246,7 @@ install_unattended() {
 
   start_vm "$disk" "$serial" \
     -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
-    -device ide-cd,drive=cdrom0,bootindex=2 \
+    "${CDROM_DEVICE_ARGS[@]}" \
     -drive "file=$CIDATA_IMG,format=raw,if=none,id=cidata" \
     -device usb-storage,drive=cidata
 
@@ -1216,6 +1264,79 @@ check_first_boot_update_units() {
   grep -q '^ConditionResult=yes' "$units" 2>/dev/null || return 0
   echo "First boot ran the ConditionNeedsUpdate= units (see $units)" >&2
   [[ $RELEASE_ISO == true ]]
+}
+
+# Guard the install hot path on edge/rehearsal builds from this tree: default
+# UEFI installs must reuse the pre-built initramfs/UKI, helpers/flush-packages.sh
+# must not run deferred pacman installs on generic VM hardware, and Configuring
+# system / Finalize boot must stay within their phase budgets on the default
+# variant. Stable, rc, and released ISOs are noted, not failed.
+check_install_fast_path() {
+  local log="$1" timing="$2" fail=0 flush_pkgs config_s boot_s iso_name=""
+  local max_config_s=2.5 max_boot_s=5.0
+  local expect_prebuilt=0 check_budgets=0
+
+  if [[ -n ${ISO:-} ]]; then
+    iso_name=$(basename "$ISO")
+    iso_name=${iso_name/-devssh/}
+  fi
+
+  if [[ $iso_name != *-snapdragon* && ${FIRMWARE:-uefi} == uefi && ${KB_LAYOUT:-us} == us && \
+        ${INSTALL_KERNEL:-linux-omarchy} == linux-omarchy && -z ${PLATFORM:-} ]]; then
+    expect_prebuilt=1
+    if [[ ${VARIANT:-default} == default && -z ${OMARCHY_ISO_THROTTLE_BPS:-} && -z ${CPU_FLAGS:-} ]]; then
+      check_budgets=1
+    fi
+  fi
+
+  if [[ ! -s $log ]]; then
+    echo "Install fast-path check: missing or empty $log" >&2
+    fail=1
+  else
+    if (( expect_prebuilt )) && ! grep -aEq '› (using pre-built initramfs for |deployed pre-built UKI \()' "$log"; then
+      echo "Install did not reuse the pre-built initramfs/UKI (see $log)" >&2
+      fail=1
+    fi
+    if ! flush_pkgs=$(awk '
+      /Starting: \/usr\/share\/omarchy\/install\/helpers\/flush-packages\.sh/ { in_flush = 1; next }
+      /Completed: \/usr\/share\/omarchy\/install\/helpers\/flush-packages\.sh/ { in_flush = 0; next }
+      in_flush && /Packages \(/ { print }
+    ' "$log"); then
+      echo "Install fast-path check: failed to scan $log" >&2
+      fail=1
+    elif [[ -n $flush_pkgs ]]; then
+      echo "Install ran deferred pacman packages in helpers/flush-packages.sh: $flush_pkgs" >&2
+      fail=1
+    fi
+  fi
+
+  if (( check_budgets )); then
+    if [[ ! -s $timing ]]; then
+      echo "Install fast-path check: missing or empty $timing" >&2
+      fail=1
+    else
+      if ! config_s=$(jq -er '[.phases[]? | select(.name == "Configuring system") | .elapsed | select(type == "number" and . >= 0 and . < 1e9)] | first // error' "$timing" 2>/dev/null) ||
+         LC_ALL=C awk -v got="$config_s" -v max="$max_config_s" 'BEGIN { exit !(got + 0 > max + 0) }'; then
+        echo "Configuring system took ${config_s:-missing}s (budget ${max_config_s}s; see $timing)" >&2
+        fail=1
+      fi
+      if ! boot_s=$(jq -er '[.phases[]? | select(.name == "Finalizing boot and user") | ((.steps[]? | select(.name == "Finalize boot") | .elapsed), .elapsed) | select(type == "number" and . >= 0 and . < 1e9)] | first // error' "$timing" 2>/dev/null) ||
+         LC_ALL=C awk -v got="$boot_s" -v max="$max_boot_s" 'BEGIN { exit !(got + 0 > max + 0) }'; then
+        echo "Finalize boot took ${boot_s:-missing}s (budget ${max_boot_s}s; see $timing)" >&2
+        fail=1
+      fi
+    fi
+  fi
+
+  (( fail == 0 )) && return 0
+  if [[ ${RELEASE_ISO:-false} == true ]]; then
+    return 0
+  fi
+  if [[ -n $iso_name && $iso_name != *edge* && $iso_name != *rehearsal* && \
+        $iso_name != *dev* && $iso_name != *local* && $iso_name != *pr* ]]; then
+    return 0
+  fi
+  return 1
 }
 
 install_phase() {
@@ -1241,7 +1362,7 @@ install_phase() {
   # worth the flakiness. The copytoram-off / USB path is covered by unit tests.
   start_vm "$BASE_DISK.building" "$RUN_DIR/install-serial.log" \
     -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0${OMARCHY_ISO_THROTTLE_BPS:+,throttling.bps-read=$OMARCHY_ISO_THROTTLE_BPS}" \
-    -device ide-cd,drive=cdrom0,bootindex=2 \
+    "${CDROM_DEVICE_ARGS[@]}" \
     -drive "file=$CIDATA_IMG,format=raw,if=none,id=cidata" \
     -device usb-storage,drive=cidata
 
@@ -1265,6 +1386,7 @@ install_phase() {
   ssh_sudo "systemctl show ldconfig.service systemd-hwdb-update.service systemd-journal-catalog-update.service systemd-sysusers.service -p Id -p ConditionResult" \
     >"$BASE_DIR/first-boot-update-units.txt" 2>/dev/null || true
   check_first_boot_update_units "$BASE_DIR/first-boot-update-units.txt" || return 1
+  check_install_fast_path "$BASE_DIR/omarchy-install.log" "$BASE_DIR/omarchy-install-timing.json" || return 1
 
   # Everything the boot and the install read off the install medium, as QEMU
   # counted it at the ISO drive: the number a slow USB stick turns into time.

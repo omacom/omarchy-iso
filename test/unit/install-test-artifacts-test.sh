@@ -24,7 +24,7 @@ steps_of() {
     match($0, /^ *- /) { flush(); indent = RLENGTH - 2; block = ""; open = 1 }
     open && $0 !~ /^ *$/ && !match($0, /^ *- /) { match($0, /^ */); if (RLENGTH <= indent) { flush(); open = 0 } }
     open { block = block $0 "\n" }
-    open && index($0, "name: " name) { keep = 1 }
+    open && (index($0, "name: " name) || index($0, "\"" name "\"")) { keep = 1 }
     END { flush() }
   ' "$WORKFLOW"
 }
@@ -40,45 +40,62 @@ for arch in x86_64 aarch64; do
   want=${upload%-*}-$arch
   grep -Fxq "$want" <<<"$isos" || fail "no install job fetches $want, the ISO the $arch build uploads"
 done
-uploads=$(steps_of "$upload")
-[[ $(grep -c '^--$' <<<"$uploads") -ge 1 ]] || fail "no step uploads $upload"
-[[ $(grep -cE '^ *overwrite: true$' <<<"$uploads") == $(grep -c '^--$' <<<"$uploads") ]] \
-  || fail "an ISO upload step cannot replace its ISO when a build runs again"
+trusted_if="github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+untrusted_if="github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository"
 
-# GitHub's artifact download can stall and never end. Every ISO fetch is cut
-# at a timeout and lets the job go on, and each one has a second try that runs
-# when the first did not succeed.
+uploads=$(steps_of "$upload")
+[[ $(grep -c '^--$' <<<"$uploads") == 2 ]] || fail "expected 2 ISO upload steps (Namespace + GitHub), found $(grep -c '^--$' <<<"$uploads")"
+[[ $(grep -cE '^ *overwrite: true$' <<<"$uploads") == 1 ]] \
+  || fail "GitHub ISO upload step cannot replace its ISO when a build runs again"
+grep -Fq "if: $trusted_if" <<<"$uploads" && grep -Fq "./test/nsc-iso-artifact upload " <<<"$uploads" \
+  || fail "missing trusted Namespace ISO upload step"
+grep -Fq "if: $untrusted_if" <<<"$uploads" && grep -Fq "uses: actions/upload-artifact@" <<<"$uploads" \
+  || fail "missing untrusted GitHub ISO upload step"
+
+# Trusted runs fetch raw ISOs via Namespace ResolveArtifact + tuned aria2c;
+# fork PRs fetch from GitHub with a timeout and retry.
 for arch in x86_64 aarch64; do
   fetches=$(steps_of "iso-\${{ github.run_id }}-$arch")
-  firsts=$(grep -c '^ *id: fetch-iso$' <<<"$fetches" || true)
-  retries=$(grep -c "^ *if: steps\.fetch-iso\.outcome != 'success'\$" <<<"$fetches" || true)
-  ((firsts > 0)) || fail "no $arch ISO fetch has the id its second try reads"
-  ((retries == firsts)) || fail "$firsts $arch ISO fetches but $retries second tries"
-  [[ $(grep -c '^ *continue-on-error: true$' <<<"$fetches") == "$firsts" ]] \
-    || fail "a first $arch ISO fetch stops the job when it fails, so its second try never runs"
+  ns_fetches=$(grep -Fc "./test/nsc-iso-artifact fetch " <<<"$fetches" || true)
+  gh_firsts=$(grep -c '^ *id: fetch-iso$' <<<"$fetches" || true)
+  gh_first_ifs=$(grep -Fxc "        if: $untrusted_if" <<<"$fetches" || true)
+  gh_retries=$(grep -Fc "if: $untrusted_if && steps.fetch-iso.outcome != 'success'" <<<"$fetches" || true)
+  ((ns_fetches > 0 && ns_fetches == gh_firsts)) || fail "$arch has $ns_fetches Namespace ISO fetches vs $gh_firsts GitHub ISO fetches"
+  ((gh_first_ifs == gh_firsts)) || fail "$gh_firsts $arch GitHub ISO fetches but $gh_first_ifs untrusted gates"
+  ((gh_retries == gh_firsts)) || fail "$gh_firsts $arch GitHub ISO fetches but $gh_retries retries"
+  [[ $(grep -c '^ *continue-on-error: true$' <<<"$fetches") == "$gh_firsts" ]] \
+    || fail "a first $arch GitHub ISO fetch stops the job when it fails, so its retry never runs"
   [[ $(grep -c '^ *timeout-minutes: [0-9]' <<<"$fetches") == "$(grep -c '^--$' <<<"$fetches")" ]] \
     || fail "an $arch ISO fetch has no timeout, and a stalled download holds its job to the job's own limit"
 done
 
-# Every build and install job runs on the same Restricted Namespace profiles,
-# whoever wrote the pull request: the baseline a pull request is compared
-# against is measured there too. The lightweight arches gate runs on GitHub's
-# runner (ubuntu-26.04) with no Namespace access. A Restricted runner cannot
-# call Namespace's API, so no step may use Namespace's actions.
-awk '
-  function check() {
+# Trusted runs use our standard Namespace profiles and Namespace artifact
+# storage; fork PRs stay on the identical-shape Restricted profiles and never
+# run a namespace-actions/* step.
+want_x86="\${{ ($trusted_if) && 'namespace-profile-linux-amd64-16x32' || 'namespace-profile-untrusted-amd64-16x32' }}"
+want_arm="\${{ ($trusted_if) && 'namespace-profile-arm64-linux-apple-12x32' || 'namespace-profile-untrusted-arm64-apple-12x32' }}"
+awk -v trusted="$trusted_if" -v want_x86="$want_x86" -v want_arm="$want_arm" '
+  function check_job() {
     if (!job) return
     if (job == "arches") want = "ubuntu-26.04"
-    else want = job ~ /aarch64/ ? "namespace-profile-untrusted-arm64-apple-12x32" : "namespace-profile-untrusted-amd64-16x32"
+    else want = job ~ /aarch64/ ? want_arm : want_x86
     if (runs != want) { print job " runs on " (runs ? runs : "no runner") ", not " want; bad = 1 }
   }
+  function check_step() {
+    if (step_ns && step_if != trusted) {
+      print job " runs namespace-actions without exact trusted gate: if=" step_if; bad = 1
+    }
+    step_ns = 0; step_if = ""
+  }
   /^jobs:$/ { jobs = 1; next }
-  /^[^ #]/ { if (jobs) check(); jobs = 0; job = "" }
-  jobs && /^  [A-Za-z0-9_-]+: *(#.*)?$/ { check(); job = $1; sub(/:.*/, "", job); runs = "" }
-  jobs && /^    runs-on:/ { runs = $0; sub(/^    runs-on: */, "", runs); sub(/ +#.*$/, "", runs); gsub(/["\047]/, "", runs) }
-  /^ *(- )?uses: *["\047]?namespace-actions\// { print job " " $0; bad = 1 }
-  END { if (jobs) check(); exit bad }
-' "$WORKFLOW" || fail "a job runs off its Restricted profile, or a step needs Namespace's API (above)"
+  /^[^ #]/ { if (jobs) { check_step(); check_job() }; jobs = 0; job = "" }
+  jobs && /^  [A-Za-z0-9_-]+: *(#.*)?$/ { check_step(); check_job(); job = $1; sub(/:.*/, "", job); runs = "" }
+  jobs && /^    runs-on:/ { runs = $0; sub(/^    runs-on: */, "", runs); sub(/ +#.*$/, "", runs) }
+  jobs && /^      - / { check_step() }
+  jobs && /^        if:/ { step_if = $0; sub(/^        if: */, "", step_if) }
+  jobs && (/^ *(- )?uses: *["\047]?namespace-actions\// || /test\/nsc-iso-artifact/) { step_ns = 1 }
+  END { if (jobs) { check_step(); check_job() }; exit bad }
+' "$WORKFLOW" || fail "a job runs off its trusted/Restricted Namespace profile pair, or a namespace-actions step lacks an exact trusted gate (above)"
 
 # Every test-result artifact keeps the run and the attempt, as the comment
 # workflow reads them.
@@ -134,9 +151,10 @@ except_list=$(awk '
   in_def && /^ +except: / { sub(/^ +except: /, ""); print; exit }
 ' "$WORKFLOW")
 [[ -n $except_list ]] || fail "x86_64 default variant has no except list"
+install_job=$(job_of install)
 for name in $except_list; do
-  grep -Eq "^ +scenarios: (.* )?$name( |$)" "$WORKFLOW" \
-    || fail "scenario $name is in default except: but no other job runs it"
+  grep -Eq "^ +scenarios: (.* )?$name( |$)" <<<"$install_job" \
+    || fail "scenario $name is in default except: but no other x86_64 job runs it"
 done
 
 while read -r line; do
@@ -148,7 +166,7 @@ done < <(sed -nE 's/^ +scenarios: (.*)$/\1/p' "$WORKFLOW")
 
 live_scenarios=$(awk '
   function flush() { if (live && scen != "") print scen; live = 0; scen = "" }
-  /^ +- variant: / { flush(); next }
+  /^ +- (variant|name): / { flush(); next }
   /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
   /^ +live: true$/ { live = 1 }
   END { flush() }
@@ -180,7 +198,7 @@ awk '
   /^ +scenarios: / { sub(/^ +scenarios: /, ""); scen = $0 }
   /^ +ventoy: true$/ { flag = 1; vcount++ }
   END { flush(); if (!vcount) { print "no job sets ventoy: true"; bad = 1 } exit bad }
-' "$WORKFLOW" || fail "ventoy: true flag and ventoy scenario assignment disagree"
+' <<<"$install_job" || fail "ventoy: true flag and ventoy scenario assignment disagree"
 
 # boot-test.sh records systemd-analyze before running read-only command and
 # bootloader checks in the same boot, avoiding extra cold boots.

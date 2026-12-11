@@ -27,7 +27,7 @@ check() {
 }
 
 fixture() {
-  rm -rf "$WORK/root" "$WORK/sync"
+  rm -rf "${WORK:?}/root" "${WORK:?}/sync"
   local runtime="$WORK/root/usr/share/omarchy"
   mkdir -p "$runtime/default/pacman/aarch64" "$runtime/install/hardware" \
     "$WORK/root/var/lib/pacman/sync" "$WORK/sync"

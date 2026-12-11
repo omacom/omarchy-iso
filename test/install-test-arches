@@ -14,15 +14,19 @@ x86_64=false aarch64=false
 while IFS= read -r path; do
   [[ -n $path ]] || continue
   case $path in
-    *.md | LICENSE | .greptile/* | plans/* | test/unit/* | test/vm-image/* | \
-      .github/workflows/unit-test.yml | .github/workflows/nightly-build.yml)
+    *.md | LICENSE | .greptile/* | .github/dependabot.yml | plans/* | test/unit/* | test/vm-image/* | \
+      .github/workflows/unit-test.yml | .github/workflows/nightly-build.yml | .github/workflows/build-release-isos.yml)
       ;;
-    # test/arm64-install takes its cloud-init and package detection from it.
-    test/integration.d/base-test.sh)
+    # Shared integration helpers and scenarios run on both architectures.
+    test/integration.d/base-test.sh | test/integration.d/known-failures.sh | \
+      test/integration.d/boot-test.sh | test/integration.d/desktop-test.sh | \
+      test/integration.d/snapshot-test.sh | test/integration.d/factory-reset-test.sh | \
+      test/integration.d/hibernate-test.sh | test/integration.d/keymap-locale-test.sh | \
+      test/integration.d/used-disk-test.sh | test/integration.d/discard-test.sh)
       x86_64=true aarch64=true
       ;;
     builder/aarch64-only.packages | configs/pacman-online-stable.conf | configs/pacman-online-rc.conf | \
-      configs/pacman-online-edge.conf | configs/syslinux/* | test/integration | test/integration.d/*)
+      configs/pacman-online-edge.conf | configs/syslinux/* | test/integration.d/*)
       x86_64=true
       ;;
     builder/qualcomm/* | builder/aarch64-* | builder/archiso-aarch64-* | builder/archiso-v87-aarch64-* | \

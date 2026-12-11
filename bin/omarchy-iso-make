@@ -7,6 +7,7 @@ LOCAL_OMARCHY_PATH=""
 LOCAL_PKGS_PATH=""
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
 SNAPDRAGON=""
+CIX=""
 N1X_DEV_SSH_KEY=""
 PACKAGE_DIR=""
 OEM_CONFIG=""
@@ -35,8 +36,16 @@ while [[ $# -gt 0 ]]; do
     OMARCHY_ARCH=aarch64
     shift
     ;;
+  --cix)
+    # The aarch64 image for CIX Sky1 boards (Radxa Orion O6 / O6N): boots
+    # linux-omarchy-cix with Orion early display handoff, CMA/clock boot
+    # flags, and Mali firmware kept off the plain aarch64 image.
+    CIX=1
+    OMARCHY_ARCH=aarch64
+    shift
+    ;;
   --dev-ssh)
-    # DEV ONLY: bakes the given public key into an N1x image for key-only root
+    # DEV ONLY: bakes the given public key into an RTX Spark image for key-only root
     # SSH on the live ISO and the installed system (builder/n1x-dev-ssh/).
     N1X_DEV_SSH_KEY="${2:-}"
     if [[ -z $N1X_DEV_SSH_KEY ]]; then
@@ -111,7 +120,7 @@ while [[ $# -gt 0 ]]; do
     ;;
   --fast)
     # DEV/TEST ONLY: trade ISO size for build speed with minimal zstd
-    # compression in the root image, squashfs, and N1x layer.
+    # compression in the root image, squashfs, and RTX Spark layer.
     OMARCHY_FAST_COMPRESSION=1
     shift
     ;;
@@ -149,8 +158,8 @@ while [[ $# -gt 0 ]]; do
   # The release rehearsal: --local-source holds omarchy-pkgs with omarchy and
   # omarchy-settings pinned the way a release is (test/rehearsal-pins). Those
   # two are built from it, under their release names, and omarchy-boot-systemd
-  # with them where it is there; omarchy-nvim and every other package come
-  # from edge as published. The ISO ends in -rehearsal.
+  # with them unless OMARCHY_ISO_BOOT_LOADER=limine; omarchy-nvim and every
+  # other package come from edge as published. The ISO ends in -rehearsal.
   --rehearsal)
     REHEARSAL=1
     shift
@@ -158,7 +167,7 @@ while [[ $# -gt 0 ]]; do
   *)
     echo "Unknown option: $1"
     echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
-    echo "       $0 --arch aarch64|--snapdragon [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
+    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
     exit 1
     ;;
   esac
@@ -166,6 +175,14 @@ done
 
 if [[ -n $SNAPDRAGON && $OMARCHY_ARCH != aarch64 ]]; then
   echo "Error: --snapdragon builds an aarch64 image" >&2
+  exit 1
+fi
+if [[ -n $CIX && $OMARCHY_ARCH != aarch64 ]]; then
+  echo "Error: --cix builds an aarch64 image" >&2
+  exit 1
+fi
+if [[ -n $SNAPDRAGON && -n $CIX ]]; then
+  echo "Error: --snapdragon and --cix cannot be combined" >&2
   exit 1
 fi
 
@@ -176,9 +193,9 @@ if [[ -n $REHEARSAL ]]; then
   OMARCHY_ISO_REF=rehearsal
   OMARCHY_MIRROR=edge
   # omarchy-boot-systemd is released in lockstep with them, where the pkgs
-  # checkout has it.
+  # checkout has it; a Limine ISO has no use for it.
   rehearsal_packages="omarchy-settings omarchy"
-  [[ ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
+  [[ ${OMARCHY_ISO_BOOT_LOADER:-systemd-boot} != systemd-boot || ! -d $LOCAL_PKGS_PATH/pkgbuilds/omarchy-boot-systemd ]] || rehearsal_packages+=" omarchy-boot-systemd"
   : "${OMARCHY_LOCAL_PACKAGES:=$rehearsal_packages}"
 fi
 
@@ -188,6 +205,14 @@ if [[ -n $LOCAL_OMARCHY_PATH ]]; then
   LOCAL_OMARCHY_PATH=$(realpath "$LOCAL_OMARCHY_PATH")
   LOCAL_PKGS_PATH=$(realpath "$LOCAL_PKGS_PATH")
 fi
+
+case ${OMARCHY_ISO_BOOT_LOADER:-} in
+  ""|limine|systemd-boot) ;;
+  *)
+    echo "Error: OMARCHY_ISO_BOOT_LOADER must be 'limine' or 'systemd-boot' (got '${OMARCHY_ISO_BOOT_LOADER}')" >&2
+    exit 1
+    ;;
+esac
 
 # A preset answers what the installer would ask: language, keyboard (a label
 # of the setup form's list) and timezone, plus region (an Omarchy region
@@ -234,6 +259,9 @@ fi
 CONTAINER_IMAGE=docker.io/archlinux/archlinux@sha256:a1cd6a460b8c8d2c9e9482d7853b7acab4888f448a7914fdc676ce037ff0a5dc
 CONTAINER_PLATFORM_ARGS=()
 OMARCHY_KERNEL=linux-omarchy
+if [[ -n $CIX ]]; then
+  OMARCHY_KERNEL=linux-omarchy-cix
+fi
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   if [[ -n $PACKAGE_DIR ]]; then
     [[ -d $PACKAGE_DIR ]] || { echo "Error: package directory not found at $PACKAGE_DIR" >&2; exit 1; }
@@ -312,6 +340,8 @@ OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 DOCKER_ARGS=(
   --rm
   --privileged
+  -e "TZ=UTC"
+  -e "LC_ALL=C.UTF-8"
   -e "OMARCHY_ISO_REF=$OMARCHY_ISO_REF"
   -e "OMARCHY_MIRROR=$OMARCHY_MIRROR"
   -e "OMARCHY_OEM_INSTALL=${OMARCHY_OEM_INSTALL:-}"
@@ -320,6 +350,7 @@ DOCKER_ARGS=(
   -e "OMARCHY_FAST_COMPRESSION=${OMARCHY_FAST_COMPRESSION:-}"
   -e "OMARCHY_ARCH=$OMARCHY_ARCH"
   -e "OMARCHY_SNAPDRAGON=$SNAPDRAGON"
+  -e "OMARCHY_CIX=$CIX"
   -e "OMARCHY_KERNEL=$OMARCHY_KERNEL"
   -e "OMARCHY_N1X_DEV_SSH=${N1X_DEV_SSH_KEY:+1}"
   # Optional overrides of the Omarchy package pair build-iso.sh installs, e.g.
@@ -329,6 +360,8 @@ DOCKER_ARGS=(
   -e "OMARCHY_SETTINGS_PACKAGE=${OMARCHY_SETTINGS_PACKAGE:-}"
   # Which of them --local-source builds; all of them unless this names fewer.
   -e "OMARCHY_LOCAL_PACKAGES=${OMARCHY_LOCAL_PACKAGES:-}"
+  # Fresh-install boot loader for UEFI builds: systemd-boot unless limine.
+  -e "OMARCHY_ISO_BOOT_LOADER=${OMARCHY_ISO_BOOT_LOADER:-}"
   -e "HOST_UID=$(id -u)"
   -e "HOST_GID=$(id -g)"
   -v "$BUILD_RELEASE_PATH/:/out/"
@@ -361,13 +394,17 @@ if [[ -n $PRESET_FILE ]]; then
   DOCKER_ARGS+=(-v "$PRESET_FILE:/preset.json:ro")
 fi
 
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  DOCKER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
+fi
+
 # Mount the build cache directories where packages are downloaded. Channels and
 # architectures use different package snapshots and must never share a cache or
 # mount the host's /var/cache/pacman/pkg.
 if [[ -z "$NO_CACHE" ]]; then
   # The Snapdragon image's mirror holds 1 GiB the plain aarch64 one prunes, so
   # each keeps its own rather than downloading it again after the other.
-  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}/airootfs/var/cache/omarchy"
+  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}/airootfs/var/cache/omarchy"
   if [[ $OMARCHY_ARCH == x86_64 ]]; then
     # Keep the historical cache path for x86_64 builds.
     OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}/airootfs/var/cache/omarchy"
@@ -397,8 +434,9 @@ iso_name=omarchy
 [[ ${OMARCHY_OEM_INSTALL:-} == "1" ]] && iso_name=omarchy-oem
 [[ -n $PRESET ]] && iso_name=$iso_name-$PRESET
 latest_iso=$(\ls -t "$BUILD_RELEASE_PATH"/"$iso_name"-*.iso | head -n1)
-iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
+iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${CIX:+-cix}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
 mv -f "$latest_iso" "$iso_ref"
+rm -f "$iso_ref.sha256" "$iso_ref.buildinfo"
 
 if [[ -z "${NO_BOOT_OFFER:-}" ]]; then
   echo

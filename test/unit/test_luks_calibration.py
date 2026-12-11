@@ -386,12 +386,16 @@ class VolumeKey(unittest.TestCase):
     def test_the_free_space_format_passes_its_key_file_on(self):
         with mock.patch.object(luks.sys, 'argv', ['omarchy-luks-calibrate', 'format', '/dev/vda3', '/run/key']), \
                 mock.patch.object(luks, 'stop_calibration'), \
+                mock.patch.object(luks, 'pretouch_for_format'), \
                 mock.patch.object(luks, 'STATE', Path('/nonexistent/result.json')), \
+                mock.patch.object(luks, 'has_aes_acceleration', return_value=True), \
+                mock.patch.object(luks, 'sector_size_fits', return_value=False), \
                 mock.patch.object(luks.os, 'execvp') as execvp:
             luks.main()
-        argv = execvp.call_args.args[1]
-        self.assertEqual(argv[:3], ['cryptsetup', '--volume-key-file', '/run/key'])
-        self.assertEqual(argv[-1], '-')
+        self.assertEqual(execvp.call_args.args[1], [
+            'cryptsetup', '--volume-key-file', '/run/key', 'luksFormat', '/dev/vda3',
+            '--type', 'luks2', '--batch-mode', '--pbkdf', 'argon2id',
+            '--key-size', '512', '--iter-time', '2000', '-'])
 
 
 class SectorSize(unittest.TestCase):
@@ -1273,6 +1277,62 @@ class AdiantumWithoutAes(unittest.TestCase):
         self.assertEqual(dump['keyslots']['0']['key_size'], 32)
         subprocess.run(['cryptsetup', 'open', '--test-passphrase', str(image)],
                        input=b'test-passphrase', check=True, capture_output=True)
+
+
+class StagedKeyslotTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.image = self.directory / "disk.img"
+        self.image.write_bytes(b"\0" * (4096 * 4))
+
+    def test_fast_staged_format_command_uses_pbkdf2_and_preserves_sector_size(self):
+        cmd = COMMAND[:-1] + [str(self.image)]
+        vk = self.directory / "vk"
+        with mock.patch.object(luks, "has_aes_acceleration", return_value=True):
+            fast = luks.fast_staged_format_command(cmd, vk)
+        self.assertIsNotNone(fast)
+        self.assertEqual(fast[fast.index("--pbkdf") + 1], "pbkdf2")
+        self.assertEqual(fast[fast.index("--pbkdf-force-iterations") + 1], "1000")
+        self.assertNotIn("--iter-time", fast)
+        self.assertEqual(fast[fast.index("--sector-size") + 1], "4096")
+        self.assertEqual(fast[fast.index("--volume-key-file") + 1], str(vk))
+
+    def test_fast_staged_format_command_preserves_adiantum_without_aes(self):
+        cmd = COMMAND[:-1] + [str(self.image)]
+        with mock.patch.object(luks, "has_aes_acceleration", return_value=False):
+            fast = luks.fast_staged_format_command(cmd)
+        self.assertIsNotNone(fast)
+        self.assertEqual(fast[fast.index("--cipher") + 1], luks.ADIANTUM_CIPHER)
+        self.assertEqual(fast[fast.index("--key-size") + 1], str(luks.ADIANTUM_KEY_SIZE))
+        self.assertEqual(fast[fast.index("--pbkdf") + 1], "pbkdf2")
+
+    def test_fast_staged_format_command_ignores_custom_policy(self):
+        custom = [a if a != "2000" else "5000" for a in COMMAND[:-1]] + [str(self.image)]
+        self.assertIsNone(luks.fast_staged_format_command(custom))
+
+    def test_format_and_open_luks_staged_skips_deferred_argon2_and_stops_calibration(self):
+        ran = []
+
+        def fake_run(cmd, **kwargs):
+            ran.append((list(cmd), kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(luks, "VOLUME_KEY_DIR", self.directory), \
+                mock.patch.object(luks, "has_aes_acceleration", return_value=True), \
+                mock.patch.object(luks, "stop_calibration") as stop, \
+                mock.patch.object(luks.subprocess, "run", side_effect=fake_run):
+            entry = luks.format_and_open_luks(
+                str(self.image), "omarchy_root", b"throwaway", staged_keyslot=True,
+            )
+        self.assertIsNone(entry)
+        stop.assert_called_once_with()
+        fmt_cmd, fmt_kwargs = ran[0]
+        self.assertEqual(fmt_cmd[fmt_cmd.index("--pbkdf") + 1], "pbkdf2")
+        self.assertEqual(fmt_cmd[fmt_cmd.index("--pbkdf-force-iterations") + 1], "1000")
+        self.assertEqual(fmt_kwargs["input"], b"throwaway")
+        self.assertEqual(ran[1][0][:2], ["cryptsetup", "open"])
 
 
 if __name__ == '__main__': unittest.main()

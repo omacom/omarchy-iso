@@ -311,9 +311,20 @@ step() {
   echo
 }
 
-# Padded body text to line up with the logo and gum widgets.
+# Padded body text to line up with the logo and gum widgets, wrapped inside the
+# logo column (or terminal width on narrow consoles) so long lines never spill
+# back to column 0.
 say() {
-  gum style --padding "0 0 0 $PADDING_LEFT" "$@"
+  local pad=${PADDING_LEFT:-0} term=${TERM_WIDTH:-0}
+  local width=$((pad + ${LOGO_WIDTH:-0}))
+  if (( term > 0 && (width <= pad || width > term) )); then
+    width=$term
+  fi
+  if (( width > pad )); then
+    gum style --padding "0 0 0 $pad" --width "$width" "$@"
+  else
+    gum style --padding "0 0 0 $pad" "$@"
+  fi
 }
 
 notice() {
@@ -332,9 +343,9 @@ notice() {
 # starts them on 1 to 6), and the screen switches to it while the live system
 # stops. At the end, systemd switches back to tty1 and frees every other
 # console (reduce_vt() in its src/core/main.c). So the screen is also kept in
-# /run, which the soft reboot keeps, and the Try system draws it on tty1 first
-# thing (builder/try-layer/omarchy-try-console). It stays there until the
-# session takes the screen.
+# /run, which the soft reboot keeps: omarchy-try draws it on tty1 once getty
+# has let go of it and keeps it there in graphics mode, so the switch lands on
+# it and it stays until the desktop takes it over.
 TRY_VT="${TRY_VT:-7}"
 TRY_CONSOLE="${TRY_CONSOLE:-/dev/tty$TRY_VT}"
 TRY_SCREEN="${TRY_SCREEN:-/run/omarchy-try/console}"
@@ -346,7 +357,11 @@ try_console() {
   i18n_console_font "$TRY_CONSOLE"
   size=$(stty size 2>/dev/null <"$TRY_CONSOLE") || return 1
   logo_h=$(wc -l <"$LOGO_PATH")
-  text=$(t start.starting)
+  if i18n_needs_kmscon "${language:-en}"; then
+    text=$(i18n_load en; t start.starting)
+  else
+    text=$(t start.starting)
+  fi
   # The kernel's framebuffer console takes a console over only once the screen
   # shows it in text mode, which is this switch (fbcon's deferred takeover),
   # and sets its own grid then. The size read before can be the placeholder
@@ -396,8 +411,11 @@ try_console() {
 start_try() {
   local error on_console=false
 
-  step "$(t start.starting)"
+  # The installer's own screen only when the starting console cannot be had:
+  # drawn first, it showed for a moment, its logo at the top, before the
+  # switch to the centred one.
   try_console 2>/dev/null && on_console=true
+  $on_console || step "$(t start.starting)"
   if error=$(omarchy-try 2>&1 >/dev/null); then
     # The soft reboot is under way, and it ends this installer with the
     # rest of the live system. Returning would start an install. Wait in
@@ -763,13 +781,29 @@ detect_bitlocker() {
   return 1
 }
 
-# The firmware files the device tree names that the live system lacks, less
-# those a maker's package in the offline mirror installs: a package providing
-# qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
+# customize_airootfs.sh strips Qualcomm DSP blobs from live /usr/lib/firmware,
+# leaving whiteouts over the unstripped root image already mounted read-only
+# under /run/omarchy-root/image. Point qcom-firmware-extract at the image's
+# firmware tree so files shipped by linux-firmware-qcom are not reported as
+# missing from Windows.
+qualcomm_firmware_root() {
+  if [[ -n ${QCOM_FW_FIRMWARE_ROOT:-} ]]; then
+    printf '%s\n' "$QCOM_FW_FIRMWARE_ROOT"
+  elif [[ -d /run/omarchy-root/image/usr/lib/firmware ]]; then
+    printf '%s\n' /run/omarchy-root/image/usr/lib/firmware
+  else
+    printf '%s\n' /usr/lib/firmware
+  fi
+}
+
+# The firmware files the device tree names that the target root image lacks,
+# less those a maker's package in the offline mirror installs: a package
+# providing qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
 # install/hardware/qualcomm/oem-firmware.sh uses to install it.
 qualcomm_firmware_uncovered() {
-  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name
+  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name fw_root
   local -A provided=()
+  fw_root=$(qualcomm_firmware_root)
   if [[ -r $db ]]; then
     while IFS= read -r name; do
       provided[$name]=1
@@ -785,7 +819,7 @@ qualcomm_firmware_uncovered() {
     name=${name//\//-}
     name=${name,,}
     [[ -n ${provided[$name]:-} ]] || printf '%s\n' "$file"
-  done < <(qcom-firmware-extract --list-missing 2>/dev/null)
+  done < <(QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --list-missing 2>/dev/null)
 }
 
 # Save vendor-signed Qualcomm firmware before a full-disk install removes Windows.
@@ -802,10 +836,11 @@ stage_qualcomm_firmware() {
   command -v qcom-firmware-extract >/dev/null 2>&1 || return 0
   [[ -d /sys/firmware/devicetree/base ]] || return 0
 
-  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log
+  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log fw_root
   local missing saved=0 name
   local -a uncovered=()
   local -A staged=()
+  fw_root=$(qualcomm_firmware_root)
   mapfile -t uncovered < <(qualcomm_firmware_uncovered)
   missing=${#uncovered[@]}
   ((missing > 0)) || return 0
@@ -813,7 +848,7 @@ stage_qualcomm_firmware() {
   # The redirection needs /run/omarchy; without it the shell never ran the
   # staging and every machine read "No Windows firmware found".
   mkdir -p "${log%/*}"
-  qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
+  QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
   # Count only the uncovered files Windows supplied. The manifest also lists
   # files a package covers, and those would make missing firmware look saved.
   if [[ -r $stage/manifest ]]; then
@@ -1012,14 +1047,21 @@ largest_free_region() {
 # with nobody there turns on Passwordless Login (Setup > Security) instead.
 # Returns 0 on confirm, 1 on decline, or aborts on unexpected gum exit codes.
 confirm_install() {
-  local heading="$1" prompt="$2" notice="${3:-}" confirm_status
+  local heading="$1" prompt="$2" notice="${3:-}" warning_heading="${4:-}" warning_detail="${5:-}" confirm_status
+  local -a confirm_args=(--affirmative "$(t install.yes)" --negative "$(t common.change)")
 
   clear_logo
   echo
   [[ $notice == "with-firmware-notice" ]] && render_firmware_notice
+  if [[ -n $warning_heading ]]; then
+    say --foreground 1 "$warning_heading"
+    [[ -n $warning_detail ]] && say "$warning_detail"
+    echo
+    confirm_args+=(--default=false)
+  fi
   say "$heading"
   echo
-  gum confirm --affirmative "$(t install.yes)" --negative "$(t common.change)" "$prompt"
+  gum confirm "${confirm_args[@]}" "$prompt"
   confirm_status=$?
 
   case $confirm_status in
@@ -1048,21 +1090,16 @@ run_partition_decide() {
     return 1
   fi
 
-  # Omarchy always creates its own dedicated ESP in free space and never
-  # adopts an existing (Windows) ESP. Sharing the Windows ESP is fragile:
-  # Windows Update/repair can reclaim or reformat it, the typical 100-260MiB
-  # Windows ESP is far too small for our Unified Kernel Images, which an
-  # encrypted install boots from. A separate Linux ESP keeps Windows and
-  # Omarchy fully isolated.
+  # Omarchy always creates a boot partition of its own in free space: the
+  # typical 100-260MiB Windows ESP is far too small for our Unified Kernel
+  # Images, which an encrypted install boots from. Where the runtime boots
+  # that way, the orchestrator turns it into an XBOOTLDR partition and puts
+  # only systemd-boot and loader.conf on Windows' ESP, which systemd-boot then
+  # lists Windows from (free_space.boot_beside_windows); otherwise it stays an
+  # ESP of its own that Limine boots from.
   step "$(t esp.checking "$disk")"
   local detected_win_esp
   detected_win_esp=$(detect_windows_esp || true)
-  if [[ -n "$detected_win_esp" ]]; then
-    say "$(t esp.found "$detected_win_esp")"
-    say "$(t esp.own)"
-  else
-    say "$(t esp.new)"
-  fi
 
   step "$(t space.analyzing "$disk")"
   partprobe "$disk" 2>/dev/null || true
@@ -1116,8 +1153,16 @@ run_partition_decide() {
     return $?
   fi
 
+  local free_space_heading
+  free_space_heading="$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")"
+  if [[ -n "$detected_win_esp" ]]; then
+    free_space_heading+=$'\n\n'"$(t esp.windows "$detected_win_esp")"$'\n'"$(t esp.shared)"$'\n'"$(t esp.otherwise)"
+  else
+    free_space_heading+=$'\n\n'"$(t esp.new)"
+  fi
+
   confirm_install \
-    "$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")" \
+    "$free_space_heading" \
     "$(t freeSpace.prompt "$disk")" || return 1
 
   kernel_choice=$(detect_kernel)
@@ -1331,13 +1376,30 @@ install_mode_form() {
 }
 
 confirm_disk_overwrite() {
-  local disk_details
+  local disk_details probe_script probe_out part systems warning_heading="" warning_detail=""
+
+  if ! $only_disk; then
+    probe_script="${SHARED_ESP_PROBE:-/usr/share/omarchy-iso/shared-esp.py}"
+    [[ -r $probe_script ]] ||
+      probe_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../usr/share/omarchy-iso/shared-esp.py"
+
+    if probe_out=$(python3 "$probe_script" "$disk" 2>>"${OMARCHY_INSTALL_LOG_FILE:-/dev/null}"); then
+      if [[ -n $probe_out ]]; then
+        IFS=$'\t' read -r part systems <<<"$probe_out"
+        warning_heading=$(t sharedEsp.found "$part" "$systems")
+        warning_detail=$(t sharedEsp.consequence)
+      fi
+    else
+      warning_heading=$(t sharedEsp.unreadable "$disk")
+      warning_detail=$(t sharedEsp.consequence)
+    fi
+  fi
 
   # The disk as the disk list describes it (size, model, partitions), which a
   # machine with one disk now reaches without seeing that list. It is what the
   # confirmation names.
   disk_details=$(get_disk_info "$disk")
-  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice
+  confirm_install "$(t overwrite.warning)" "$(t overwrite.prompt "$disk_details")" with-firmware-notice "$warning_heading" "$warning_detail"
 }
 
 # Decide what and how to install: sets install_target (full_disk|free_space).

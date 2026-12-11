@@ -58,7 +58,8 @@ print(w // 1_000_000, m // 1_000_000)
 }
 
 rm -rf "$dir/complete" "$dir/complete.new" "$dir/gnupg"
-install -d -m 700 "$dir" "$dir/gnupg"
+install -d -m 700 "$dir"
+install -d -m 755 "$dir/gnupg"
 read -r began_ms began_mono_ms < <(sample_clocks start)
 pacman-key --gpgdir "$dir/gnupg" --init
 pacman-key --gpgdir "$dir/gnupg" --populate-from "$keyrings" --populate "${names[@]}"

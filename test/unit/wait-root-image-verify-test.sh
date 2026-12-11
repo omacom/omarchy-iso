@@ -49,7 +49,7 @@ run_helper() { # loadstate, active_seq, start_rc, [result]  ->  sets RC and OUT
     ln -s "$box/medium/arch/x86_64/omarchy-root.sfs" "$box/proc/4242/fd/7"
     printf 'pos:\t512\nflags:\t0100000\n' >"$box/proc/4242/fdinfo/7"
   fi
-  # WITH_LAYER_HASHER=1: past the 1024-byte image, the hasher holds the N1x's
+  # WITH_LAYER_HASHER=1: past the 1024-byte image, the hasher holds the RTX Spark's
   # 1024-byte platform layer at pos 512.
   if [[ -n ${WITH_LAYER_HASHER:-} ]]; then
     mainpid=4242

@@ -536,7 +536,7 @@ for case in booted hidden; do
   : >"$work/typed"
   run bootstrap_live_root_ssh
   ((status == 0)) || fail "the live root login failed after a $case menu: $(cat "$work/out")"
-  sed '/^(login prompt)$/q' "$work/pressed" | grep -qx ret &&
+  grep -qx ret < <(sed '/^(login prompt)$/q' "$work/pressed") &&
     fail "Return was pressed before the login prompt after a $case menu: $(paste -sd' ' "$work/pressed")"
 done
 echo "ok - no Return is pressed once GRUB has booted, or when its menu is hidden"
@@ -642,7 +642,7 @@ naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    UKI=false DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false BOOT_LOADER="" DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
@@ -651,7 +651,7 @@ base_dir() { # [VAR=value]...
 [[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting
@@ -723,3 +723,195 @@ run check_first_boot_update_units "$units"
 ((status == 0)) || fail "a release ISO that ran the update units failed the install: $(cat "$work/out")"
 grep -q "First boot ran the ConditionNeedsUpdate= units" "$work/out" || fail "the release's first boot was not noted: $(cat "$work/out")"
 echo "ok - only an install from this tree fails for running the first boot's update units"
+
+# ------------------------------------------ install fast-path regression guards
+#
+# Default UEFI installs from this tree must reuse the pre-built initramfs/UKI,
+# install zero deferred packages in helpers/flush-packages.sh, and stay within
+# the Configuring system and Finalize boot budgets.
+
+take check_install_fast_path
+inst_log="$work/omarchy-install.log"
+inst_timing="$work/omarchy-install-timing.json"
+
+write_clean_install() {
+  local boot_line="${1:-    › using pre-built initramfs for linux-omarchy (92 MiB)}"
+  local flush_extra="${2:-}"
+  local cfg_s="${3:-0.67}"
+  local boot_s="${4:-1.63}"
+  cat >"$inst_log" <<LOG
+[2026-12-05 20:00:00] Starting: /usr/share/omarchy/install/helpers/flush-packages.sh
+${flush_extra}[2026-12-05 20:00:00] Completed: /usr/share/omarchy/install/helpers/flush-packages.sh
+${boot_line}
+LOG
+  cat >"$inst_timing" <<JSON
+{
+  "duration": 21.4,
+  "phases": [
+    {"name": "Configuring system", "elapsed": ${cfg_s}},
+    {"name": "Finalizing boot and user", "elapsed": ${boot_s}, "steps": [
+      {"name": "Finalize boot", "elapsed": ${boot_s}}
+    ]}
+  ]
+}
+JSON
+}
+
+RELEASE_ISO=false FIRMWARE=uefi KB_LAYOUT=us INSTALL_KERNEL=linux-omarchy VARIANT=default PLATFORM="" OMARCHY_ISO_THROTTLE_BPS="" CPU_FLAGS=""
+write_clean_install
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "clean systemd-boot fast-path install failed: $(cat "$work/out")"
+
+write_clean_install "    › deployed pre-built UKI (112 MiB)"
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "clean Limine pre-built UKI install failed: $(cat "$work/out")"
+
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s"
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "install that rebuilt boot images locally passed (status $status)"
+grep -q "did not reuse the pre-built initramfs/UKI" "$work/out" || fail "missing pre-built message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" $'Packages (2) linux-omarchy-xpadneo-1:7.3.6-11  xpadneo-0.10.5-2\n'
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "install with deferred flush-packages.sh pacman passed (status $status)"
+grep -q "deferred pacman packages" "$work/out" || fail "missing flush-packages message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 3.10 1.63
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "slow Configuring system passed (status $status)"
+grep -q "Configuring system took 3.10s" "$work/out" || fail "missing config budget message: $(cat "$work/out")"
+
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 0.67 6.58
+run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "slow Finalize boot passed (status $status)"
+grep -q "Finalize boot took 6.58s" "$work/out" || fail "missing boot budget message: $(cat "$work/out")"
+
+# Non-default layouts, BIOS, and synthetic platforms may rebuild the UKI and
+# skip timing budgets, but still must not run deferred flush-packages.sh pacman.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s" "" 0.80 6.58
+KB_LAYOUT=de run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "kb-de rebuild was rejected: $(cat "$work/out")"
+FIRMWARE=bios run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "BIOS rebuild was rejected: $(cat "$work/out")"
+PLATFORM=aarch64-n1x run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "aarch64-n1x rebuild was rejected: $(cat "$work/out")"
+
+# Non-default variants skip timing ceilings while keeping the pre-built check.
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" 4.00 7.00
+VARIANT=usb2-4g run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "non-default variant was failed by default timing budgets: $(cat "$work/out")"
+
+# Snapdragon ISOs skip the generic pre-built UKI (generic QEMU cannot use the
+# Qualcomm UKI), so only deferred flush-packages.sh installs fail them.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 97.9s" "" 0.80 97.9
+ISO=/tmp/omarchy-2026-12-05-snapdragon-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "Snapdragon ISO was failed on generic QEMU rebuild: $(cat "$work/out")"
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 97.9s" $'Packages (2) linux-omarchy-xpadneo-1:7.3.6-11  xpadneo-0.10.5-2\n' 0.80 97.9
+ISO=/tmp/omarchy-2026-12-05-snapdragon-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "Snapdragon ISO with deferred flush-packages.sh passed (status $status)"
+
+# Binary/NUL bytes in the install log must not break pre-built log detection.
+write_clean_install
+printf '\0' >>"$inst_log"
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "install log with NUL byte failed pre-built check: $(cat "$work/out")"
+
+# Non-numeric, negative, and corrupt timing JSON must fail, never coerce to 0.
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" '"bad"' 1.63
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "non-numeric timing passed (status $status)"
+write_clean_install "    › using pre-built initramfs for linux-omarchy (92 MiB)" "" -1 1.63
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "negative timing passed (status $status)"
+printf '{not json' >"$inst_timing"
+ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "corrupt timing JSON passed (status $status)"
+
+# Released, stable, and rc ISOs are noted, not failed; edge and rehearsal fail.
+write_clean_install "    [step] BOOT.omarchy-boot-switch install (boot images built on this machine): 6.58s" "" 4.00 7.00
+ISO=/tmp/omarchy-2026-12-05-fast-rehearsal.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 1)) || fail "rehearsal ISO did not fail fast-path guard (status $status)"
+ISO=/tmp/omarchy-2026-12-05-fast-quattro.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "stable ISO failed fast-path guard: $(cat "$work/out")"
+ISO=/tmp/omarchy-2026-12-05-fast-rc.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "rc ISO failed fast-path guard: $(cat "$work/out")"
+RELEASE_ISO=true ISO=/tmp/omarchy-2026-12-05-fast-edge.iso run check_install_fast_path "$inst_log" "$inst_timing"
+((status == 0)) || fail "release ISO failed fast-path guard: $(cat "$work/out")"
+RELEASE_ISO=false ISO=""
+echo "ok - check_install_fast_path catches local UKI rebuilds, deferred pacman, and phase regressions"
+
+
+# ------------------------------------------ aarch64 host support in base-test.sh
+#
+# When run on an aarch64 host, base-test.sh must configure AAVMF firmware,
+# aa64 EFI names, the ARM mirror, virtio-scsi CD-ROM, and ttyAMA0 serial
+# without breaking x86_64 defaults.
+
+take cidata_cloud_init
+eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$harness"; echo '}')"
+HOST_ARCH=aarch64
+DISK_GB=40 UKI=false BOOT_LOADER="" INSTALL_KERNEL=linux-omarchy KB_LAYOUT=us
+GUEST_HOSTNAME=omarchy-test SETTINGS_PACKAGE=omarchy-settings RUNTIME_PACKAGE=omarchy
+CIDATA_IMG="$work/cidata-arm64.img"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mkfs.vfat"
+printf '#!/bin/sh\nexit 0\n' >"$work/bin/mcopy"
+chmod +x "$work/bin/mkfs.vfat" "$work/bin/mcopy"
+build_cidata
+arm_cfg="$BASE_DIR/cidata/user_configuration.json"
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_aa64.efi ]] \
+  || fail "aarch64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *"arm-mirror.omarchy.org"* ]] \
+  || fail "aarch64 build_cidata did not use arm-mirror.omarchy.org"
+echo "ok - build_cidata uses aa64 EFI binary and arm-mirror on aarch64"
+
+HOST_ARCH=x86_64
+build_cidata
+[[ $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg") == limine_x64.efi ]] \
+  || fail "x86_64 build_cidata wrote wrong efi_binary: $(jq -r .omarchy_install.boot.efi_binary "$arm_cfg")"
+[[ $(jq -r '.mirror_config.custom_servers[0].url' "$arm_cfg") == *'mirror.omarchy.org/$repo/os/$arch'* ]] \
+  || fail "x86_64 build_cidata lost x86 mirror URL"
+echo "ok - build_cidata keeps x64 EFI binary and x86 mirror on x86_64"
+
+take start_vm
+for bin in qemu-system-aarch64 qemu-system-x86_64; do
+  printf '#!/bin/sh\nprintf "%%s\\n" "$0" "$@" >"%s/%s.args"\n' "$work" "$bin" >"$work/bin/$bin"
+  chmod +x "$work/bin/$bin"
+done
+FIRMWARE=uefi OVMF_CODE="$work/code.fd" ACTIVE_OVMF="$work/vars.fd"
+MEMORY=8192 DISK_CACHE="" OMARCHY_DISK_DRIVE_OPTS="" CPU_FLAGS=""
+SSH_PORT=2322 NETDEV_EXTRA="" NIC_EXTRA="" QMP_SOCK="$work/qmp.sock" PIDFILE="$work/qemu.pid"
+
+HOST_ARCH=aarch64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-aarch64" "$work/qemu-system-aarch64.args" || fail "start_vm did not invoke qemu-system-aarch64"
+grep -qxF "virtio-gpu-pci" "$work/qemu-system-aarch64.args" || fail "start_vm missing virtio-gpu-pci on aarch64"
+grep -qxF "qemu-xhci" "$work/qemu-system-aarch64.args" || fail "start_vm missing qemu-xhci on aarch64"
+grep -qxF "usb-kbd" "$work/qemu-system-aarch64.args" || fail "start_vm missing usb-kbd on aarch64"
+echo "ok - start_vm launches qemu-system-aarch64 with virt/xhci/virtio-gpu on aarch64"
+
+HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail "start_vm did not invoke qemu-system-x86_64"
+grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
+echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
+
+# ------------------------------------------ parallel Secure Boot wave runner
+#
+# secure-boot-test.sh runs independent SB overlays in parallel waves; verify
+# the wave runner aggregates pass/fail counts, catches silent non-zero exits,
+# and replays worker logs cleanly.
+
+sb_script="$ROOT/test/integration.d/secure-boot-test.sh"
+bash -n "$sb_script"
+take_from "$sb_script" sb_worker_limit run_sb_wave
+stop_sb_vm() { :; }
+SB_RUN_DIR="$work/sb-wave"
+mkdir -p "$SB_RUN_DIR"
+SB_BASE_PORT=2400 MEMORY=8192 FAILURES=0 KNOWN_FAILURES=0 WAVE_PIDS=()
+sb_ok() { echo "ok - worker ran on port $SSH_PORT"; }
+sb_fail_count() { echo "not ok - counted failure"; FAILURES=2; KNOWN_FAILURES=1; }
+sb_fail_exit() { echo "boom"; exit 7; }
+run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>&1
+((FAILURES == 3)) || fail "run_sb_wave expected FAILURES=3 (2 counted + 1 exit), got $FAILURES"
+((KNOWN_FAILURES == 1)) || fail "run_sb_wave expected KNOWN_FAILURES=1, got $KNOWN_FAILURES"
+grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
+grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
+echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"

@@ -7,7 +7,10 @@ if [[ -n ${OMARCHY_ROOT_IMAGE:-} && ${1:-} == */airootfs && -d $1 ]]; then
   pseudo=$(mktemp /tmp/omarchy-airootfs.XXXXXX.pseudo)
   trap 'rm -f "$pseudo"' EXIT
   bash /builder/dedup-airootfs.sh "$OMARCHY_ROOT_IMAGE" "$1" "$pseudo" || exit 1
-  /usr/bin/mksquashfs "$@" -pf "$pseudo"
+  # Drop POSIX ACLs (which squashfs cannot store) and host-filesystem xattrs:
+  # XFS exposes POSIX ACLs as trusted.SGI_ACL_* to CAP_SYS_ADMIN, and SELinux
+  # hosts attach security.selinux. Keep security.capability and overlay opaque.
+  /usr/bin/mksquashfs "$@" -pf "$pseudo" -xattrs-exclude '^(system\.posix_acl_|trusted\.SGI_ACL_|security\.selinux$)'
   exit $?
 fi
 exec /usr/bin/mksquashfs "$@"

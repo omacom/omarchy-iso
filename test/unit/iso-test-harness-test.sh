@@ -337,7 +337,7 @@ echo "ok - first-boot setup is answered in whichever order it asks"
   verified() { (set -e; verify_oem_setup) 2>"$work/err"; }
   terms=$(sha256sum <"$OEM_BUNDLE/eula.txt" | cut -d' ' -f1)
 
-  cp -r "$OEM_BUNDLE" "$guest/etc/omarchy/oem"
+  cp -R "$OEM_BUNDLE" "$guest/etc/omarchy/oem"
   accepted "Acme Computers" "$terms" owner
   verified || fail "a machine carrying the bundle and its accepted agreement was refused: $(cat "$work/err")"
 

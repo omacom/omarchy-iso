@@ -21,14 +21,14 @@ jobs:
       # The archiso submodule too: the aarch64 build test checks that the
       # arm64 patches still apply to the pinned archiso, and fails in CI
       # without it rather than skipping.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           submodules: true
 
       # Exercise the ISO language gate against the real shared form and its
       # desktop catalogs. Pin the fixture so runtime changes cannot break an
       # unrelated ISO commit; update this together with shared-form changes.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: omacom/omarchy
           ref: ac6cb9c712848741f994d7ecbaccdbab90b526e8
@@ -65,7 +65,7 @@ jobs:
             # mirror that drops one file must not fail the tests.
             sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
             for attempt in 1 2 3; do
-              pacman -Syu --noconfirm --needed python parted gcc diffutils jq zip unzip openssh patch git terminus-font imagemagick tesseract tesseract-data-eng squashfs-tools shellcheck rclone xxhash >/dev/null && break
+              pacman -Syu --noconfirm --needed python parted gcc diffutils jq zip unzip openssh patch git gum terminus-font imagemagick tesseract tesseract-data-eng squashfs-tools btrfs-progs shellcheck rclone xxhash aria2 >/dev/null && break
               [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
               sleep 15
             done
@@ -75,3 +75,13 @@ jobs:
             cd /home/tester/omarchy-iso
             setpriv --reuid=tester --regid=tester --init-groups ./test/all
           '
+
+  verify-lockfile:
+    name: verify-lockfile
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

@@ -27,7 +27,7 @@ installer_greets_without_a_key() {
 # nothing picks Try, or Install, by itself.
 welcome_waits() {
   sleep 15
-  OCR_KMSCON=1 ocr_screen | grep -qi "Linux by DHH"
+  grep -qi "Linux by DHH" <<<"$(OCR_KMSCON=1 ocr_screen)"
 }
 
 # Space on the welcome, as a key through QEMU: Linux reads it, where the
@@ -56,7 +56,7 @@ network_up() {
 # screendump instead.
 wait_for_desktop() {
   local shot="$RUN_DIR/.desktop.ppm" waited=0
-  until screendump "$shot" && tesseract "$shot" - 2>/dev/null | grep -qi "Keybindings\|Setup Git\|Update System"; do
+  until screendump "$shot" && grep -qi "Keybindings\|Setup Git\|Update System" <<<"$(tesseract "$shot" - 2>/dev/null)"; do
     if ! vm_running || ((waited >= 300)); then
       capture_console "failure-try-desktop"
       return 1
@@ -121,6 +121,15 @@ head -c $((64 << 20)) /dev/urandom >"$RUN_DIR/machine.raw"
 qemu-img convert -f raw -O qcow2 "$RUN_DIR/machine.raw" "$disk"
 rm "$RUN_DIR/machine.raw"
 cp "$disk" "$RUN_DIR/machine-pristine.qcow2"
+# An attached removable FAT32 USB stick: UDisks2 marks removable USB media
+# HintAuto=true by default, so Try must neither auto-mount nor alter it.
+usb_disk="$RUN_DIR/usb-data.qcow2"
+truncate -s 64M "$RUN_DIR/usb-data.raw"
+printf 'label: dos\n2048,,c\n' | sfdisk -q "$RUN_DIR/usb-data.raw" >/dev/null
+mkfs.vfat -F 32 -n TRYDATA --offset=2048 "$RUN_DIR/usb-data.raw" >/dev/null
+qemu-img convert -f raw -O qcow2 "$RUN_DIR/usb-data.raw" "$usb_disk"
+rm "$RUN_DIR/usb-data.raw"
+cp "$usb_disk" "$RUN_DIR/usb-data-pristine.qcow2"
 if [[ $FIRMWARE == uefi ]]; then
   cp "$OVMF_VARS_TEMPLATE" "$RUN_DIR/OVMF_VARS.4m.fd"
   ACTIVE_OVMF="$RUN_DIR/OVMF_VARS.4m.fd"
@@ -136,6 +145,9 @@ NIC_EXTRA=",id=nic0"
 start_vm "$disk" "$RUN_DIR/serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
   -device ide-cd,drive=cdrom0,bootindex=2 \
+  -device qemu-xhci,id=xhci0 \
+  -drive "file=$usb_disk,format=qcow2,if=none,id=usbdata" \
+  -device usb-storage,drive=usbdata,bus=xhci0.0,removable=on \
   -device intel-hda -device hda-duplex,audiodev=noaudio -audiodev none,id=noaudio
 nic_link false ||
   { echo "Could not take the NIC's link down" >&2; exit 1; }
@@ -180,10 +192,21 @@ check "the session probed again the devices left without a driver" try_ssh \
 check "systemd-gpt-auto-generator is off" try_ssh \
   '[ "$(readlink /etc/systemd/system-generators/systemd-gpt-auto-generator)" = /dev/null ]'
 check "no unit failed" no_unit_failed
-# The soft reboot ends on tty1 (systemd's reduce_vt()), and the starting screen
-# is drawn there until the session takes the screen.
-check "Try drew the starting screen again on tty1" try_ssh \
-  'sudo journalctl -b -u omarchy-try-console -o cat | grep -qx "Drew the starting screen on tty1"'
+# The soft reboot's transaction stops every unit at once, and a cycle among
+# their orderings makes systemd drop one of the stops, the starting screen's
+# among them.
+check "the soft reboot found no ordering cycle" try_ssh \
+  'log=$(sudo journalctl -b -o cat) && [ -n "$log" ] && ! grep -q "Found ordering cycle" <<<"$log"'
+# The soft reboot ends on tty1 (systemd's reduce_vt()), where omarchy-try
+# leaves the starting screen, and Hyprland adopts the picture it finds lit
+# (AQ_SPLASH_ADOPT) rather than starting on black. The flag that offers it is
+# gone once the desktop is up.
+check "the starting screen was kept on tty1 through the soft reboot" try_ssh \
+  'sudo journalctl -b -u omarchy-try-screen -o cat | grep -qx "Kept the starting screen on /dev/tty1"'
+check "the desktop adopted the starting screen" try_ssh \
+  'grep -q "adopts the picture" "$(ls -t /run/user/$(id -u)/hypr/*/hyprland.log | head -1)"'
+check "the starting screen is offered to no later compositor" try_ssh \
+  'timeout 60 bash -c "while [ -e /run/omarchy-splash-hold/adopt ]; do sleep 1; done"'
 # The hardware setup an install runs for this machine ran in the session
 # (omarchy-try-hardware), from the stick's offline repository.
 # The system part runs beside the desktop's start, so it may still run here.
@@ -196,10 +219,9 @@ check "Try ran this machine's hardware setup" try_ssh \
 check "the bar shows no passwordless sudo warning" try_ssh 'omarchy-sudo-passwordless --active; [ $? = 1 ]'
 check "Try idles as an install does" try_ssh '[ "$(omarchy-toggle-idle status | jq -r .enabled)" = false ]'
 check "a reboot from Try arms no watchdog" try_ssh '[ "$(systemctl show -p RebootWatchdogUSec --value)" = 0 ]'
-# The welcome waits up to 120 s for the shell, then up to 180 s for
-# first-run's notifications (omarchy-try-welcome).
+# The welcome waits up to 120 s for the shell (omarchy-try-welcome).
 check "Try says once what the session is" try_ssh \
-  'timeout 330 bash -c "until [ -e ~/.local/state/omarchy/try-welcomed ]; do sleep 2; done"'
+  'timeout 150 bash -c "until [ -e ~/.local/state/omarchy/try-welcomed ]; do sleep 2; done"'
 # The layers are stamped as updated (build-try-layer.sh), so the boot redid
 # none of pacman's work: ldconfig alone is seconds from a USB stick.
 check "the boot skipped the ConditionNeedsUpdate= units" try_ssh \
@@ -213,6 +235,10 @@ check "Bluetooth is enabled for the live desktop" try_ssh "systemctl is-enabled 
 check "disk and host-hibernate units are masked" try_ssh \
   'for u in systemd-hibernate-clear.service lvm2-monitor.service lvm2-lvmpolld.socket systemd-boot-random-seed.service; do [ "$(systemctl is-enabled "$u" 2>/dev/null || true)" = masked ] || exit 1; done'
 check "nothing on the machine's disk is mounted" try_ssh '! lsblk -nro MOUNTPOINTS /dev/vda | grep -q .'
+check "nothing on the attached removable USB drive is mounted" try_ssh \
+  '[ -b /dev/disk/by-label/TRYDATA ] && mounts=$(lsblk -nro MOUNTPOINTS /dev/disk/by-label/TRYDATA) && [ -z "$mounts" ]'
+check "omarchy-drive-automount is not running in Try" try_ssh \
+  '! pgrep -f "[/]omarchy-drive-automount"'
 # The session has no password, so nothing may ask for one.
 # Try asks no questions, so it keeps its clock right by itself: NTP, and the
 # timezone geo.omarchy.org gives for this network. It never writes the
@@ -237,4 +263,5 @@ check "pacman installs a package" try_ssh "sudo pacman -S --noconfirm --needed c
 
 stop_vm
 check "the machine's disk is unchanged" qemu-img compare -q "$RUN_DIR/machine-pristine.qcow2" "$disk"
+check "the removable USB drive is unchanged" qemu-img compare -q "$RUN_DIR/usb-data-pristine.qcow2" "$usb_disk"
 finish

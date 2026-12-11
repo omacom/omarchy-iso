@@ -10,6 +10,7 @@ ISO_REF=quattro
 RELEASE_SUFFIX=""
 ARCH=x86_64
 SNAPDRAGON=""
+PRESET=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -39,14 +40,22 @@ while [[ $# -gt 0 ]]; do
     SNAPDRAGON=1
     shift
     ;;
+  --preset)
+    if [[ $# -lt 2 || -z ${2:-} ]]; then
+      echo "Error: --preset requires a preset code" >&2
+      exit 1
+    fi
+    PRESET="$2"
+    shift 2
+    ;;
   -*)
     echo "Unknown option: $1"
-    echo "Usage: omarchy-iso-release [--no-make] [--rc] [--arch x86_64|aarch64 | --snapdragon] [version]"
+    echo "Usage: omarchy-iso-release [--no-make] [--rc] [--preset CODE] [--arch x86_64|aarch64 | --snapdragon] [version]"
     exit 1
     ;;
   *)
     if [[ -n "${BUILD_VERSION-}" ]]; then
-      echo "Usage: omarchy-iso-release [--no-make] [--rc] [--arch x86_64|aarch64 | --snapdragon] [version]"
+      echo "Usage: omarchy-iso-release [--no-make] [--rc] [--preset CODE] [--arch x86_64|aarch64 | --snapdragon] [version]"
       exit 1
     fi
     BUILD_VERSION="$1"
@@ -56,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${BUILD_VERSION-}" ]]; then
-  echo "Usage: omarchy-iso-release [--no-make] [--rc] [--arch x86_64|aarch64 | --snapdragon] [version]"
+  echo "Usage: omarchy-iso-release [--no-make] [--rc] [--preset CODE] [--arch x86_64|aarch64 | --snapdragon] [version]"
   exit 1
 fi
 
@@ -90,6 +99,14 @@ fi
 BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 BUILD_RELEASE_PATH="$BUILD_ROOT/release"
 
+if [[ -n $PRESET ]]; then
+  if [[ ! $PRESET =~ ^[a-z]{2}$ || ! -f "$BUILD_ROOT/presets/$PRESET.json" ]]; then
+    echo "Error: no preset $PRESET" >&2
+    exit 1
+  fi
+  MAKE_ARGS+=(--preset "$PRESET")
+fi
+
 # Make ISOs
 if [[ ! " ${MAKE_ARGS[*]} " =~ " --no-make " ]]; then
   echo -e "\e[32mMaking $ISO_REF ISO\e[0m"
@@ -101,8 +118,9 @@ fi
 # Sign and upload ISO. The build to release is named by its date. An OEM build
 # (omarchy-oem-...) ends in the same architecture and channel and erases the
 # disk of whoever boots it, so it is never the one a release publishes.
-latest_iso=$(\ls -t "$BUILD_RELEASE_PATH"/omarchy-[0-9]*"$BUILD_SUFFIX-$ISO_REF".iso | head -n1)
-release_iso="$BUILD_RELEASE_PATH/omarchy-$BUILD_VERSION$RELEASE_SUFFIX$ARCH_SUFFIX.iso"
+ISO_PREFIX="omarchy${PRESET:+-$PRESET}"
+latest_iso=$(\ls -t "$BUILD_RELEASE_PATH/$ISO_PREFIX"-[0-9]*"$BUILD_SUFFIX-$ISO_REF".iso | head -n1)
+release_iso="$BUILD_RELEASE_PATH/$ISO_PREFIX-$BUILD_VERSION$RELEASE_SUFFIX$ARCH_SUFFIX.iso"
 cp "$latest_iso" "$release_iso"
 
 echo -e "\e[32mSigning $ISO_REF ISO\e[0m"
@@ -120,6 +138,16 @@ if [[ -z $iso_sha ]] || ! printf '%s  %s\n' "$iso_sha" "${release_iso##*/}" >"$r
   exit 1
 fi
 echo -e "\e[32mSHA256 for $ISO_REF ISO: $iso_sha\e[0m"
+
+rm -f "$release_iso.buildinfo"
+if [[ -f "$latest_iso.buildinfo" ]]; then
+  if awk -F= -v want="$iso_sha" '$1 == "sha256" { c++; v = (NF == 2 ? $2 : "") } END { exit !(c == 1 && v == want) }' "$latest_iso.buildinfo"; then
+    cp "$latest_iso.buildinfo" "$release_iso.buildinfo"
+  else
+    echo -e "\e[31mRefused: $latest_iso.buildinfo does not match $release_iso ($iso_sha)\e[0m" >&2
+    exit 1
+  fi
+fi
 
 omarchy-iso-upload "$release_iso"
 

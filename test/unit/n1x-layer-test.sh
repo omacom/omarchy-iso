@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# The N1x layer (builder/build-root-image.sh write_layer) is the overlay's
+# The RTX Spark layer (builder/build-root-image.sh write_layer) is the overlay's
 # upper directory after the NVIDIA stack is pacstrapped over the image, packed
 # for the installer to extract over the written image
 # (phases_impl._apply_platform_layer). It must carry the packages, their pacman
@@ -25,7 +25,7 @@ declare -F write_layer >/dev/null || fail "the builder has no write_layer"
 output="$work/iso/omarchy-root.sfs"
 mkdir -p "$work/iso"
 [[ $(layer_path aarch64-n1x) == "$work/iso/omarchy-layer.aarch64-n1x.tar.zst" ]] || fail "layer path: $(layer_path aarch64-n1x)"
-echo "ok - the N1x layer is written next to the root image as omarchy-layer.aarch64-n1x.tar.zst"
+echo "ok - the RTX Spark layer is written next to the root image as omarchy-layer.aarch64-n1x.tar.zst"
 
 upper="$work/upper"
 mkdir -p "$upper/usr/lib/modules/7.3.0-62-omarchy/extramodules" "$upper/var/lib/pacman/local/nvidia-utils-615.78.08-3" \

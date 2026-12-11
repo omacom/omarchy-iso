@@ -2,6 +2,7 @@
 
 configure_archiso_aarch64_mkinitcpio() {
   local config=$1
+  local cix=${2:-}
   local hook hook_body hook_line modules_line replacement
   local -a filtered_hooks=() hook_lines=() hooks=() module_lines=() modules=()
   local -a early_input_modules=(
@@ -35,12 +36,22 @@ configure_archiso_aarch64_mkinitcpio() {
     # and only this driver binds that. Without it the image never finds the
     # stick it started from.
     dwc3-qcom-legacy?
-    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn?
+    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn? pwrseq-pcie-m2?
     # Boards without retimers (the X13s, the Zenbook 14 UX3480QA) switch their
     # USB-C SBU lines with GPIO muxes. When the early start brings up UCSI,
     # the Type-C ports and pmic_glink_altmode wait for them; without the
     # driver, UCSI retries for 10 s, resetting the port controller each time.
     gpio-sbu-mux?
+  )
+  # Every USB port, the Ethernet and the GPIO bank of a Raspberry Pi 5 sit
+  # behind the RP1, a chip on the BCM2712's PCIe bus. rp1_pci binds the PCI
+  # device and loads the RP1's own device tree; its clock and pin drivers come
+  # before the USB controllers (dwc3, already in the block hook) can probe.
+  # None of the three is a block or USB host driver, so the hooks leave them
+  # out, and without them the image never finds the stick it started from.
+  # The SD card's controller is the SoC's own.
+  local -a raspberry_pi_5_platform_modules=(
+    rp1_pci? clk-rp1? pinctrl-rp1? sdhci-brcmstb?
   )
   local -i memdisk_count=0 microcode_count=0 plymouth_count=0
 
@@ -84,18 +95,27 @@ configure_archiso_aarch64_mkinitcpio() {
   # excluding memtest86+ makes mkinitcpio report an incomplete ARM64 image.
   # Plymouth stays: 26.134.222-2 aborted in the GB10 initramfs, but -3 runs
   # there.
+  # CIX builds carry Orion display drivers for GRUB's board-scoped earlymodules
+  # handoff; the plain aarch64 and Snapdragon images omit them.
+  if [[ -n $cix ]]; then
+    filtered_hooks+=(omarchy-radxa-orion-live)
+  fi
   # Last, so it runs after base, which adds the init_functions it quiets
   # (builder/qualcomm/quiet-efivars-install).
   filtered_hooks+=(omarchy_quiet_efivars)
   printf -v replacement 'HOOKS=(%s)' "${filtered_hooks[*]}"
   sed -i "s|^HOOKS=.*$|$replacement|" "$config"
 
-  # N1x firmware exposes the built-in keyboard to Limine, but Linux needs the
-  # I2C controller (MediaTek MT8901 IP on the N1x, ACPI NVDA0200; Tegra on
+  # RTX Spark firmware exposes the built-in keyboard to Limine, but Linux needs the
+  # I2C controller (MediaTek MT8901 IP on the RTX Spark, ACPI NVDA0200; Tegra on
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.
-  modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}")
+  if [[ -n $cix ]]; then
+    modules+=("${early_input_modules[@]}")
+  else
+    modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}" "${raspberry_pi_5_platform_modules[@]}")
+  fi
   printf -v modules_line 'MODULES=(%s)' "${modules[*]}"
   printf '%s\n' "$modules_line" >>"$config"
 

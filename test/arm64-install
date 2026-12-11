@@ -19,7 +19,7 @@
 #      MEM (12G), MACHINE (virt with ACPI; test/arm64-live-boot says why the GIC
 #      is set as it is), KERNEL (linux-omarchy),
 #      PLATFORM (aarch64-n1x: the VM's firmware carries what Omarchy reads
-#      from an NVIDIA N1x's, test/arm64-n1x, so Omarchy's own detector names
+#      from an NVIDIA RTX Spark's, test/arm64-n1x, so Omarchy's own detector names
 #      the machine one and installs and sets it up as one),
 #      MIRROR (where the installed system gets Arch Linux ARM's packages:
 #      Omarchy's own mirror of them).
@@ -63,6 +63,7 @@ ssh-keygen -q -t ed25519 -N '' -C arm64-install -f "$SSH_KEY"
 eval "$(sed -n '/^detect_packages() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$ROOT/test/integration.d/base-test.sh"; echo '}')"
 eval "$(sed -n '/^cidata_cloud_init() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
+eval "$(sed -n '/^check_install_fast_path() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 # ... and the harness's settings, with its defaults, which build_cidata reads:
 # the disk it lays the partitions out for, the UKI and keyboard choices. All
 # of them, so a setting the harness adds later comes along too.
@@ -83,7 +84,7 @@ mcopy -i "$CIDATA_IMG" "$state"/cidata/* ::/
 cp "$answers" "$out/user_configuration.json"
 
 # --- machine ---------------------------------------------------------------
-# An N1x's firmware describes its NVDA0200 I2C controllers in ACPI and has the
+# An RTX Spark's firmware describes its NVDA0200 I2C controllers in ACPI and has the
 # GPU memory variable; this VM's gets both from an option ROM on its RNG.
 rng=virtio-rng-pci
 if [[ -n ${PLATFORM:-} ]]; then
@@ -97,7 +98,7 @@ cp "$vars" "$state/vars.fd"
 : >"$out/serial.log"
 # The empty disk is first in the boot order: the firmware falls through to the
 # ISO now and finds Limine there after the install. The machine is described to
-# what it boots by ACPI, as an N1x laptop or an Arm server is, so no device tree
+# what it boots by ACPI, as an RTX Spark laptop or an Arm server is, so no device tree
 # is passed and MSIs reach the GICv2m through the MADT's MSI frame.
 # test/arm64-live-boot boots the ISO with the device tree.
 qemu-system-aarch64 -machine "${MACHINE:-virt,gic-version=3,msi=gicv2m,acpi=on}" -accel kvm -cpu host \
@@ -232,7 +233,7 @@ check() { # description, then a command run in the guest that must succeed
 {
   check "the system reaches running or degraded" \
     's=$(timeout 180 systemctl is-system-running --wait); [ "$s" = running ] || [ "$s" = degraded ]'
-  # The N1x run fakes the laptop's PCI IDs in a VM with no GPU behind them, so
+  # The RTX Spark run fakes the laptop's PCI IDs in a VM with no GPU behind them, so
   # nvidia-container-toolkit's CDI refresh, which asks nvidia-smi for the GPU,
   # can only fail there: it retries until systemd's start limit. On the
   # hardware it writes the CDI spec Podman hands the GPU to containers with.
@@ -245,6 +246,10 @@ check() { # description, then a command run in the guest that must succeed
   check "it runs the kernel it was told to install" \
     "pacman -Qo /usr/lib/modules/\$(uname -r) | grep -q ' ${KERNEL:-linux-omarchy} '"
   check "the user can use sudo" "echo $GUEST_PASSWORD | sudo -S -p '' true"
+  if [[ -n ${EXPECTED_LOADER:-} ]]; then
+    check "it boots $EXPECTED_LOADER, the loader it was meant to" \
+      "[ \"\$(omarchy-boot-backend 2>/dev/null)\" = $EXPECTED_LOADER ]"
+  fi
   # Limine's is omarchy_<kernel>.efi; systemd-boot's are named for the
   # machine (omarchy-boot-sync). An Omarchy without omarchy-boot-backend can
   # only be on Limine.
@@ -270,6 +275,8 @@ check() { # description, then a command run in the guest that must succeed
   fi
   if [[ ${PLATFORM:-} == aarch64-n1x ]]; then
     check "the NVIDIA module is built for the running kernel" 'modinfo -k "$(uname -r)" nvidia'
+    check "the installer extracted the RTX Spark hardware layer" \
+      "echo $GUEST_PASSWORD | sudo -S -p '' grep -aq 'extracting layer (.* from omarchy-layer\.aarch64-n1x\.tar\.zst)' /var/log/omarchy-install.log"
   fi
 } | tee "$out/checks"
 failures=$(grep -c '^not ok' "$out/checks" || true)
@@ -288,6 +295,9 @@ guest 'systemd-analyze' >"$out/first-boot-systemd-analyze.txt" 2>/dev/null || tr
 ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$GUEST_USER@127.0.0.1" "sudo -S -p '' cat /var/log/omarchy-install.log" \
   <<<"$GUEST_PASSWORD" >"$out/omarchy-install.log" 2>/dev/null || true
+if ! ISO="$iso" INSTALL_KERNEL="${KERNEL:-linux-omarchy}" check_install_fast_path "$out/omarchy-install.log" "$out/omarchy-install-timing.json"; then
+  failures=$((failures + 1))
+fi
 screen "$out/shots/installed.png" >/dev/null
 # The boot of every day after the first, as the x86_64 test measures it.
 mkdir -p "$out/runs/everyday-boot"

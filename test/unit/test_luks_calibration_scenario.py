@@ -55,6 +55,42 @@ class ServiceCompletion(unittest.TestCase):
                 guest.wait_for_calibration('calibration.service')
 
 
+class RanAlone(unittest.TestCase):
+    CALIBRATION = types.SimpleNamespace(UNIT='calibrate', EARLY_KEYRING_UNIT='keyring', CACHE_WARM_UNIT='warm')
+    PACMAN_INIT_DISABLED = dict(
+        LoadState='loaded', UnitFileState='disabled', ActiveState='inactive',
+        InactiveExitTimestampMonotonic='0',
+    )
+
+    def check(self, started, pacman_init=None):
+        stamps = {'calibrate': 100, **started}
+        pi_status = self.PACMAN_INIT_DISABLED if pacman_init is None else pacman_init
+        def command(argv, **_):
+            if argv[2] == 'pacman-init.service':
+                return shown(pi_status)
+            return types.SimpleNamespace(stdout=f'{stamps.get(argv[2], 0)}\n'), 0
+        with mock.patch.object(guest, 'command', side_effect=command):
+            guest.check_ran_alone(self.CALIBRATION, {})
+
+    def test_jobs_that_wait_or_have_not_started_pass(self):
+        self.check({'omarchy-mirror-verify.service': 100, 'keyring': 101})
+
+    def test_a_job_beside_the_benchmark_fails(self):
+        for unit in ('omarchy-mirror-verify.service', 'omarchy-root-image-verify.service', 'keyring', 'warm'):
+            with self.subTest(unit=unit), self.assertRaisesRegex(AssertionError, unit):
+                self.check({unit: 99})
+
+    def test_pacman_init_missing_enabled_or_started_fails(self):
+        for bad in (
+            {**self.PACMAN_INIT_DISABLED, 'LoadState': 'not-found'},
+            {**self.PACMAN_INIT_DISABLED, 'UnitFileState': 'enabled'},
+            {**self.PACMAN_INIT_DISABLED, 'ActiveState': 'activating'},
+            {**self.PACMAN_INIT_DISABLED, 'InactiveExitTimestampMonotonic': '99'},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, 'pacman-init.service'):
+                self.check({}, pacman_init=bad)
+
+
 class FormatCoverage(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -83,9 +119,10 @@ class FormatCoverage(unittest.TestCase):
             forced = mode == 'cached'
             return types.SimpleNamespace(stderr=b'Using this boot' if forced else b''), 2 if forced else 8
         if argv[1] == 'luksDump':
-            # In the skipped case each normal format may choose a different
-            # memory cap. There is no cached policy to compare it against.
-            memory = 1048576 if self.has_cache else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
+            # A format that runs its own benchmark may choose a different
+            # memory cap, cache or not.
+            cached = self.has_cache and mode in ('cached', 'archinstall')
+            memory = 1048576 if cached else {'absent': 96082, 'malformed': 131072, 'archinstall': 262144}[mode]
             kdf = dict(type='argon2id', time=self.iterations.get(mode, 13), memory=memory, cpus=4, salt=mode)
             return types.SimpleNamespace(stdout=json.dumps({'keyslots': {'0': {'key_size': 64, 'kdf': kdf}}})), 0
         self.assertEqual(argv[1], 'open')
@@ -129,18 +166,18 @@ class FormatCoverage(unittest.TestCase):
         self.assertAlmostEqual(self.report['cached_to_ordinary_iterations_ratio'], 10 / 13)
         self.assertLess(self.report['cached_to_ordinary_unlock_ratio'], 0.70)
 
-    def test_a_single_noisy_ordinary_benchmark_does_not_fail_a_quiet_cache(self):
-        # CI run 45881254985: cached=14 (1.92 s) and absent=14 (2.06 s) matched
-        # while a 14 s host CPU steal burst slowed malformed to 5 iters (1.78 s).
-        self.format_with_cache(dict(cached=14, absent=14, malformed=5, archinstall=14),
-                               dict(cached=1.92, absent=2.06, malformed=1.78, archinstall=1.95))
-        self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], 1.0)
-
-    def test_a_materially_weaker_or_stronger_cache_fails(self):
-        for cached in (8, 19):
-            with self.subTest(cached=cached), self.assertRaisesRegex(AssertionError, 'iterations_ratio'):
+    def test_noisy_ordinary_benchmarks_do_not_fail_a_sound_cache(self):
+        # CI runs 46433026936, 46432670421 and 45881254985: no bound on the
+        # ratio of two benchmarks holds, in either direction.
+        for cached, absent, malformed in ((10, 7, 6), (6, 7, 10), (14, 14, 5)):
+            with self.subTest(cached=cached, absent=absent, malformed=malformed):
                 self.report = {'runs': []}
-                self.format_with_cache(dict(cached=cached, absent=13, malformed=13, archinstall=cached))
+                self.format_with_cache(dict(cached=cached, absent=absent, malformed=malformed, archinstall=cached))
+                self.assertEqual(self.report['cached_to_ordinary_iterations_ratio'], cached / max(absent, malformed))
+
+    def test_a_keyslot_that_does_not_carry_the_cached_cost_fails(self):
+        with self.assertRaises(AssertionError):
+            self.format_with_cache(dict(cached=13, absent=13, malformed=13, archinstall=4))
 
     def test_small_memory_expectation_still_rejects_an_unexpected_cache(self):
         self.has_cache = True
@@ -160,6 +197,62 @@ class FormatCoverage(unittest.TestCase):
                 guest.exercise_formats(self.calibration, self.Luks2, self.report)
         self.assertFalse(self.state.exists())
 
+
+class MirrorCacheHeadroom(unittest.TestCase):
+    ACTIVE = dict(LoadState='loaded', ActiveState='active', Result='success')
+
+    def run_check(self, airootfs_mib, root_mib, root_size_mib, mem_free_mib, verify_status=None):
+        status = self.ACTIVE if verify_status is None else verify_status
+        with tempfile.TemporaryDirectory() as tmp:
+            arch_dir = Path(tmp) / guest.os.uname().machine
+            arch_dir.mkdir(parents=True)
+            airootfs = arch_dir / 'airootfs.sfs'
+            root_img = arch_dir / 'omarchy-root.sfs'
+            airootfs.write_bytes(b'x')
+            with root_img.open('wb') as f:
+                f.truncate(root_size_mib * 1024 * 1024)
+            cal = types.SimpleNamespace(
+                MAX_MEMORY=1024 * 1024,
+                memory_free=lambda: mem_free_mib * 1024,
+            )
+
+            def fake_cmd(argv, **_):
+                if argv[0] == 'systemctl':
+                    return shown(status)
+                if argv[0] == 'fincore':
+                    mib = airootfs_mib if argv[-1].endswith('airootfs.sfs') else root_mib
+                    return types.SimpleNamespace(stdout=f'{mib * 1024 * 1024}\n'), 0
+                raise AssertionError(argv)
+
+            report = {}
+            with (
+                mock.patch.object(guest, 'BOOTMNT_ARCH_DIR', Path(tmp)),
+                mock.patch.object(guest, 'command', side_effect=fake_cmd),
+            ):
+                guest.check_mirror_cache_dropped(cal, report)
+            return report
+
+    def test_dropped_airootfs_with_headroom_and_cached_root_passes(self):
+        report = self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1286)
+        self.assertEqual(report['mirror_cache']['airootfs_cached_bytes'], 4 * 1024 * 1024)
+        self.assertEqual(report['mirror_cache']['mem_free_kib'], 1286 * 1024)
+
+    def test_undropped_airootfs_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'airootfs.sfs backing cache'):
+            self.run_check(airootfs_mib=1204, root_mib=3867, root_size_mib=3867, mem_free_mib=1286)
+
+    def test_low_memfree_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'MAX_MEMORY'):
+            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=688)
+
+    def test_evicted_root_image_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'omarchy-root.sfs evicted'):
+            self.run_check(airootfs_mib=4, root_mib=3204, root_size_mib=3867, mem_free_mib=1286)
+
+    def test_failed_verify_unit_fails(self):
+        bad = {**self.ACTIVE, 'ActiveState': 'failed', 'Result': 'exit-code'}
+        with self.assertRaisesRegex(AssertionError, 'Verify unit'):
+            self.run_check(airootfs_mib=4, root_mib=3867, root_size_mib=3867, mem_free_mib=1286, verify_status=bad)
 
 if __name__ == '__main__':
     unittest.main()

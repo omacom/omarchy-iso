@@ -29,7 +29,17 @@ put() { # file, flags...
 # name would reach users beside a checksum and signature that no longer match
 # them. --immutable refuses those bytes; --checksum lets a re-run of the same
 # ISO through as a no-op.
-if ! put "$1" --checksum --immutable; then
+# rclone aborts if a flag env var is exported empty, so clear empty overrides
+# before invoking rclone for the ISO or its sidecars.
+[[ -n ${RCLONE_S3_UPLOAD_CONCURRENCY:-} ]] || unset RCLONE_S3_UPLOAD_CONCURRENCY
+[[ -n ${RCLONE_S3_CHUNK_SIZE:-} ]] || unset RCLONE_S3_CHUNK_SIZE
+
+# rclone defaults to 4 concurrent 5 MiB S3 parts (measured ~31 MiB/s on a
+# 6 GiB R2 upload); 16 x 64 MiB parts reached 96-102 MiB/s across five 6 GiB
+# uploads. Env defaults apply only to the ISO and let callers override either.
+if ! RCLONE_S3_UPLOAD_CONCURRENCY="${RCLONE_S3_UPLOAD_CONCURRENCY:-16}" \
+  RCLONE_S3_CHUNK_SIZE="${RCLONE_S3_CHUNK_SIZE:-64M}" \
+  put "$1" --checksum --immutable; then
   echo "Refused: iso.omarchy.org already has ${1##*/} with other bytes, or the upload failed." >&2
   echo "A published ISO never changes. Release a re-spin under a new name." >&2
   exit 1
@@ -46,6 +56,9 @@ if [[ -f $1.sha256 ]]; then
 fi
 if [[ -f $1.sig ]]; then
   put "$1.sig" --ignore-existing || status=1
+fi
+if [[ -f $1.buildinfo ]]; then
+  put "$1.buildinfo" --checksum --immutable || status=1
 fi
 
 if [[ ! -f $1.sha256 ]]; then

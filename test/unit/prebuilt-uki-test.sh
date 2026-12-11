@@ -46,9 +46,9 @@ if check_uki_size_for aarch64 "$work/arm-big.efi" >/dev/null 2>&1; then fail "a 
 if check_uki_size_for x86_64 "$work/missing.efi" >/dev/null 2>&1; then fail "a missing UKI is accepted"; fi
 echo "ok - pre-built UKI size ceilings (128 MiB x86_64, 256 MiB aarch64) stop oversized or missing builds"
 
-# The N1x UKI is built with the MODULES lines omarchy's n1x.sh writes, read out
+# The RTX Spark UKI is built with the MODULES lines omarchy's n1x.sh writes, read out
 # of its heredocs and normalized the way the installer reads the target's
-# (_initramfs_module_lines), or no N1x would ever match it.
+# (_initramfs_module_lines), or no RTX Spark would ever match it.
 eval "$(sed -n '/^n1x_module_lines() {$/,/^}$/p' "$builder")"
 declare -F n1x_module_lines >/dev/null || fail "the builder has no n1x_module_lines"
 cat >"$work/n1x.sh" <<'SCRIPT'
@@ -64,15 +64,18 @@ fi
 SCRIPT
 [[ $(n1x_module_lines "$work/n1x.sh" | paste -sd '|') == "MODULES+=(i2c_mt65xx i2c_hid_acpi)|MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)" ]] ||
   fail "n1x_module_lines read: $(n1x_module_lines "$work/n1x.sh" | paste -sd '|')"
-echo "ok - the N1x UKI takes its modules from n1x.sh, as the installer will read them"
+echo "ok - the RTX Spark UKI takes its modules from n1x.sh, as the installer will read them"
 
 
 # Snapdragon ISOs install only Snapdragon laptops, so they build the Qualcomm
 # pre-built UKI and skip the unused generic UKI, while ordinary builds still
 # invoke mkinitcpio. Images with Omarchy's boot splash get busybox pre-built
-# UKIs (generic, N1x, and Qualcomm) alongside the N1x layer.
+# UKIs (generic, RTX Spark, and Qualcomm) alongside the RTX Spark layer.
 eval "$(sed -n '/^derive_splash_uki_config() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^run_generic_uki_mkinitcpio() {$/,/^}$/p' "$builder")"
+eval "$(sed -n '/^record_uki_initrd_mods() {$/,/^}$/p' "$builder")"
+eval "$(sed -n '/^_write_overlay_env() {$/,/^}$/p' "$builder")"
+eval "$(sed -n '/^_run_in_image_overlay() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^_with_image_overlay() {$/,/^}$/p' "$builder")"
 eval "$(sed -n '/^with_image_overlay() {$/,/^}$/p' "$builder")"
 declare -F derive_splash_uki_config >/dev/null || fail "the builder has no derive_splash_uki_config"
@@ -92,9 +95,9 @@ uki_branch=$(awk '
   !in_block && /^  if \(\( ! \$\{prebuilt_async:-0\} && ! prebuilt_ukis \)\); then$/ { in_block = 1 }
   in_block { print; if (/^  n1x_script=/) n1x = 1; if (n1x && /^  fi$/) exit }
 ' "$builder")
-[[ $uki_branch == *build_n1x_prebuilt_uki* ]] || fail "could not extract the OMARCHY_SNAPDRAGON and N1x pre-built UKI branches"
+[[ $uki_branch == *build_n1x_prebuilt_uki* ]] || fail "could not extract the OMARCHY_SNAPDRAGON and RTX Spark pre-built UKI branches"
 
-# run_uki_build <name> <splash: 1 or ""> <snapdragon: 1 or ""> <parallel: 1 or 0>
+# run_uki_build <name> <splash: 1 or ""> <snapdragon: 1 or ""> <parallel: 1 or 0> [cix: 1 or ""]
 # runs those steps in the builder's order on an aarch64 host with n1x.sh. Each
 # builder it starts writes its name to $work/calls-<name>.
 run_uki_build() {
@@ -103,10 +106,11 @@ run_uki_build() {
   local splash=$2
   local snapdragon=$3
   local parallel=$4
+  local cix=${5:-}
   local root="$work/root-$name" log="$work/chroot-$name.log" calls="$work/calls-$name"
   mkdir -p "$root/var/lib/omarchy-iso" "$root/etc/kernel" "$root/usr/lib/initcpio/install" \
     "$root/usr/share/omarchy/install/hardware"
-  # What the parallel launches copy out of the image, and the N1x script.
+  # What the parallel launches copy out of the image, and the RTX Spark script.
   touch "$root"/etc/{mkinitcpio-prebuilt-uki.conf,kernel/cmdline.prebuilt-uki} \
     "$root/usr/share/omarchy/install/hardware/n1x.sh"
   if [[ $splash == "1" ]]; then
@@ -129,6 +133,7 @@ LAY
   (
     image_kver="7.3.6-2-omarchy"
     OMARCHY_SNAPDRAGON=$snapdragon
+    OMARCHY_CIX=$cix
     OMARCHY_FAST_COMPRESSION=
     prebuilt_async=$parallel
     uname() { echo aarch64; }
@@ -142,6 +147,10 @@ CFG
     }
     arch-chroot() {
       if [[ ${2:-} == "/usr/share/omarchy/default/splash/layouts" ]]; then
+        return 0
+      fi
+      if [[ ${2:-} == "lsinitcpio" ]]; then
+        printf 'usr/lib/modules/7.3.6-2-omarchy/kernel/drivers/bcma/bcma.ko.zst\n'
         return 0
       fi
       printf '%s\n' "$*" >>"$log"
@@ -200,6 +209,10 @@ for parallel in 0 1; do
   expect_builds "splash-ordinary-$parallel" "generic n1x"
   [[ -f "$work/root-splash-ordinary-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
     fail "splash ordinary build did not record prebuilt-uki.splash"
+  run_uki_build "splash-cix-$parallel" 1 "" "$parallel" 1
+  expect_builds "splash-cix-$parallel" generic
+  [[ -f "$work/root-splash-cix-$parallel/var/lib/omarchy-iso/prebuilt-uki.splash" ]] ||
+    fail "splash CIX build did not record prebuilt-uki.splash"
 done
 grep -Fq "OMARCHY_SPLASH_NO_KMS=1" "$work/chroot-splash-ordinary-0.log" ||
   fail "splash generic UKI must pass OMARCHY_SPLASH_NO_KMS=1"
@@ -286,30 +299,46 @@ if run_derive_in_fixture "$hooks_root" >/dev/null 2>&1; then
   fail "derive_splash_uki_config must fail closed on syntax error in a drop-in"
 fi
 rm -f "$hooks_root/etc/mkinitcpio.conf.d/60-broken.conf"
-# Verify with_image_overlay preserves exit status 2 (fatal size gate) even if umount fails.
+# Verify with_image_overlay runs in private mount/PID namespaces (never calling
+# umount in the shared namespace), passes arrays through _write_overlay_env, and
+# preserves exit status 2 (fatal size gate).
 overlay_rc=0
+: >"$work/unshare.log"
 (
   root="$work/overlay-root"
+  # shellcheck disable=SC2034 # serialized by _write_overlay_env
+  qcom_modules=(alpha beta)
   mkdir -p "$root"
   # shellcheck disable=SC2329 # stubs for with_image_overlay
+  unshare() {
+    printf '%s\n' "$*" >>"$work/unshare.log"
+    while [[ $# -gt 0 && $1 == -* ]]; do
+      [[ $1 == --propagation ]] && shift
+      shift
+    done
+    "$@"
+  }
+  # shellcheck disable=SC2329
   mount() { return 0; }
   # shellcheck disable=SC2329
-  umount() { return 1; }
+  umount() { echo "unexpected umount" >&2; return 99; }
   # shellcheck disable=SC2329
-  mountpoint() { return 1; }
-  # shellcheck disable=SC2329
-  fail_oversize() { return 2; }
-  with_image_overlay fail_oversize
+  check_env() { [[ ${qcom_modules[1]} == beta ]] || return 1; return 2; }
+  with_image_overlay check_env
 ) >/dev/null 2>&1 || overlay_rc=$?
-(( overlay_rc == 2 )) || fail "with_image_overlay lost fatal exit status 2 on umount failure (got $overlay_rc)"
-# Verify N1x and Qualcomm splash builds actually invoke mkinitcpio with
+(( overlay_rc == 2 )) || fail "with_image_overlay lost fatal exit status 2 or array env (got $overlay_rc)"
+grep -Fq -- "--mount --propagation private --fork --pid --mount-proc --kill-child" "$work/unshare.log" ||
+  fail "with_image_overlay did not isolate mounts/PIDs via unshare: $(cat "$work/unshare.log")"
+# Verify RTX Spark and Qualcomm splash builds actually invoke mkinitcpio with
 # LOCALE=en_US.UTF-8, and verify Qualcomm quiet-efivars insertion with base
 # first, later, and absent.
-eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up N1x/ { if (/^# Set up N1x/) exit; print }' "$builder")"
+eval "$(sed -n '/^record_modprobe_blocks() {$/,/^}$/p' "$builder")"
+eval "$(awk '/^build_n1x_uki_stage\(\) \{$/,/^# Set up RTX Spark/ { if (/^# Set up RTX Spark/) exit; print }' "$builder")"
 eval "$(awk '/^build_qualcomm_uki_in\(\) \{$/,/^build_qualcomm_prebuilt_uki\(\) \{$/ { if (/^build_qualcomm_prebuilt_uki/) exit; print }' "$builder")"
 n1x_merged="$work/n1x-merged"
 n1x_out="$work/n1x-out"
-mkdir -p "$n1x_merged/etc/modprobe.d" "$n1x_merged/var/lib/omarchy-iso" "$n1x_out"
+mkdir -p "$n1x_merged/etc/modprobe.d" "$n1x_merged/usr/lib/modprobe.d" "$n1x_merged/var/lib/omarchy-iso" "$n1x_out"
+printf 'blacklist  nouveau\noptions nvidia_drm modeset=1\n' >"$n1x_merged/usr/lib/modprobe.d/nvidia-utils.conf"
 cat >"$n1x_merged/etc/mkinitcpio-prebuilt-uki.conf" <<'CONF'
 MODULES=(thunderbolt)
 HOOKS=(base udev omarchy-splash encrypt)
@@ -328,6 +357,10 @@ CONF
   # shellcheck disable=SC2329
   arch-chroot() {
     printf '%s\n' "$*" >>"$work/n1x-chroot.log"
+    if [[ ${2:-} == "lsinitcpio" ]]; then
+      printf 'usr/lib/modules/7.3.6-omarchy/kernel/drivers/video/nvidia-drm.ko.zst\n'
+      return 0
+    fi
     printf 'uki' >"$1/var/lib/omarchy-iso/prebuilt-uki-n1x.efi"
   }
   build_n1x_uki_stage "$n1x_merged" "$n1x_out"
@@ -335,7 +368,11 @@ CONF
 grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/n1x-chroot.log" ||
   fail "build_n1x_uki_stage did not invoke mkinitcpio with LOCALE=en_US.UTF-8: $(cat "$work/n1x-chroot.log")"
 grep -Fq "MODULES+=(nvidia)" "$n1x_merged/etc/mkinitcpio-prebuilt-uki-n1x.conf" ||
-  fail "build_n1x_uki_stage did not append N1x modules"
+  fail "build_n1x_uki_stage did not append RTX Spark modules"
+[[ $(cat "$n1x_out/prebuilt-uki-n1x.modprobe") == "blacklist nouveau" ]] ||
+  fail "build_n1x_uki_stage did not record RTX Spark modprobe blacklists"
+[[ $(cat "$n1x_out/prebuilt-uki-n1x.initrd-mods") == "nvidia_drm" ]] ||
+  fail "build_n1x_uki_stage did not record RTX Spark initrd modules"
 
 run_qcom_in_fixture() {
   local name=$1 hooks_line=$2
@@ -371,6 +408,7 @@ CONF
         *"modinfo -k"*) printf 'qcom_mod\t/m/qcom.ko\nearly_derived\t/m/early.ko\n' ;;
         *"ukify inspect"*) printf '.hwids:\n.dtbauto:\n' ;;
         *"mkinitcpio"*) printf 'uki' >"$1/var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi" ;;
+        *"lsinitcpio"*) printf 'usr/lib/modules/7.3.6-omarchy/kernel/drivers/bcma/bcma.ko.zst\n' ;;
       esac
     }
     BUILDER_DIR="$(dirname -- "$builder")"
@@ -385,6 +423,10 @@ grep -Fq "LOCALE=en_US.UTF-8 mkinitcpio" "$work/qcom-base-first-chroot.log" ||
   fail "build_qualcomm_uki_in did not invoke mkinitcpio with LOCALE=en_US.UTF-8"
 grep -Fq "early_derived" "$work/qcom-base-first-o/prebuilt-uki-qualcomm.modules" ||
   fail "build_qualcomm_uki_in dropped derived splash module"
+[[ -f "$work/qcom-base-first-o/prebuilt-uki-qualcomm.modprobe" ]] ||
+  fail "build_qualcomm_uki_in did not record prebuilt-uki-qualcomm.modprobe"
+[[ $(cat "$work/qcom-base-first-o/prebuilt-uki-qualcomm.initrd-mods") == "bcma" ]] ||
+  fail "build_qualcomm_uki_in did not record prebuilt-uki-qualcomm.initrd-mods"
 run_qcom_in_fixture "base-later" "HOOKS=(early base udev omarchy-splash encrypt)" ||
   fail "build_qualcomm_uki_in failed when base is not first"
 grep -Fq "HOOKS=(early base omarchy-quiet-efivars udev omarchy-splash encrypt)" "$work/qcom-base-later-m/etc/mkinitcpio-prebuilt-uki-qualcomm.conf" ||
@@ -405,3 +447,51 @@ fi
 grep -Fq 'bash /builder/build-try-layer.sh "$root" "$OMARCHY_TRY_LAYER" "${OMARCHY_TRY_CHANNEL:-stable}" "$effective_pacman_conf"' "$builder" ||
   fail "build-root-image.sh must pass effective_pacman_conf (with boot hooks masked) to build-try-layer.sh"
 echo "ok - build-root-image.sh writes no orphaned UKI preset and masks boot hooks for build-try-layer.sh"
+
+# Every Omarchy boot-image rebuild pacman hook must be masked in build-root-image.sh's
+# deferred_boot_hooks so pacstrap never tries to rebuild UKIs or Limine entries
+# inside the ESP-less root-image chroot.
+deferred_block=$(sed -n '/^deferred_boot_hooks=(/,/^)/p' "$builder")
+for hook in 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook; do
+  grep -Eq "^[[:space:]]+${hook//./\.}([[:space:]]|$)" <<<"$deferred_block" ||
+    fail "build-root-image.sh deferred_boot_hooks must mask $hook"
+done
+echo "ok - build-root-image.sh masks Omarchy boot-image rebuild pacman hooks"
+
+
+# record_uki_initrd_mods normalizes .ko* module names from lsinitcpio and fails
+# if lsinitcpio fails or returns no loadable modules.
+(
+  # shellcheck disable=SC2329 # stub for record_uki_initrd_mods
+  arch-chroot() {
+    case "${TEST_CASE:-ok}" in
+      ok)
+        printf '%s\n' \
+          "usr/lib/modules/7.3.6-omarchy/modules.dep" \
+          "usr/lib/modules/7.3.6-omarchy/kernel/arch/x86/crypto/aesni-intel.ko.zst" \
+          "usr/lib/modules/7.3.6-omarchy/kernel/drivers/bcma/bcma.ko.xz" \
+          "usr/lib/modules/7.3.6-omarchy/kernel/drivers/ssb/ssb.ko" \
+          "usr/lib/modules/7.3.6-omarchy/kernel/drivers/bcma/bcma.ko.zst" \
+          "etc/vconsole.conf"
+        ;;
+      empty)
+        printf 'etc/vconsole.conf\nusr/bin/busybox\n'
+        ;;
+      fail)
+        return 1
+        ;;
+    esac
+  }
+  record_uki_initrd_mods /fake /var/lib/omarchy-iso/prebuilt-uki.efi "$work/mods.out" ||
+    fail "record_uki_initrd_mods failed on valid lsinitcpio output"
+  [[ $(cat "$work/mods.out") == $'aesni_intel\nbcma\nssb' ]] ||
+    fail "record_uki_initrd_mods output mismatch: $(cat "$work/mods.out")"
+  if TEST_CASE=empty record_uki_initrd_mods /fake /var/lib/omarchy-iso/prebuilt-uki.efi "$work/mods-empty.out"; then
+    fail "record_uki_initrd_mods accepted an initrd listing with zero .ko modules"
+  fi
+  [[ ! -e "$work/mods-empty.out" ]] || fail "record_uki_initrd_mods left an empty output file"
+  if TEST_CASE=fail record_uki_initrd_mods /fake /var/lib/omarchy-iso/prebuilt-uki.efi "$work/mods-fail.out"; then
+    fail "record_uki_initrd_mods ignored lsinitcpio failure"
+  fi
+)
+echo "ok - record_uki_initrd_mods normalizes .ko* basenames and refuses empty or failed listings"

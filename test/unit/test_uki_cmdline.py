@@ -287,10 +287,27 @@ class PrebuiltUkiNameTest(unittest.TestCase):
             self.assertFalse(cmdline_fits(path, REAL))
 
             # read_cmdline must return None on OSError and on UKIs truncated past .cmdline.
-            from orchestrator.uki_cmdline import read_cmdline
+            from orchestrator.uki_cmdline import extract_initrd, read_cmdline
             self.assertIsNone(read_cmdline(Path(tmp) / "missing.efi"))
             path.write_bytes(orig[:-0x100])  # trims .initrd after intact .cmdline
             self.assertIsNone(read_cmdline(path))
+
+            # extract_initrd writes exact .initrd bytes, appends 4-byte-aligned
+            # extra CPIO when given, and refuses truncated/corrupt images without
+            # leaving a partial output file behind.
+            dest = Path(tmp) / "initrd.img"
+            self.assertFalse(extract_initrd(path, dest))
+            self.assertFalse(dest.exists())
+            path.write_bytes(orig)
+            self.assertTrue(extract_initrd(path, dest))
+            self.assertEqual(dest.read_bytes(), b"INITRD-BYTES-16b")
+
+            # Verify 4-byte padding when .initrd virtual_size is not a multiple of 4.
+            odd = bytearray(orig)
+            struct.pack_into("<I", odd, table + 40 * 2 + 8, 13)
+            path.write_bytes(bytes(odd))
+            self.assertTrue(extract_initrd(path, dest, extra_cpio=b"EXTRA"))
+            self.assertEqual(dest.read_bytes(), b"INITRD-BYTES-" + b"\x00\x00\x00" + b"EXTRA")
 
 
 if __name__ == "__main__":

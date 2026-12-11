@@ -298,6 +298,12 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
             deployed_bytes[deployed_info["rptr"]:deployed_info["rptr"] + deployed_info["rsize"]],
             base_bytes[base_initrd_info["rptr"]:base_initrd_info["rptr"] + base_initrd_info["rsize"]],
         )
+        wl = target / "usr/lib/modprobe.d/broadcom-wl-dkms.conf"
+        wl.parent.mkdir(parents=True, exist_ok=True)
+        wl.write_text("blacklist bcma\n")
+        calls_wl = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_wl))
+        self.assertFalse(any("--add-uki" in c for c in calls_wl))
 
     def test_failed_cmdline_embed_publishes_no_uki_and_cleans_staging(self):
         from orchestrator import uki_cmdline
@@ -404,7 +410,31 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         bodies = {
             "omarchy-n1x-input.conf": "MODULES+=(i2c_mt65xx i2c_hid_acpi)\n",
             "nvidia.conf": "MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n",
-            "omarchy-n1x-nvidia-firmware.conf": "add_firmware() { return 0; }\n",
+            "omarchy-n1x-nvidia-firmware.conf": (
+                "# N1x: the Blackwell GPU boots its GSP from the ga10x firmware. The nvidia\n"
+                "# module also lists Turing's (tu10x), which only Turing GPUs load: leave it out\n"
+                "# of the initramfs, about 32 MB. mkinitcpio sources this file again after the\n"
+                "# hooks run, so add_firmware is wrapped only once. It returns the status of the\n"
+                "# firmware it did add, which add_module reads to warn about missing firmware.\n"
+                "if declare -F add_firmware >/dev/null && ! declare -F _omarchy_n1x_add_firmware >/dev/null; then\n"
+                '  eval "_omarchy_n1x_$(declare -f add_firmware)"\n'
+                "  add_firmware() {\n"
+                "    local fw\n"
+                "    local -a kept=()\n"
+                "    local -i status=0\n"
+                "    for fw; do\n"
+                "      case $fw in\n"
+                "        nvidia/*/gsp_tu10x.bin | nvidia/*/ucodes_tu10x.bin) ;;\n"
+                '        *) kept+=("$fw") ;;\n'
+                "      esac\n"
+                "    done\n"
+                "    if ((${#kept[@]})); then\n"
+                '      _omarchy_n1x_add_firmware "${kept[@]}" || status=$?\n'
+                "    fi\n"
+                '    return "$status"\n'
+                "  }\n"
+                "fi\n"
+            ),
             "zz-omarchy-n1x-boot-brightness.conf": (
                 "_omarchy_n1x_hooks=()\n"
                 'for _omarchy_n1x_hook in "${HOOKS[@]}"; do\n'
@@ -433,12 +463,20 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modules").write_text(
             "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nMODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n"
         )
+        (target / "var/lib/omarchy-iso/prebuilt-uki-n1x.modprobe").write_text("blacklist nouveau\n")
+        nv = target / "usr/lib/modprobe.d/nvidia-utils.conf"
+        nv.parent.mkdir(parents=True, exist_ok=True)
+        nv.write_text("blacklist nouveau\n")
         with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
             calls = self._run_finalize(target)
         self.assertTrue(any("--add-uki" in c for c in calls))
         self.assertFalse(any("limine-mkinitcpio" in c for c in calls))
+        (target / "usr/lib/modprobe.d/extra.conf").write_text("blacklist bcma\n")
+        with mock.patch.object(phases_impl, "_installed_arm_platform", lambda _ctx: "n1x"):
+            calls_extra = self._run_finalize(target)
+        self.assertTrue(any("limine-mkinitcpio" in c for c in calls_extra))
 
-        # Any tampering inside an N1x drop-in (unset HOOKS, HOOKS=(), extra hook)
+        # Any tampering inside an RTX Spark drop-in (unset HOOKS, HOOKS=(), extra hook)
         # or adding an unrelated drop-in must rebuild.
         for label, fname, body in (
             ("tampered_input", "omarchy-n1x-input.conf", "MODULES+=(i2c_mt65xx i2c_hid_acpi)\nHOOKS+=(resume)\n"),
@@ -488,6 +526,13 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
                 'HOOKS=("${_omarchy_n1x_hooks[@]}")\n'
             )),
             ("n1x_sh_modules_wipe", "omarchy-n1x-input.conf", "MODULES=(i2c_mt65xx i2c_hid_acpi)\n"),
+            ("n1x_sh_fw_arbitrary_eval", "omarchy-n1x-nvidia-firmware.conf", "eval \"HOOKS+=(resume)\"\n"),
+            ("n1x_sh_fw_source", "omarchy-n1x-nvidia-firmware.conf", "source /etc/mkinitcpio.conf.d/extra.conf\n"),
+            ("n1x_sh_fw_hooks", "omarchy-n1x-nvidia-firmware.conf", "HOOKS+=(resume)\n"),
+            ("n1x_sh_fw_extra_eval_line", "omarchy-n1x-nvidia-firmware.conf", bodies["omarchy-n1x-nvidia-firmware.conf"].replace(
+                'eval "_omarchy_n1x_$(declare -f add_firmware)"\n',
+                'eval "_omarchy_n1x_$(declare -f add_firmware)"\n  eval "add_file /etc/extra"\n',
+            )),
         ):
             with self.subTest(n1x_contract=bad_label):
                 t3 = self._make_target()
@@ -568,7 +613,7 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
                 self.assertTrue(any("limine-mkinitcpio" in c for c in c_leg))
                 self.assertFalse(any("--add-uki" in c for c in c_leg))
 
-        # Missing zz-omarchy-n1x-boot-brightness.conf on N1x must rebuild.
+        # Missing zz-omarchy-n1x-boot-brightness.conf on RTX Spark must rebuild.
         t_n1x_missing = self._make_target()
         b_n1x = self._write_n1x_script(t_n1x_missing)
         (t_n1x_missing / "etc/mkinitcpio.conf.d/omarchy-n1x-input.conf").write_text(b_n1x["omarchy-n1x-input.conf"])
@@ -807,11 +852,11 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
 
         # Without prebuilt-uki-n1x.efi, finalize_limine_boot must not run _installed_arm_platform.
         t_no_n1x = self._make_target()
-        with mock.patch.object(phases_impl, "_installed_arm_platform", side_effect=AssertionError("must not probe N1x without artifact")):
+        with mock.patch.object(phases_impl, "_installed_arm_platform", side_effect=AssertionError("must not probe RTX Spark without artifact")):
             calls_no_n1x = self._run_finalize(t_no_n1x)
         self.assertTrue(any("--add-uki" in c for c in calls_no_n1x))
 
-        # Corrupted non-UTF-8 byte inside N1x or legacy .modules record must not silently
+        # Corrupted non-UTF-8 byte inside RTX Spark or legacy .modules record must not silently
         # disappear into a false match against a newly added module.
         t_n1x_corrupt = self._make_target()
         b_nc = self._write_n1x_script(t_n1x_corrupt)

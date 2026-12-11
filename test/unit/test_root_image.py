@@ -555,6 +555,23 @@ class FinishRootImageTest(unittest.TestCase):
             phases_impl._finish_root_image(self.ctx)
         self.assertEqual(self.calls, [])
 
+    def test_accepts_systemd_boot_or_limine_and_rejects_neither(self):
+        # Exercise ROOT_IMAGE_REQUIRED_PACKAGES directly instead of setUp's limine mock.
+        with mock.patch.object(phases_impl, "_root_image_required_packages",
+                               return_value=[*phases_impl.ROOT_IMAGE_REQUIRED_PACKAGES, "omarchy"]):
+            self.packages = {"omarchy-boot-systemd", "omarchy-keyring", "omarchy"}
+            phases_impl._finish_root_image(self.ctx)
+
+            self.calls.clear()
+            self.packages = {"limine", "omarchy-keyring", "omarchy"}
+            phases_impl._finish_root_image(self.ctx)
+
+            self.calls.clear()
+            self.packages = {"omarchy-keyring", "omarchy"}
+            with self.assertRaisesRegex(RuntimeError, "lacks required packages: limine or omarchy-boot-systemd"):
+                phases_impl._finish_root_image(self.ctx)
+            self.assertEqual(self.calls, [])
+
 
 class FakeUnitProc:
     """What Popen(systemd-run --wait --pipe ...) hands back."""
@@ -613,7 +630,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         staged = self.state_dir / "target-gnupg"
         self.assertEqual(
             cmd[8],
-            f"rm -rf {staged} && mkdir -m 700 -p {staged} && "
+            f"rm -rf {staged} && mkdir -m 755 -p {staged} && "
             f"pacman-key --gpgdir {staged} --init && "
             f"pacman-key --gpgdir {staged} "
             f"--populate-from {self.target}/usr/share/pacman/keyrings --populate archlinux omarchy",
@@ -700,9 +717,11 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"
-        (staged / "private-keys-v1.d").mkdir(parents=True)
+        private_dir = staged / "private-keys-v1.d"
+        private_dir.mkdir(parents=True)
+        private_dir.chmod(0o700)
         (staged / "pubring.gpg").write_bytes(b"pubring")
-        key_file = staged / "private-keys-v1.d" / "master.key"
+        key_file = private_dir / "master.key"
         key_file.write_bytes(b"secret")
         key_file.chmod(0o600)
         sock_path = staged / "S.gpg-agent"
@@ -721,7 +740,9 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
         self.assertEqual((existing / "pubring.gpg").read_bytes(), b"pubring")
         self.assertEqual((existing / "private-keys-v1.d" / "master.key").read_bytes(), b"secret")
-        self.assertEqual(existing.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((existing / "private-keys-v1.d").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((existing / "private-keys-v1.d" / "master.key").stat().st_mode & 0o777, 0o600)
         self.assertFalse((existing / "stale.txt").exists())
         self.assertFalse((existing / "S.gpg-agent").exists())
         self.assertFalse(staged.exists())
@@ -819,6 +840,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     ):
                         stack.enter_context(mock.patch.object(phases_impl, name))
                     stack.enter_context(mock.patch.object(phases_impl, "_platform_delta_packages", return_value=[]))
+                    stack.enter_context(mock.patch.object(phases_impl, "_sync_offline_target_db", side_effect=lambda *a: events.append("sync_offline_db")))
                     stack.enter_context(mock.patch.object(phases_impl, "_configure_limine_boot", side_effect=lambda *a: events.append("limine")))
                     stack.enter_context(mock.patch.object(phases_impl, "configure_keyboard", return_value=True))
                     stack.enter_context(mock.patch.object(phases_impl, "_start_target_keyring_init", side_effect=lambda c: events.append("start_keyring")))
@@ -835,6 +857,8 @@ class TargetKeyringUnitTest(unittest.TestCase):
                     phases_impl.arch_install_system(ctx)
 
                 self.assertLess(events.index("start_keyring"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("base_delta"))
+                self.assertLess(events.index("sync_offline_db"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("limine"))
                 self.assertLess(events.index("start_keyring"), events.index("create_users"))
                 self.assertNotIn("join_keyring", events)

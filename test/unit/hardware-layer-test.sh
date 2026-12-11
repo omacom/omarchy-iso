@@ -35,7 +35,7 @@ echo "ok - $count hardware layer file(s) load without running anything and name 
 # The Panther Lake layer, on fixtures shaped like a Dell XPS 16 (DA16260).
 # Omarchy's detectors stand in as functions.
 fixture() {
-  rm -rf "$work/proc" "$work/sys"
+  rm -rf "${work:?}/proc" "${work:?}/sys"
   mkdir -p "$work/proc" "$work/sys/bus/acpi/devices/OVTI08F4:00" "$work/sys/devices/platform"
   printf 'processor\t: 0\ncpu family\t: 6\nmodel\t\t: 204\n' >"$work/proc/cpuinfo"
   echo OVTI08F4 >"$work/sys/bus/acpi/devices/OVTI08F4:00/hid"
@@ -48,6 +48,7 @@ matches() {
     omarchy-hw-intel() { [[ ${NO_INTEL:-} != 1 ]]; }
     omarchy-battery-present() { [[ ${NO_BATTERY:-} != 1 ]]; }
     omarchy-hw-intel-sof() { [[ ${NO_SOF:-} != 1 ]]; }
+    omarchy-audio-tuning() { [[ $# == 1 && $1 == match && ${NO_TUNING:-} != 1 ]] && echo dell-xps-2026; }
     source "$1"
     layer_matches' _ "$layers/intel-ptl-ipu7.layer"
 }
@@ -62,6 +63,10 @@ KERNELS="linux-omarchy linux-lts" matches && fail "it matched with a second kern
 KERNELS="" matches && fail "it matched without being told the kernels"
 NO_BATTERY=1 matches && fail "it matched without a battery"
 NO_SOF=1 matches && fail "it matched without SOF audio"
+NO_TUNING=1 matches && fail "it matched without a speaker tuning"
+# shellcheck disable=SC2016 # expanded by the inner shell
+grep -qxF lsp-plugins-lv2 < <(bash -c 'source "$1" && printf "%s\n" "${layer_packages[@]}"' _ "$layers/intel-ptl-ipu7.layer") ||
+  fail "intel-ptl-ipu7.layer does not pre-pack lsp-plugins-lv2"
 sed -i 's/^model\t\t: 204/model\t\t: 189/' "$work/proc/cpuinfo"
 matches && fail "it matched a CPU model other than Panther Lake's"
 fixture
@@ -208,7 +213,7 @@ grep -Fq 'OMARCHY_HARDWARE_LAYERS="$build_cache_dir/airootfs/usr/share/omarchy-i
   fail "build-iso.sh does not pass the hardware layers to build-root-image.sh"
 cleanup=$(grep -n "^  # Only this build uses these; the installed system has no use for them.$" "$builder" | cut -d: -f1)
 packed=$(grep -n '^  build_hardware_layers$' "$builder" | cut -d: -f1)
-populated=$(grep -n '^  echo "Populating btrfs root image with' "$builder" | cut -d: -f1)
+populated=$(grep -n '^echo "Populating btrfs root image with' "$builder" | cut -d: -f1)
 [[ -n $cleanup && -n $packed && -n $populated ]] || fail "cannot find the build steps in build-root-image.sh"
 ((cleanup < packed && packed < populated)) || fail "the layers are not packed between the image's cleanup and its btrfs copy"
 echo "ok - build-iso.sh passes the layers, and they are packed from the image's final tree"

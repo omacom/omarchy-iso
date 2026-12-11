@@ -23,6 +23,9 @@ set -euo pipefail
 # layout is unexpected and live boots redo the work: slower, but not a build
 # failure, so warn instead of failing.
 if [[ -x /usr/lib/systemd/systemd-update-done ]]; then
+  if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    touch -m -d "@$SOURCE_DATE_EPOCH" /usr
+  fi
   /usr/lib/systemd/systemd-update-done
   echo "Stamped /etc/.updated and /var/.updated; live boots skip ldconfig, the journal catalog and sysusers."
 else
@@ -86,8 +89,18 @@ if [[ -d $fw ]]; then
     "$fw"/dpaa2 "$fw"/cxgb3 "$fw"/cxgb4 "$fw"/mellanox "$fw"/netronome "$fw"/liquidio \
     "$fw"/qed "$fw"/cavium "$fw"/intel/ice \
     "$fw"/dvb-* "$fw"/v4l-* "$fw"/intel/ipu* "$fw"/intel/vsc "$fw"/intel/irci* \
-    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/arm "$fw"/powervr "$fw"/nvidia/tegra* \
+    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/powervr "$fw"/nvidia/tegra* \
     "$fw"/amlogic "$fw"/cnm "$fw"/cadence "$fw"/ti-keystone "$fw"/microchip
+  if [[ -d $fw/arm ]]; then
+    # On --cix images (linux-omarchy-cix), keep arm/mali so panthor can load
+    # mali_csffw.bin after linlon_dp takes over the display; other images drop
+    # all of arm/.
+    if [[ $(cat "${OMARCHY_ISO_KERNEL_FILE:-/root/omarchy_kernel}" 2>/dev/null || true) == linux-omarchy-cix ]]; then
+      find "$fw/arm" -mindepth 1 -maxdepth 1 ! -name mali -exec rm -rf -- {} +
+    else
+      rm -rf "$fw/arm"
+    fi
+  fi
   if [[ -d $fw/qcom ]]; then
     zap_keep_list=${OMARCHY_QCOM_ZAP_MANIFEST:-/usr/share/omarchy-iso/qcom-live-zap.list}
     zap_keep_args=()
@@ -111,8 +124,11 @@ if [[ -d $fw ]]; then
 fi
 
 # Nobody reads documentation or compiles against headers in the installer, and
-# it speaks English only.
-rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include
+# it speaks English only. Drop build-time pacman.log and ldconfig aux-cache too.
+# shellcheck disable=SC2114 # runs inside the live ISO airootfs chroot to trim headers
+rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/gir-1.0 /usr/include \
+  /var/log/pacman.log /var/cache/ldconfig/aux-cache \
+  /etc/brlapi.key /etc/iscsi/initiatorname.iscsi /etc/nvme/hostid /etc/nvme/hostnqn
 find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name locale.alias -exec rm -rf {} +
 
 # kmscon draws the CJK installer with one face: Noto Sans Mono CJK, which lives

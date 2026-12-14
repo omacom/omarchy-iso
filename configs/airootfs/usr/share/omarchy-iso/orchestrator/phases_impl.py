@@ -7556,6 +7556,18 @@ def should_enroll_tpm2_disk_unlock(ctx: InstallContext) -> bool:
     return _has_tpm2_device()
 
 
+def _first_nonempty_line(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    if not output:
+        return ""
+    for line in output.splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
 def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
     """Enroll automatic hardware-bound TPM2+PIN LUKS2 unlock and stage the
     first-login recovery key for normal (non-deferred) installs on TPM2
@@ -7571,6 +7583,26 @@ def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
     if not (tool.is_file() or tool.is_symlink()):
         info("› target runtime has no omarchy-luks-tpm2; keeping passphrase unlock")
         return
+
+    hw_gate = ctx.target / "usr" / "bin" / "omarchy-hw-tpm2"
+    if hw_gate.is_file() or hw_gate.is_symlink():
+        gate = subprocess.run(
+            [
+                "arch-chroot",
+                str(ctx.target),
+                "env",
+                "OMARCHY_PATH=/usr/share/omarchy",
+                "/usr/bin/omarchy-hw-tpm2",
+                "--auto",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if gate.returncode != 0:
+            reason = _first_nonempty_line(gate.stderr) or f"exit {gate.returncode}"
+            info(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
+            return
 
     try:
         ok, reason = _deployed_initramfs_supports_tpm2(ctx)
@@ -7605,7 +7637,9 @@ def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
     if res.returncode == 0:
         info("› enrolled hardware-bound TPM2+PIN disk unlock and staged recovery key")
     else:
-        info(f"› TPM2+PIN disk unlock skipped (exit {res.returncode}); keeping passphrase unlock")
+        detail = _first_nonempty_line(res.stderr)
+        reason = f"exit {res.returncode}: {detail}" if detail else f"exit {res.returncode}"
+        info(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
 
 
 def _findmnt_value(path: Path, column: str) -> str | None:

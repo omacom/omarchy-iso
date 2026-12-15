@@ -191,6 +191,9 @@ for top, dirs, files in os.walk(live):
         dirs.clear()
         continue
     for name in files:
+        # systemd reads the ISO clock floor from this empty file's mtime.
+        if rel == "usr/lib" and name == "clock-epoch":
+            continue
         a, b = os.path.join(top, name), os.path.join(image, rel, name)
         candidates.append((a, b, os.lstat(a).st_size, None))
 

@@ -427,6 +427,14 @@ class DedupAndBuildIsoTest(unittest.TestCase):
             os.utime(live / "usr/share/fonts", (font_epoch, font_epoch))
             os.utime(live / "usr/share/fonts/TTF", (font_epoch, font_epoch))
             (live / "etc").mkdir(parents=True)
+            # Both clock files are empty. Only the live copy sets the ISO clock floor.
+            (live / "usr/lib").mkdir(parents=True)
+            for tree, epoch in ((image, 1700000000), (live, 1790000000)):
+                stamp = tree / "usr/lib/clock-epoch"
+                stamp.touch()
+                os.utime(stamp, (epoch, epoch))
+            for tree in (live, image):
+                (tree / "usr/lib/other-empty-file").touch()
             # Identical file outside KEEP -> must be deduplicated!
             (live / "usr/bin").mkdir(parents=True)
             (image / "usr/bin").mkdir(parents=True)
@@ -441,6 +449,9 @@ class DedupAndBuildIsoTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
+            self.assertTrue((live / "usr/lib/clock-epoch").is_file())
+            self.assertEqual((live / "usr/lib/clock-epoch").stat().st_mtime, 1790000000)
+            self.assertFalse((live / "usr/lib/other-empty-file").exists())
             self.assertFalse((live / "usr/bin/same").exists())
             self.assertTrue((live / "usr/bin/diff").exists())
             self.assertTrue((live / "usr/lib/firmware").is_dir())

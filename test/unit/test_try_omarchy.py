@@ -397,6 +397,33 @@ class LiveSystemLeavesTheMachineTest(unittest.TestCase):
 
 
 class DedupAndBuildIsoTest(unittest.TestCase):
+    def test_live_clock_uses_the_newer_empty_stamp(self):
+        py_src = re.search(r"python3 - .*?<<'PY'\n(.*?)\nPY", DEDUP.read_text(), re.S).group(1)
+        # 2026-12-02 mirror, 2026-12-03 signing key, 2026-12-08 keyring build.
+        iso, key, package = 1796220287, 1796336654, 1796772088
+        for live_epoch, image_epoch in ((iso, package), (package, iso), (package, package)):
+            with self.subTest(live=live_epoch, image=image_epoch), tempfile.TemporaryDirectory() as tmp:
+                live, image = Path(tmp) / "live", Path(tmp) / "image"
+                (live / "etc").mkdir(parents=True)
+                for tree, epoch in ((live, live_epoch), (image, image_epoch)):
+                    (tree / "usr/lib").mkdir(parents=True)
+                    for name in ("clock-epoch", "other-empty-file"):
+                        path = tree / "usr/lib" / name
+                        path.touch()
+                        os.utime(path, (epoch, epoch))
+                subprocess.run(
+                    ["python3", "-c", py_src, live, image, Path(tmp) / "pseudo"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                visible = live / "usr/lib/clock-epoch"
+                if not visible.exists():
+                    visible = image / "usr/lib/clock-epoch"
+                self.assertEqual(visible.stat().st_mtime, max(live_epoch, image_epoch))
+                self.assertGreater(visible.stat().st_mtime, key)
+                self.assertFalse((live / "usr/lib/other-empty-file").exists())
+
     def test_dedup_keeps_firmware_dbus_polkit_and_creates_missing_keep_dirs(self):
         text = DEDUP.read_text()
         for rel in ("usr/lib/firmware", "usr/share/fonts", "usr/share/dbus-1", "usr/share/polkit-1"):
@@ -427,14 +454,6 @@ class DedupAndBuildIsoTest(unittest.TestCase):
             os.utime(live / "usr/share/fonts", (font_epoch, font_epoch))
             os.utime(live / "usr/share/fonts/TTF", (font_epoch, font_epoch))
             (live / "etc").mkdir(parents=True)
-            # Both clock files are empty. Only the live copy sets the ISO clock floor.
-            (live / "usr/lib").mkdir(parents=True)
-            for tree, epoch in ((image, 1700000000), (live, 1790000000)):
-                stamp = tree / "usr/lib/clock-epoch"
-                stamp.touch()
-                os.utime(stamp, (epoch, epoch))
-            for tree in (live, image):
-                (tree / "usr/lib/other-empty-file").touch()
             # Identical file outside KEEP -> must be deduplicated!
             (live / "usr/bin").mkdir(parents=True)
             (image / "usr/bin").mkdir(parents=True)
@@ -449,9 +468,6 @@ class DedupAndBuildIsoTest(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            self.assertTrue((live / "usr/lib/clock-epoch").is_file())
-            self.assertEqual((live / "usr/lib/clock-epoch").stat().st_mtime, 1790000000)
-            self.assertFalse((live / "usr/lib/other-empty-file").exists())
             self.assertFalse((live / "usr/bin/same").exists())
             self.assertTrue((live / "usr/bin/diff").exists())
             self.assertTrue((live / "usr/lib/firmware").is_dir())

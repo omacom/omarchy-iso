@@ -121,6 +121,10 @@ def same(a, b):
     if not stat.S_ISREG(sa.st_mode) or sa.st_size != sb.st_size or xattrs(a) != xattrs(b):
         return False
     if sa.st_size == 0:
+        # archiso stamps the live copy with the mirror epoch. Let the
+        # root image supply a newer clock floor from its bundled keyrings.
+        if a == os.path.join(live, "usr/lib/clock-epoch"):
+            return sb.st_mtime_ns >= sa.st_mtime_ns
         return True
     with open(a, "rb", buffering=CMP_CHUNK) as fa, open(b, "rb", buffering=CMP_CHUNK) as fb:
         while True:
@@ -191,9 +195,6 @@ for top, dirs, files in os.walk(live):
         dirs.clear()
         continue
     for name in files:
-        # systemd reads the ISO clock floor from this empty file's mtime.
-        if rel == "usr/lib" and name == "clock-epoch":
-            continue
         a, b = os.path.join(top, name), os.path.join(image, rel, name)
         candidates.append((a, b, os.lstat(a).st_size, None))
 

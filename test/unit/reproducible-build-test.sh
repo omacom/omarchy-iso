@@ -65,18 +65,28 @@ grep -Fq 'SOURCE_DATE_EPOCH must be a non-negative integer' "$work/bad-epoch.out
   fail "build-iso.sh gave unexpected error for invalid SOURCE_DATE_EPOCH"
 echo "ok - build-iso.sh validates SOURCE_DATE_EPOCH"
 
-# Exercise the live clock stamp in a scratch root. Its mtime, not its
-# contents or the builder's wall clock, sets systemd's minimum boot time.
-customize="$ROOT/configs/airootfs/root/customize_airootfs.sh"
-mkdir -p "$work/live/usr/lib"
-sed -n 's|^  touch \(.*\) /usr/lib/clock-epoch$|touch \1 usr/lib/clock-epoch|p' "$customize" >"$work/stamp-clock.sh"
+# An offline ISO can contain an Omarchy key created after mirror /lastsync.
+# Exercise the same stamp, clamp and mkfs epoch selection as the builder.
 (
-  cd "$work/live"
-  SOURCE_DATE_EPOCH=$EPOCH bash "$work/stamp-clock.sh"
-)
-[[ $(stat -c %Y "$work/live/usr/lib/clock-epoch") == "$EPOCH" ]] ||
-  fail "the live clock epoch differs from SOURCE_DATE_EPOCH"
-echo "ok - the live system has the ISO epoch as a clock floor"
+  stage="$work/clock"
+  mkdir -p "$stage/usr/lib"
+  for fn in stamp_root_clock clamp_root_mtimes mkfs_root_epoch; do
+    eval "$(sed -n "/^${fn}() {$/,/^}$/p" "$ROOT/builder/build-root-image.sh")"
+  done
+  export SOURCE_DATE_EPOCH=1796220287
+  for entry in archlinux:1695000000 archlinuxarm:1700000000 omarchy:1796772088; do
+    dir="$stage/var/lib/pacman/local/${entry%:*}-keyring-1-1"
+    mkdir -p "$dir"
+    printf '%%BUILDDATE%%\n%s\n' "${entry#*:}" >"$dir/desc"
+  done
+  stamp_root_clock "$stage" || exit 1
+  clamp_root_mtimes "$stage" 1796220287 || exit 1
+  [[ $(stat -c %Y "$stage/usr/lib/clock-epoch") == 1796772088 ]] || exit 1
+  [[ $(mkfs_root_epoch "$stage") == 1796772088 ]] || exit 2
+  SOURCE_DATE_EPOCH=1798000000 stamp_root_clock "$stage"
+  [[ $(stat -c %Y "$stage/usr/lib/clock-epoch") == 1798000000 ]] || exit 3
+) || fail "the root image lost the newer of the ISO and keyring dates"
+echo "ok - the root clock floor covers signing keys newer than the mirror"
 
 # 3. builder/index-offline-mirror.sh produces deterministic gzip-timestamp-free DBs
 # across differing input file mtimes.

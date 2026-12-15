@@ -991,6 +991,25 @@ sanitize_pacman_log() {
     "$log"
 }
 
+# The mirror's /lastsync can predate a signing key in a bundled keyring.
+# Give systemd a floor from the packages pacstrap actually installed. Keep
+# it in the lower Btrfs image because mksquashfs clamps live file mtimes
+# to SOURCE_DATE_EPOCH. The installed system benefits on its first boot too.
+stamp_root_clock() {
+  local target_root=$1 epoch=${SOURCE_DATE_EPOCH:-} desc built
+  [[ -n $epoch ]] || return 0
+  for desc in "$target_root"/var/lib/pacman/local/{archlinux,archlinuxarm,omarchy}-keyring-*/desc; do
+    [[ -f $desc ]] || continue
+    built=$(awk '$0 == "%BUILDDATE%" { getline; print; exit }' "$desc")
+    [[ $built =~ ^[0-9]+$ ]] || { echo "Invalid keyring build date in $desc" >&2; return 1; }
+    if (( built > epoch )); then
+      epoch=$built
+    fi
+  done
+  # Match archiso's empty 0644 file so the live layer can deduplicate it.
+  (umask 022; touch -m -d "@$epoch" "$target_root/usr/lib/clock-epoch")
+}
+
 # Clamp entries created or modified during this build to SOURCE_DATE_EPOCH
 # before shrinking so build-time files and directories carry deterministic
 # mtimes without altering packaged files' .MTREE mtimes (pacman -Qkk).
@@ -1001,7 +1020,8 @@ clamp_root_mtimes() {
   if [[ -n $build_start ]] && (( build_start > cutoff )); then
     cutoff=$build_start
   fi
-  find "$target_root" -depth -newermt "@$cutoff" -exec touch -h -m -d "@$SOURCE_DATE_EPOCH" {} +
+  find "$target_root" -depth -newermt "@$cutoff" ! -path "$target_root/usr/lib/clock-epoch" \
+    -exec touch -h -m -d "@$SOURCE_DATE_EPOCH" {} +
 }
 
 # Derive a deterministic UUIDv5 for the root Btrfs filesystem from
@@ -1737,6 +1757,7 @@ join_prebuilt_boot_images() {
 join_stage_consumers
 join_prebuilt_boot_images "$stage"
 
+stamp_root_clock "$stage"
 clamp_root_mtimes "$stage" "$build_start_epoch"
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   touch -h -m -d "@$SOURCE_DATE_EPOCH" "$stage" "$stage_parent"

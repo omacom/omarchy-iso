@@ -9,13 +9,6 @@
 
 set -euo pipefail
 
-# A missing RTC can leave the offline installer at systemd's build date,
-# before a trusted key on the stick was created. Give PID 1 the ISO epoch
-# as a lower bound before either path runs pacman-key --populate.
-if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
-  touch -m -d "@$SOURCE_DATE_EPOCH" /usr/lib/clock-epoch
-fi
-
 # Stamp the ConditionNeedsUpdate= markers before anything below can exit early.
 # pacstrap leaves /etc newer than the ld.so.cache, the journal catalog and the
 # sysusers stamp it just wrote, so on every live boot systemd re-runs

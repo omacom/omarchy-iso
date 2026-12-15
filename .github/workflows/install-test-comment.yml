@@ -130,7 +130,15 @@ jobs:
             }
           fi
 
-          ./test/install-test-comment "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$CONCLUSION" "$RUN_URL" "$HEAD_SHA" >"$RUNNER_TEMP/comment.md"
+          # Compress inline screendumps to WebP when webp is available so the
+          # self-contained HTML artifact stays compact across repeated pushes.
+          if ! command -v cwebp >/dev/null 2>&1; then
+            if ! (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends webp >/dev/null); then
+              echo "::warning::Could not install webp; falling back to PNG embedding"
+            fi
+          fi
+
+          env -u GH_TOKEN ./test/install-test-comment --html "$RUNNER_TEMP/artifact.html" "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$CONCLUSION" "$RUN_URL" "$HEAD_SHA" >"$RUNNER_TEMP/comment.md"
 
           existing_json=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
             | jq -cs 'map(.[]) | map(select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- omarchy-install-test -->")))) | .[0] // {}')
@@ -141,11 +149,24 @@ jobs:
             echo "PR #$pr already has results from newer run $prev_run for ${HEAD_SHA:0:8}; not commenting"
             exit 0
           fi
-          [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
-            { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
-          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .run_attempt)
-          [ "$ATTEMPT" -eq "$current_attempt" ] ||
-            { echo "Run $RUN_ID has moved to attempt $current_attempt (this event is attempt $ATTEMPT); not commenting"; exit 0; }
+          check_fresh() {
+            [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
+              { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
+            current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .run_attempt)
+            [ "$ATTEMPT" -eq "$current_attempt" ] ||
+              { echo "Run $RUN_ID has moved to attempt $current_attempt (this event is attempt $ATTEMPT); not commenting"; exit 0; }
+          }
+          check_fresh
+          if art_num=$(gh api -X PUT "repos/$REPO/pulls/$pr/artifacts/install-test" \
+            -f type=embedded_html -f commit_oid="$HEAD_SHA" \
+            -F body=@"$RUNNER_TEMP/artifact.html" -q '.number // empty'); then
+            if [[ $art_num =~ ^[0-9]+$ ]]; then
+              sed -i "\$s|\$| · [Artifact](https://github.com/$REPO/pull/$pr/artifacts/$art_num)|" "$RUNNER_TEMP/comment.md"
+            fi
+          else
+            echo "::warning::Could not publish HTML pull request artifact; posting PR comment without artifact link"
+          fi
+          check_fresh
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$RUNNER_TEMP/comment.md" >/dev/null
           else

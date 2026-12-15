@@ -254,6 +254,28 @@ class InstallTestHtmlArtifactTests(unittest.TestCase):
         else:
             self.assertEqual(mime, "image/png")
 
+    def test_early_scenario_failure_selects_failing_scenario_log_not_later_passing_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            pr, base = work / "pr", work / "base"
+            base.mkdir()
+            folder = populate_arch(pr, "x86_64", 15, build_s="70.0", install_s=15.0, phase1_s=4.0, phase2_s=2.0, fb_s="2.0", eb_s="2.0", rgb=(10, 20, 30), failure_shot=False)
+            (folder / "status").write_text("failure\n", encoding="utf-8")
+            boot_dir = next(folder.rglob("20261215-120000-boot"))
+            desk_dir = next(folder.rglob("20261215-120100-desktop"))
+            (boot_dir / "failure-boot.png").write_bytes(make_png(16, 10, (200, 10, 10)))
+            (boot_dir / "serial.log").write_text("EARLY_BOOT_FAILURE\n", encoding="utf-8")
+            (desk_dir / "serial.log").write_text("LATER_DESKTOP_OK\n", encoding="utf-8")
+            html_out = work / "early.html"
+            subprocess.run(
+                [str(SCRIPT), "--html", str(html_out), str(pr), str(base), "failure", "https://github.com/omacom/omarchy-iso/actions/runs/15", "abcdef1234567890"],
+                check=True, capture_output=True, text=True,
+            )
+            doc = html_out.read_text(encoding="utf-8")
+            self.assertIn("20261215-120000-boot/serial.log", doc)
+            self.assertIn("EARLY_BOOT_FAILURE", doc)
+            self.assertNotIn("LATER_DESKTOP_OK", doc)
+
     def test_workflow_publishes_embedded_html_without_extra_permissions(self) -> None:
         wf = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("--html", wf)

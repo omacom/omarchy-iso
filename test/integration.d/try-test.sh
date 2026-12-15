@@ -75,7 +75,7 @@ seat_session() {
     done' </dev/null
 }
 
-# End the desktop session with $1, as Omarchy's Logout does (uwsm stop). The
+# End the desktop session with $1, as Omarchy's Logout does (omarchy-system-session stop, or uwsm stop on older releases). The
 # login screen follows, and Enter logs the Try user, who has no password, in
 # again. A killed Hyprland would not reach it: Hyprland's crash recovery
 # restarts it inside the same session.
@@ -255,7 +255,8 @@ check "the timezone is the one geo.omarchy.org gives" try_ssh \
   'for i in 1 2 3 4 5; do geo=$(curl -fsS --max-time 10 https://geo.omarchy.org/ | jq -r ".timezone // empty") && [ -n "$geo" ] && break; sleep 3; done; [ -n "$geo" ] && timeout 90 bash -c "until [ \"\$(readlink -f /etc/localtime)\" = \"/usr/share/zoneinfo/\$1\" ]; do sleep 2; done" _ "$geo"'
 check "no lock is asked for before a suspend" try_ssh \
   '[ "$(systemctl --user show -p ConditionResult --value omarchy-sleep-lock.service)" = no ]'
-check "a logout comes back at the login screen, and Enter logs in again" relogin_after 'uwsm stop'
+check "a logout comes back at the login screen, and Enter logs in again" \
+  relogin_after 'if command -v omarchy-system-session >/dev/null; then omarchy-system-session stop; else uwsm stop; fi'
 # Nothing waits for the keyring at boot; wait for it here.
 check "the session made its own pacman keyring" try_ssh \
   'timeout 120 bash -c "while systemctl is-active -q omarchy-try-keyring; do sleep 1; done" && [ "$(systemctl show -p Result --value omarchy-try-keyring)" = success ]'

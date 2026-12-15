@@ -529,3 +529,32 @@ printf 'A-amd' >"$work/ucode/fw/amd-ucode/microcode_amd.bin"
 [[ $(cat "$work/ucode/early/kernel/x86/microcode/AuthenticAMD.bin") == "A-amdB-amd" ]] ||
   fail "microcode hook did not concatenate AMD blobs in LC_ALL=C order"
 echo "ok - live initramfs microcode hook concatenates blobs in sorted order"
+
+# 17. builder/build-root-image.sh stamps /usr/lib/clock-epoch to SOURCE_DATE_EPOCH
+# before clamp_root_mtimes so the installed system gets the same boot clock floor
+# as mkarchiso and dedup-airootfs.sh deduplicates the identical live copy cleanly.
+awk '
+  /^stamp_clock_epoch "\$stage"$/ { stamped = NR }
+  /^clamp_root_mtimes "\$stage" "\$build_start_epoch"$/ { clamped = NR }
+  END { exit !(stamped && clamped && stamped < clamped) }
+' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must call stamp_clock_epoch before clamp_root_mtimes"
+(
+  stage="$work/clock-epoch"
+  mkdir -p "$stage/usr/lib"
+  for fn in stamp_clock_epoch clamp_root_mtimes; do
+    fn_body=$(sed -n "/^${fn}() {$/,/^}$/p" "$ROOT/builder/build-root-image.sh")
+    [[ -n $fn_body ]] || exit 1
+    eval "$fn_body"
+  done
+  (unset SOURCE_DATE_EPOCH; stamp_clock_epoch "$stage")
+  [[ ! -e "$stage/usr/lib/clock-epoch" ]] || exit 2
+  build_start=$(( $(date +%s) - 1 ))
+  (umask 077; SOURCE_DATE_EPOCH="$EPOCH" stamp_clock_epoch "$stage")
+  SOURCE_DATE_EPOCH="$EPOCH" clamp_root_mtimes "$stage" "$build_start"
+  [[ -f "$stage/usr/lib/clock-epoch" && ! -s "$stage/usr/lib/clock-epoch" ]] || exit 3
+  [[ $(stat -c %a "$stage/usr/lib/clock-epoch") == 644 ]] || exit 4
+  [[ $(stat -c %Y "$stage/usr/lib/clock-epoch") == "$EPOCH" ]] || exit 5
+  [[ $(stat -c %Y "$stage/usr/lib") == "$EPOCH" ]] || exit 6
+) || fail "stamp_clock_epoch did not write a deterministic 0644 /usr/lib/clock-epoch"
+echo "ok - build-root-image.sh stamps deterministic /usr/lib/clock-epoch"

@@ -65,6 +65,19 @@ grep -Fq 'SOURCE_DATE_EPOCH must be a non-negative integer' "$work/bad-epoch.out
   fail "build-iso.sh gave unexpected error for invalid SOURCE_DATE_EPOCH"
 echo "ok - build-iso.sh validates SOURCE_DATE_EPOCH"
 
+# Exercise the live clock stamp in a scratch root. Its mtime, not its
+# contents or the builder's wall clock, sets systemd's minimum boot time.
+customize="$ROOT/configs/airootfs/root/customize_airootfs.sh"
+mkdir -p "$work/live/usr/lib"
+sed -n 's|^  touch \(.*\) /usr/lib/clock-epoch$|touch \1 usr/lib/clock-epoch|p' "$customize" >"$work/stamp-clock.sh"
+(
+  cd "$work/live"
+  SOURCE_DATE_EPOCH=$EPOCH bash "$work/stamp-clock.sh"
+)
+[[ $(stat -c %Y "$work/live/usr/lib/clock-epoch") == "$EPOCH" ]] ||
+  fail "the live clock epoch differs from SOURCE_DATE_EPOCH"
+echo "ok - the live system has the ISO epoch as a clock floor"
+
 # 3. builder/index-offline-mirror.sh produces deterministic gzip-timestamp-free DBs
 # across differing input file mtimes.
 make_pkg() {

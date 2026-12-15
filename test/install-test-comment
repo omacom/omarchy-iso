@@ -326,15 +326,15 @@ def parse_phase_list(data: dict, label: str) -> list[dict]:
     return parsed
 
 
-def render_phase_section(summary_label: str, pr_data: dict | None, base_data: dict | None, *, optional: bool = False) -> list[str]:
+def collect_phase_rows(summary_label: str, pr_data: dict | None, base_data: dict | None, *, optional: bool = False) -> tuple[list[dict], int]:
     if pr_data is None:
-        return []
+        return [], 0
     try:
         pr_phases = parse_phase_list(pr_data, "PR")
     except (ValueError, DecimalException):
         if optional:
             warn(f"ignoring invalid optional PR phase list ({summary_label})")
-            return []
+            return [], 0
         raise
     base_phases: list[dict] = []
     if base_data is not None:
@@ -349,7 +349,7 @@ def render_phase_section(summary_label: str, pr_data: dict | None, base_data: di
     base_map = {e["name"]: (e["elapsed"], e["steps"]) for e in base_phases}
     all_names = list(dict.fromkeys([e["name"] for e in pr_phases] + [e["name"] for e in base_phases]))
 
-    rows: list[str] = []
+    items: list[dict] = []
     omitted = 0
     for raw_name in all_names:
         this, pr_steps = pr_map.get(raw_name, (None, []))
@@ -366,16 +366,39 @@ def render_phase_section(summary_label: str, pr_data: dict | None, base_data: di
         if not is_nonzero_tenth(this) and not is_nonzero_tenth(was) and not visible_steps:
             omitted += 1
             continue
-        rows.append(f"| {sanitize_name(raw_name)} | {fmt_seconds(this)} | {fmt_seconds(was)} | {fmt_delta(this, was, PHASE_THRESH)} |")
+        items.append({
+            "name": sanitize_name(raw_name),
+            "is_step": False,
+            "parallel": False,
+            "pr": this,
+            "base": was,
+            "pr_text": fmt_seconds(this),
+            "base_text": fmt_seconds(was),
+            "delta": fmt_delta(this, was, PHASE_THRESH),
+        })
         for s_raw, s_this, s_was, pr_par, base_par in visible_steps:
             shared_par = (pr_par and base_par) or (s_this is not None and s_was is None and pr_par) or (s_this is None and s_was is not None and base_par)
-            suffix = " (parallel)" if shared_par else ""
-            this_txt = f"{fmt_seconds(s_this)}{' (parallel)' if pr_par and not shared_par and s_this is not None else ''}"
-            was_txt = f"{fmt_seconds(s_was)}{' (parallel)' if base_par and not shared_par and s_was is not None else ''}"
-            rows.append(f"| ↳ {sanitize_name(s_raw)}{suffix} | {this_txt} | {was_txt} | {fmt_delta(s_this, s_was, PHASE_THRESH)} |")
+            items.append({
+                "name": sanitize_name(s_raw),
+                "is_step": True,
+                "parallel": shared_par,
+                "pr": s_this,
+                "base": s_was,
+                "pr_text": f"{fmt_seconds(s_this)}{' (parallel)' if pr_par and not shared_par and s_this is not None else ''}",
+                "base_text": f"{fmt_seconds(s_was)}{' (parallel)' if base_par and not shared_par and s_was is not None else ''}",
+                "delta": fmt_delta(s_this, s_was, PHASE_THRESH),
+            })
+    return items, omitted
 
-    if not rows:
+
+def render_phase_section(summary_label: str, items: list[dict], omitted: int) -> list[str]:
+    if not items:
         return []
+    rows = []
+    for item in items:
+        prefix = "↳ " if item["is_step"] else ""
+        suffix = " (parallel)" if item["parallel"] else ""
+        rows.append(f"| {prefix}{item['name']}{suffix} | {item['pr_text']} | {item['base_text']} | {item['delta']} |")
     out = [
         "", f"<details><summary>{summary_label}</summary>", "",
         "| Phase | This PR | quattro | vs quattro |", "| --- | ---: | ---: | ---: |", *rows,
@@ -397,28 +420,48 @@ def resolve_leg(folder: Path | None, job: tuple[int, str] | None, max_att: int, 
     return (None, j_conc) if (folder is not None and j_att > attempt_of(folder.name)) else (folder, j_conc)
 
 
+def write_markdown_artifact(artifact_dir: Path, report: dict) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import install_test_markdown_artifact  # noqa: PLC0415
+    install_test_markdown_artifact.write_markdown_artifact(artifact_dir, report)
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 6:
-        sys.stderr.write("Usage: install-test-comment <pr_artifacts> <quattro_artifacts> <conclusion> <run_url> <head_sha>\n")
+    args = list(argv[1:])
+    artifact_dir: Path | None = None
+    if len(args) >= 2 and args[0] == "--artifact-dir":
+        artifact_dir = Path(args[1])
+        args = args[2:]
+    if len(args) != 5:
+        sys.stderr.write("Usage: install-test-comment [--artifact-dir <dir>] <pr_artifacts> <quattro_artifacts> <conclusion> <run_url> <head_sha>\n")
         return 2
 
-    pr_dir, base_dir = Path(argv[1]), Path(argv[2])
-    conclusion, run_url, head_sha = argv[3], argv[4], argv[5]
+    pr_dir, base_dir = Path(args[0]), Path(args[1])
+    conclusion, run_url, head_sha = args[2], args[3], args[4]
     jobs, max_att, has_jobs = load_jobs(pr_dir / "jobs.tsv")
 
-    pr_f, pr_e, enc_status, arch_status = {}, {}, {}, {}
+    pr_f, pr_e, default_status, enc_status, arch_status = {}, {}, {}, {}, {}
     for a in ("x86_64", "aarch64"):
-        pr_f[a], d_st = resolve_leg(find_folder(pr_dir, a), jobs.get(DEFAULT_JOB_NAME[a]), max_att, has_jobs)
+        pr_f[a], default_status[a] = resolve_leg(find_folder(pr_dir, a), jobs.get(DEFAULT_JOB_NAME[a]), max_att, has_jobs)
         pr_e[a], enc_status[a] = (
             resolve_leg(find_folder(pr_dir, a, encrypted=True), jobs.get("x86_64: encrypted"), max_att, has_jobs)
             if a == "x86_64" else (None, "")
         )
         arch_jobs = [conc for name, (_att, conc) in jobs.items() if name.startswith(f"{a}: ")]
-        arch_status[a] = worst_status(arch_jobs) if arch_jobs else worst_status([d_st, enc_status[a]])
+        arch_status[a] = worst_status(arch_jobs) if arch_jobs else worst_status([default_status[a], enc_status[a]])
+    failed_jobs = sorted(
+        (name, conc) for name, (_att, conc) in jobs.items() if conc in FAILURE_STATUSES
+    )
 
     arches = [a for a in ("x86_64", "aarch64") if pr_f[a] is not None or pr_e[a] is not None or arch_status[a]]
     status = "passed" if conclusion == "success" else f"**{conclusion}**"
     if not arches:
+        if artifact_dir is not None:
+            write_markdown_artifact(artifact_dir, {
+                "arches": [], "conclusion": conclusion, "run_url": run_url, "head_sha": head_sha,
+                "arch_status_text": {}, "default_status": {}, "failed_jobs": failed_jobs, "summary_rows": [], "notes": [],
+                "phase_sections": [], "pr_folders": {}, "base_folders": {},
+            })
         sys.stdout.write(f"<!-- omarchy-install-test -->\n### Install test {status}\n\n"
                          f"No completed architecture results for this attempt.\n\n[Run]({run_url}) · {head_sha[:8]}\n")
         return 0
@@ -469,6 +512,7 @@ def main(argv: list[str]) -> int:
     ]
 
     shown: set[str] = set()
+    summary_rows: list[dict] = []
     for label, always, render_cell, getter in rows:
         vals = [(a, getter(pr_f[a], pr_e[a], pr_t[a], pr_et[a], pr_d[a]),
                  getter(base_f[a], base_e[a], base_t[a], base_et[a], base_d[a])) for a in arches]
@@ -476,7 +520,9 @@ def main(argv: list[str]) -> int:
         if not always and not enc_fail and all(t is None and w is None for _, t, w in vals):
             continue
         shown.add(label)
-        cells = "".join(f" {v} | {d} |" for a, t, w in vals for v, d in [render_cell(a, t, w)])
+        rendered = {a: render_cell(a, t, w) for a, t, w in vals}
+        summary_rows.append({"label": label, "cells": rendered})
+        cells = "".join(f" {rendered[a][0]} | {rendered[a][1]} |" for a in arches)
         lines.append(f"| {label} |{cells}")
 
     notes = ["OS boots sum `systemd-analyze`'s loader, initrd (when present), kernel, and userspace startup time, without the VM's firmware."]
@@ -486,10 +532,35 @@ def main(argv: list[str]) -> int:
         notes.append("Login timings start right before password submit over SSH: Login to desktop stops at visible bar with startup cover gone; Login to settled desktop waits for `omarchy-provision-first-run`.")
     lines.extend(["", " ".join(notes)])
 
+    phase_sections: list[dict] = []
     for arch in arches:
-        lines.extend(render_phase_section(f"Install phases, {arch}", pr_t[arch], base_t[arch]))
+        title = f"Install phases, {arch}"
+        p_rows, p_omit = collect_phase_rows(title, pr_t[arch], base_t[arch])
+        if p_rows:
+            phase_sections.append({"arch": arch, "title": title, "rows": p_rows, "omitted": p_omit})
+            lines.extend(render_phase_section(title, p_rows, p_omit))
+        enc_title = f"Install phases, {arch} (encrypted)"
         enc_base = None if enc_status[arch] in FAILURE_STATUSES else base_et[arch]
-        lines.extend(render_phase_section(f"Install phases, {arch} (encrypted)", pr_et[arch], enc_base, optional=True))
+        e_rows, e_omit = collect_phase_rows(enc_title, pr_et[arch], enc_base, optional=True)
+        if e_rows:
+            phase_sections.append({"arch": arch, "title": enc_title, "rows": e_rows, "omitted": e_omit})
+            lines.extend(render_phase_section(enc_title, e_rows, e_omit))
+
+    if artifact_dir is not None:
+        write_markdown_artifact(artifact_dir, {
+            "arches": arches,
+            "conclusion": conclusion,
+            "run_url": run_url,
+            "head_sha": head_sha,
+            "arch_status_text": {a: format_status(arch_status[a]) for a in arches},
+            "default_status": default_status,
+            "failed_jobs": failed_jobs,
+            "summary_rows": summary_rows,
+            "notes": notes,
+            "phase_sections": phase_sections,
+            "pr_folders": pr_f,
+            "base_folders": base_f,
+        })
 
     lines.extend(["", f"[Run]({run_url}) · {head_sha[:8]}"])
     sys.stdout.write("\n".join(lines) + "\n")

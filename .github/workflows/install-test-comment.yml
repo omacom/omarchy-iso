@@ -13,8 +13,11 @@ on:
     workflows: ["Install test"]
     types: [completed]
 
+# contents: write is required by gh-pr-artifact's GitHub Actions upload-grant
+# flow when attaching screenshots to a Markdown pull request artifact.
 permissions:
   actions: read
+  contents: write
   pull-requests: write
 
 jobs:
@@ -130,7 +133,7 @@ jobs:
             }
           fi
 
-          ./test/install-test-comment "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$CONCLUSION" "$RUN_URL" "$HEAD_SHA" >"$RUNNER_TEMP/comment.md"
+          env -u GH_TOKEN ./test/install-test-comment --artifact-dir "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$CONCLUSION" "$RUN_URL" "$HEAD_SHA" >"$RUNNER_TEMP/comment.md"
 
           existing_json=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
             | jq -cs 'map(.[]) | map(select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- omarchy-install-test -->")))) | .[0] // {}')
@@ -141,11 +144,45 @@ jobs:
             echo "PR #$pr already has results from newer run $prev_run for ${HEAD_SHA:0:8}; not commenting"
             exit 0
           fi
-          [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
-            { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
-          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .run_attempt)
-          [ "$ATTEMPT" -eq "$current_attempt" ] ||
-            { echo "Run $RUN_ID has moved to attempt $current_attempt (this event is attempt $ATTEMPT); not commenting"; exit 0; }
+          check_fresh() {
+            [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
+              { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
+            current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .run_attempt)
+            [ "$ATTEMPT" -eq "$current_attempt" ] ||
+              { echo "Run $RUN_ID has moved to attempt $current_attempt (this event is attempt $ATTEMPT); not commenting"; exit 0; }
+          }
+          check_fresh
+
+          # Download pinned gh-pr-artifact v0.5.1 (linux-amd64) and verify SHA256.
+          # Publish failures warn without blocking the PR comment.
+          publish_artifact() {
+            local bin="$RUNNER_TEMP/gh-pr-artifact"
+            curl -fsSL "https://github.com/github/gh-pr-artifact/releases/download/v0.5.1/linux-amd64" -o "$bin" || return 1
+            printf '36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126  %s\n' "$bin" | sha256sum -c - >/dev/null || return 1
+            chmod +x "$bin" || return 1
+            local attach_args=() rel
+            if [ -s "$RUNNER_TEMP/artifact/attachments.txt" ]; then
+              while IFS= read -r rel; do
+                [ -n "$rel" ] || continue
+                attach_args+=(--attach "$RUNNER_TEMP/artifact/$rel")
+              done <"$RUNNER_TEMP/artifact/attachments.txt"
+            fi
+            "$bin" publish "$pr" -R "$REPO" \
+              --name install-test --commit "$HEAD_SHA" \
+              --body-file "$RUNNER_TEMP/artifact/install-test.md" \
+              "${attach_args[@]}"
+          }
+          art_tsv=""
+          if art_tsv=$(publish_artifact); then
+            :
+          else
+            echo "::warning::Could not publish Markdown pull request artifact (or an attachment failed); continuing to PR comment"
+          fi
+          art_num=$(awk -F'\t' 'NR == 1 { print $2 }' <<<"$art_tsv")
+          if [[ $art_num =~ ^[0-9]+$ ]]; then
+            sed -i "\$s|\$| · [Artifact](https://github.com/$REPO/pull/$pr/artifacts/$art_num)|" "$RUNNER_TEMP/comment.md"
+          fi
+          check_fresh
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$RUNNER_TEMP/comment.md" >/dev/null
           else

@@ -206,6 +206,27 @@ class InstallTestMarkdownArtifactTests(unittest.TestCase):
             self.assertIn("x86_64: default-hibernate", md)
             self.assertNotIn("x86 serial boot log", md)
 
+    def test_early_scenario_failure_selects_failing_scenario_log_not_later_passing_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            pr, base, art_dir = work / "pr", work / "base", work / "artifact"
+            base.mkdir()
+            folder = populate_arch(pr, "x86_64", 15, build_s="70.0", install_s=15.0, phase1_s=4.0, phase2_s=2.0, fb_s="2.0", eb_s="2.0", rgb=(10, 20, 30), failure_shot=False)
+            (folder / "status").write_text("failure\n", encoding="utf-8")
+            boot_dir = next(folder.rglob("20261215-120000-boot"))
+            desk_dir = next(folder.rglob("20261215-120100-desktop"))
+            (boot_dir / "failure-boot.png").write_bytes(make_png(16, 10, (200, 10, 10)))
+            (boot_dir / "serial.log").write_text("EARLY_BOOT_FAILURE\n", encoding="utf-8")
+            (desk_dir / "serial.log").write_text("LATER_DESKTOP_OK\n", encoding="utf-8")
+            subprocess.run(
+                [str(SCRIPT), "--artifact-dir", str(art_dir), str(pr), str(base), "failure", "https://github.com/omacom/omarchy-iso/actions/runs/15", "abcdef1234567890"],
+                check=True, capture_output=True, text=True,
+            )
+            md = (art_dir / "install-test.md").read_text(encoding="utf-8")
+            self.assertIn("20261215-120000-boot/serial.log", md)
+            self.assertIn("EARLY_BOOT_FAILURE", md)
+            self.assertNotIn("LATER_DESKTOP_OK", md)
+
     def test_workflow_uses_pinned_gh_pr_artifact_with_attach_permissions(self) -> None:
         wf = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("contents: write", wf)

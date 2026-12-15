@@ -124,6 +124,38 @@ def find_failure_pngs(folder: Path | None) -> list[Path]:
     return sorted(found, key=lambda p: str(p))
 
 
+def find_failure_logs(folder: Path) -> list[tuple[str, Path]]:
+    """Select logs from scenario dirs with failure evidence; fall back to latest."""
+    fail_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for p in find_failure_pngs(folder):
+        d = p.parent.parent if p.parent.name == "shots" else p.parent
+        if d not in seen_dirs:
+            seen_dirs.add(d)
+            fail_dirs.append(d)
+    for p in sorted(folder.rglob("failed-units.txt"), key=lambda x: str(x)):
+        if read_safe_text(folder, p, max_lines=1) and p.parent not in seen_dirs:
+            seen_dirs.add(p.parent)
+            fail_dirs.append(p.parent)
+
+    logs: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+    for d in sorted(fail_dirs, key=lambda x: str(x)):
+        for log_name in ("omarchy-install.log", "install-serial.log", "serial.log"):
+            cand = safe_within(folder, d / log_name)
+            if cand is not None and cand not in seen_paths:
+                seen_paths.add(cand)
+                logs.append((f"{d.name}/{log_name}", cand))
+
+    if logs:
+        return logs
+    for log_name in ("omarchy-install.log", "install-serial.log", "serial.log"):
+        cand = find_latest_matching(folder, log_name)
+        if cand is not None:
+            logs.append((f"{cand.parent.name}/{log_name}", cand))
+    return logs
+
+
 def fenced_block(text: str) -> str:
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=2)
     fence = "`" * max(3, longest + 1)
@@ -203,11 +235,12 @@ def write_markdown_artifact(artifact_dir: Path, report: dict) -> None:
                 "",
             ])
         if default_status.get(arch) not in ("", "success", "neutral", "skipped"):
-            for log_name in ("omarchy-install.log", "install-serial.log", "serial.log"):
-                log_tail = read_safe_text(folder, find_latest_matching(folder, log_name), max_lines=40, tail=True)
+            for log_label, log_path in find_failure_logs(folder):
+                log_tail = read_safe_text(folder, log_path, max_lines=40, tail=True)
                 if log_tail:
+                    clean_label = log_label.replace("<", "").replace(">", "")
                     fail_lines.extend([
-                        f"<details open><summary><code>{arch}</code>: <code>{log_name}</code> (tail)</summary>",
+                        f"<details open><summary><code>{arch}</code>: <code>{clean_label}</code> (tail)</summary>",
                         "",
                         fenced_block(log_tail),
                         "",

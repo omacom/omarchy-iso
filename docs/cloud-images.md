@@ -135,7 +135,7 @@ gpg --verify omarchy-tiny-cloud-4.6.0-x86_64.qcow2.sig omarchy-tiny-cloud-4.6.0-
 By default it uses the **EBS Direct API** (`ebs:StartSnapshot` with an idempotent `ClientToken`, parallel sparse 512 KiB `ebs:PutSnapshotBlock` calls with per-block SHA-256 checksums, and `ebs:CompleteSnapshot`). It uses `boto3` when installed and automatically falls back to parallel AWS CLI v2 calls when `boto3` is absent. If EBS Direct APIs are unavailable, pass `--upload-method s3-import --s3-bucket <bucket>` to upload to a unique per-run S3 staging key and run `ec2 import-snapshot` (the staged S3 object is automatically cleaned up on exit unless `--keep-s3-object` is set).
 
 ```bash
-# Preview the exact AWS operations without calling AWS
+# Preview the planned AWS publish commands without calling AWS
 ./bin/omarchy-cloud-publish-aws --dry-run \
   --region us-east-2 \
   release/omarchy-tiny-cloud-4.6.0-x86_64.raw

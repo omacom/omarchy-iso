@@ -166,6 +166,8 @@ fi
 
 channel_pacman_conf="$online_pacman_conf"
 effective_online_conf="$work/pacman-online.conf"
+declare -A verified_bundle_hashes=()
+verified_bundle_names=()
 
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   if [[ -d /packages ]]; then
@@ -179,8 +181,6 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
     # Strictly parse /packages/SHA256SUMS once (valid 64-hex digest + bare filename,
     # ignoring comments/blank lines), reject any unlisted archive in /packages, and
     # reuse the verified map for both repo-add and .buildinfo provenance.
-    declare -A verified_bundle_hashes=()
-    verified_bundle_names=()
     while IFS= read -r line; do
       [[ -z $line || $line == \#* ]] && continue
       if [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]][[:space:]\*]([^/]+)$ ]]; then
@@ -306,7 +306,7 @@ record_repo_db_hashes() {
 
 db_hashes_file="$work/repo-dbs.txt"
 record_repo_db_hashes "$effective_online_conf" "$db_hashes_file"
-if (( ${#verified_bundle_names[@]:-0} > 0 )); then
+if (( ${#verified_bundle_names[@]} > 0 )); then
   for fname in "${verified_bundle_names[@]}"; do
     printf 'bundle %s %s\n' "$fname" "${verified_bundle_hashes[$fname]}" >>"$db_hashes_file"
   done

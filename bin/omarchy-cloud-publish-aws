@@ -607,12 +607,14 @@ def iter_nonzero_blocks(path: str):
 def record_snapshot_state(state_file: str, snapshot_id: str) -> None:
     if not state_file:
         return
-    with open(state_file, "w", encoding="utf-8") as fh:
+    tmp_path = f"{state_file}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
         fh.write(snapshot_id)
         if snapshot_id:
             fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
+    os.replace(tmp_path, state_file)
 
 
 def upload_with_boto3(
@@ -1056,7 +1058,7 @@ cleanup_aws_resources() {
   if [[ -z $CREATED_SNAPSHOT_ID && -n $EBS_STATE_FILE && -f $EBS_STATE_FILE ]]; then
     local persisted_snap
     persisted_snap=$(tr -d '[:space:]' <"$EBS_STATE_FILE" 2>/dev/null || true)
-    if [[ $persisted_snap == snap-* ]]; then
+    if [[ $persisted_snap =~ ^snap-[A-Za-z0-9]+$ ]]; then
       CREATED_SNAPSHOT_ID="$persisted_snap"
     fi
   fi
@@ -1303,12 +1305,15 @@ SNAPSHOT_ID=""
 if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
   EBS_STATE_FILE=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-state.XXXXXX")
   ebs_err_log=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-err.XXXXXX")
-  if ! SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE" 2> >(tee "$ebs_err_log" >&2)); then
-    if [[ -z $CREATED_SNAPSHOT_ID && ! -s $EBS_STATE_FILE ]]; then
-      fallback_snap=$(awk -F= '/^UNRECORDED_SNAPSHOT_ID=snap-/ { print $2; exit }' "$ebs_err_log" 2>/dev/null || true)
-      if [[ $fallback_snap == snap-* ]]; then
-        CREATED_SNAPSHOT_ID="$fallback_snap"
-      fi
+  ebs_rc=0
+  SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE" 2>"$ebs_err_log") || ebs_rc=$?
+  cat "$ebs_err_log" >&2
+  if (( ebs_rc != 0 )); then
+    # Prefer the complete UNRECORDED_SNAPSHOT_ID sentinel whenever Python reported
+    # unsuccessful deletion (avoiding any partial/stale state-file contents).
+    fallback_snap=$(awk -F= '/^UNRECORDED_SNAPSHOT_ID=snap-[A-Za-z0-9]+$/ { print $2; exit }' "$ebs_err_log" 2>/dev/null || true)
+    if [[ -n $fallback_snap ]]; then
+      CREATED_SNAPSHOT_ID="$fallback_snap"
     fi
     rm -f "$ebs_err_log"
     die "EBS Direct snapshot upload failed"

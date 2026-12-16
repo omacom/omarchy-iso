@@ -944,6 +944,45 @@ MOCK
     pass "omarchy-cloud-publish-aws rejects conflicting .buildinfo vs .sha256"
   fi
 
+  # 6b) End-to-end Bash EBS Direct upload + failed delete -> EXIT trap writes recovery JSON with snapshot ID
+  cat >"$MOCK_AWS_DIR/aws-ebs-fail" <<'MOCK'
+#!/bin/bash
+echo "CALL: $*" >>"$MOCK_AWS_LOG"
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  case "${args[$i]}" in
+  --profile|--region) i=$((i + 2)) ;;
+  --no-cli-pager) i=$((i + 1)) ;;
+  *) break ;;
+  esac
+done
+svc="${args[$i]:-}"
+act="${args[$((i + 1))]:-}"
+case "$svc:$act" in
+ec2:describe-images) echo ""; exit 0 ;;
+ebs:start-snapshot) echo '{"SnapshotId":"snap-ebse2efail777"}'; exit 0 ;;
+ebs:put-snapshot-block) echo "AccessDeniedException: block denied" >&2; exit 1 ;;
+ec2:delete-snapshot) echo "AccessDeniedException: delete denied" >&2; exit 1 ;;
+*) exit 0 ;;
+esac
+MOCK
+  chmod +x "$MOCK_AWS_DIR/aws-ebs-fail"
+  MOCK_EBS_BIN="$WORK_DIR/mock-ebs-bin"
+  mkdir -p "$MOCK_EBS_BIN" "$WORK_DIR/no-boto3"
+  ln -sfn "$MOCK_AWS_DIR/aws-ebs-fail" "$MOCK_EBS_BIN/aws"
+  printf 'raise ImportError("no boto3 in test")\n' >"$WORK_DIR/no-boto3/boto3.py"
+  : >"$MOCK_AWS_LOG"
+  if PYTHONPATH="$WORK_DIR/no-boto3" PATH="$MOCK_EBS_BIN:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" \
+     "$AWS_BIN" --region us-east-2 --upload-method ebs-direct --output-json "$WORK_DIR/ebs-fail-aws.json" "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws succeeded despite ebs-direct block upload failure"
+  elif grep -q '"status": "failed"' "$WORK_DIR/ebs-fail-aws.json" &&
+       grep -q '"primary_snapshot_id": "snap-ebse2efail777"' "$WORK_DIR/ebs-fail-aws.json"; then
+    pass "omarchy-cloud-publish-aws Bash EXIT trap recovers orphaned EBS Direct snapshot ID into recovery manifest"
+  else
+    fail "omarchy-cloud-publish-aws failed to write EBS Direct recovery manifest with snapshot ID"
+  fi
+
   # Verify embedded Python syntax, sparse block iterator, ClientToken, and non-retryable error classification
   python3 - "$AWS_BIN" "$WORK_DIR" <<'PYEOF'
 import ast, os, re, sys

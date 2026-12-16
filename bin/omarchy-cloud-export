@@ -71,6 +71,22 @@ write_sha256_sidecar() {
   printf '%s' "$sum"
 }
 
+relocate_backup_gpt() {
+  local img="$1"
+  local magic
+  magic=$(dd if="$img" bs=1 skip=512 count=8 2>/dev/null | tr -d '\0' || true)
+  if [[ $magic != "EFI PART" ]]; then
+    return 0
+  fi
+  if command -v sgdisk >/dev/null 2>&1; then
+    sgdisk -e "$img" >/dev/null
+  elif command -v sfdisk >/dev/null 2>&1; then
+    sfdisk --relocate gpt-bak-std "$img" >/dev/null
+  else
+    echo "Warning: neither sgdisk nor sfdisk found; backup GPT header not relocated after padding $img" >&2
+  fi
+}
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 SIGN_SCRIPT="$REPO_ROOT/bin/omarchy-iso-sign"
@@ -247,7 +263,7 @@ esac
 if [[ -z $CHANNEL ]]; then
   case "$VERSION" in
   *-edge) CHANNEL="edge" ;;
-  *rc*) CHANNEL="rc" ;;
+  *-rc|*-rc[0-9]*|*[0-9]rc[0-9]*) CHANNEL="rc" ;;
   *-local) CHANNEL="local" ;;
   *) CHANNEL="stable" ;;
   esac
@@ -474,6 +490,7 @@ for fmt in "${FORMATS[@]}"; do
       echo "Aligning GCP disk.raw to 1 GiB boundary ($RAW_SIZE -> $GCP_ALIGNED_SIZE bytes)"
       cp --reflink=auto --sparse=always "$INPUT_RAW" "$gcp_stage/disk.raw"
       truncate -s "$GCP_ALIGNED_SIZE" "$gcp_stage/disk.raw"
+      relocate_backup_gpt "$gcp_stage/disk.raw"
     fi
     tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf "$tmp_out" -C "$gcp_stage" disk.raw
     rm -rf "$gcp_stage"
@@ -487,6 +504,7 @@ for fmt in "${FORMATS[@]}"; do
       vhd_src="$WORK_DIR/vhd-aligned.raw"
       cp --reflink=auto --sparse=always "$INPUT_RAW" "$vhd_src"
       truncate -s "$VHD_ALIGNED_SIZE" "$vhd_src"
+      relocate_backup_gpt "$vhd_src"
     fi
     qemu-img convert -f raw -O vpc -o subformat=fixed,force_size "$vhd_src" "$tmp_out"
     if [[ $vhd_src != "$INPUT_RAW" ]]; then

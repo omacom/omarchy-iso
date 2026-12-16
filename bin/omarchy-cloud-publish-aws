@@ -274,7 +274,7 @@ fi
 if [[ -z $CHANNEL ]]; then
   case "$VERSION" in
   *-edge) CHANNEL="edge" ;;
-  *rc*) CHANNEL="rc" ;;
+  *-rc|*-rc[0-9]*|*[0-9]rc[0-9]*) CHANNEL="rc" ;;
   *-local) CHANNEL="local" ;;
   *) CHANNEL="stable" ;;
   esac
@@ -363,19 +363,46 @@ aws_base_cmd() {
   "${cmd[@]}"
 }
 
-TAG_LIST="{Key=Name,Value=${AMI_NAME}},{Key=OmarchyVersion,Value=${VERSION}},{Key=OmarchyChannel,Value=${CHANNEL}},{Key=OmarchyArch,Value=${CANONICAL_ARCH}}"
-SNAP_TAGS=(
-  "Key=Name,Value=${AMI_NAME}"
-  "Key=OmarchyVersion,Value=${VERSION}"
-  "Key=OmarchyChannel,Value=${CHANNEL}"
-  "Key=OmarchyArch,Value=${CANONICAL_ARCH}"
+IFS=$'\t' read -r SNAP_TAGS_JSON IMAGE_TAG_SPEC_JSON BDM_JSON_TEMPLATE DISK_CONTAINER_JSON < <(
+  python3 - "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$VOLUME_SIZE_GIB" "$VOLUME_TYPE" "$S3_BUCKET" "${S3_PREFIX:+${S3_PREFIX}/}${INPUT_BASE}" <<'PYEOF'
+import json
+import sys
+
+ami_name, version, channel, arch, commit, vol_size_s, vol_type, s3_bucket, s3_key = sys.argv[1:10]
+tags = [
+    {"Key": "Name", "Value": ami_name},
+    {"Key": "OmarchyVersion", "Value": version},
+    {"Key": "OmarchyChannel", "Value": channel},
+    {"Key": "OmarchyArch", "Value": arch},
+]
+if commit:
+    tags.append({"Key": "OmarchyCommit", "Value": commit})
+
+tag_specs = [{"ResourceType": "image", "Tags": tags}]
+bdm = [
+    {
+        "DeviceName": "/dev/sda1",
+        "Ebs": {
+            "SnapshotId": "__SNAP_ID__",
+            "VolumeSize": int(vol_size_s),
+            "VolumeType": vol_type,
+            "DeleteOnTermination": True,
+        },
+    }
+]
+disk_container = {
+    "Format": "RAW",
+    "UserBucket": {"S3Bucket": s3_bucket, "S3Key": s3_key},
+}
+
+print(
+    "\t".join(
+        json.dumps(obj, separators=(",", ":"))
+        for obj in (tags, tag_specs, bdm, disk_container)
+    )
 )
-if [[ -n $COMMIT ]]; then
-  TAG_LIST+=",{Key=OmarchyCommit,Value=${COMMIT}}"
-  SNAP_TAGS+=("Key=OmarchyCommit,Value=${COMMIT}")
-fi
-IMAGE_TAG_SPEC="ResourceType=image,Tags=[${TAG_LIST}]"
-BDM_JSON_TEMPLATE="[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"SnapshotId\":\"__SNAP_ID__\",\"VolumeSize\":${VOLUME_SIZE_GIB},\"VolumeType\":\"${VOLUME_TYPE}\",\"DeleteOnTermination\":true}}]"
+PYEOF
+)
 S3_KEY="${S3_PREFIX:+${S3_PREFIX}/}${INPUT_BASE}"
 
 if (( DRY_RUN == 1 )); then
@@ -391,20 +418,37 @@ if (( DRY_RUN == 1 )); then
   echo "  Channel:        $CHANNEL"
   echo "  Upload method:  $UPLOAD_METHOD"
   echo "  Encrypted:      $([[ $ENCRYPTED -eq 1 ]] && echo yes || echo no)"
+  if [[ -n $KMS_KEY_ARN ]]; then
+    echo "  KMS Key ARN:    $KMS_KEY_ARN"
+  fi
   echo "  Public:         $([[ $PUBLIC -eq 1 ]] && echo yes || echo no)"
   echo "  Copy Regions:   ${COPY_REGIONS[*]:-none}"
   echo "  Tags:           Name=$AMI_NAME OmarchyVersion=$VERSION OmarchyChannel=$CHANNEL OmarchyArch=$CANONICAL_ARCH${COMMIT:+ OmarchyCommit=$COMMIT}"
   echo "[dry-run] Planned commands:"
   if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
     echo "  # 1. EBS Direct API upload (512 KiB sparse blocks, concurrency=$CONCURRENCY)"
-    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs start-snapshot --volume-size "$VOLUME_SIZE_GIB" --description "$AMI_DESC")"
+    dry_start=(aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs start-snapshot --volume-size "$VOLUME_SIZE_GIB" --description "$AMI_DESC" --tags "$SNAP_TAGS_JSON")
+    if (( ENCRYPTED == 1 )); then
+      dry_start+=(--encrypted)
+      if [[ -n $KMS_KEY_ARN ]]; then
+        dry_start+=(--kms-key-arn "$KMS_KEY_ARN")
+      fi
+    fi
+    echo "  $(format_cmd "${dry_start[@]}")"
     echo "  #    parallel ebs put-snapshot-block (non-zero 512 KiB blocks with SHA256 checksums)"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs complete-snapshot --snapshot-id "<snap-id>" --changed-blocks-count "<non-zero-blocks>")"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 wait snapshot-completed --snapshot-ids "<snap-id>")"
   else
     echo "  # 1. S3 upload + EC2 snapshot import"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" s3 cp "$INPUT_RAW" "s3://${S3_BUCKET}/${S3_KEY}")"
-    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 import-snapshot --description "$AMI_DESC" --disk-container "Format=RAW,UserBucket={S3Bucket=${S3_BUCKET},S3Key=${S3_KEY}}")"
+    dry_import=(aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 import-snapshot --description "$AMI_DESC" --disk-container "$DISK_CONTAINER_JSON")
+    if (( ENCRYPTED == 1 )); then
+      dry_import+=(--encrypted)
+      if [[ -n $KMS_KEY_ARN ]]; then
+        dry_import+=(--kms-key-id "$KMS_KEY_ARN")
+      fi
+    fi
+    echo "  $(format_cmd "${dry_import[@]}")"
   fi
   echo "  # 2. Register UEFI + ENA + IMDSv2 AMI"
   dry_bdm="${BDM_JSON_TEMPLATE/__SNAP_ID__/<snap-id>}"
@@ -418,8 +462,8 @@ if (( DRY_RUN == 1 )); then
     --imds-support v2.0 \
     --root-device-name /dev/sda1 \
     --block-device-mappings "$dry_bdm" \
-    --tag-specifications "$IMAGE_TAG_SPEC")"
-  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "${SNAP_TAGS[@]}")"
+    --tag-specifications "$IMAGE_TAG_SPEC_JSON")"
+  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "$SNAP_TAGS_JSON")"
   if (( PUBLIC == 1 )); then
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 modify-image-attribute --image-id "<ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
   fi
@@ -789,7 +833,7 @@ upload_via_s3_import() {
   local import_args=(
     ec2 import-snapshot
     --description "$AMI_DESC"
-    --disk-container "Format=RAW,UserBucket={S3Bucket=${S3_BUCKET},S3Key=${S3_KEY}}"
+    --disk-container "$DISK_CONTAINER_JSON"
     --query ImportTaskId
     --output text
   )
@@ -844,7 +888,7 @@ fi
 echo "Waiting for snapshot $SNAPSHOT_ID to complete..."
 aws_base_cmd "$REGION" ec2 wait snapshot-completed --snapshot-ids "$SNAPSHOT_ID"
 
-aws_base_cmd "$REGION" ec2 create-tags --resources "$SNAPSHOT_ID" --tags "${SNAP_TAGS[@]}"
+aws_base_cmd "$REGION" ec2 create-tags --resources "$SNAPSHOT_ID" --tags "$SNAP_TAGS_JSON"
 
 BDM_JSON="${BDM_JSON_TEMPLATE/__SNAP_ID__/$SNAPSHOT_ID}"
 echo "Registering AMI $AMI_NAME in $REGION..."
@@ -858,7 +902,7 @@ AMI_ID=$(aws_base_cmd "$REGION" ec2 register-image \
   --imds-support v2.0 \
   --root-device-name /dev/sda1 \
   --block-device-mappings "$BDM_JSON" \
-  --tag-specifications "$IMAGE_TAG_SPEC" \
+  --tag-specifications "$IMAGE_TAG_SPEC_JSON" \
   --query ImageId \
   --output text)
 [[ $AMI_ID == ami-* ]] || die "unexpected AMI ID: $AMI_ID"

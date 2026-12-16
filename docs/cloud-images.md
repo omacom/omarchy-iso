@@ -8,8 +8,8 @@ Unlike the [testing VM images](vm-images.md), cloud images carry no default pass
 
 - **Partitioning and boot**: 1 MiB-aligned GPT disk with an EFI System Partition (`BOOTX64.EFI` / `BOOTAA64.EFI` fallback plus `systemd-boot`) and an unencrypted `ext4` (default) or `btrfs` root partition.
 - **Kernel and cloud drivers**: `linux-lts` on `x86_64` and `linux-omarchy` on `aarch64`, with `nvme`, `ena`, `virtio_blk`, `virtio_net`, `virtio_scsi`, `vkms`, and root filesystem modules built into the initramfs.
-- **First-boot provisioning**: `cloud-init` configured for `NoCloud`, `ConfigDrive`, `Ec2`, `GCE`, `Azure`, `Hetzner`, `OpenStack`, and `DigitalOcean`. Creates the `omarchy` user (passwordless sudo, SSH key auth only) unless overridden in `user-data`, regenerates SSH host keys, grows the root partition to fill the attached volume, and initializes the deferred `pacman` keyring on first boot.
-- **Headless Omarchy Tiny**: `omarchy-cloud-tiny-setup.service` enables systemd user lingering for the provisioned user and starts `omarchy-tiny-headless.service` on `/dev/dri/card0` (`vkms`), with `gliff-server` and `tailscale` preinstalled.
+- **First-boot provisioning**: `cloud-init` configured for `NoCloud`, `ConfigDrive`, `Ec2`, `GCE`, `Azure`, `Hetzner`, `OpenStack`, and `DigitalOcean`. Creates the `omarchy` user (passwordless sudo, SSH key auth only, in `wheel,seat,video,render,input,docker`) unless overridden in `user-data`, regenerates SSH host keys, grows the root partition to fill the attached volume, and initializes the deferred `pacman` keyring on first boot via `/var/lib/omarchy/image/target` (`profile=cloud`).
+- **Headless Omarchy Tiny**: `seatd.service`, `sshd.service` (with `UsePAM yes` and `/etc/security/pam_env.conf` setting `OMARCHY_PATH` + `PATH` for non-interactive SSH), `tailscaled.service`, and `docker.socket` are enabled; `omarchy-cloud-tiny-setup.service` enables systemd user lingering so `omarchy-tiny-headless.service` (`/usr/bin/omarchy-tiny-headless`) brings up Hyprland on `vkms` (`Virtual-1` at `1920x1080@60`) ready for `gliff`.
 
 ## Connecting with gliff
 

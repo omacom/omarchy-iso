@@ -32,19 +32,39 @@ resolve_instance_id() {
   printf '%s\n' "${iid//[^A-Za-z0-9._-]/_}"
 }
 
+# Return 0 iff neither base nor any component between base and target
+# (inclusive) is a symlink. Prevents root-run seeding/repairs from traversing
+# user-controlled symlinks out of a home directory.
+path_has_no_symlink_under() {
+  local base="$1" target="$2"
+  [[ ! -L $base ]] || return 1
+  local rel="${target#"$base"}"
+  rel="${rel#/}"
+  local cur="$base" part
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || continue
+    cur="$cur/$part"
+    [[ ! -L $cur ]] || return 1
+  done
+  return 0
+}
+
 seed_skel_file() {
-  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5"
+  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5" home_base="$6"
   [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
+  path_has_no_symlink_under "$home_base" "$dst" || return 0
   local parent
   parent=$(dirname -- "$dst")
-  [[ ! -L $parent ]] || return 0
   install -d -m 0755 -o "$uid" -g "$gid" "$parent"
   install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
 }
 
 seed_skel_dir_missing() {
-  local src="$1" dst="$2" uid="$3" gid="$4"
+  local src="$1" dst="$2" uid="$3" gid="$4" home_base="$5"
   [[ -d $src ]] || return 0
+  path_has_no_symlink_under "$home_base" "$dst" || return 0
   if [[ ! -e $dst && ! -L $dst ]]; then
     local parent
     parent=$(dirname -- "$dst")
@@ -59,7 +79,7 @@ seed_skel_dir_missing() {
     name="${entry##*/}"
     target="$dst/$name"
     if [[ -d $entry && ! -L $entry ]]; then
-      seed_skel_dir_missing "$entry" "$target" "$uid" "$gid"
+      seed_skel_dir_missing "$entry" "$target" "$uid" "$gid" "$home_base"
     elif [[ ! -e $target && ! -L $target ]]; then
       cp -a "$entry" "$target"
       chown -h "$uid:$gid" "$target"
@@ -81,7 +101,7 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   esac
 
   target_home="${ROOT}${homedir}"
-  [[ -d $target_home ]] || continue
+  [[ ! -L $target_home && -d $target_home ]] || continue
 
   user_stamp="${INSTANCE_STAMP_DIR}/${username}"
   user_ok=1
@@ -114,26 +134,27 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
 
   # 2. Ensure base Omarchy shell & Tiny config files from /etc/skel exist for custom cloud-init users.
   for skel_rc in .bashrc .bash_profile .bash_logout; do
-    seed_skel_file "$SKEL_DIR/$skel_rc" "$target_home/$skel_rc" "$uid" "$gid" 0644
+    seed_skel_file "$SKEL_DIR/$skel_rc" "$target_home/$skel_rc" "$uid" "$gid" 0644 "$target_home"
   done
-  if [[ -d "$SKEL_DIR/.config" ]]; then
+  if [[ -d "$SKEL_DIR/.config" ]] && path_has_no_symlink_under "$target_home" "$target_home/.config"; then
     for skel_entry in "$SKEL_DIR/.config"/*; do
       [[ -e $skel_entry ]] || continue
       entry_name="${skel_entry##*/}"
       if [[ -d $skel_entry ]]; then
-        seed_skel_dir_missing "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid"
+        seed_skel_dir_missing "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" "$target_home"
       elif [[ -f $skel_entry ]]; then
-        seed_skel_file "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" 0644
+        seed_skel_file "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" 0644 "$target_home"
       fi
     done
   fi
   seed_skel_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
-    "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755
+    "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755 "$target_home"
 
   # Ensure vkms Virtual-1 defaults (1920x1080@60, scale 1, GDK_SCALE=1) exist even
   # if an omarchy-settings upgrade overwrote /etc/skel/.config/hypr/monitors.lua.
   # Never traverse or mutate symlinked config directories or monitor files.
-  if [[ ! -L "$target_home/.config" && ! -L "$target_home/.config/hypr" && ! -L "$target_home/.config/hypr/monitors.lua" && -f "$target_home/.config/hypr/monitors.lua" ]] &&
+  if path_has_no_symlink_under "$target_home" "$target_home/.config/hypr/monitors.lua" &&
+     [[ -f "$target_home/.config/hypr/monitors.lua" ]] &&
      ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$target_home/.config/hypr/monitors.lua"; then
     cat >>"$target_home/.config/hypr/monitors.lua" <<'MONITORS'
 
@@ -146,10 +167,12 @@ MONITORS
     monitors_updated=1
   fi
 
-  # 3. Arm Tiny state for this user.
-  install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"
-  if [[ ! -e $target_home/.local/state/omarchy/tiny ]]; then
-    install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
+  # 3. Arm Tiny state for this user (never traverse symlinked .local/state ancestors).
+  if path_has_no_symlink_under "$target_home" "$target_home/.local/state/omarchy/tiny"; then
+    install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"
+    if [[ ! -e $target_home/.local/state/omarchy/tiny ]]; then
+      install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
+    fi
   fi
 
   # 4. Initialize the real stock Omarchy theme (Tokyo Night by default) via
@@ -204,8 +227,9 @@ MONITORS
   fi
   # Fallback foot.ini if omarchy-theme-set was unavailable (e.g. offline/minimal root).
   seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
-    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644
-  if [[ ! -e $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes" ]]; then
+    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644 "$target_home"
+  if path_has_no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
+     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes" ]]; then
     default_theme=""
     for candidate in tokyo-night catppuccin gruvbox everforest; do
       if [[ -d "${ROOT}/usr/share/omarchy/themes/$candidate" ]]; then
@@ -229,7 +253,7 @@ MONITORS
   # apps from prompting "Choose password for new keyring" on first launch.
   # Create the keyring file and default selector independently so a missing
   # selector never truncates an existing keyring, and never follow symlinks.
-  if [[ ! -L "$target_home/.local" && ! -L "$target_home/.local/share" && ! -L "$target_home/.local/share/keyrings" ]]; then
+  if path_has_no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
     keyring_file="$target_home/.local/share/keyrings/Default_keyring.keyring"
     keyring_default="$target_home/.local/share/keyrings/default"
     if [[ ( ! -e $keyring_file && ! -L $keyring_file ) || ( ! -e $keyring_default && ! -L $keyring_default ) ]]; then

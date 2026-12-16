@@ -384,6 +384,17 @@ if (( uid_now >= 1000 && uid_now < 65534 )); then
   else
     fail "omarchy-cloud-tiny-setup mutated symlinked monitors.lua or truncated existing Default_keyring.keyring"
   fi
+  # Symlinked .config and .local ancestors must never be traversed or populated
+  mkdir -p "$TINY_ROOT/home/symancestordev" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local"
+  ln -sfn "$WORK_DIR/ext-config" "$TINY_ROOT/home/symancestordev/.config"
+  ln -sfn "$WORK_DIR/ext-local" "$TINY_ROOT/home/symancestordev/.local"
+  printf 'symancestordev:x:%s:%s:Symlink Ancestor Dev:/home/symancestordev:/bin/bash\n' "$uid_now" "$gid_now" >>"$TINY_ROOT/etc/passwd"
+  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  if [[ -z $(find "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
+    pass "omarchy-cloud-tiny-setup never traverses symlinked .config or .local ancestor directories"
+  else
+    fail "omarchy-cloud-tiny-setup wrote through symlinked .config or .local ancestor directories"
+  fi
 else
   skip "omarchy-cloud-tiny-setup chown test skipped for non-human UID $uid_now"
 fi

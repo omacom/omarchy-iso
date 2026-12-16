@@ -427,16 +427,24 @@ else
 fi
 
 # Verify mandatory systemd units are enabled via valid, non-dangling symlinks
-# in an appropriate target .wants/ directory (and not masked to /dev/null).
+# in an appropriate target .wants/ directory (resolving strictly inside $WORK/mnt
+# so nested absolute symlinks never touch the host filesystem, and verifying the
+# resolved unit filename matches the expected unit).
 resolve_in_mnt() {
-  local link_path="$1" target
-  target=$(readlink "$link_path") || return 1
-  [[ $target != "/dev/null" ]] || return 1
-  if [[ $target == /* ]]; then
-    [[ -f "$WORK/mnt$target" ]]
-  else
-    [[ -f "$(dirname -- "$link_path")/$target" ]]
-  fi
+  local link_path="$1" expected_unit="$2"
+  local cur="$link_path" target hops=0
+  while [[ -L $cur ]]; do
+    hops=$((hops + 1))
+    (( hops <= 10 )) || return 1
+    target=$(readlink "$cur") || return 1
+    [[ $target != "/dev/null" ]] || return 1
+    if [[ $target == /* ]]; then
+      cur="$WORK/mnt$target"
+    else
+      cur="$(dirname -- "$cur")/$target"
+    fi
+  done
+  [[ -f $cur && $(basename -- "$cur") == "$expected_unit" ]]
 }
 
 unit_is_enabled() {
@@ -449,7 +457,7 @@ unit_is_enabled() {
   local wants_dir link_path
   for wants_dir in "$@"; do
     link_path="$WORK/mnt/etc/systemd/system/${wants_dir}/${unit}"
-    if [[ -L $link_path ]] && resolve_in_mnt "$link_path"; then
+    if [[ -L $link_path ]] && resolve_in_mnt "$link_path" "$unit"; then
       return 0
     fi
   done
@@ -491,7 +499,7 @@ else
 fi
 
 tiny_user_link="$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service"
-if [[ -L $tiny_user_link ]] && resolve_in_mnt "$tiny_user_link"; then
+if [[ -L $tiny_user_link ]] && resolve_in_mnt "$tiny_user_link" "omarchy-tiny-headless.service"; then
   pass "user unit enabled with valid target: omarchy-tiny-headless.service"
 else
   fail "missing or dangling symlink for user unit omarchy-tiny-headless.service"

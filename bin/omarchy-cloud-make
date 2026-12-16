@@ -235,12 +235,20 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
       echo "Error: package bundle checksum verification failed in $PACKAGE_DIR" >&2
       exit 1
     fi
-    # Reject any package archive in $PACKAGE_DIR not covered by SHA256SUMS.
+    # Strictly parse SHA256SUMS (ignoring comments/blank lines) and reject any
+    # package archive in $PACKAGE_DIR not covered by a valid 64-hex digest line.
+    declare -A verified_pkg_entries=()
+    while IFS= read -r line; do
+      [[ -z $line || $line == \#* ]] && continue
+      if [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]][[:space:]\*]([^/]+)$ ]]; then
+        verified_pkg_entries["${BASH_REMATCH[2]}"]="${BASH_REMATCH[1]}"
+      fi
+    done <"$PACKAGE_DIR/SHA256SUMS"
     shopt -s nullglob
     for archive in "$PACKAGE_DIR"/*.pkg.tar.*; do
       [[ $archive != *.sig ]] || continue
       arch_base="${archive##*/}"
-      if ! awk -v f="$arch_base" '$2 == f || $2 == ("*" f) { found = 1 } END { exit !found }' "$PACKAGE_DIR/SHA256SUMS"; then
+      if [[ -z ${verified_pkg_entries[$arch_base]:-} ]]; then
         echo "Error: unlisted package archive in $PACKAGE_DIR (absent from SHA256SUMS): $arch_base" >&2
         exit 1
       fi

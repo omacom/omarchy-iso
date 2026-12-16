@@ -448,8 +448,11 @@ cleanup_gcp_resources() {
     UPLOADED_GCS=0
   fi
   if (( rc != 0 && had_activity == 1 )) && [[ -n $OUTPUT_JSON ]]; then
-    write_gcp_manifest_json "failed" || true
-    echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+    if write_gcp_manifest_json "failed"; then
+      echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+    else
+      echo "Warning: failed to write failure recovery manifest: $OUTPUT_JSON" >&2
+    fi
   fi
   exit "$rc"
 }

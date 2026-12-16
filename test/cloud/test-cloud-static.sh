@@ -434,12 +434,14 @@ pid_h1=$!
 OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$FAKE_SYS_NET" \
   "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens5 &
 pid_h2=$!
-wait "$pid_h1" "$pid_h2"
-if grep -qx 'Name=ens5' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" &&
+rc_h1=0; wait "$pid_h1" || rc_h1=$?
+rc_h2=0; wait "$pid_h2" || rc_h2=$?
+if (( rc_h1 == 0 && rc_h2 == 0 )) &&
+   grep -qx 'Name=ens5' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" &&
    ! grep -q 'ens6' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"; then
-  pass "omarchy-cloud-network-fallback concurrent hotplug serializes via flock and stays pinned to primary NIC (ens5)"
+  pass "omarchy-cloud-network-fallback concurrent hotplug serializes via flock (both workers rc=0) and stays pinned to primary NIC (ens5)"
 else
-  fail "omarchy-cloud-network-fallback concurrent hotplug failed to stay pinned to primary NIC"
+  fail "omarchy-cloud-network-fallback concurrent hotplug failed (rc1=$rc_h1 rc2=$rc_h2)"
 fi
 rm -f "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"
 
@@ -632,16 +634,18 @@ PYEOF
     pass "omarchy-cloud-export rejects conflicting .buildinfo and .sha256 sidecars"
   fi
 
-  # Negative test: --package-dir on aarch64 must reject any unlisted package archive absent from SHA256SUMS
+  # Negative test: --package-dir on aarch64 must reject any unlisted package archive absent from SHA256SUMS,
+  # including archives mentioned only in a comment line (which sha256sum --check ignores).
   BAD_PKG_DIR="$WORK_DIR/bad-pkg-dir"
   mkdir -p "$BAD_PKG_DIR"
   printf 'verified-pkg\n' >"$BAD_PKG_DIR/good-1.0-1-aarch64.pkg.tar.zst"
   printf 'unlisted-pkg\n' >"$BAD_PKG_DIR/rogue-1.0-1-aarch64.pkg.tar.zst"
   (cd "$BAD_PKG_DIR" && sha256sum good-1.0-1-aarch64.pkg.tar.zst >SHA256SUMS)
+  printf '# rogue-1.0-1-aarch64.pkg.tar.zst\n' >>"$BAD_PKG_DIR/SHA256SUMS"
   if "$MAKE_BIN" --dry-run --arch aarch64 --package-dir "$BAD_PKG_DIR" >/dev/null 2>&1; then
-    fail "omarchy-cloud-make did not reject unlisted archive in --package-dir"
+    fail "omarchy-cloud-make did not reject unlisted/commented archive in --package-dir"
   else
-    pass "omarchy-cloud-make rejects unlisted archive in --package-dir (exact SHA256SUMS match)"
+    pass "omarchy-cloud-make rejects unlisted and comment-only archives in --package-dir (strict SHA256SUMS match)"
   fi
 
   # Negative test: padding a GPT image without sgdisk/sfdisk must fail instead of silently warning
@@ -970,15 +974,17 @@ assert got == [(0, bs), (2, bs)], f"unexpected sparse blocks: {got}"
 assert ns["is_non_retryable_aws_error"]("An error occurred (AccessDeniedException)")
 assert not ns["is_non_retryable_aws_error"]("RequestThrottled: slow down")
 
-# Exercise EBS Direct upload failure combined with failed snapshot deletion:
-# verify state_file retains the orphaned snap-* ID for bash recovery manifests.
+# Exercise EBS Direct upload failure combined with failed snapshot deletion, AND
+# initial state-write failure cleanup, across both aws-cli and boto3 implementations.
 state_file = os.path.join(work_dir, "ebs-state.txt")
+cli_deleted = []
 def fake_run_aws_cli(base_cmd, args, retries=5):
     if args[:2] == ["ebs", "start-snapshot"]:
         return '{"SnapshotId": "snap-ebsfail999"}'
     if args[:2] == ["ebs", "put-snapshot-block"]:
         raise RuntimeError("AccessDeniedException: simulated block failure")
     if args[:2] == ["ec2", "delete-snapshot"]:
+        cli_deleted.append(args[-1])
         raise RuntimeError("AccessDeniedException: simulated delete failure")
     raise AssertionError(f"unexpected call: {args}")
 
@@ -991,8 +997,47 @@ except RuntimeError:
 assert failed_as_expected, "expected upload_with_aws_cli to raise"
 persisted = open(state_file, "r", encoding="utf-8").read().strip()
 assert persisted == "snap-ebsfail999", f"expected persisted snapshot ID on delete failure, got {persisted!r}"
+
+# State-write failure immediately after start-snapshot must STILL trigger delete-snapshot (CLI)
+cli_deleted.clear()
+bad_state_path = os.path.join(work_dir, "nonexistent-dir", "state.txt")
+try:
+    ns["upload_with_aws_cli"](sparse_file, "us-east-2", "", 1, "desc", 1, False, "", [], bad_state_path)
+except OSError:
+    pass
+assert cli_deleted == ["snap-ebsfail999"], f"expected delete-snapshot on CLI state-write failure, got {cli_deleted}"
+
+# Exercise boto3 path for state-write failure cleanup via synthetic boto3/botocore modules
+import types
+boto3_deleted = []
+fake_botocore_cfg = types.ModuleType("botocore.config")
+class FakeConfig:
+    def __init__(self, **kwargs):
+        pass
+fake_botocore_cfg.Config = FakeConfig
+fake_boto3 = types.ModuleType("boto3")
+class FakeEbs:
+    def start_snapshot(self, **kwargs):
+        return {"SnapshotId": "snap-boto3fail888"}
+class FakeEc2:
+    def delete_snapshot(self, SnapshotId):
+        boto3_deleted.append(SnapshotId)
+class FakeSession:
+    def __init__(self, **kwargs):
+        pass
+    def client(self, svc, config=None):
+        return FakeEbs() if svc == "ebs" else FakeEc2()
+fake_boto3.Session = FakeSession
+sys.modules["botocore"] = types.ModuleType("botocore")
+sys.modules["botocore.config"] = fake_botocore_cfg
+sys.modules["boto3"] = fake_boto3
+try:
+    ns["upload_with_boto3"](sparse_file, "us-east-2", "", 1, "desc", 1, False, "", [], bad_state_path)
+except OSError:
+    pass
+assert boto3_deleted == ["snap-boto3fail888"], f"expected delete_snapshot on boto3 state-write failure, got {boto3_deleted}"
 PYEOF
-  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification & EBS state recovery verified"
+  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification & CLI/boto3 EBS state recovery verified"
 fi
 
 # 6d. bin/omarchy-cloud-publish-gcp --dry-run, negative & mocked gcloud tests

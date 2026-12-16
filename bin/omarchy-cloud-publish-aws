@@ -504,6 +504,7 @@ if (( DRY_RUN == 1 )); then
     fi
     echo "  $(format_cmd "${dry_import[@]}")"
     echo "  #    poll ec2 describe-import-snapshot-tasks until completed (timeout=${IMPORT_TIMEOUT}s)"
+    echo "  #    poll ec2 describe-snapshots until completed (timeout=${WAIT_TIMEOUT}s)"
   fi
   echo "  # 2. Tag snapshot & register UEFI + ENA + IMDSv2 AMI"
   echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "$SNAP_TAGS_JSON")"
@@ -520,28 +521,36 @@ if (( DRY_RUN == 1 )); then
     --block-device-mappings "$dry_bdm" \
     --tag-specifications "$IMAGE_TAG_SPEC_JSON")"
   echo "  #    poll ec2 describe-images in $REGION until available (timeout=${WAIT_TIMEOUT}s)"
-  for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
-    echo "  # 3. Copy AMI to $target_region"
-    dry_copy=(aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image
-      --source-region "$REGION"
-      --source-image-id "<ami-id>"
-      --name "$AMI_NAME"
-      --description "$AMI_DESC"
-      --copy-image-tags)
-    if (( ENCRYPTED == 1 )); then
-      dry_copy+=(--encrypted)
-    fi
-    echo "  $(format_cmd "${dry_copy[@]}")"
+  if (( ${#COPY_REGIONS[@]} > 0 )); then
+    echo "  # 3. Copy AMI to replica Regions"
+    for target_region in "${COPY_REGIONS[@]}"; do
+      dry_copy=(aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image
+        --source-region "$REGION"
+        --source-image-id "<ami-id>"
+        --name "$AMI_NAME"
+        --description "$AMI_DESC"
+        --copy-image-tags)
+      if (( ENCRYPTED == 1 )); then
+        dry_copy+=(--encrypted)
+      fi
+      echo "  $(format_cmd "${dry_copy[@]}")"
+    done
     if (( WAIT_COPIES == 1 || PUBLIC == 1 )); then
-      echo "  #    poll ec2 describe-images in $target_region until available (timeout=${WAIT_TIMEOUT}s)"
+      for target_region in "${COPY_REGIONS[@]}"; do
+        echo "  #    poll ec2 describe-images in $target_region until available (timeout=${WAIT_TIMEOUT}s)"
+      done
     fi
-  done
+  fi
   if (( PUBLIC == 1 )); then
     echo "  # 4. Promote AMIs to public (after primary and all copies are available)"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 modify-image-attribute --image-id "<ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
     for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
       echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 modify-image-attribute --image-id "<copied-ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
     done
+  fi
+  if [[ $UPLOAD_METHOD == "s3-import" && $KEEP_S3_OBJECT -eq 0 ]]; then
+    echo "  # 5. Clean up staged S3 object"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" s3 rm "s3://${S3_BUCKET}/${S3_KEY}")"
   fi
   exit 0
 fi
@@ -649,7 +658,6 @@ def upload_with_boto3(
 
     start_resp = ebs.start_snapshot(**start_kwargs)
     snapshot_id = start_resp["SnapshotId"]
-    record_snapshot_state(state_file, snapshot_id)
     print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB)", file=sys.stderr)
 
     def put_one(block_index: int, data: bytes) -> int:
@@ -666,6 +674,7 @@ def upload_with_boto3(
 
     uploaded = 0
     try:
+        record_snapshot_state(state_file, snapshot_id)
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             pending: set[concurrent.futures.Future] = set()
             max_in_flight = concurrency * 2
@@ -694,13 +703,17 @@ def upload_with_boto3(
     except Exception:
         try:
             ec2.delete_snapshot(SnapshotId=snapshot_id)
-            record_snapshot_state(state_file, "")
+            try:
+                record_snapshot_state(state_file, "")
+            except OSError:
+                pass
             print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
         except Exception as cleanup_err:
             print(
                 f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
                 file=sys.stderr,
             )
+            print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", file=sys.stderr)
         raise
 
 
@@ -782,11 +795,11 @@ def upload_with_aws_cli(
 
     start_resp = json.loads(run_aws_cli(base_cmd, start_args))
     snapshot_id = start_resp["SnapshotId"]
-    record_snapshot_state(state_file, snapshot_id)
     print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB, aws-cli fallback)", file=sys.stderr)
 
     uploaded = 0
     try:
+        record_snapshot_state(state_file, snapshot_id)
         with tempfile.TemporaryDirectory(prefix="omarchy-ebs-") as tmpdir:
             def put_one(block_index: int, data: bytes) -> int:
                 checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
@@ -853,13 +866,17 @@ def upload_with_aws_cli(
     except Exception:
         try:
             run_aws_cli(base_cmd, ["ec2", "delete-snapshot", "--snapshot-id", snapshot_id], retries=2)
-            record_snapshot_state(state_file, "")
+            try:
+                record_snapshot_state(state_file, "")
+            except OSError:
+                pass
             print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
         except Exception as cleanup_err:
             print(
                 f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
                 file=sys.stderr,
             )
+            print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", file=sys.stderr)
         raise
 
 
@@ -1073,8 +1090,11 @@ cleanup_aws_resources() {
       fi
     fi
     if (( had_activity == 1 )) && [[ -n $OUTPUT_JSON ]]; then
-      write_manifest_json "failed" || true
-      echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+      if write_manifest_json "failed"; then
+        echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+      else
+        echo "Warning: failed to write failure recovery manifest: $OUTPUT_JSON" >&2
+      fi
     fi
   fi
   exit "$rc"
@@ -1282,9 +1302,18 @@ echo "Publishing $INPUT_RAW to AWS Region $REGION ($AWS_ARCH, $UPLOAD_METHOD)"
 SNAPSHOT_ID=""
 if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
   EBS_STATE_FILE=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-state.XXXXXX")
-  if ! SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE"); then
+  ebs_err_log=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-err.XXXXXX")
+  if ! SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE" 2> >(tee "$ebs_err_log" >&2)); then
+    if [[ -z $CREATED_SNAPSHOT_ID && ! -s $EBS_STATE_FILE ]]; then
+      fallback_snap=$(awk -F= '/^UNRECORDED_SNAPSHOT_ID=snap-/ { print $2; exit }' "$ebs_err_log" 2>/dev/null || true)
+      if [[ $fallback_snap == snap-* ]]; then
+        CREATED_SNAPSHOT_ID="$fallback_snap"
+      fi
+    fi
+    rm -f "$ebs_err_log"
     die "EBS Direct snapshot upload failed"
   fi
+  rm -f "$ebs_err_log"
 else
   upload_via_s3_import
 fi

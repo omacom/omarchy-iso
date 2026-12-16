@@ -176,22 +176,35 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
     (cd /packages && sha256sum --check --strict --quiet SHA256SUMS)
     bundle_index="$work/packages-index"
     mkdir -p "$bundle_index"
-    # Verify exact correspondence between package archives in /packages and SHA256SUMS;
-    # reject any unlisted archive and index only checksum-verified archives.
+    # Strictly parse /packages/SHA256SUMS once (valid 64-hex digest + bare filename,
+    # ignoring comments/blank lines), reject any unlisted archive in /packages, and
+    # reuse the verified map for both repo-add and .buildinfo provenance.
+    declare -A verified_bundle_hashes=()
+    verified_bundle_names=()
+    while IFS= read -r line; do
+      [[ -z $line || $line == \#* ]] && continue
+      if [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]][[:space:]\*]([^/]+)$ ]]; then
+        sha="${BASH_REMATCH[1]}"
+        fname="${BASH_REMATCH[2]}"
+        verified_bundle_hashes["$fname"]="$sha"
+        verified_bundle_names+=("$fname")
+      else
+        echo "ERROR: malformed line in /packages/SHA256SUMS: $line" >&2
+        exit 1
+      fi
+    done </packages/SHA256SUMS
     shopt -s nullglob
     for archive in /packages/*.pkg.tar.*; do
       [[ $archive != *.sig ]] || continue
       arch_base="${archive##*/}"
-      if ! awk -v f="$arch_base" '$2 == f || $2 == ("*" f) { found = 1 } END { exit !found }' /packages/SHA256SUMS; then
+      if [[ -z ${verified_bundle_hashes[$arch_base]:-} ]]; then
         echo "ERROR: unlisted package archive in /packages (absent from SHA256SUMS): $arch_base" >&2
         exit 1
       fi
     done
     shopt -u nullglob
     verified_bundle_pkgs=()
-    while read -r _sha fname; do
-      [[ -n ${fname:-} ]] || continue
-      fname="${fname#\*}"
+    for fname in "${verified_bundle_names[@]}"; do
       case "$fname" in
       *.pkg.tar.*)
         [[ $fname != *.sig ]] || continue
@@ -200,7 +213,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
         verified_bundle_pkgs+=("$bundle_index/$fname")
         ;;
       esac
-    done </packages/SHA256SUMS
+    done
     if (( ${#verified_bundle_pkgs[@]} == 0 )); then
       echo "ERROR: /packages/SHA256SUMS contains no package archives" >&2
       exit 1
@@ -293,12 +306,10 @@ record_repo_db_hashes() {
 
 db_hashes_file="$work/repo-dbs.txt"
 record_repo_db_hashes "$effective_online_conf" "$db_hashes_file"
-if [[ -f /packages/SHA256SUMS ]]; then
-  while read -r sha fname; do
-    [[ -n ${sha:-} && -n ${fname:-} ]] || continue
-    fname="${fname#\*}"
-    printf 'bundle %s %s\n' "$fname" "$sha" >>"$db_hashes_file"
-  done </packages/SHA256SUMS
+if (( ${#verified_bundle_names[@]:-0} > 0 )); then
+  for fname in "${verified_bundle_names[@]}"; do
+    printf 'bundle %s %s\n' "$fname" "${verified_bundle_hashes[$fname]}" >>"$db_hashes_file"
+  done
 fi
 
 # Deterministic UUIDs derived from SOURCE_DATE_EPOCH + arch + version + fs.

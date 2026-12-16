@@ -624,28 +624,34 @@ pass "non-interactive SSH PATH, OMARCHY_PATH, XDG_RUNTIME_DIR, foot.ini, and unl
 
 verify_headless_tiny() {
   guest_ssh_script <<'REMOTE'
+ready=0
+monitors_json=""
+sig=""
 for _ in $(seq 1 30); do
   if systemctl --user is-active --quiet omarchy-tiny-headless.service; then
-    break
+    sig=""
+    for d in "$XDG_RUNTIME_DIR"/hypr/*/; do
+      [[ -S ${d}.socket.sock ]] && { sig=$(basename "$d"); break; }
+    done
+    if [[ -n $sig ]]; then
+      monitors_json=$(HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl monitors -j 2>/dev/null || true)
+      if [[ -n $monitors_json ]] &&
+         jq -e '.[] | select(.name == "Virtual-1" and .width == 1920 and .height == 1080)' <<<"$monitors_json" >/dev/null 2>&1; then
+        ready=1
+        break
+      fi
+    fi
   fi
   sleep 1
 done
-systemctl --user is-active --quiet omarchy-tiny-headless.service || {
+
+if (( ready == 0 )); then
   systemctl --user status omarchy-tiny-headless.service --no-pager >&2 || true
   journalctl --user -u omarchy-tiny-headless.service -n 40 --no-pager >&2 || true
+  echo "Last hyprctl monitors -j (sig=${sig:-none}): ${monitors_json:-<empty>}" >&2
   exit 1
-}
+fi
 [[ -e "$HOME/.local/state/omarchy/tiny" ]] || { echo "missing ~/.local/state/omarchy/tiny marker" >&2; exit 1; }
-sig=""
-for d in "$XDG_RUNTIME_DIR"/hypr/*/; do
-  [[ -S ${d}.socket.sock ]] && { sig=$(basename "$d"); break; }
-done
-[[ -n $sig ]] || { echo "no active Hyprland socket under $XDG_RUNTIME_DIR/hypr" >&2; exit 1; }
-monitors_json=$(HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl monitors -j)
-jq -e '.[] | select(.name == "Virtual-1" and .width == 1920 and .height == 1080)' <<<"$monitors_json" >/dev/null || {
-  echo "Virtual-1 @ 1920x1080 missing: $monitors_json" >&2
-  exit 1
-}
 if jq -e '.[] | select(.name | startswith("Unknown-"))' <<<"$monitors_json" >/dev/null; then
   echo "Hyprland picked up an unexpected Unknown-* simpledrm output: $monitors_json" >&2
   exit 1

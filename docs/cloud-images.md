@@ -187,7 +187,7 @@ First export the `gcp` tarball, then publish it with `bin/omarchy-cloud-publish-
   release/omarchy-tiny-cloud-4.6.0-x86_64-gcp.tar.gz
 ```
 
-Launch a GCE instance from the latest image in the family. Because the image does not ship the Google guest agent / OS Login daemon and disables password login, **explicitly attach an SSH key for `omarchy`** (the configured `cloud-init` default user; keys attached under other usernames are ignored by the GCE datasource) and **disable Shielded VM Secure Boot** (`--no-shielded-secure-boot`):
+Launch a GCE instance from the latest image in the family. Because the image does not ship the Google guest agent / OS Login daemon and disables password login, **explicitly attach an SSH key for `omarchy`** (the configured `cloud-init` default user; the GCE datasource accepts keys for `omarchy` or `cloudinit` and ignores other usernames) and **disable Shielded VM Secure Boot** (`--no-shielded-secure-boot`):
 
 ```bash
 gcloud compute instances create omarchy-dev \

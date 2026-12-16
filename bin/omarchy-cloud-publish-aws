@@ -1,0 +1,952 @@
+#!/bin/bash
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-cloud-publish-aws [OPTIONS] <image.raw>
+
+Publish an Omarchy Tiny cloud raw disk image as an AWS EC2 AMI with UEFI boot,
+ENA networking, and IMDSv2 required.
+
+Upload methods:
+  ebs-direct  (default) Stream sparse 512 KiB blocks directly into an EBS
+              snapshot via EBS Direct APIs (start-snapshot / parallel
+              put-snapshot-block / complete-snapshot). Uses boto3 when
+              installed, falling back to parallel AWS CLI v2 calls.
+  s3-import   Upload raw image to S3 (--s3-bucket required) and run
+              ec2 import-snapshot (for accounts without EBS Direct access).
+
+Options:
+  --region REGION         Primary AWS Region (default: AWS_REGION or profile config)
+  --profile PROFILE       AWS CLI/SDK profile name (default: AWS_PROFILE)
+  --arch ARCH             Architecture: x86_64, aarch64, or arm64 (auto-detected)
+  --version VERSION       Omarchy version tag (auto-detected from .buildinfo or filename)
+  --channel CHANNEL       Release channel tag (default: .buildinfo or stable)
+  --name NAME             AMI name (default: omarchy-tiny-cloud-<ver>-<aws_arch>)
+  --description TEXT      AMI description
+  --upload-method METHOD  ebs-direct (default) or s3-import
+  --s3-bucket BUCKET      S3 bucket for --upload-method s3-import
+  --s3-prefix PREFIX      S3 key prefix for s3-import (default: omarchy-cloud-imports)
+  --concurrency N         Parallel block uploads for ebs-direct (default: 16)
+  --volume-size GIB       Root EBS volume size in GiB (default: ceil(image size))
+  --volume-type TYPE      Root EBS volume type (default: gp3)
+  --encrypted             Encrypt the EBS snapshot (incompatible with --public)
+  --kms-key-arn ARN       Customer-managed KMS key ARN (requires --encrypted)
+  --copy-regions LIST     Comma-separated target Regions for ec2 copy-image
+  --no-wait-copies        Do not wait for copied AMIs to become available
+  --public                Opt-in: grant launch permission to all AWS accounts
+  --output-json PATH      Write published AMI map as JSON
+  --dry-run               Validate and print planned AWS calls without executing
+  -h, --help              Show this help message
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+require_cmd() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
+}
+
+format_cmd() {
+  local out="" arg
+  for arg in "$@"; do
+    if [[ $arg =~ ^[A-Za-z0-9_./:=,@+-]+$ ]]; then
+      out+="${out:+ }$arg"
+    else
+      out+="${out:+ }$(printf '%q' "$arg")"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+read_buildinfo_key() {
+  local file="$1" key="$2"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+PROFILE="${AWS_PROFILE:-}"
+ARCH_OVERRIDE=""
+VERSION_OVERRIDE=""
+CHANNEL_OVERRIDE=""
+AMI_NAME=""
+AMI_DESC=""
+UPLOAD_METHOD="ebs-direct"
+S3_BUCKET=""
+S3_PREFIX="omarchy-cloud-imports"
+CONCURRENCY=16
+VOLUME_SIZE_OVERRIDE=""
+VOLUME_TYPE="gp3"
+ENCRYPTED=0
+KMS_KEY_ARN=""
+COPY_REGIONS_ARG=""
+WAIT_COPIES=1
+PUBLIC=0
+OUTPUT_JSON=""
+DRY_RUN=0
+INPUT_RAW=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --region)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--region requires an AWS Region"
+    REGION="$2"
+    shift 2
+    ;;
+  --profile)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--profile requires a profile name"
+    PROFILE="$2"
+    shift 2
+    ;;
+  --arch)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires x86_64, aarch64, or arm64"
+    ARCH_OVERRIDE="$2"
+    shift 2
+    ;;
+  --version)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"
+    VERSION_OVERRIDE="$2"
+    shift 2
+    ;;
+  --channel)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--channel requires a value"
+    CHANNEL_OVERRIDE="$2"
+    shift 2
+    ;;
+  --name)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--name requires an AMI name"
+    AMI_NAME="$2"
+    shift 2
+    ;;
+  --description)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--description requires a value"
+    AMI_DESC="$2"
+    shift 2
+    ;;
+  --upload-method)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--upload-method requires ebs-direct or s3-import"
+    UPLOAD_METHOD="$2"
+    shift 2
+    ;;
+  --s3-bucket)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--s3-bucket requires a bucket name"
+    S3_BUCKET="$2"
+    shift 2
+    ;;
+  --s3-prefix)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--s3-prefix requires a prefix"
+    S3_PREFIX="${2#/}"
+    S3_PREFIX="${S3_PREFIX%/}"
+    shift 2
+    ;;
+  --concurrency)
+    [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--concurrency requires a positive integer"
+    CONCURRENCY="$2"
+    shift 2
+    ;;
+  --volume-size)
+    [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--volume-size requires a positive integer (GiB)"
+    VOLUME_SIZE_OVERRIDE="$2"
+    shift 2
+    ;;
+  --volume-type)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--volume-type requires a volume type (e.g. gp3, gp2)"
+    VOLUME_TYPE="$2"
+    shift 2
+    ;;
+  --encrypted)
+    ENCRYPTED=1
+    shift
+    ;;
+  --kms-key-arn)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--kms-key-arn requires a KMS key ARN"
+    KMS_KEY_ARN="$2"
+    ENCRYPTED=1
+    shift 2
+    ;;
+  --copy-regions)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--copy-regions requires a comma-separated list of Regions"
+    COPY_REGIONS_ARG="$2"
+    shift 2
+    ;;
+  --no-wait-copies)
+    WAIT_COPIES=0
+    shift
+    ;;
+  --public)
+    PUBLIC=1
+    shift
+    ;;
+  --output-json)
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--output-json requires a file path"
+    OUTPUT_JSON="$2"
+    shift 2
+    ;;
+  --dry-run)
+    DRY_RUN=1
+    shift
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  -*)
+    die "unknown option: $1 (use --help for usage)"
+    ;;
+  *)
+    [[ -z $INPUT_RAW ]] || die "unexpected extra argument: $1"
+    INPUT_RAW="$1"
+    shift
+    ;;
+  esac
+done
+
+[[ -n $INPUT_RAW ]] || { usage >&2; exit 1; }
+[[ -f $INPUT_RAW ]] || die "input raw image not found: $INPUT_RAW"
+
+case "$UPLOAD_METHOD" in
+ebs-direct) ;;
+s3-import)
+  [[ -n $S3_BUCKET ]] || die "--s3-bucket is required when using --upload-method s3-import"
+  ;;
+*)
+  die "unsupported --upload-method: $UPLOAD_METHOD (expected ebs-direct or s3-import)"
+  ;;
+esac
+
+if (( PUBLIC == 1 && ENCRYPTED == 1 )); then
+  die "--public cannot be combined with --encrypted (AWS does not allow public encrypted AMIs)"
+fi
+
+INPUT_RAW=$(realpath "$INPUT_RAW")
+INPUT_BASE=$(basename -- "$INPUT_RAW")
+STEM="${INPUT_BASE%.raw}"
+BUILDINFO_FILE="$INPUT_RAW.buildinfo"
+
+VERSION=""
+ARCH=""
+CHANNEL=""
+COMMIT=""
+
+if [[ -f $BUILDINFO_FILE ]]; then
+  VERSION=$(read_buildinfo_key "$BUILDINFO_FILE" version)
+  ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
+  CHANNEL=$(read_buildinfo_key "$BUILDINFO_FILE" channel)
+  COMMIT=$(read_buildinfo_key "$BUILDINFO_FILE" commit)
+fi
+
+if [[ -z $ARCH ]]; then
+  case "$STEM" in
+  *-x86_64) ARCH="x86_64" ;;
+  *-aarch64|*-arm64) ARCH="aarch64" ;;
+  esac
+fi
+if [[ -z $VERSION && $STEM =~ ^omarchy-tiny-cloud-(.+)-(x86_64|aarch64|arm64)$ ]]; then
+  VERSION="${BASH_REMATCH[1]}"
+fi
+
+[[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
+[[ -n $VERSION_OVERRIDE ]] && VERSION="$VERSION_OVERRIDE"
+[[ -n $CHANNEL_OVERRIDE ]] && CHANNEL="$CHANNEL_OVERRIDE"
+
+case "$ARCH" in
+x86_64)
+  CANONICAL_ARCH="x86_64"
+  AWS_ARCH="x86_64"
+  ;;
+aarch64|arm64)
+  CANONICAL_ARCH="aarch64"
+  AWS_ARCH="arm64"
+  ;;
+*)
+  die "could not determine architecture; pass --arch x86_64 or --arch aarch64 (got '${ARCH:-}')"
+  ;;
+esac
+
+if [[ -z $VERSION ]]; then
+  VERSION=$(date -u +%Y.%m.%d)
+fi
+if [[ -z $CHANNEL ]]; then
+  case "$VERSION" in
+  *-edge) CHANNEL="edge" ;;
+  *rc*) CHANNEL="rc" ;;
+  *-local) CHANNEL="local" ;;
+  *) CHANNEL="stable" ;;
+  esac
+fi
+
+if [[ -z $AMI_NAME ]]; then
+  AMI_NAME="omarchy-tiny-cloud-${VERSION}-${AWS_ARCH}"
+fi
+if (( ${#AMI_NAME} < 3 || ${#AMI_NAME} > 128 )); then
+  die "AMI name must be 3-128 characters: $AMI_NAME"
+fi
+ami_name_re='^[]A-Za-z0-9()[ ./'"'"'@_-]+$'
+if [[ ! $AMI_NAME =~ $ami_name_re ]]; then
+  die "AMI name contains invalid AWS characters: $AMI_NAME"
+fi
+
+if [[ -z $AMI_DESC ]]; then
+  AMI_DESC="Omarchy Tiny Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}) - UEFI, ENA, IMDSv2"
+fi
+
+RAW_SIZE=$(stat -c '%s' "$INPUT_RAW")
+GIB=$((1024 * 1024 * 1024))
+VOLUME_SIZE_GIB=$(( (RAW_SIZE + GIB - 1) / GIB ))
+if (( VOLUME_SIZE_GIB < 1 )); then
+  VOLUME_SIZE_GIB=1
+fi
+if [[ -n $VOLUME_SIZE_OVERRIDE ]]; then
+  if (( VOLUME_SIZE_OVERRIDE < VOLUME_SIZE_GIB )); then
+    die "--volume-size ($VOLUME_SIZE_OVERRIDE GiB) is smaller than image size ($VOLUME_SIZE_GIB GiB)"
+  fi
+  VOLUME_SIZE_GIB="$VOLUME_SIZE_OVERRIDE"
+fi
+
+# Resolve Region from AWS CLI config if not explicitly provided.
+AWS_PROFILE_ARGS=()
+if [[ -n $PROFILE ]]; then
+  AWS_PROFILE_ARGS=(--profile "$PROFILE")
+fi
+
+if [[ -z $REGION ]] && command -v aws >/dev/null 2>&1; then
+  REGION=$(aws "${AWS_PROFILE_ARGS[@]}" configure get region 2>/dev/null || true)
+fi
+if [[ -z $REGION ]]; then
+  if (( DRY_RUN == 1 )); then
+    REGION="us-east-2"
+  else
+    die "AWS Region not set; pass --region, export AWS_REGION, or configure a default region"
+  fi
+fi
+
+# Parse --copy-regions (skip duplicates and primary region).
+COPY_REGIONS=()
+if [[ -n $COPY_REGIONS_ARG ]]; then
+  IFS=',' read -r -a RAW_COPY_REGIONS <<<"$COPY_REGIONS_ARG"
+  for r in "${RAW_COPY_REGIONS[@]}"; do
+    r="${r// /}"
+    [[ -n $r ]] || continue
+    [[ $r =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || die "invalid AWS Region in --copy-regions: $r"
+    [[ $r == "$REGION" ]] && continue
+    seen=0
+    for existing in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+      if [[ $existing == "$r" ]]; then
+        seen=1
+        break
+      fi
+    done
+    if (( seen == 0 )); then
+      COPY_REGIONS+=("$r")
+    fi
+  done
+fi
+
+if (( DRY_RUN == 0 )); then
+  require_cmd aws
+  require_cmd python3
+fi
+
+aws_base_cmd() {
+  local region="$1"
+  shift
+  local cmd=(aws)
+  if [[ -n $PROFILE ]]; then
+    cmd+=(--profile "$PROFILE")
+  fi
+  cmd+=(--region "$region" --no-cli-pager "$@")
+  "${cmd[@]}"
+}
+
+TAG_LIST="{Key=Name,Value=${AMI_NAME}},{Key=OmarchyVersion,Value=${VERSION}},{Key=OmarchyChannel,Value=${CHANNEL}},{Key=OmarchyArch,Value=${CANONICAL_ARCH}}"
+SNAP_TAGS=(
+  "Key=Name,Value=${AMI_NAME}"
+  "Key=OmarchyVersion,Value=${VERSION}"
+  "Key=OmarchyChannel,Value=${CHANNEL}"
+  "Key=OmarchyArch,Value=${CANONICAL_ARCH}"
+)
+if [[ -n $COMMIT ]]; then
+  TAG_LIST+=",{Key=OmarchyCommit,Value=${COMMIT}}"
+  SNAP_TAGS+=("Key=OmarchyCommit,Value=${COMMIT}")
+fi
+IMAGE_TAG_SPEC="ResourceType=image,Tags=[${TAG_LIST}]"
+BDM_JSON_TEMPLATE="[{\"DeviceName\":\"/dev/sda1\",\"Ebs\":{\"SnapshotId\":\"__SNAP_ID__\",\"VolumeSize\":${VOLUME_SIZE_GIB},\"VolumeType\":\"${VOLUME_TYPE}\",\"DeleteOnTermination\":true}}]"
+S3_KEY="${S3_PREFIX:+${S3_PREFIX}/}${INPUT_BASE}"
+
+if (( DRY_RUN == 1 )); then
+  echo "[dry-run] AWS AMI publish plan"
+  echo "  Source image:   $INPUT_RAW ($RAW_SIZE bytes -> ${VOLUME_SIZE_GIB} GiB root volume)"
+  echo "  Region:         $REGION"
+  if [[ -n $PROFILE ]]; then
+    echo "  Profile:        $PROFILE"
+  fi
+  echo "  AMI name:       $AMI_NAME"
+  echo "  Description:    $AMI_DESC"
+  echo "  Architecture:   $AWS_ARCH (canonical: $CANONICAL_ARCH)"
+  echo "  Channel:        $CHANNEL"
+  echo "  Upload method:  $UPLOAD_METHOD"
+  echo "  Encrypted:      $([[ $ENCRYPTED -eq 1 ]] && echo yes || echo no)"
+  echo "  Public:         $([[ $PUBLIC -eq 1 ]] && echo yes || echo no)"
+  echo "  Copy Regions:   ${COPY_REGIONS[*]:-none}"
+  echo "  Tags:           Name=$AMI_NAME OmarchyVersion=$VERSION OmarchyChannel=$CHANNEL OmarchyArch=$CANONICAL_ARCH${COMMIT:+ OmarchyCommit=$COMMIT}"
+  echo "[dry-run] Planned commands:"
+  if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
+    echo "  # 1. EBS Direct API upload (512 KiB sparse blocks, concurrency=$CONCURRENCY)"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs start-snapshot --volume-size "$VOLUME_SIZE_GIB" --description "$AMI_DESC")"
+    echo "  #    parallel ebs put-snapshot-block (non-zero 512 KiB blocks with SHA256 checksums)"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs complete-snapshot --snapshot-id "<snap-id>" --changed-blocks-count "<non-zero-blocks>")"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 wait snapshot-completed --snapshot-ids "<snap-id>")"
+  else
+    echo "  # 1. S3 upload + EC2 snapshot import"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" s3 cp "$INPUT_RAW" "s3://${S3_BUCKET}/${S3_KEY}")"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 import-snapshot --description "$AMI_DESC" --disk-container "Format=RAW,UserBucket={S3Bucket=${S3_BUCKET},S3Key=${S3_KEY}}")"
+  fi
+  echo "  # 2. Register UEFI + ENA + IMDSv2 AMI"
+  dry_bdm="${BDM_JSON_TEMPLATE/__SNAP_ID__/<snap-id>}"
+  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 register-image \
+    --name "$AMI_NAME" \
+    --description "$AMI_DESC" \
+    --architecture "$AWS_ARCH" \
+    --virtualization-type hvm \
+    --boot-mode uefi \
+    --ena-support \
+    --imds-support v2.0 \
+    --root-device-name /dev/sda1 \
+    --block-device-mappings "$dry_bdm" \
+    --tag-specifications "$IMAGE_TAG_SPEC")"
+  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "${SNAP_TAGS[@]}")"
+  if (( PUBLIC == 1 )); then
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 modify-image-attribute --image-id "<ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
+  fi
+  for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    echo "  # 3. Copy AMI to $target_region"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image \
+      --source-region "$REGION" \
+      --source-image-id "<ami-id>" \
+      --name "$AMI_NAME" \
+      --description "$AMI_DESC" \
+      --copy-image-tags)"
+    if (( PUBLIC == 1 )); then
+      echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 modify-image-attribute --image-id "<copied-ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
+    fi
+  done
+  exit 0
+fi
+
+upload_via_ebs_direct() {
+  python3 - "$INPUT_RAW" "$REGION" "$PROFILE" "$VOLUME_SIZE_GIB" "$AMI_DESC" "$CONCURRENCY" "$ENCRYPTED" "$KMS_KEY_ARN" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" <<'PYEOF'
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+BLOCK_SIZE = 512 * 1024
+ZERO_BLOCK = b"\x00" * BLOCK_SIZE
+
+
+def build_tags(ami_name: str, version: str, channel: str, arch: str, commit: str) -> list[dict[str, str]]:
+    tags = [
+        {"Key": "Name", "Value": ami_name},
+        {"Key": "OmarchyVersion", "Value": version},
+        {"Key": "OmarchyChannel", "Value": channel},
+        {"Key": "OmarchyArch", "Value": arch},
+    ]
+    if commit:
+        tags.append({"Key": "OmarchyCommit", "Value": commit})
+    return tags
+
+
+def iter_nonzero_blocks(path: str):
+    file_size = os.path.getsize(path)
+    total_blocks = (file_size + BLOCK_SIZE - 1) // BLOCK_SIZE
+    yielded = 0
+    with open(path, "rb") as fh:
+        for block_index in range(total_blocks):
+            chunk = fh.read(BLOCK_SIZE)
+            if not chunk:
+                break
+            if len(chunk) < BLOCK_SIZE:
+                chunk = chunk + b"\x00" * (BLOCK_SIZE - len(chunk))
+            if chunk == ZERO_BLOCK:
+                continue
+            yielded += 1
+            yield block_index, chunk
+    if yielded == 0:
+        yield 0, ZERO_BLOCK
+
+
+def upload_with_boto3(
+    path: str,
+    region: str,
+    profile: str,
+    volume_size_gib: int,
+    description: str,
+    concurrency: int,
+    encrypted: bool,
+    kms_key_arn: str,
+    tags: list[dict[str, str]],
+) -> str:
+    import boto3
+    from botocore.config import Config
+
+    session_kwargs = {"region_name": region}
+    if profile:
+        session_kwargs["profile_name"] = profile
+    session = boto3.Session(**session_kwargs)
+
+    client_config = Config(
+        retries={"total_max_attempts": 5, "mode": "adaptive"},
+        connect_timeout=15,
+        read_timeout=120,
+        max_pool_connections=max(concurrency * 2, 32),
+    )
+    ebs = session.client("ebs", config=client_config)
+    ec2 = session.client("ec2", config=client_config)
+
+    start_kwargs = {
+        "VolumeSize": volume_size_gib,
+        "Description": description,
+        "Tags": tags,
+    }
+    if encrypted:
+        start_kwargs["Encrypted"] = True
+        if kms_key_arn:
+            start_kwargs["KmsKeyArn"] = kms_key_arn
+
+    start_resp = ebs.start_snapshot(**start_kwargs)
+    snapshot_id = start_resp["SnapshotId"]
+    print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB)", file=sys.stderr)
+
+    def put_one(block_index: int, data: bytes) -> int:
+        checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+        ebs.put_snapshot_block(
+            SnapshotId=snapshot_id,
+            BlockIndex=block_index,
+            BlockData=data,
+            DataLength=BLOCK_SIZE,
+            Checksum=checksum,
+            ChecksumAlgorithm="SHA256",
+        )
+        return block_index
+
+    uploaded = 0
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+            pending: set[concurrent.futures.Future] = set()
+            max_in_flight = concurrency * 2
+            for block_index, chunk in iter_nonzero_blocks(path):
+                pending.add(pool.submit(put_one, block_index, chunk))
+                if len(pending) >= max_in_flight:
+                    done, pending = concurrent.futures.wait(
+                        pending, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for fut in done:
+                        fut.result()
+                        uploaded += 1
+            for fut in concurrent.futures.as_completed(pending):
+                fut.result()
+                uploaded += 1
+
+        ebs.complete_snapshot(
+            SnapshotId=snapshot_id,
+            ChangedBlocksCount=uploaded,
+        )
+        print(
+            f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)",
+            file=sys.stderr,
+        )
+        return snapshot_id
+    except Exception:
+        try:
+            ec2.delete_snapshot(SnapshotId=snapshot_id)
+            print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
+        except Exception as cleanup_err:
+            print(
+                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
+                file=sys.stderr,
+            )
+        raise
+
+
+def run_aws_cli(base_cmd: list[str], args: list[str], retries: int = 5) -> str:
+    last_err = ""
+    for attempt in range(retries):
+        proc = subprocess.run(
+            base_cmd + args,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+        last_err = proc.stderr.strip() or proc.stdout.strip()
+        if attempt + 1 < retries:
+            time.sleep(min(2**attempt, 16))
+    raise RuntimeError(f"aws CLI command failed: {last_err}")
+
+
+def upload_with_aws_cli(
+    path: str,
+    region: str,
+    profile: str,
+    volume_size_gib: int,
+    description: str,
+    concurrency: int,
+    encrypted: bool,
+    kms_key_arn: str,
+    tags: list[dict[str, str]],
+) -> str:
+    base_cmd = ["aws"]
+    if profile:
+        base_cmd += ["--profile", profile]
+    base_cmd += ["--region", region, "--no-cli-pager"]
+
+    tag_arg = json.dumps(tags)
+    start_args = [
+        "ebs",
+        "start-snapshot",
+        "--volume-size",
+        str(volume_size_gib),
+        "--description",
+        description,
+        "--tags",
+        tag_arg,
+        "--output",
+        "json",
+    ]
+    if encrypted:
+        start_args.append("--encrypted")
+        if kms_key_arn:
+            start_args += ["--kms-key-arn", kms_key_arn]
+
+    start_resp = json.loads(run_aws_cli(base_cmd, start_args))
+    snapshot_id = start_resp["SnapshotId"]
+    print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB, aws-cli fallback)", file=sys.stderr)
+
+    with tempfile.TemporaryDirectory(prefix="omarchy-ebs-") as tmpdir:
+        def put_one(block_index: int, data: bytes) -> int:
+            checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+            blk_path = os.path.join(tmpdir, f"blk-{block_index}.bin")
+            try:
+                with open(blk_path, "wb") as out:
+                    out.write(data)
+                run_aws_cli(
+                    base_cmd,
+                    [
+                        "ebs",
+                        "put-snapshot-block",
+                        "--snapshot-id",
+                        snapshot_id,
+                        "--block-index",
+                        str(block_index),
+                        "--block-data",
+                        blk_path,
+                        "--data-length",
+                        str(BLOCK_SIZE),
+                        "--checksum",
+                        checksum,
+                        "--checksum-algorithm",
+                        "SHA256",
+                    ],
+                )
+            finally:
+                if os.path.exists(blk_path):
+                    os.unlink(blk_path)
+            return block_index
+
+        uploaded = 0
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+                pending: set[concurrent.futures.Future] = set()
+                max_in_flight = concurrency * 2
+                for block_index, chunk in iter_nonzero_blocks(path):
+                    pending.add(pool.submit(put_one, block_index, chunk))
+                    if len(pending) >= max_in_flight:
+                        done, pending = concurrent.futures.wait(
+                            pending, return_when=concurrent.futures.FIRST_COMPLETED
+                        )
+                        for fut in done:
+                            fut.result()
+                            uploaded += 1
+                for fut in concurrent.futures.as_completed(pending):
+                    fut.result()
+                    uploaded += 1
+
+            run_aws_cli(
+                base_cmd,
+                [
+                    "ebs",
+                    "complete-snapshot",
+                    "--snapshot-id",
+                    snapshot_id,
+                    "--changed-blocks-count",
+                    str(uploaded),
+                ],
+            )
+            print(
+                f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)",
+                file=sys.stderr,
+            )
+            return snapshot_id
+        except Exception:
+            try:
+                run_aws_cli(base_cmd, ["ec2", "delete-snapshot", "--snapshot-id", snapshot_id], retries=2)
+                print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
+            except Exception as cleanup_err:
+                print(
+                    f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
+                    file=sys.stderr,
+                )
+            raise
+
+
+def main() -> int:
+    (
+        path,
+        region,
+        profile,
+        volume_size_s,
+        description,
+        concurrency_s,
+        encrypted_s,
+        kms_key_arn,
+        ami_name,
+        version,
+        channel,
+        arch,
+        commit,
+    ) = sys.argv[1:14]
+
+    volume_size_gib = int(volume_size_s)
+    concurrency = int(concurrency_s)
+    encrypted = encrypted_s == "1"
+    tags = build_tags(ami_name, version, channel, arch, commit)
+
+    try:
+        try:
+            import boto3  # noqa: F401
+            from botocore.exceptions import ClientError
+            has_boto3 = True
+        except ImportError:
+            has_boto3 = False
+            ClientError = RuntimeError
+
+        if has_boto3:
+            try:
+                snapshot_id = upload_with_boto3(
+                    path,
+                    region,
+                    profile,
+                    volume_size_gib,
+                    description,
+                    concurrency,
+                    encrypted,
+                    kms_key_arn,
+                    tags,
+                )
+            except ClientError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+        else:
+            snapshot_id = upload_with_aws_cli(
+                path,
+                region,
+                profile,
+                volume_size_gib,
+                description,
+                concurrency,
+                encrypted,
+                kms_key_arn,
+                tags,
+            )
+
+        print(snapshot_id)
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+}
+
+upload_via_s3_import() {
+  echo "Uploading $INPUT_RAW to s3://${S3_BUCKET}/${S3_KEY}" >&2
+  aws_base_cmd "$REGION" s3 cp "$INPUT_RAW" "s3://${S3_BUCKET}/${S3_KEY}" >&2
+
+  local import_args=(
+    ec2 import-snapshot
+    --description "$AMI_DESC"
+    --disk-container "Format=RAW,UserBucket={S3Bucket=${S3_BUCKET},S3Key=${S3_KEY}}"
+    --query ImportTaskId
+    --output text
+  )
+  if (( ENCRYPTED == 1 )); then
+    import_args+=(--encrypted)
+    if [[ -n $KMS_KEY_ARN ]]; then
+      import_args+=(--kms-key-id "$KMS_KEY_ARN")
+    fi
+  fi
+
+  local task_id
+  task_id=$(aws_base_cmd "$REGION" "${import_args[@]}")
+  echo "Started EC2 snapshot import task: $task_id" >&2
+
+  local status="" progress="" snap_id="" status_msg=""
+  while true; do
+    read -r status progress snap_id < <(
+      aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+        --import-task-ids "$task_id" \
+        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' \
+        --output text
+    )
+    case "$status" in
+    completed)
+      echo "Import task $task_id completed -> $snap_id" >&2
+      printf '%s\n' "$snap_id"
+      return 0
+      ;;
+    deleted|deleting)
+      status_msg=$(aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+        --import-task-ids "$task_id" \
+        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.StatusMessage' \
+        --output text)
+      die "import-snapshot task $task_id failed ($status): $status_msg"
+      ;;
+    *)
+      echo "  import-snapshot $task_id: $status (${progress:-0}%)" >&2
+      sleep 15
+      ;;
+    esac
+  done
+}
+
+echo "Publishing $INPUT_RAW to AWS Region $REGION ($AWS_ARCH, $UPLOAD_METHOD)"
+if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
+  SNAPSHOT_ID=$(upload_via_ebs_direct)
+else
+  SNAPSHOT_ID=$(upload_via_s3_import)
+fi
+[[ $SNAPSHOT_ID == snap-* ]] || die "unexpected snapshot ID: $SNAPSHOT_ID"
+
+echo "Waiting for snapshot $SNAPSHOT_ID to complete..."
+aws_base_cmd "$REGION" ec2 wait snapshot-completed --snapshot-ids "$SNAPSHOT_ID"
+
+aws_base_cmd "$REGION" ec2 create-tags --resources "$SNAPSHOT_ID" --tags "${SNAP_TAGS[@]}"
+
+BDM_JSON="${BDM_JSON_TEMPLATE/__SNAP_ID__/$SNAPSHOT_ID}"
+echo "Registering AMI $AMI_NAME in $REGION..."
+AMI_ID=$(aws_base_cmd "$REGION" ec2 register-image \
+  --name "$AMI_NAME" \
+  --description "$AMI_DESC" \
+  --architecture "$AWS_ARCH" \
+  --virtualization-type hvm \
+  --boot-mode uefi \
+  --ena-support \
+  --imds-support v2.0 \
+  --root-device-name /dev/sda1 \
+  --block-device-mappings "$BDM_JSON" \
+  --tag-specifications "$IMAGE_TAG_SPEC" \
+  --query ImageId \
+  --output text)
+[[ $AMI_ID == ami-* ]] || die "unexpected AMI ID: $AMI_ID"
+
+echo "Waiting for AMI $AMI_ID in $REGION to become available..."
+aws_base_cmd "$REGION" ec2 wait image-available --image-ids "$AMI_ID"
+
+if (( PUBLIC == 1 )); then
+  echo "Granting public launch permission on $AMI_ID ($REGION)..."
+  aws_base_cmd "$REGION" ec2 modify-image-attribute \
+    --image-id "$AMI_ID" \
+    --launch-permission '{"Add":[{"Group":"all"}]}'
+fi
+
+declare -A REGION_AMIS=()
+REGION_AMIS["$REGION"]="$AMI_ID"
+
+for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  echo "Copying $AMI_ID ($REGION) -> $target_region..."
+  copy_args=(
+    ec2 copy-image
+    --source-region "$REGION"
+    --source-image-id "$AMI_ID"
+    --name "$AMI_NAME"
+    --description "$AMI_DESC"
+    --copy-image-tags
+    --query ImageId
+    --output text
+  )
+  copied_ami=$(aws_base_cmd "$target_region" "${copy_args[@]}")
+  REGION_AMIS["$target_region"]="$copied_ami"
+  echo "  $target_region: $copied_ami"
+done
+
+if (( ${#COPY_REGIONS[@]} > 0 )) && (( WAIT_COPIES == 1 || PUBLIC == 1 )); then
+  for target_region in "${COPY_REGIONS[@]}"; do
+    copied_ami="${REGION_AMIS[$target_region]}"
+    echo "Waiting for copied AMI $copied_ami in $target_region..."
+    aws_base_cmd "$target_region" ec2 wait image-available --image-ids "$copied_ami"
+    if (( PUBLIC == 1 )); then
+      echo "Granting public launch permission on $copied_ami ($target_region)..."
+      aws_base_cmd "$target_region" ec2 modify-image-attribute \
+        --image-id "$copied_ami" \
+        --launch-permission '{"Add":[{"Group":"all"}]}'
+    fi
+  done
+fi
+
+echo "Published Omarchy Tiny Cloud AMI:"
+echo "  Name:        $AMI_NAME"
+echo "  Version:     $VERSION"
+echo "  Channel:     $CHANNEL"
+echo "  Arch:        $CANONICAL_ARCH ($AWS_ARCH)"
+echo "  Primary:     $REGION -> $AMI_ID (snapshot $SNAPSHOT_ID)"
+for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  echo "  Replica:     $target_region -> ${REGION_AMIS[$target_region]}"
+done
+
+if [[ -n $OUTPUT_JSON ]]; then
+  pairs=()
+  pairs+=("$REGION" "$AMI_ID")
+  for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    pairs+=("$target_region" "${REGION_AMIS[$target_region]}")
+  done
+  python3 - "$OUTPUT_JSON" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$AWS_ARCH" "$REGION" "$SNAPSHOT_ID" "$PUBLIC" "${pairs[@]}" <<'PYEOF'
+import json
+import os
+import sys
+
+out_path, ami_name, version, channel, arch, aws_arch, primary_region, snap_id, pub_s = sys.argv[1:10]
+flat = sys.argv[10:]
+amis = {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
+
+payload = {
+    "name": ami_name,
+    "version": version,
+    "channel": channel,
+    "arch": arch,
+    "aws_architecture": aws_arch,
+    "primary_region": primary_region,
+    "primary_snapshot_id": snap_id,
+    "public": pub_s == "1",
+    "amis": amis,
+}
+os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+PYEOF
+  echo "Wrote publish manifest: $OUTPUT_JSON"
+fi

@@ -1,0 +1,28 @@
+# Fallback systemd user unit for headless Omarchy Tiny on vkms (/dev/dri/card0).
+# Installed by builder/build-cloud-image.sh only when the packaged Omarchy
+# runtime does not yet ship its own upstream omarchy-tiny-headless.service.
+[Unit]
+Description=Omarchy Tiny Headless Hyprland Session (vkms)
+ConditionUser=!@system
+ConditionPathExists=/dev/dri/card0
+After=graphical-session-pre.target
+Conflicts=wayland-wm@hyprland.desktop.service
+
+[Service]
+Type=simple
+Slice=session.slice
+Environment=OMARCHY_PATH=/usr/share/omarchy
+Environment=OMARCHY_TINY=1
+Environment=OMARCHY_TINY_HEADLESS=1
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=HYPRLAND_NO_RT=1
+Environment=GDK_SCALE=1
+Environment=PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/omarchy
+ExecStartPre=/usr/bin/touch %h/.local/state/omarchy/tiny
+ExecStart=/usr/bin/Hyprland
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

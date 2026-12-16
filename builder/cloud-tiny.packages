@@ -1,0 +1,93 @@
+# Omarchy Tiny Cloud Image package list (generic Layer-1 image).
+#
+# Kept intentionally lean for headless cloud VMs (AWS, GCP, Hetzner, OVH,
+# Azure, QEMU/KVM) on both x86_64 and aarch64:
+#   - No physical hardware firmware bloat (linux-firmware)
+#   - No desktop/office/printing/audio-desktop bloat (LibreOffice, CUPS,
+#     Bluetooth, Obsidian, Google Chrome, fcitx5, LocalSend, Superwhisper)
+#   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), Omarchy runtime
+#     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or
+#     omarchy-settings-dev) are added by builder/build-cloud-image.sh.
+
+# Core OS, filesystems, partition growth, and UEFI tooling
+base
+base-devel
+sudo
+mkinitcpio
+efibootmgr
+dosfstools
+e2fsprogs
+btrfs-progs
+gptfdisk
+parted
+zram-generator
+
+# Cloud provisioning, networking, SSH, and Tailscale
+cloud-init
+cloud-guest-utils
+openssh
+tailscale
+ca-certificates
+curl
+wget
+rsync
+iproute2
+iputils
+bind
+inetutils
+whois
+qemu-guest-agent
+polkit
+dbus-broker
+dbus-broker-units
+
+# Omarchy Tiny headless compositor + gliff streaming stack
+omarchy-keyring
+omarchy-boot-systemd
+omarchy-tiny-background
+gliff
+hyprland
+mesa
+seatd
+vulkan-swrast
+ffmpeg
+foot
+wl-clipboard
+grim
+slurp
+wtype
+adwaita-cursors
+noto-fonts
+noto-fonts-emoji
+ttf-jetbrains-mono-nerd-basic
+xdg-terminal-exec
+xdg-user-dirs
+lua51
+luarocks
+python
+
+# Core CLI & developer ergonomics
+bash-completion
+git
+jq
+gum
+less
+man-db
+neovim
+ripgrep
+fd
+fzf
+bat
+eza
+btop
+tmux
+lazygit
+starship
+zoxide
+unzip
+pacman-contrib
+expac
+mise-bin
+docker
+docker-buildx
+docker-compose

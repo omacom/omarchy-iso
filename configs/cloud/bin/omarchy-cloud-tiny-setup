@@ -1,0 +1,70 @@
+#!/bin/bash
+# Enable systemd user lingering and arm Omarchy Tiny for cloud-init users on first boot.
+
+set -euo pipefail
+
+STAMP="/var/lib/omarchy/cloud-tiny-initialized"
+[[ ! -f $STAMP ]] || exit 0
+
+mkdir -p /var/lib/systemd/linger /var/lib/omarchy
+
+provisioned=0
+while IFS=: read -r username _ uid gid _ homedir shell; do
+  [[ $uid =~ ^[0-9]+$ ]] || continue
+  (( uid >= 1000 && uid < 65534 )) || continue
+  case "$shell" in
+    */nologin|*/false|"") continue ;;
+  esac
+  [[ -d $homedir ]] || continue
+
+  # Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
+  user_groups=" $(id -nG "$username" 2>/dev/null || true) "
+  for grp in seat video render input; do
+    if getent group "$grp" >/dev/null 2>&1 && [[ $user_groups != *" $grp "* ]]; then
+      usermod -aG "$grp" "$username" || true
+    fi
+  done
+
+  # Arm Tiny state for this user.
+  install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.local/state/omarchy"
+  if [[ ! -e $homedir/.local/state/omarchy/tiny ]]; then
+    install -m 0644 -o "$uid" -g "$gid" /dev/null "$homedir/.local/state/omarchy/tiny"
+  fi
+
+  # Seed default Omarchy theme symlink when /etc/skel did not already populate one.
+  if [[ ! -e $homedir/.config/omarchy/current/theme && -d /usr/share/omarchy/themes ]]; then
+    default_theme=""
+    for candidate in tokyo-night catppuccin gruvbox everforest; do
+      if [[ -d /usr/share/omarchy/themes/$candidate ]]; then
+        default_theme="/usr/share/omarchy/themes/$candidate"
+        break
+      fi
+    done
+    if [[ -z $default_theme ]]; then
+      default_theme=$(find /usr/share/omarchy/themes -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | head -n1 || true)
+    fi
+    if [[ -n $default_theme ]]; then
+      install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.config/omarchy/current"
+      ln -sfn "$default_theme" "$homedir/.config/omarchy/current/theme"
+      chown -h "$uid:$gid" "$homedir/.config/omarchy/current/theme"
+    fi
+  fi
+
+  # Enable linger so omarchy-tiny-headless.service stays up without an interactive login.
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger "$username" || touch "/var/lib/systemd/linger/$username"
+  else
+    touch "/var/lib/systemd/linger/$username"
+  fi
+
+  # Bring up the user manager immediately if systemd is active so gliff works right away.
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl start --no-block "user@${uid}.service" || true
+  fi
+
+  provisioned=$((provisioned + 1))
+done </etc/passwd
+
+if (( provisioned > 0 )); then
+  touch "$STAMP"
+fi

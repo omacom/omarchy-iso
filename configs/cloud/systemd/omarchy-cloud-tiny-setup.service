@@ -1,0 +1,17 @@
+# Runs once after cloud-init creates the cloud user(s) to enable systemd user
+# lingering and start the headless Omarchy Tiny session automatically.
+[Unit]
+Description=Omarchy Tiny Cloud first-boot user setup
+ConditionPathExists=!/var/lib/omarchy/cloud-tiny-initialized
+After=cloud-config.service systemd-user-sessions.service systemd-modules-load.service
+Before=cloud-final.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-cloud-tiny-setup
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

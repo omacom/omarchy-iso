@@ -1,0 +1,18 @@
+# Fallback DHCP configuration for cloud VMs when cloud-init does not write
+# a higher-priority (00-*..19-*) systemd-networkd profile.
+[Match]
+Type=ether
+Name=en* eth*
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=yes
+UseDomains=yes
+UseMTU=yes
+RouteMetric=100
+
+[IPv6AcceptRA]
+UseDNS=yes

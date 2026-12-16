@@ -1,9 +1,7 @@
 #!/bin/bash
-# Idempotently configure Omarchy Tiny, DRM/seat groups, pre-seeded theme/foot,
-# unlocked passwordless keyring, systemd user lingering, and user@<uid>.service
-# for all human users provisioned by cloud-init (default 'omarchy' or any custom
-# username). Keyed per cloud-init instance ID and per username so clones with
-# new users or retries after partial failures always converge cleanly.
+# Idempotently configure Omarchy Tiny, DRM/seat groups, Virtual-1 monitor defaults,
+# real headless theme initialization, unlocked passwordless keyring, systemd linger,
+# and user@<uid>.service for all human cloud-init users (default 'omarchy' or custom).
 
 set -euo pipefail
 
@@ -16,31 +14,17 @@ mkdir -p "$STAMP_BASE" "$LINGER_DIR"
 
 resolve_instance_id() {
   local iid=""
-  if [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1; then
-    iid=$(cloud-init query instance_id 2>/dev/null || true)
-  fi
-  if [[ -z $iid && -r "${ROOT}/var/lib/cloud/data/instance-id" ]]; then
-    iid=$(tr -d '[:space:]' <"${ROOT}/var/lib/cloud/data/instance-id" 2>/dev/null || true)
-  fi
-  if [[ -z $iid && -r "${ROOT}/etc/machine-id" ]]; then
-    iid=$(tr -d '[:space:]' <"${ROOT}/etc/machine-id" 2>/dev/null || true)
-  fi
-  if [[ -z $iid ]]; then
-    iid="default"
-  fi
-  # Sanitize for safe directory naming.
+  [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1 && iid=$(cloud-init query instance_id 2>/dev/null || true)
+  [[ -z $iid && -r "${ROOT}/var/lib/cloud/data/instance-id" ]] && iid=$(tr -d '[:space:]' <"${ROOT}/var/lib/cloud/data/instance-id" 2>/dev/null || true)
+  [[ -z $iid && -r "${ROOT}/etc/machine-id" ]] && iid=$(tr -d '[:space:]' <"${ROOT}/etc/machine-id" 2>/dev/null || true)
+  iid="${iid:-default}"
   printf '%s\n' "${iid//[^A-Za-z0-9._-]/_}"
 }
 
-# Return 0 iff neither base nor any component between base and target
-# (inclusive) is a symlink. Prevents root-run seeding/repairs from traversing
-# user-controlled symlinks out of a home directory.
-path_has_no_symlink_under() {
-  local base="$1" target="$2"
+no_symlink_under() {
+  local base="$1" target="$2" cur="$1" rel part
   [[ ! -L $base ]] || return 1
-  local rel="${target#"$base"}"
-  rel="${rel#/}"
-  local cur="$base" part
+  rel="${target#"$base"}"; rel="${rel#/}"
   local -a parts=()
   IFS='/' read -r -a parts <<<"$rel"
   for part in "${parts[@]}"; do
@@ -48,58 +32,44 @@ path_has_no_symlink_under() {
     cur="$cur/$part"
     [[ ! -L $cur ]] || return 1
   done
-  return 0
 }
 
-# Create every missing directory component from base down to target owned by
-# uid:gid (GNU `install -d -o -g a/b/c` only chowns the leaf directory, which
-# would leave intermediate directories root-owned and break user writes).
 ensure_user_dir() {
-  local base="$1" target="$2" uid="$3" gid="$4"
-  path_has_no_symlink_under "$base" "$target" || return 1
-  local rel="${target#"$base"}"
-  rel="${rel#/}"
-  local cur="$base" part
+  local base="$1" target="$2" uid="$3" gid="$4" cur="$1" rel part
+  no_symlink_under "$base" "$target" || return 1
+  rel="${target#"$base"}"; rel="${rel#/}"
   local -a parts=()
   IFS='/' read -r -a parts <<<"$rel"
   for part in "${parts[@]}"; do
     [[ -n $part ]] || continue
     cur="$cur/$part"
-    if [[ ! -d $cur ]]; then
-      install -d -m 0755 -o "$uid" -g "$gid" "$cur"
-    fi
+    [[ -d $cur ]] || install -d -m 0755 -o "$uid" -g "$gid" "$cur"
   done
 }
 
-seed_skel_file() {
-  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5" home_base="$6"
+seed_file() {
+  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5" home="$6"
   [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
-  path_has_no_symlink_under "$home_base" "$dst" || return 0
-  local parent
-  parent=$(dirname -- "$dst")
-  ensure_user_dir "$home_base" "$parent" "$uid" "$gid" || return 0
+  no_symlink_under "$home" "$dst" || return 0
+  ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
   install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
 }
 
-seed_skel_dir_missing() {
-  local src="$1" dst="$2" uid="$3" gid="$4" home_base="$5"
+seed_dir_merge() {
+  local src="$1" dst="$2" uid="$3" gid="$4" home="$5" entry target
   [[ -d $src ]] || return 0
-  path_has_no_symlink_under "$home_base" "$dst" || return 0
+  no_symlink_under "$home" "$dst" || return 0
   if [[ ! -e $dst && ! -L $dst ]]; then
-    local parent
-    parent=$(dirname -- "$dst")
-    ensure_user_dir "$home_base" "$parent" "$uid" "$gid" || return 0
+    ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
     cp -a "$src" "$dst"
     chown -Rh "$uid:$gid" "$dst"
     return 0
   fi
   [[ -d $dst && ! -L $dst ]] || return 0
-  local entry name target
   while IFS= read -r -d '' entry; do
-    name="${entry##*/}"
-    target="$dst/$name"
+    target="$dst/${entry##*/}"
     if [[ -d $entry && ! -L $entry ]]; then
-      seed_skel_dir_missing "$entry" "$target" "$uid" "$gid" "$home_base"
+      seed_dir_merge "$entry" "$target" "$uid" "$gid" "$home"
     elif [[ ! -e $target && ! -L $target ]]; then
       cp -a "$entry" "$target"
       chown -h "$uid:$gid" "$target"
@@ -107,270 +77,162 @@ seed_skel_dir_missing() {
   done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
 }
 
-INSTANCE_ID=$(resolve_instance_id)
-INSTANCE_STAMP_DIR="${STAMP_BASE}/${INSTANCE_ID}"
+INSTANCE_STAMP_DIR="${STAMP_BASE}/$(resolve_instance_id)"
 mkdir -p "$INSTANCE_STAMP_DIR"
-
 errors=0
 
 while IFS=: read -r username _ uid gid _ homedir shell; do
   [[ $uid =~ ^[0-9]+$ ]] || continue
   (( uid >= 1000 && uid < 65534 )) || continue
-  case "$shell" in
-    */nologin|*/false|"") continue ;;
-  esac
+  case "$shell" in */nologin|*/false|"") continue ;; esac
 
   target_home="${ROOT}${homedir}"
   [[ ! -L $target_home && -d $target_home ]] || continue
 
-  user_stamp="${INSTANCE_STAMP_DIR}/${username}"
-  user_ok=1
+  user_ok=1 groups_changed=0 monitors_updated=0 theme_initialized=0
 
-  user_groups_changed=0
-  monitors_updated=0
-  theme_initialized=0
-  # 1. Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
+  # 1. Ensure DRM/seat group memberships.
   if [[ -z $ROOT ]]; then
     for grp in seat video render input; do
-      if getent group "$grp" >/dev/null 2>&1; then
-        user_groups=" $(id -nG "$username" 2>/dev/null || true) "
-        if [[ $user_groups != *" $grp "* ]]; then
-          if ! usermod -aG "$grp" "$username"; then
-            echo "ERROR: failed to add $username to group $grp" >&2
-            user_ok=0
-          else
-            user_groups_changed=1
-          fi
-        fi
-        # Re-verify effective membership in /etc/group + passwd.
-        user_groups=" $(id -nG "$username" 2>/dev/null || true) "
-        if [[ $user_groups != *" $grp "* ]]; then
-          echo "ERROR: user $username is still missing required group $grp" >&2
+      getent group "$grp" >/dev/null 2>&1 || continue
+      if [[ " $(id -nG "$username" 2>/dev/null || true) " != *" $grp "* ]]; then
+        if usermod -aG "$grp" "$username"; then
+          groups_changed=1
+        else
+          echo "ERROR: failed adding $username to $grp" >&2
           user_ok=0
         fi
       fi
+      [[ " $(id -nG "$username" 2>/dev/null || true) " == *" $grp "* ]] || { echo "ERROR: $username still missing group $grp" >&2; user_ok=0; }
     done
   fi
 
-  # 2. Ensure base Omarchy shell & Tiny config files from /etc/skel exist for custom cloud-init users.
-  for skel_rc in .bashrc .bash_profile .bash_logout; do
-    seed_skel_file "$SKEL_DIR/$skel_rc" "$target_home/$skel_rc" "$uid" "$gid" 0644 "$target_home"
+  # 2. Seed missing shell & Tiny configs from /etc/skel without clobbering user files.
+  for rc in .bashrc .bash_profile .bash_logout; do
+    seed_file "$SKEL_DIR/$rc" "$target_home/$rc" "$uid" "$gid" 0644 "$target_home"
   done
-  if [[ -d "$SKEL_DIR/.config" ]] && path_has_no_symlink_under "$target_home" "$target_home/.config"; then
-    for skel_entry in "$SKEL_DIR/.config"/*; do
-      [[ -e $skel_entry ]] || continue
-      entry_name="${skel_entry##*/}"
-      if [[ -d $skel_entry ]]; then
-        seed_skel_dir_missing "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" "$target_home"
-      elif [[ -f $skel_entry ]]; then
-        seed_skel_file "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" 0644 "$target_home"
+  if [[ -d "$SKEL_DIR/.config" ]] && no_symlink_under "$target_home" "$target_home/.config"; then
+    for entry in "$SKEL_DIR/.config"/*; do
+      [[ -e $entry ]] || continue
+      if [[ -d $entry ]]; then
+        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" "$target_home"
+      elif [[ -f $entry ]]; then
+        seed_file "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" 0644 "$target_home"
       fi
     done
   fi
-  seed_skel_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
+  seed_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
     "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755 "$target_home"
 
-  # Ensure vkms Virtual-1 defaults (1920x1080@60, scale 1, GDK_SCALE=1) exist even
-  # if an omarchy-settings upgrade overwrote /etc/skel/.config/hypr/monitors.lua.
-  # Never traverse or mutate symlinked config directories or monitor files.
-  if path_has_no_symlink_under "$target_home" "$target_home/.config/hypr/monitors.lua" &&
-     [[ -f "$target_home/.config/hypr/monitors.lua" ]] &&
-     ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$target_home/.config/hypr/monitors.lua"; then
-    cat >>"$target_home/.config/hypr/monitors.lua" <<'MONITORS'
+  # Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
+  mon="$target_home/.config/hypr/monitors.lua"
+  if no_symlink_under "$target_home" "$mon" && [[ -f $mon ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mon"; then
+    cat >>"$mon" <<'MONITORS'
 
 -- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
 hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
 hl.env("GDK_SCALE", "1")
 MONITORS
-    chown "$uid:$gid" "$target_home/.config/hypr/monitors.lua"
-    chmod 0644 "$target_home/.config/hypr/monitors.lua"
+    chown "$uid:$gid" "$mon" && chmod 0644 "$mon"
     monitors_updated=1
   fi
 
-  # 3. Arm Tiny state for this user (never traverse symlinked .local/state ancestors).
-  if path_has_no_symlink_under "$target_home" "$target_home/.local/state/omarchy/tiny"; then
+  # 3. Arm Tiny state marker.
+  if no_symlink_under "$target_home" "$target_home/.local/state/omarchy/tiny"; then
     ensure_user_dir "$target_home" "$target_home/.local/state/omarchy" "$uid" "$gid"
-    if [[ ! -e $target_home/.local/state/omarchy/tiny ]]; then
-      install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
-    fi
+    [[ -e $target_home/.local/state/omarchy/tiny ]] || install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
   fi
 
-  # 4. Initialize the real stock Omarchy theme (Tokyo Night by default) via
-  # omarchy-theme-set so theme.name, hyprland.lua, foot.ini, btop.theme, borders,
-  # and wallpaper are generated identically to stock Omarchy Tiny.
-  # Serialize with omarchy-cloud-tiny-exec via a shared per-user lock under
-  # ~/.local/state/omarchy/cloud-theme-init.lock (rechecking theme.name under
-  # the lock) and reuse /run/user/<uid> as XDG_RUNTIME_DIR when present (so we
-  # also share omarchy-theme-set's own lock with any already-running user
-  # session), falling back to a private per-user temp runtime dir otherwise.
-  if [[ -z $ROOT && ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]]; then
+  # 4. Initialize real stock Omarchy theme (Tokyo Night) under a shared FD-7 lock.
+  if [[ -z $ROOT && ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]] && command -v runuser >/dev/null 2>&1; then
     default_theme=""
-    if [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]]; then
-      default_theme=$(OMARCHY_PATH=/usr/share/omarchy /usr/share/omarchy/bin/omarchy-theme-default 2>/dev/null || true)
-    fi
+    [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]] && default_theme=$(OMARCHY_PATH=/usr/share/omarchy /usr/share/omarchy/bin/omarchy-theme-default 2>/dev/null || true)
     default_theme="${default_theme:-tokyo-night}"
-    if command -v runuser >/dev/null 2>&1; then
-      theme_runtime_dir=""
-      theme_runtime_tmp=""
-      if [[ -d "/run/user/$uid" && $(stat -c '%u' "/run/user/$uid" 2>/dev/null || true) == "$uid" ]]; then
-        theme_runtime_dir="/run/user/$uid"
-      else
-        theme_runtime_tmp=$(mktemp -d)
-        chown "$uid:$gid" "$theme_runtime_tmp"
-        chmod 0700 "$theme_runtime_tmp"
-        theme_runtime_dir="$theme_runtime_tmp"
-      fi
-      runuser -u "$username" -- env \
-        HOME="$homedir" \
-        USER="$username" \
-        XDG_CONFIG_HOME="$homedir/.config" \
-        XDG_STATE_HOME="$homedir/.local/state" \
-        XDG_CACHE_HOME="$homedir/.cache" \
-        XDG_DATA_HOME="$homedir/.local/share" \
-        XDG_RUNTIME_DIR="$theme_runtime_dir" \
-        OMARCHY_PATH=/usr/share/omarchy \
-        OMARCHY_THEME_HEADLESS=1 \
-        PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
-        bash -c '
-          set -e
-          mkdir -p "$HOME/.local/state/omarchy"
-          exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"
-          flock 7
-          [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
-          /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-
-        ' _ "$default_theme" >/dev/null 2>&1 || true
-      [[ -n $theme_runtime_tmp ]] && rm -rf "$theme_runtime_tmp"
-      if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then
-        theme_initialized=1
-      fi
+    rt_dir="" rt_tmp=""
+    if [[ -d "/run/user/$uid" && $(stat -c '%u' "/run/user/$uid" 2>/dev/null || true) == "$uid" ]]; then
+      rt_dir="/run/user/$uid"
+    else
+      rt_tmp=$(mktemp -d); chown "$uid:$gid" "$rt_tmp"; chmod 0700 "$rt_tmp"; rt_dir="$rt_tmp"
     fi
+    runuser -u "$username" -- env \
+      HOME="$homedir" USER="$username" XDG_RUNTIME_DIR="$rt_dir" \
+      XDG_CONFIG_HOME="$homedir/.config" XDG_STATE_HOME="$homedir/.local/state" \
+      XDG_CACHE_HOME="$homedir/.cache" XDG_DATA_HOME="$homedir/.local/share" \
+      OMARCHY_PATH=/usr/share/omarchy OMARCHY_THEME_HEADLESS=1 \
+      PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
+      bash -c 'set -e; mkdir -p "$HOME/.local/state/omarchy"; exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"; flock 7; [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0; /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-' _ "$default_theme" >/dev/null 2>&1 || true
+    [[ -n $rt_tmp ]] && rm -rf "$rt_tmp"
+    [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]] && theme_initialized=1
   fi
-  # Fallback foot.ini if omarchy-theme-set was unavailable (e.g. offline/minimal root).
-  seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
+  seed_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
     "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644 "$target_home"
-  if path_has_no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
-     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes" ]]; then
-    default_theme=""
-    for candidate in tokyo-night catppuccin gruvbox everforest; do
-      if [[ -d "${ROOT}/usr/share/omarchy/themes/$candidate" ]]; then
-        default_theme="/usr/share/omarchy/themes/$candidate"
-        break
-      fi
-    done
-    if [[ -z $default_theme ]]; then
-      default_theme=$(find "${ROOT}/usr/share/omarchy/themes" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | head -n1 || true)
-      default_theme="${default_theme#"$ROOT"}"
-    fi
-    if [[ -n $default_theme ]]; then
-      ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
-      ln -sfn "$default_theme" "$target_home/.config/omarchy/current/theme"
-      chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"
-    fi
+  if no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
+     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes/tokyo-night" ]]; then
+    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
+    ln -sfn "/usr/share/omarchy/themes/tokyo-night" "$target_home/.config/omarchy/current/theme"
+    chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"
   fi
 
-  # 5. Seed an unlocked passwordless GNOME keyring because headless cloud logins
-  # bypass greetd/PAM password unlock; prevents Chromium and other libsecret
-  # apps from prompting "Choose password for new keyring" on first launch.
-  # Create the keyring file and default selector independently so a missing
-  # selector never truncates an existing keyring, and never follow symlinks.
-  if path_has_no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
-    keyring_file="$target_home/.local/share/keyrings/Default_keyring.keyring"
-    keyring_default="$target_home/.local/share/keyrings/default"
-    if [[ ( ! -e $keyring_file && ! -L $keyring_file ) || ( ! -e $keyring_default && ! -L $keyring_default ) ]]; then
-      install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/share"
-      install -d -m 0700 -o "$uid" -g "$gid" "$target_home/.local/share/keyrings"
-      if [[ ! -e $keyring_file && ! -L $keyring_file ]]; then
-        cat >"$keyring_file" <<EOF
-[keyring]
-display-name=Default keyring
-ctime=$(date +%s)
-mtime=0
-lock-on-idle=false
-lock-after=false
-EOF
-        chown "$uid:$gid" "$keyring_file"
-        chmod 0600 "$keyring_file"
+  # 5. Seed unlocked passwordless GNOME keyring (preserving any existing keyring file).
+  if no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
+    kr_dir="$target_home/.local/share/keyrings"
+    kr_file="$kr_dir/Default_keyring.keyring"
+    kr_def="$kr_dir/default"
+    if [[ ( ! -e $kr_file && ! -L $kr_file ) || ( ! -e $kr_def && ! -L $kr_def ) ]]; then
+      ensure_user_dir "$target_home" "$target_home/.local/share" "$uid" "$gid"
+      install -d -m 0700 -o "$uid" -g "$gid" "$kr_dir"
+      if [[ ! -e $kr_file && ! -L $kr_file ]]; then
+        printf '[keyring]\ndisplay-name=Default keyring\nctime=%s\nmtime=0\nlock-on-idle=false\nlock-after=false\n' "$(date +%s)" >"$kr_file"
+        chown "$uid:$gid" "$kr_file" && chmod 0600 "$kr_file"
       fi
-      if [[ ! -e $keyring_default && ! -L $keyring_default ]]; then
-        printf 'Default_keyring' >"$keyring_default"
-        chown "$uid:$gid" "$keyring_default"
-        chmod 0600 "$keyring_default"
+      if [[ ! -e $kr_def && ! -L $kr_def ]]; then
+        printf 'Default_keyring' >"$kr_def"
+        chown "$uid:$gid" "$kr_def" && chmod 0600 "$kr_def"
       fi
     fi
   fi
 
-  # 6. Enable linger so omarchy-tiny-headless.service stays up without an interactive login.
+  # 6. Enable linger and ensure user@<uid>.service is active with fresh groups/config.
   if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
     if [[ -z $ROOT ]] && command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-      if ! loginctl enable-linger "$username"; then
-        echo "ERROR: loginctl enable-linger failed for $username" >&2
-        user_ok=0
-      fi
+      loginctl enable-linger "$username" || { echo "ERROR: enable-linger failed for $username" >&2; user_ok=0; }
     else
       touch "${LINGER_DIR}/${username}"
     fi
   fi
-  if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
-    echo "ERROR: linger file missing after enable-linger for $username" >&2
-    user_ok=0
-  fi
+  [[ -f "${LINGER_DIR}/${username}" ]] || user_ok=0
 
-  # 7. Bring up the user manager immediately if systemd is active so gliff works right away.
-  # Complete `systemctl start` first (handling both inactive and already-activating
-  # managers from an early SSH login), then inspect the live MainPID's /proc status
-  # Groups and restart if any required DRM/seat GID is missing.
   if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     was_active=0
     if systemctl is-active --quiet "user@${uid}.service"; then
       was_active=1
     else
-      if ! systemctl start "user@${uid}.service"; then
-        echo "ERROR: failed to start user@${uid}.service for $username" >&2
-        user_ok=0
-      fi
+      systemctl start "user@${uid}.service" || { echo "ERROR: failed to start user@${uid}.service" >&2; user_ok=0; }
     fi
-
     if systemctl is-active --quiet "user@${uid}.service"; then
       need_restart=0
-      if (( was_active == 1 && (user_groups_changed == 1 || monitors_updated == 1 || theme_initialized == 1) )); then
-        need_restart=1
-      fi
+      (( was_active == 1 && (groups_changed == 1 || monitors_updated == 1 || theme_initialized == 1) )) && need_restart=1
       if (( need_restart == 0 )); then
         mgr_pid=$(systemctl show -p MainPID --value "user@${uid}.service" 2>/dev/null || true)
         if [[ $mgr_pid =~ ^[1-9][0-9]*$ && -r "/proc/${mgr_pid}/status" ]]; then
-          proc_groups=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
+          pg=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
           for grp in seat video render input; do
-            req_gid=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
-            if [[ -n $req_gid && $proc_groups != *" ${req_gid} "* ]]; then
-              need_restart=1
-              break
-            fi
+            rg=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
+            [[ -n $rg && $pg != *" ${rg} "* ]] && { need_restart=1; break; }
           done
         fi
       fi
-      if (( need_restart == 1 )); then
-        if ! systemctl restart "user@${uid}.service"; then
-          echo "ERROR: failed to restart user@${uid}.service with refreshed DRM/seat groups for $username" >&2
-          user_ok=0
-        fi
-      fi
+      (( need_restart == 1 )) && { systemctl restart "user@${uid}.service" || user_ok=0; }
     fi
-
-    if ! systemctl is-active --quiet "user@${uid}.service"; then
-      echo "ERROR: user@${uid}.service is not active for $username" >&2
-      user_ok=0
-    fi
+    systemctl is-active --quiet "user@${uid}.service" || user_ok=0
   fi
 
   if (( user_ok == 1 )); then
-    touch "$user_stamp"
+    touch "${INSTANCE_STAMP_DIR}/${username}"
   else
-    rm -f "$user_stamp"
+    rm -f "${INSTANCE_STAMP_DIR}/${username}"
     errors=$((errors + 1))
   fi
 done <"${ROOT}/etc/passwd"
 
-if (( errors > 0 )); then
-  echo "ERROR: omarchy-cloud-tiny-setup failed for $errors user(s)" >&2
-  exit 1
-fi
+(( errors == 0 )) || { echo "ERROR: omarchy-cloud-tiny-setup failed for $errors user(s)" >&2; exit 1; }

@@ -1,18 +1,16 @@
 #!/bin/bash
+# Upload a GCP oldgnu sparse disk tarball (disk.raw) to GCS and create a
+# Compute Engine image with UEFI, gVNIC, and multi-queue VirtIO SCSI enabled.
 
 set -euo pipefail
 shopt -s inherit_errexit
 
 usage() {
   cat <<'EOF'
-Usage: omarchy-cloud-publish-gcp [OPTIONS] --bucket <bucket> <image-gcp.tar.gz>
-
-Upload a GCP oldgnu sparse disk tarball (containing disk.raw) to Google Cloud
-Storage and register a Compute Engine image with UEFI, gVNIC, and multi-queue
-VirtIO SCSI enabled.
+Usage: omarchy-cloud-publish-gcp --bucket <bucket> [OPTIONS] <image-gcp.tar.gz>
 
 Options:
-  --bucket BUCKET         Destination GCS bucket (with or without gs:// prefix) [required]
+  --bucket BUCKET         Destination GCS bucket (with or without gs://) [required]
   --gcs-prefix PREFIX     Object prefix inside bucket (default: omarchy-cloud-images)
   --project PROJECT       GCP project ID (default: active gcloud core/project)
   --arch ARCH             Architecture: x86_64, aarch64, or arm64 (auto-detected)
@@ -21,472 +19,170 @@ Options:
   --name NAME             Compute Engine image name (RFC 1035; auto-generated if omitted)
   --family FAMILY         Image family (default: omarchy-tiny-x86-64 or omarchy-tiny-arm64)
   --description TEXT      Compute Engine image description
-  --storage-location LOC  Multi-region or region for image storage (e.g. us, eu, us-central1)
-  --public                Opt-in: grant roles/compute.imageUser to allAuthenticatedUsers
+  --storage-location LOC  Image storage location (e.g. us, eu, us-central1)
+  --public                Grant roles/compute.imageUser to allAuthenticatedUsers
   --delete-gcs-object     Delete the uploaded GCS tarball after image creation (and on failure)
-  --skip-verify           Skip .sha256 checksum & .buildinfo arch verification before upload
-  --output-json PATH      Write published image metadata as JSON (also written on failure for recovery)
+  --skip-verify           Skip .sha256 checksum & .buildinfo arch verification
   --dry-run               Validate and print planned gcloud commands without executing
   -h, --help              Show this help message
 EOF
 }
 
-die() {
-  echo "Error: $*" >&2
-  exit 1
-}
-
-require_cmd() {
-  local cmd="$1"
-  command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
-}
-
-format_cmd() {
-  local out="" arg
-  for arg in "$@"; do
-    if [[ $arg =~ ^[A-Za-z0-9_./:=,@+-]+$ ]]; then
-      out+="${out:+ }$arg"
-    else
-      out+="${out:+ }$(printf '%q' "$arg")"
-    fi
-  done
-  printf '%s' "$out"
-}
-
-read_buildinfo_key() {
-  local file="$1" key="$2"
-  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
-}
+die() { echo "Error: $*" >&2; exit 1; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+read_buildinfo_key() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"; }
 
 sanitize_rfc1035() {
-  local raw="$1"
   local s
-  s=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')
-  if (( ${#s} > 63 )); then
-    s="${s:0:63}"
-    s="${s%-}"
-  fi
-  printf '%s' "$s"
-}
-
-sanitize_gcp_label() {
-  local raw="$1"
-  local s
-  s=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/-+/-/g; s/^[-_]+//; s/[-_]+$//')
-  if (( ${#s} > 63 )); then
-    s="${s:0:63}"
-  fi
+  s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//')
+  (( ${#s} > 63 )) && s="${s:0:63}" && s="${s%-}"
   printf '%s' "$s"
 }
 
 validate_rfc1035() {
-  local label="$1" value="$2"
-  if [[ ! $value =~ ^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$ ]]; then
-    die "invalid GCP $label '$value' (must match ^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$)"
-  fi
+  [[ $2 =~ ^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "invalid GCP $1 '$2' (must be RFC 1035 lowercase)"
 }
 
-BUCKET=""
-GCS_PREFIX="omarchy-cloud-images"
-PROJECT="${CLOUDSDK_CORE_PROJECT:-}"
-ARCH_OVERRIDE=""
-VERSION_OVERRIDE=""
-CHANNEL_OVERRIDE=""
-IMAGE_NAME=""
-IMAGE_FAMILY=""
-IMAGE_DESC=""
-STORAGE_LOCATION=""
-PUBLIC=0
-DELETE_GCS_OBJECT=0
-SKIP_VERIFY=0
-OUTPUT_JSON=""
-DRY_RUN=0
-INPUT_TAR=""
+BUCKET="" GCS_PREFIX="omarchy-cloud-images" PROJECT="${CLOUDSDK_CORE_PROJECT:-}"
+ARCH_OVERRIDE="" VERSION_OVERRIDE="" CHANNEL_OVERRIDE=""
+IMAGE_NAME="" IMAGE_FAMILY="" IMAGE_DESC="" STORAGE_LOCATION=""
+PUBLIC=0 DELETE_GCS_OBJECT=0 SKIP_VERIFY=0 DRY_RUN=0 INPUT_TAR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --bucket)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--bucket requires a GCS bucket name"
-    BUCKET="$2"
-    shift 2
-    ;;
-  --gcs-prefix)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--gcs-prefix requires a prefix"
-    GCS_PREFIX="${2#/}"
-    GCS_PREFIX="${GCS_PREFIX%/}"
-    shift 2
-    ;;
-  --project)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--project requires a GCP project ID"
-    PROJECT="$2"
-    shift 2
-    ;;
-  --arch)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires x86_64, aarch64, or arm64"
-    ARCH_OVERRIDE="$2"
-    shift 2
-    ;;
-  --version)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"
-    VERSION_OVERRIDE="$2"
-    shift 2
-    ;;
-  --channel)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--channel requires a value"
-    CHANNEL_OVERRIDE="$2"
-    shift 2
-    ;;
-  --name)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--name requires an image name"
-    IMAGE_NAME="$2"
-    shift 2
-    ;;
-  --family)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--family requires an image family name"
-    IMAGE_FAMILY="$2"
-    shift 2
-    ;;
-  --description)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--description requires a value"
-    IMAGE_DESC="$2"
-    shift 2
-    ;;
-  --storage-location)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--storage-location requires a location (e.g. us, eu)"
-    STORAGE_LOCATION="$2"
-    shift 2
-    ;;
-  --public)
-    PUBLIC=1
-    shift
-    ;;
-  --delete-gcs-object)
-    DELETE_GCS_OBJECT=1
-    shift
-    ;;
-  --skip-verify)
-    SKIP_VERIFY=1
-    shift
-    ;;
-  --output-json)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--output-json requires a file path"
-    OUTPUT_JSON="$2"
-    shift 2
-    ;;
-  --dry-run)
-    DRY_RUN=1
-    shift
-    ;;
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  -*)
-    die "unknown option: $1 (use --help for usage)"
-    ;;
-  *)
-    [[ -z $INPUT_TAR ]] || die "unexpected extra argument: $1"
-    INPUT_TAR="$1"
-    shift
-    ;;
+  --bucket) [[ $# -ge 2 && -n ${2:-} ]] || die "--bucket requires a bucket"; BUCKET="${2#gs://}"; BUCKET="${BUCKET%/}"; shift 2 ;;
+  --gcs-prefix) [[ $# -ge 2 && -n ${2:-} ]] || die "--gcs-prefix requires a prefix"; GCS_PREFIX="${2#/}"; GCS_PREFIX="${GCS_PREFIX%/}"; shift 2 ;;
+  --project) [[ $# -ge 2 && -n ${2:-} ]] || die "--project requires a project ID"; PROJECT="$2"; shift 2 ;;
+  --arch) [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires a value"; ARCH_OVERRIDE="$2"; shift 2 ;;
+  --version) [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"; VERSION_OVERRIDE="$2"; shift 2 ;;
+  --channel) [[ $# -ge 2 && -n ${2:-} ]] || die "--channel requires a value"; CHANNEL_OVERRIDE="$2"; shift 2 ;;
+  --name) [[ $# -ge 2 && -n ${2:-} ]] || die "--name requires a name"; IMAGE_NAME="$2"; shift 2 ;;
+  --family) [[ $# -ge 2 && -n ${2:-} ]] || die "--family requires a family"; IMAGE_FAMILY="$2"; shift 2 ;;
+  --description) [[ $# -ge 2 && -n ${2:-} ]] || die "--description requires a value"; IMAGE_DESC="$2"; shift 2 ;;
+  --storage-location) [[ $# -ge 2 && -n ${2:-} ]] || die "--storage-location requires a location"; STORAGE_LOCATION="$2"; shift 2 ;;
+  --public) PUBLIC=1; shift ;;
+  --delete-gcs-object) DELETE_GCS_OBJECT=1; shift ;;
+  --skip-verify) SKIP_VERIFY=1; shift ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "unknown option: $1 (use --help for usage)" ;;
+  *) [[ -z $INPUT_TAR ]] || die "unexpected extra argument: $1"; INPUT_TAR="$1"; shift ;;
   esac
 done
 
 [[ -n $INPUT_TAR ]] || { usage >&2; exit 1; }
-[[ -n $BUCKET ]] || die "--bucket is required (e.g. --bucket my-omarchy-images)"
+[[ -n $BUCKET && $BUCKET != */* ]] || die "--bucket is required (bucket name only; use --gcs-prefix for path)"
 [[ -f $INPUT_TAR ]] || die "input GCP tarball not found: $INPUT_TAR"
-
-BUCKET="${BUCKET#gs://}"
-BUCKET="${BUCKET%/}"
-[[ -n $BUCKET && $BUCKET != */* ]] || die "invalid GCS bucket name: $BUCKET (pass bucket name only; use --gcs-prefix for object path)"
 
 INPUT_TAR=$(realpath "$INPUT_TAR")
 INPUT_DIR=$(dirname -- "$INPUT_TAR")
 INPUT_BASE=$(basename -- "$INPUT_TAR")
-
-# Strip .tar.gz / .tgz and optional -gcp suffix to locate sibling .buildinfo and parse metadata.
-STEM="$INPUT_BASE"
-case "$STEM" in
-*.tar.gz) STEM="${STEM%.tar.gz}" ;;
-*.tgz)    STEM="${STEM%.tgz}" ;;
-*)        die "GCP image archive must be a .tar.gz containing disk.raw (got $INPUT_BASE)" ;;
+case "$INPUT_BASE" in
+*.tar.gz) STEM="${INPUT_BASE%.tar.gz}" ;;
+*.tgz)    STEM="${INPUT_BASE%.tgz}" ;;
+*)        die "GCP archive must be .tar.gz or .tgz containing disk.raw (got $INPUT_BASE)" ;;
 esac
 RAW_STEM="${STEM%-gcp}"
 
 BUILDINFO_FILE=""
-if [[ -f "$INPUT_TAR.buildinfo" ]]; then
-  BUILDINFO_FILE="$INPUT_TAR.buildinfo"
-elif [[ -f "$INPUT_DIR/$RAW_STEM.raw.buildinfo" ]]; then
-  BUILDINFO_FILE="$INPUT_DIR/$RAW_STEM.raw.buildinfo"
-fi
+[[ -f "$INPUT_TAR.buildinfo" ]] && BUILDINFO_FILE="$INPUT_TAR.buildinfo"
+[[ -z $BUILDINFO_FILE && -f "$INPUT_DIR/$RAW_STEM.raw.buildinfo" ]] && BUILDINFO_FILE="$INPUT_DIR/$RAW_STEM.raw.buildinfo"
 
-VERSION=""
-ARCH=""
-BUILDINFO_ARCH=""
-CHANNEL=""
-COMMIT=""
-
+VERSION="" ARCH="" BUILDINFO_ARCH="" CHANNEL=""
 if [[ -n $BUILDINFO_FILE ]]; then
   VERSION=$(read_buildinfo_key "$BUILDINFO_FILE" version)
   BUILDINFO_ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
   ARCH="$BUILDINFO_ARCH"
   CHANNEL=$(read_buildinfo_key "$BUILDINFO_FILE" channel)
-  COMMIT=$(read_buildinfo_key "$BUILDINFO_FILE" commit)
 fi
 
 if [[ -z $ARCH ]]; then
-  case "$RAW_STEM" in
-  *-x86_64|*-x86-64) ARCH="x86_64" ;;
-  *-aarch64|*-arm64) ARCH="aarch64" ;;
-  esac
+  case "$RAW_STEM" in *-x86_64|*-x86-64) ARCH="x86_64" ;; *-aarch64|*-arm64) ARCH="aarch64" ;; esac
 fi
 if [[ -z $VERSION && $RAW_STEM =~ ^omarchy-tiny-cloud-(.+)-(x86_64|x86-64|aarch64|arm64)$ ]]; then
   VERSION="${BASH_REMATCH[1]}"
 fi
-
 [[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
 [[ -n $VERSION_OVERRIDE ]] && VERSION="$VERSION_OVERRIDE"
 [[ -n $CHANNEL_OVERRIDE ]] && CHANNEL="$CHANNEL_OVERRIDE"
 
 case "$ARCH" in
-x86_64|x86-64|X86_64)
-  CANONICAL_ARCH="x86_64"
-  GCP_ARCH="X86_64"
-  GCP_ARCH_SLUG="x86-64"
-  ;;
-aarch64|arm64|ARM64)
-  CANONICAL_ARCH="aarch64"
-  GCP_ARCH="ARM64"
-  GCP_ARCH_SLUG="arm64"
-  ;;
-*)
-  die "could not determine architecture; pass --arch x86_64 or --arch aarch64 (got '${ARCH:-}')"
-  ;;
+x86_64|x86-64|X86_64) CANONICAL_ARCH="x86_64";  GCP_ARCH="X86_64"; GCP_SLUG="x86-64" ;;
+aarch64|arm64|ARM64)  CANONICAL_ARCH="aarch64"; GCP_ARCH="ARM64";  GCP_SLUG="arm64" ;;
+*) die "could not determine architecture; pass --arch x86_64 or --arch aarch64" ;;
 esac
 
 if (( SKIP_VERIFY == 0 )) && [[ -n $BUILDINFO_ARCH ]]; then
-  norm_bi_arch="$BUILDINFO_ARCH"
-  case "$norm_bi_arch" in
-  arm64|ARM64) norm_bi_arch="aarch64" ;;
-  x86-64|X86_64) norm_bi_arch="x86_64" ;;
-  esac
-  if [[ $norm_bi_arch != "$CANONICAL_ARCH" ]]; then
-    die "architecture mismatch: --arch resolved to $CANONICAL_ARCH but $BUILDINFO_FILE records arch=$BUILDINFO_ARCH (pass --skip-verify to override)"
-  fi
+  bi_canon="$BUILDINFO_ARCH"; [[ $bi_canon == arm64 ]] && bi_canon="aarch64"
+  [[ $bi_canon == "$CANONICAL_ARCH" ]] || die "--arch '$CANONICAL_ARCH' conflicts with $BUILDINFO_FILE (arch=$BUILDINFO_ARCH)"
 fi
 
-if [[ -z $VERSION ]]; then
-  VERSION=$(date -u +%Y.%m.%d)
-fi
+[[ -n $VERSION ]] || VERSION=$(date -u +%Y.%m.%d)
 if [[ -z $CHANNEL ]]; then
-  case "$VERSION" in
-  *-edge) CHANNEL="edge" ;;
-  *-rc|*-rc[0-9]*|*[0-9]rc[0-9]*) CHANNEL="rc" ;;
-  *-local) CHANNEL="local" ;;
-  *) CHANNEL="stable" ;;
-  esac
+  case "$VERSION" in *-edge) CHANNEL="edge" ;; *-rc*) CHANNEL="rc" ;; *) CHANNEL="stable" ;; esac
 fi
 
-if [[ -z $IMAGE_FAMILY ]]; then
-  IMAGE_FAMILY="omarchy-tiny-${GCP_ARCH_SLUG}"
-fi
+[[ -z $IMAGE_NAME ]] && IMAGE_NAME=$(sanitize_rfc1035 "omarchy-tiny-cloud-${VERSION}-${GCP_SLUG}")
+[[ -z $IMAGE_FAMILY ]] && IMAGE_FAMILY=$(sanitize_rfc1035 "omarchy-tiny-${GCP_SLUG}")
+[[ -z $IMAGE_DESC ]] && IMAGE_DESC="Omarchy Tiny Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, gVNIC)"
+validate_rfc1035 "image name" "$IMAGE_NAME"
 validate_rfc1035 "image family" "$IMAGE_FAMILY"
 
-if [[ -z $IMAGE_NAME ]]; then
-  ver_slug=$(sanitize_rfc1035 "$VERSION")
-  IMAGE_NAME=$(sanitize_rfc1035 "omarchy-tiny-${ver_slug}-${GCP_ARCH_SLUG}")
-fi
-validate_rfc1035 "image name" "$IMAGE_NAME"
-
-if [[ -z $IMAGE_DESC ]]; then
-  IMAGE_DESC="Omarchy Tiny Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}) - UEFI, gVNIC, VirtIO SCSI"
-fi
-
-# Unique per-run GCS staging path so concurrent or retried publications never
-# overwrite or delete another invocation's staged archive.
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM}"
-GCS_OBJECT="${GCS_PREFIX:+${GCS_PREFIX}/}${RUN_ID}/${IMAGE_NAME}.tar.gz"
-GCS_URI="gs://${BUCKET}/${GCS_OBJECT}"
-
-LABELS="omarchy-version=$(sanitize_gcp_label "$VERSION"),omarchy-channel=$(sanitize_gcp_label "$CHANNEL"),omarchy-arch=$(sanitize_gcp_label "$CANONICAL_ARCH")"
-if [[ -n $COMMIT ]]; then
-  LABELS+=",omarchy-commit=$(sanitize_gcp_label "${COMMIT:0:12}")"
-fi
-
-GCLOUD_PROJECT_ARGS=()
-if [[ -n $PROJECT ]]; then
-  GCLOUD_PROJECT_ARGS=(--project="$PROJECT")
-fi
-
-GUEST_OS_FEATURES="UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE"
-
-UPLOAD_CMD=(gcloud "${GCLOUD_PROJECT_ARGS[@]}" storage cp --if-generation-match=0 "$INPUT_TAR" "$GCS_URI")
-CREATE_CMD=(
-  gcloud "${GCLOUD_PROJECT_ARGS[@]}" compute images create "$IMAGE_NAME"
-  --source-uri="$GCS_URI"
-  --architecture="$GCP_ARCH"
+GCS_OBJECT="gs://${BUCKET}/${GCS_PREFIX}/${RAW_STEM}-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
+PROJ_ARGS=(); [[ -n $PROJECT ]] && PROJ_ARGS=(--project="$PROJECT")
+CREATE_ARGS=(
+  gcloud "${PROJ_ARGS[@]}" compute images create "$IMAGE_NAME"
+  --source-uri="$GCS_OBJECT"
   --family="$IMAGE_FAMILY"
-  --guest-os-features="$GUEST_OS_FEATURES"
+  --architecture="$GCP_ARCH"
+  --guest-os-features="UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE"
   --description="$IMAGE_DESC"
-  --labels="$LABELS"
 )
-if [[ -n $STORAGE_LOCATION ]]; then
-  CREATE_CMD+=(--storage-location="$STORAGE_LOCATION")
-fi
-
-PUBLIC_CMD=(
-  gcloud "${GCLOUD_PROJECT_ARGS[@]}" compute images add-iam-policy-binding "$IMAGE_NAME"
-  --member=allAuthenticatedUsers
-  --role=roles/compute.imageUser
-)
-DELETE_GCS_CMD=(gcloud "${GCLOUD_PROJECT_ARGS[@]}" storage rm "$GCS_URI")
+[[ -n $STORAGE_LOCATION ]] && CREATE_ARGS+=(--storage-location="$STORAGE_LOCATION")
 
 if (( DRY_RUN == 1 )); then
-  TAR_SIZE=$(stat -c '%s' "$INPUT_TAR")
-  echo "[dry-run] GCP Compute Engine image publish plan"
-  echo "  Source archive:  $INPUT_TAR ($TAR_SIZE bytes)"
-  echo "  GCS URI:         $GCS_URI"
-  echo "  Project:         ${PROJECT:-<gcloud default>}"
-  echo "  Image name:      $IMAGE_NAME"
-  echo "  Image family:    $IMAGE_FAMILY"
-  echo "  Architecture:    $GCP_ARCH (canonical: $CANONICAL_ARCH)"
-  echo "  Guest features:  $GUEST_OS_FEATURES"
-  echo "  Labels:          $LABELS"
-  echo "  Public:          $([[ $PUBLIC -eq 1 ]] && echo yes || echo no)"
-  echo "[dry-run] Planned commands:"
-  echo "  $(format_cmd "${UPLOAD_CMD[@]}")"
-  echo "  $(format_cmd "${CREATE_CMD[@]}")"
-  if (( PUBLIC == 1 )); then
-    echo "  $(format_cmd "${PUBLIC_CMD[@]}")"
-  fi
-  if (( DELETE_GCS_OBJECT == 1 )); then
-    echo "  $(format_cmd "${DELETE_GCS_CMD[@]}")"
-  fi
+  echo "[dry-run] gcloud ${PROJ_ARGS[*]} storage cp --if-generation-match=0 $INPUT_TAR $GCS_OBJECT"
+  echo "[dry-run] ${CREATE_ARGS[*]}"
+  (( PUBLIC == 1 )) && echo "[dry-run] gcloud ${PROJ_ARGS[*]} compute images add-iam-policy-binding $IMAGE_NAME --member=allAuthenticatedUsers --role=roles/compute.imageUser"
+  (( DELETE_GCS_OBJECT == 1 )) && echo "[dry-run] gcloud ${PROJ_ARGS[*]} storage rm $GCS_OBJECT#<generation>"
   exit 0
 fi
 
 require_cmd gcloud
 require_cmd sha256sum
 
-# Verify sidecar SHA-256 checksum before spending bandwidth uploading to GCS.
-SHA256_FILE="$INPUT_TAR.sha256"
 if (( SKIP_VERIFY == 0 )); then
-  [[ -f $SHA256_FILE ]] || die "missing checksum sidecar $SHA256_FILE; keep the exporter's .sha256 alongside $INPUT_TAR or pass --skip-verify"
-  expected_sha=$(awk '{print $1; exit}' "$SHA256_FILE")
-  [[ $expected_sha =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed or empty SHA-256 digest in $SHA256_FILE"
-  echo "Verifying SHA-256 of $INPUT_TAR against $SHA256_FILE..."
-  actual_sha=$(sha256sum "$INPUT_TAR" | awk '{print $1}')
-  if [[ ${actual_sha,,} != "${expected_sha,,}" ]]; then
-    die "checksum mismatch for $INPUT_TAR: expected $expected_sha (from $SHA256_FILE), got $actual_sha"
-  fi
+  [[ -f "$INPUT_TAR.sha256" ]] || die "missing $INPUT_TAR.sha256 sidecar (or pass --skip-verify)"
+  expected=$(awk '{print $1; exit}' "$INPUT_TAR.sha256")
+  [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed SHA-256 in $INPUT_TAR.sha256"
+  actual=$(sha256sum "$INPUT_TAR"); actual=${actual%% *}
+  [[ ${expected,,} == "${actual,,}" ]] || die "checksum mismatch for $INPUT_TAR: expected $expected, got $actual"
 fi
 
-# Verify archive contains disk.raw before spending bandwidth uploading to GCS.
-if command -v tar >/dev/null 2>&1; then
-  if ! tar -tzf "$INPUT_TAR" disk.raw >/dev/null 2>&1; then
-    die "$INPUT_TAR does not contain a top-level disk.raw entry (export with bin/omarchy-cloud-export --formats gcp)"
-  fi
-fi
-
-UPLOADED_GCS=0
-GCS_GENERATION=""
-CREATED_IMAGE=0
-MADE_PUBLIC=0
-
-delete_staged_gcs_object() {
-  local target_uri="$GCS_URI"
-  if [[ -n $GCS_GENERATION ]]; then
-    target_uri="${GCS_URI}#${GCS_GENERATION}"
-  fi
-  gcloud "${GCLOUD_PROJECT_ARGS[@]}" storage rm "$target_uri"
-}
-
-write_gcp_manifest_json() {
-  local status="$1"
-  [[ -n $OUTPUT_JSON ]] || return 0
-  require_cmd python3
-  python3 - "$OUTPUT_JSON" "$status" "$IMAGE_NAME" "$IMAGE_FAMILY" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$GCP_ARCH" "$GCS_URI" "$PROJECT" "$MADE_PUBLIC" "$CREATED_IMAGE" <<'PYEOF'
-import json
-import os
-import sys
-
-out_path, status, name, family, version, channel, arch, gcp_arch, gcs_uri, project, made_pub_s, created_s = sys.argv[1:13]
-payload = {
-    "status": status,
-    "name": name if created_s == "1" else None,
-    "family": family,
-    "version": version,
-    "channel": channel,
-    "arch": arch,
-    "gcp_architecture": gcp_arch,
-    "gcs_uri": gcs_uri,
-    "project": project or None,
-    "guest_os_features": ["UEFI_COMPATIBLE", "GVNIC", "VIRTIO_SCSI_MULTIQUEUE"],
-    "public": made_pub_s == "1",
-}
-os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-tmp_path = f"{out_path}.tmp.{os.getpid()}"
-with open(tmp_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
-os.replace(tmp_path, out_path)
-PYEOF
-}
-
-cleanup_gcp_resources() {
+UPLOADED_GEN_URI=""
+cleanup() {
   local rc=$?
-  local had_activity=0
   set +e
-  if (( UPLOADED_GCS == 1 || CREATED_IMAGE == 1 )); then
-    had_activity=1
-  fi
-  if (( UPLOADED_GCS == 1 && DELETE_GCS_OBJECT == 1 )); then
-    echo "Removing staged GCS object ${GCS_URI}${GCS_GENERATION:+#${GCS_GENERATION}}..." >&2
-    if ! delete_staged_gcs_object >/dev/null 2>&1; then
-      echo "Warning: failed to remove staged GCS object $GCS_URI" >&2
-    fi
-    UPLOADED_GCS=0
-  fi
-  if (( rc != 0 && had_activity == 1 )) && [[ -n $OUTPUT_JSON ]]; then
-    if write_gcp_manifest_json "failed"; then
-      echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
-    else
-      echo "Warning: failed to write failure recovery manifest: $OUTPUT_JSON" >&2
-    fi
+  if [[ -n $UPLOADED_GEN_URI ]] && (( DELETE_GCS_OBJECT == 1 )); then
+    gcloud "${PROJ_ARGS[@]}" storage rm "$UPLOADED_GEN_URI" >/dev/null 2>&1 ||
+      echo "Warning: failed to delete staging object $UPLOADED_GEN_URI" >&2
   fi
   exit "$rc"
 }
-trap cleanup_gcp_resources EXIT
+trap cleanup EXIT
 trap 'exit 143' TERM INT
 
-echo "Uploading $INPUT_TAR -> $GCS_URI"
-"${UPLOAD_CMD[@]}"
-UPLOADED_GCS=1
-GCS_GENERATION=$(gcloud "${GCLOUD_PROJECT_ARGS[@]}" storage objects describe "$GCS_URI" --format='value(generation)' 2>/dev/null | awk '/^[0-9]+$/ { print; exit }' || true)
+echo "Uploading $INPUT_TAR -> $GCS_OBJECT"
+gcloud "${PROJ_ARGS[@]}" storage cp --if-generation-match=0 "$INPUT_TAR" "$GCS_OBJECT"
+obj_gen=$(gcloud "${PROJ_ARGS[@]}" storage objects describe "$GCS_OBJECT" --format='value(generation)')
+[[ -n $obj_gen ]] && UPLOADED_GEN_URI="${GCS_OBJECT}#${obj_gen}"
 
-echo "Creating Compute Engine image $IMAGE_NAME (family: $IMAGE_FAMILY, arch: $GCP_ARCH)..."
-"${CREATE_CMD[@]}"
-CREATED_IMAGE=1
+echo "Creating Compute Engine image $IMAGE_NAME ($GCP_ARCH, family=$IMAGE_FAMILY)"
+"${CREATE_ARGS[@]}"
 
 if (( PUBLIC == 1 )); then
-  echo "Granting public imageUser access on $IMAGE_NAME..."
-  "${PUBLIC_CMD[@]}"
-  MADE_PUBLIC=1
+  gcloud "${PROJ_ARGS[@]}" compute images add-iam-policy-binding "$IMAGE_NAME" \
+    --member=allAuthenticatedUsers --role=roles/compute.imageUser
 fi
 
-if (( DELETE_GCS_OBJECT == 1 )); then
-  echo "Removing staged GCS object ${GCS_URI}${GCS_GENERATION:+#${GCS_GENERATION}}..."
-  delete_staged_gcs_object
-  UPLOADED_GCS=0
-fi
-
-echo "Published Omarchy Tiny Cloud GCP image:"
-echo "  Image:   $IMAGE_NAME"
-echo "  Family:  $IMAGE_FAMILY"
-echo "  Arch:    $GCP_ARCH ($CANONICAL_ARCH)"
-echo "  GCS URI: $GCS_URI"
-
-if [[ -n $OUTPUT_JSON ]]; then
-  write_gcp_manifest_json "published"
-  echo "Wrote publish manifest: $OUTPUT_JSON"
-fi
+echo "Published GCP image: $IMAGE_NAME (family=$IMAGE_FAMILY, arch=$GCP_ARCH)"

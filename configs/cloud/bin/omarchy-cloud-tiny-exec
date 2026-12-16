@@ -1,55 +1,37 @@
 #!/bin/bash
-# Pin AQ_DRM_DEVICES to the vkms DRM card, mark the runtime Tiny session, and
-# ensure the real Omarchy default theme (Tokyo Night) is applied before
-# launching headless Hyprland so UEFI simpledrm (simple-framebuffer) or virtual
-# VGA devices (e.g. Unknown-1 on AWS EC2 / QEMU virtio-vga) are never selected.
+# Pin AQ_DRM_DEVICES to the vkms DRM card, create Tiny runtime markers, and
+# ensure the default Omarchy theme is initialized before launching Hyprland.
 
 set -euo pipefail
 
 resolve_vkms_card() {
-  local target card dev_path
-  if [[ -e /dev/dri/vkms ]]; then
-    target=$(readlink -f /dev/dri/vkms 2>/dev/null || true)
-    if [[ -c $target ]]; then
-      printf '%s\n' "$target"
+  local link card driver
+  if [[ -L /dev/dri/vkms && -c /dev/dri/vkms ]]; then
+    link=$(readlink -f /dev/dri/vkms 2>/dev/null || true)
+    [[ -c $link ]] && { printf '%s\n' "$link"; return 0; }
+  fi
+  for card in /sys/class/drm/card[0-9]*; do
+    [[ -e $card ]] || continue
+    [[ ${card##*/} == *-* ]] && continue
+    driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)" 2>/dev/null || true)
+    if [[ $driver == "vkms" && -c "/dev/dri/${card##*/}" ]]; then
+      printf '/dev/dri/%s\n' "${card##*/}"
       return 0
     fi
-  fi
-
-  for card in /sys/class/drm/card[0-9]*; do
-    [[ $card =~ ^/sys/class/drm/card[0-9]+$ ]] || continue
-    [[ -L "$card/device" ]] || continue
-    dev_path=$(readlink -f "$card/device" 2>/dev/null || true)
-    case "$dev_path" in
-    */vkms|*/vkms.*)
-      target="/dev/dri/${card##*/}"
-      if [[ -c $target ]]; then
-        printf '%s\n' "$target"
-        return 0
-      fi
-      ;;
-    esac
   done
   return 1
 }
 
 if [[ -z ${AQ_DRM_DEVICES:-} || ${AQ_DRM_DEVICES:-} == "/dev/dri/vkms" ]]; then
   vkms_card=""
-  for _ in $(seq 1 25); do
-    if vkms_card=$(resolve_vkms_card); then
-      break
-    fi
-    sleep 0.2
+  for _ in $(seq 1 20); do
+    vkms_card=$(resolve_vkms_card || true)
+    [[ -n $vkms_card ]] && break
+    sleep 0.25
   done
-  if [[ -n $vkms_card ]]; then
-    export AQ_DRM_DEVICES="$vkms_card"
-  elif [[ -e /dev/dri/vkms ]]; then
-    export AQ_DRM_DEVICES="/dev/dri/vkms"
-  fi
+  [[ -n $vkms_card ]] && export AQ_DRM_DEVICES="$vkms_card"
 fi
 
-# Match upstream omarchy-tiny-headless runtime markers and first-boot theme
-# initialization so fallback cloud sessions behave identically to stock Tiny.
 export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [[ -d $runtime_dir || -w $(dirname -- "$runtime_dir") ]]; then
@@ -62,24 +44,17 @@ fi
 
 if [[ -n ${HOME:-} && ! -s "$HOME/.local/state/omarchy/current/theme.name" && -x "$OMARCHY_PATH/bin/omarchy-theme-set" ]]; then
   default_theme=""
-  if [[ -x "$OMARCHY_PATH/bin/omarchy-theme-default" ]]; then
-    default_theme=$("$OMARCHY_PATH/bin/omarchy-theme-default" 2>/dev/null || true)
-  fi
+  [[ -x "$OMARCHY_PATH/bin/omarchy-theme-default" ]] && default_theme=$("$OMARCHY_PATH/bin/omarchy-theme-default" 2>/dev/null || true)
   default_theme="${default_theme:-tokyo-night}"
   (
     mkdir -p "$HOME/.local/state/omarchy" 2>/dev/null || exit 0
     exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock" || exit 0
     flock 7 || exit 0
     [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
-    OMARCHY_THEME_HEADLESS=1 \
-      PATH="${OMARCHY_PATH}/bin:${PATH}" \
+    OMARCHY_THEME_HEADLESS=1 PATH="${OMARCHY_PATH}/bin:${PATH}" \
       "$OMARCHY_PATH/bin/omarchy-theme-set" "$default_theme" 7>&- >/dev/null 2>&1 || true
   ) || true
 fi
 
-if (( $# == 0 )); then
-  echo "Usage: omarchy-cloud-tiny-exec <command> [args...]" >&2
-  exit 1
-fi
-
+(( $# > 0 )) || { echo "Usage: omarchy-cloud-tiny-exec <command> [args...]" >&2; exit 1; }
 exec "$@"

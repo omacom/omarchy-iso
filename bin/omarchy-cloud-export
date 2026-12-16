@@ -1,4 +1,6 @@
 #!/bin/bash
+# Export an Omarchy Tiny Cloud raw disk image into multi-cloud formats
+# (qcow2, raw.zst, gcp, vhd) with .sha256 sidecars and optional GPG signing.
 
 set -euo pipefail
 
@@ -6,101 +8,49 @@ usage() {
   cat <<'EOF'
 Usage: omarchy-cloud-export [OPTIONS] <image.raw>
 
-Export a built Omarchy Tiny cloud raw disk image into native multi-cloud
-formats with .sha256 checksums, optional GPG .sig signatures (via
-bin/omarchy-iso-sign), and a JSON manifest.
-
-Supported formats (UEFI-only GPT cloud images; legacy BIOS clouds are unsupported):
+Supported formats (UEFI GPT cloud images):
   qcow2    Compressed QCOW2 (OpenStack, OVH, Proxmox OVMF, Hetzner ARM64)
-  raw.zst  Zstandard-compressed raw disk image (Hetzner ARM64, custom upload)
-  gcp      GNU oldgnu sparse tar.gz containing 1 GiB-aligned disk.raw (GCP)
-  vhd      Fixed-size 1 MiB-aligned VHD (Microsoft Azure Generation 2)
+  raw.zst  Zstandard-compressed raw image (Hetzner ARM64, archive/custom upload)
+  gcp      GNU oldgnu sparse tar.gz with 1 GiB-aligned disk.raw (GCP)
+  vhd      Fixed-size 1 MiB-aligned VHD (Microsoft Azure Gen 2)
 
 Options:
   --formats LIST          Comma-separated formats (default: qcow2,raw.zst,gcp,vhd; or "all")
   --output-dir, -o DIR    Output directory (default: directory of <image.raw>)
-  --manifest PATH         Manifest JSON path (default: <output-dir>/<stem>.manifest.json)
-  --no-manifest           Do not write a manifest JSON file
   --sign                  Sign emitted artifacts with bin/omarchy-iso-sign (.sig)
-  --arch ARCH             Override architecture (x86_64 or aarch64)
-  --version VERSION       Override version string
-  --channel CHANNEL       Override release channel (e.g. stable, rc, edge)
   --compression-level N   Zstd compression level 1-19 for raw.zst (default: 15)
-  --fast                  Use fast zstd compression (level 3)
-  --skip-verify           Skip .buildinfo SHA-256 verification of input raw image
-  --dry-run               Print planned commands and manifest without writing files
+  --fast                  Fast zstd compression (level 3)
+  --skip-verify           Skip .buildinfo/.sha256 checksum verification of input raw image
+  --dry-run               Print planned export commands without writing files
   -h, --help              Show this help message
 EOF
 }
 
-die() {
-  echo "Error: $*" >&2
-  exit 1
-}
-
-require_cmd() {
-  local cmd="$1"
-  command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
-}
-
-format_cmd() {
-  local out="" arg
-  for arg in "$@"; do
-    if [[ $arg =~ ^[A-Za-z0-9_./:=,@+-]+$ ]]; then
-      out+="${out:+ }$arg"
-    else
-      out+="${out:+ }$(printf '%q' "$arg")"
-    fi
-  done
-  printf '%s' "$out"
-}
-
-read_buildinfo_key() {
-  local file="$1" key="$2"
-  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
-}
-
-write_sha256_sidecar() {
-  local artifact="$1"
-  local sum
-  sum=$(sha256sum "$artifact")
-  sum=${sum%% *}
-  if [[ -z $sum ]] || ! printf '%s  %s\n' "$sum" "${artifact##*/}" >"$artifact.sha256"; then
-    die "could not write checksum sidecar for $artifact"
-  fi
-  printf '%s' "$sum"
-}
+die() { echo "Error: $*" >&2; exit 1; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+read_buildinfo_key() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"; }
 
 relocate_backup_gpt() {
-  local img="$1"
-  local magic
+  local img="$1" magic
   magic=$(dd if="$img" bs=1 skip=512 count=8 2>/dev/null | tr -d '\0' || true)
-  if [[ $magic != "EFI PART" ]]; then
-    return 0
-  fi
+  [[ $magic == "EFI PART" ]] || return 0
   if command -v sgdisk >/dev/null 2>&1; then
-    sgdisk -e "$img" >/dev/null || die "sgdisk failed to relocate backup GPT header on $img"
-    sgdisk -v "$img" >/dev/null || die "sgdisk verification failed after relocating backup GPT on $img"
+    sgdisk -e "$img" >/dev/null || die "sgdisk failed to relocate backup GPT on $img"
+    sgdisk -v "$img" >/dev/null || die "sgdisk failed to verify backup GPT on $img"
   elif command -v sfdisk >/dev/null 2>&1; then
-    sfdisk --relocate gpt-bak-std "$img" >/dev/null || die "sfdisk failed to relocate backup GPT header on $img"
-    sfdisk --verify "$img" >/dev/null || die "sfdisk verification failed after relocating backup GPT on $img"
+    sfdisk --relocate gpt-bak-std "$img" >/dev/null || die "sfdisk failed to relocate backup GPT on $img"
+    sfdisk --verify "$img" >/dev/null || die "sfdisk failed to verify backup GPT on $img"
   else
-    die "neither sgdisk nor sfdisk is available; cannot safely relocate backup GPT header after padding $img"
+    die "neither sgdisk nor sfdisk is available; cannot relocate backup GPT header on $img"
   fi
 }
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
-SIGN_SCRIPT="$REPO_ROOT/bin/omarchy-iso-sign"
+SIGN_SCRIPT="$SCRIPT_DIR/omarchy-iso-sign"
 
 FORMATS_ARG="qcow2,raw.zst,gcp,vhd"
 OUTPUT_DIR=""
-MANIFEST_PATH=""
-WRITE_MANIFEST=1
 SIGN=0
-ARCH_OVERRIDE=""
-VERSION_OVERRIDE=""
-CHANNEL_OVERRIDE=""
 ZSTD_LEVEL=15
 SKIP_VERIFY=0
 DRY_RUN=0
@@ -108,525 +58,158 @@ INPUT_RAW=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --formats)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--formats requires a comma-separated list"
-    FORMATS_ARG="$2"
-    shift 2
-    ;;
-  --output-dir|-o)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "$1 requires a directory"
-    OUTPUT_DIR="$2"
-    shift 2
-    ;;
-  --manifest)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--manifest requires a file path"
-    MANIFEST_PATH="$2"
-    WRITE_MANIFEST=1
-    shift 2
-    ;;
-  --no-manifest)
-    WRITE_MANIFEST=0
-    shift
-    ;;
-  --sign)
-    SIGN=1
-    shift
-    ;;
-  --arch)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires x86_64 or aarch64"
-    ARCH_OVERRIDE="$2"
-    shift 2
-    ;;
-  --version)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"
-    VERSION_OVERRIDE="$2"
-    shift 2
-    ;;
-  --channel)
-    [[ $# -ge 2 && -n ${2:-} ]] || die "--channel requires a value"
-    CHANNEL_OVERRIDE="$2"
-    shift 2
-    ;;
-  --compression-level)
-    [[ $# -ge 2 && ${2:-} =~ ^[0-9]+$ ]] || die "--compression-level requires an integer (1-19)"
-    ZSTD_LEVEL="$2"
-    shift 2
-    ;;
-  --fast)
-    ZSTD_LEVEL=3
-    shift
-    ;;
-  --skip-verify)
-    SKIP_VERIFY=1
-    shift
-    ;;
-  --dry-run)
-    DRY_RUN=1
-    shift
-    ;;
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  -*)
-    die "unknown option: $1 (use --help for usage)"
-    ;;
-  *)
-    [[ -z $INPUT_RAW ]] || die "unexpected extra argument: $1"
-    INPUT_RAW="$1"
-    shift
-    ;;
+  --formats) [[ $# -ge 2 && -n ${2:-} ]] || die "--formats requires a list"; FORMATS_ARG="$2"; shift 2 ;;
+  --output-dir|-o) [[ $# -ge 2 && -n ${2:-} ]] || die "$1 requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
+  --sign) SIGN=1; shift ;;
+  --compression-level) [[ $# -ge 2 && ${2:-} =~ ^[0-9]+$ ]] || die "--compression-level requires 1-19"; ZSTD_LEVEL="$2"; shift 2 ;;
+  --fast) ZSTD_LEVEL=3; shift ;;
+  --skip-verify) SKIP_VERIFY=1; shift ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "unknown option: $1 (use --help for usage)" ;;
+  *) [[ -z $INPUT_RAW ]] || die "unexpected extra argument: $1"; INPUT_RAW="$1"; shift ;;
   esac
 done
 
 [[ -n $INPUT_RAW ]] || { usage >&2; exit 1; }
 [[ -f $INPUT_RAW ]] || die "input raw image not found: $INPUT_RAW"
-if (( ZSTD_LEVEL < 1 || ZSTD_LEVEL > 19 )); then
-  die "--compression-level must be between 1 and 19 (got $ZSTD_LEVEL)"
-fi
+(( ZSTD_LEVEL >= 1 && ZSTD_LEVEL <= 19 )) || die "--compression-level must be 1-19"
 
 INPUT_RAW=$(realpath "$INPUT_RAW")
 INPUT_DIR=$(dirname -- "$INPUT_RAW")
 INPUT_BASE=$(basename -- "$INPUT_RAW")
-if [[ $INPUT_BASE == *.raw ]]; then
-  STEM="${INPUT_BASE%.raw}"
-else
-  STEM="$INPUT_BASE"
-fi
+STEM="${INPUT_BASE%.raw}"
+[[ -z $OUTPUT_DIR ]] && OUTPUT_DIR="$INPUT_DIR"
 
-if [[ -z $OUTPUT_DIR ]]; then
-  OUTPUT_DIR="$INPUT_DIR"
-fi
-if [[ $WRITE_MANIFEST -eq 1 && -z $MANIFEST_PATH ]]; then
-  MANIFEST_PATH="$OUTPUT_DIR/$STEM.manifest.json"
-fi
-
-# Parse and validate requested formats (preserving order, deduplicating).
-if [[ $FORMATS_ARG == "all" ]]; then
-  FORMATS_ARG="qcow2,raw.zst,gcp,vhd"
-fi
-IFS=',' read -r -a RAW_FORMATS <<<"$FORMATS_ARG"
+[[ $FORMATS_ARG == "all" ]] && FORMATS_ARG="qcow2,raw.zst,gcp,vhd"
+IFS=',' read -r -a raw_formats <<<"$FORMATS_ARG"
 FORMATS=()
-for fmt in "${RAW_FORMATS[@]}"; do
+for fmt in "${raw_formats[@]}"; do
   fmt="${fmt// /}"
   [[ -n $fmt ]] || continue
-  case "$fmt" in
-  qcow2|raw.zst|gcp|vhd) ;;
-  *) die "unsupported format: $fmt (supported: qcow2, raw.zst, gcp, vhd)" ;;
-  esac
-  seen=0
-  for existing in "${FORMATS[@]+"${FORMATS[@]}"}"; do
-    if [[ $existing == "$fmt" ]]; then
-      seen=1
-      break
-    fi
-  done
-  if (( seen == 0 )); then
-    FORMATS+=("$fmt")
-  fi
+  case "$fmt" in qcow2|raw.zst|gcp|vhd) ;; *) die "unsupported format: $fmt" ;; esac
+  [[ " ${FORMATS[*]} " == *" $fmt "* ]] || FORMATS+=("$fmt")
 done
 (( ${#FORMATS[@]} > 0 )) || die "no export formats specified"
-
-# Discover metadata from .buildinfo sidecar and filename.
-BUILDINFO_FILE="$INPUT_RAW.buildinfo"
-VERSION=""
-ARCH=""
-CHANNEL=""
-BUILDINFO_SHA256=""
-
-if [[ -f $BUILDINFO_FILE ]]; then
-  VERSION=$(read_buildinfo_key "$BUILDINFO_FILE" version)
-  ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
-  CHANNEL=$(read_buildinfo_key "$BUILDINFO_FILE" channel)
-  BUILDINFO_SHA256=$(read_buildinfo_key "$BUILDINFO_FILE" sha256)
-fi
-
-if [[ -z $ARCH ]]; then
-  case "$STEM" in
-  *-x86_64) ARCH="x86_64" ;;
-  *-aarch64|*-arm64) ARCH="aarch64" ;;
-  esac
-fi
-
-if [[ -z $VERSION && $STEM =~ ^omarchy-tiny-cloud-(.+)-(x86_64|aarch64|arm64)$ ]]; then
-  VERSION="${BASH_REMATCH[1]}"
-fi
-
-[[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
-[[ -n $VERSION_OVERRIDE ]] && VERSION="$VERSION_OVERRIDE"
-[[ -n $CHANNEL_OVERRIDE ]] && CHANNEL="$CHANNEL_OVERRIDE"
-
-case "$ARCH" in
-arm64) ARCH="aarch64" ;;
-""|x86_64|aarch64) ;;
-*) die "unsupported architecture: $ARCH (expected x86_64 or aarch64)" ;;
-esac
-
-if [[ -z $CHANNEL ]]; then
-  case "$VERSION" in
-  *-edge) CHANNEL="edge" ;;
-  *-rc|*-rc[0-9]*|*[0-9]rc[0-9]*) CHANNEL="rc" ;;
-  *-local) CHANNEL="local" ;;
-  *) CHANNEL="stable" ;;
-  esac
-fi
 
 RAW_SIZE=$(stat -c '%s' "$INPUT_RAW")
 MIB=$((1024 * 1024))
 GIB=$((1024 * 1024 * 1024))
-VHD_ALIGNED_SIZE=$(( ((RAW_SIZE + MIB - 1) / MIB) * MIB ))
-if (( VHD_ALIGNED_SIZE == 0 )); then
-  VHD_ALIGNED_SIZE=$MIB
-fi
-GCP_ALIGNED_SIZE=$(( ((RAW_SIZE + GIB - 1) / GIB) * GIB ))
-if (( GCP_ALIGNED_SIZE == 0 )); then
-  GCP_ALIGNED_SIZE=$GIB
-fi
+VHD_ALIGNED=$(( ((RAW_SIZE + MIB - 1) / MIB) * MIB )); (( VHD_ALIGNED == 0 )) && VHD_ALIGNED=$MIB
+GCP_ALIGNED=$(( ((RAW_SIZE + GIB - 1) / GIB) * GIB )); (( GCP_ALIGNED == 0 )) && GCP_ALIGNED=$GIB
 
-# Verify required tooling upfront (except in --dry-run, where we only report).
-if (( DRY_RUN == 0 )); then
-  require_cmd sha256sum
-  if (( WRITE_MANIFEST == 1 )); then
-    require_cmd python3
-  fi
-  for fmt in "${FORMATS[@]}"; do
-    case "$fmt" in
-    qcow2|vhd) require_cmd qemu-img ;;
-    raw.zst) require_cmd zstd ;;
-    gcp) require_cmd tar ;;
-    esac
-  done
-  if (( SIGN == 1 )); then
-    [[ -x $SIGN_SCRIPT ]] || die "signing helper not found or not executable: $SIGN_SCRIPT"
-  fi
-fi
-
-# Plan artifact paths.
-declare -A ARTIFACT_PATHS=()
-ORDERED_ARTIFACTS=()
-for fmt in "${FORMATS[@]}"; do
-  case "$fmt" in
-  qcow2)   path="$OUTPUT_DIR/$STEM.qcow2" ;;
-  raw.zst) path="$OUTPUT_DIR/$STEM.raw.zst" ;;
-  gcp)     path="$OUTPUT_DIR/$STEM-gcp.tar.gz" ;;
-  vhd)     path="$OUTPUT_DIR/$STEM.vhd" ;;
+out_path_for() {
+  case "$1" in
+  qcow2)   echo "$OUTPUT_DIR/$STEM.qcow2" ;;
+  raw.zst) echo "$OUTPUT_DIR/$STEM.raw.zst" ;;
+  gcp)     echo "$OUTPUT_DIR/$STEM-gcp.tar.gz" ;;
+  vhd)     echo "$OUTPUT_DIR/$STEM.vhd" ;;
   esac
-  ARTIFACT_PATHS["$fmt"]="$path"
-  ORDERED_ARTIFACTS+=("$path")
-done
-
-WORK_DIR=""
-CURRENT_TMP_OUT=""
-cleanup() {
-  if [[ -n $CURRENT_TMP_OUT && -f $CURRENT_TMP_OUT ]]; then
-    rm -f "$CURRENT_TMP_OUT"
-  fi
-  if [[ -n $WORK_DIR && -d $WORK_DIR ]]; then
-    rm -rf "$WORK_DIR"
-  fi
 }
-trap cleanup EXIT
 
 if (( DRY_RUN == 1 )); then
-  echo "[dry-run] Source image:  $INPUT_RAW ($RAW_SIZE bytes)"
-  echo "[dry-run] Output dir:    $OUTPUT_DIR"
-  echo "[dry-run] Metadata:      version=${VERSION:-unknown} arch=${ARCH:-unknown} channel=$CHANNEL"
-  if [[ -f $BUILDINFO_FILE ]]; then
-    echo "[dry-run] Buildinfo:     $BUILDINFO_FILE"
-  fi
-  echo "[dry-run] Formats:       ${FORMATS[*]}"
-  echo "[dry-run] Planned commands:"
+  echo "[dry-run] Exporting $INPUT_RAW ($RAW_SIZE bytes) -> $OUTPUT_DIR (${FORMATS[*]})"
   for fmt in "${FORMATS[@]}"; do
-    out="${ARTIFACT_PATHS[$fmt]}"
+    out=$(out_path_for "$fmt")
     case "$fmt" in
-    qcow2)
-      echo "  $(format_cmd qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 "$INPUT_RAW" "$out")"
-      ;;
-    raw.zst)
-      echo "  $(format_cmd zstd -T0 -f "-$ZSTD_LEVEL" -o "$out" "$INPUT_RAW")"
-      ;;
-    gcp)
-      if (( RAW_SIZE != GCP_ALIGNED_SIZE )); then
-        echo "  # stage 1 GiB-aligned disk.raw ($RAW_SIZE -> $GCP_ALIGNED_SIZE bytes)"
-      fi
-      echo "  $(format_cmd tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf "$out" -C "<stage_dir>" disk.raw)"
-      ;;
-    vhd)
-      if (( RAW_SIZE != VHD_ALIGNED_SIZE )); then
-        echo "  # stage 1 MiB-aligned raw image ($RAW_SIZE -> $VHD_ALIGNED_SIZE bytes)"
-      fi
-      echo "  $(format_cmd qemu-img convert -f raw -O vpc -o subformat=fixed,force_size "<aligned_raw>" "$out")"
-      ;;
+    qcow2)   echo "  qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 $INPUT_RAW $out" ;;
+    raw.zst) echo "  zstd -T0 -f -$ZSTD_LEVEL -o $out $INPUT_RAW" ;;
+    gcp)     echo "  tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf $out -C <stage> disk.raw" ;;
+    vhd)     echo "  qemu-img convert -f raw -O vpc -o subformat=fixed,force_size <aligned_raw> $out" ;;
     esac
-    echo "  # write checksum sidecar: $out.sha256"
   done
-  if (( SIGN == 1 )); then
-    echo "  $(format_cmd "$SIGN_SCRIPT" "${ORDERED_ARTIFACTS[@]}")"
-  fi
-  if (( WRITE_MANIFEST == 1 )); then
-    echo "  # write manifest JSON: $MANIFEST_PATH"
-    if command -v python3 >/dev/null 2>&1; then
-      python3 - "$INPUT_RAW" "$RAW_SIZE" "${VERSION:-}" "${ARCH:-}" "$CHANNEL" "$BUILDINFO_FILE" "$SIGN" "${FORMATS[@]}" -- "${ORDERED_ARTIFACTS[@]}" <<'PYEOF'
-import datetime
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-sep = args.index("--")
-input_raw, raw_size_s, version, arch, channel, buildinfo_file, sign_s = args[:7]
-formats = args[7:sep]
-paths = args[sep + 1:]
-
-buildinfo = {}
-if os.path.isfile(buildinfo_file):
-    dbs = []
-    with open(buildinfo_file, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("db "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    dbs.append({"url": parts[1], "sha256": parts[2]})
-            elif "=" in line:
-                k, v = line.split("=", 1)
-                buildinfo[k] = v
-    if dbs:
-        buildinfo["db"] = dbs
-
-sign = sign_s == "1"
-manifest = {
-    "schema_version": 1,
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "dry_run": True,
-    "source": {
-        "filename": os.path.basename(input_raw),
-        "path": input_raw,
-        "size_bytes": int(raw_size_s),
-        "sha256": buildinfo.get("sha256") or None,
-        "buildinfo": buildinfo or None,
-    },
-    "metadata": {
-        "version": version or None,
-        "arch": arch or None,
-        "channel": channel or None,
-    },
-    "artifacts": [
-        {
-            "format": fmt,
-            "filename": os.path.basename(path),
-            "path": path,
-            "size_bytes": None,
-            "sha256": None,
-            "sha256_file": os.path.basename(path) + ".sha256",
-            "sig_file": (os.path.basename(path) + ".sig") if sign else None,
-        }
-        for fmt, path in zip(formats, paths)
-    ],
-}
-print(json.dumps(manifest, indent=2))
-PYEOF
-    fi
-  fi
+  (( SIGN == 1 )) && echo "  $SIGN_SCRIPT <artifacts...>"
   exit 0
 fi
 
+require_cmd sha256sum
+for fmt in "${FORMATS[@]}"; do
+  case "$fmt" in
+  qcow2|vhd) require_cmd qemu-img ;;
+  raw.zst)   require_cmd zstd ;;
+  gcp)       require_cmd tar ;;
+  esac
+done
+(( SIGN == 1 )) && { [[ -x $SIGN_SCRIPT ]] || die "signing helper not found: $SIGN_SCRIPT"; }
+
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR=$(realpath "$OUTPUT_DIR")
-if [[ $WRITE_MANIFEST -eq 1 && $MANIFEST_PATH != /* ]]; then
-  MANIFEST_PATH="$(realpath -m "$MANIFEST_PATH")"
-fi
-for fmt in "${FORMATS[@]}"; do
-  ARTIFACT_PATHS["$fmt"]="$OUTPUT_DIR/$(basename -- "${ARTIFACT_PATHS[$fmt]}")"
-done
-ORDERED_ARTIFACTS=()
-for fmt in "${FORMATS[@]}"; do
-  ORDERED_ARTIFACTS+=("${ARTIFACT_PATHS[$fmt]}")
-done
 
-# Compute and verify source SHA-256 against .buildinfo and/or .sha256 sidecars.
-SOURCE_SHA256=$(sha256sum "$INPUT_RAW")
-SOURCE_SHA256=${SOURCE_SHA256%% *}
-SHA256_FILE="$INPUT_RAW.sha256"
+# Verify source image SHA-256 against .buildinfo / .sha256 sidecars.
 if (( SKIP_VERIFY == 0 )); then
-  sidecar_sha=""
-  if [[ -f $SHA256_FILE ]]; then
-    sidecar_sha=$(awk '{print $1; exit}' "$SHA256_FILE")
-    [[ $sidecar_sha =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed SHA-256 digest in $SHA256_FILE"
+  bi_sha="" sc_sha=""
+  [[ -f "$INPUT_RAW.buildinfo" ]] && bi_sha=$(read_buildinfo_key "$INPUT_RAW.buildinfo" sha256)
+  [[ -f "$INPUT_RAW.sha256" ]] && sc_sha=$(awk '{print $1; exit}' "$INPUT_RAW.sha256")
+  if [[ -n $bi_sha && -n $sc_sha && ${bi_sha,,} != "${sc_sha,,}" ]]; then
+    die "conflicting checksums in $INPUT_RAW.buildinfo and $INPUT_RAW.sha256"
   fi
-  if [[ -n $BUILDINFO_SHA256 ]]; then
-    [[ $BUILDINFO_SHA256 =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed sha256 value in $BUILDINFO_FILE"
-  fi
-  if [[ -n $BUILDINFO_SHA256 && -n $sidecar_sha && ${BUILDINFO_SHA256,,} != "${sidecar_sha,,}" ]]; then
-    die "conflicting checksums: $BUILDINFO_FILE has $BUILDINFO_SHA256 but $SHA256_FILE has $sidecar_sha"
-  fi
-  expected_sha="${BUILDINFO_SHA256:-$sidecar_sha}"
-  if [[ -z $expected_sha ]]; then
-    die "no SHA-256 digest found in $BUILDINFO_FILE or $SHA256_FILE; keep build sidecars alongside $INPUT_RAW or pass --skip-verify"
-  fi
-  if [[ ${expected_sha,,} != "${SOURCE_SHA256,,}" ]]; then
-    die "checksum mismatch for $INPUT_RAW: expected $expected_sha, got $SOURCE_SHA256"
-  fi
+  expected="${bi_sha:-$sc_sha}"
+  [[ -n $expected ]] || die "no SHA-256 sidecar found alongside $INPUT_RAW (or pass --skip-verify)"
+  actual=$(sha256sum "$INPUT_RAW"); actual=${actual%% *}
+  [[ ${expected,,} == "${actual,,}" ]] || die "checksum mismatch for $INPUT_RAW: expected $expected, got $actual"
 fi
 
-# Copy .buildinfo sidecar alongside exports when writing to a new directory.
-if [[ -f $BUILDINFO_FILE && $OUTPUT_DIR != "$INPUT_DIR" ]]; then
-  cp -f "$BUILDINFO_FILE" "$OUTPUT_DIR/$INPUT_BASE.buildinfo"
+if [[ -f "$INPUT_RAW.buildinfo" && $OUTPUT_DIR != "$INPUT_DIR" ]]; then
+  cp -f "$INPUT_RAW.buildinfo" "$OUTPUT_DIR/$INPUT_BASE.buildinfo"
 fi
 
 WORK_DIR=$(mktemp -d "$OUTPUT_DIR/.omarchy-cloud-export.XXXXXX")
+CURRENT_TMP=""
+trap '[[ -n $CURRENT_TMP ]] && rm -f "$CURRENT_TMP"; rm -rf "$WORK_DIR"' EXIT
 
-declare -A ARTIFACT_SHA256=()
-declare -A ARTIFACT_SIZES=()
-
+ARTIFACTS=()
 for fmt in "${FORMATS[@]}"; do
-  out="${ARTIFACT_PATHS[$fmt]}"
-  tmp_out="$out.tmp.$$"
-  CURRENT_TMP_OUT="$tmp_out"
-  rm -f "$tmp_out"
+  out=$(out_path_for "$fmt")
+  tmp="$out.tmp.$$"
+  CURRENT_TMP="$tmp"
+  rm -f "$tmp"
 
   case "$fmt" in
   qcow2)
     echo "Exporting qcow2: $out"
-    qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 "$INPUT_RAW" "$tmp_out"
-    mv -f "$tmp_out" "$out"
+    qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 "$INPUT_RAW" "$tmp"
     ;;
   raw.zst)
     echo "Exporting raw.zst (level $ZSTD_LEVEL): $out"
-    zstd -T0 -f "-$ZSTD_LEVEL" -o "$tmp_out" "$INPUT_RAW"
-    mv -f "$tmp_out" "$out"
+    zstd -T0 -f "-$ZSTD_LEVEL" -o "$tmp" "$INPUT_RAW"
     ;;
   gcp)
     echo "Exporting gcp (oldgnu sparse disk.raw): $out"
-    gcp_stage="$WORK_DIR/gcp"
-    rm -rf "$gcp_stage"
-    mkdir -p "$gcp_stage"
-    if (( RAW_SIZE == GCP_ALIGNED_SIZE )); then
-      ln "$INPUT_RAW" "$gcp_stage/disk.raw" 2>/dev/null ||
-        cp --reflink=auto --sparse=always "$INPUT_RAW" "$gcp_stage/disk.raw"
+    stage="$WORK_DIR/gcp"
+    rm -rf "$stage" && mkdir -p "$stage"
+    if (( RAW_SIZE == GCP_ALIGNED )); then
+      ln "$INPUT_RAW" "$stage/disk.raw" 2>/dev/null || cp --reflink=auto --sparse=always "$INPUT_RAW" "$stage/disk.raw"
     else
-      echo "Aligning GCP disk.raw to 1 GiB boundary ($RAW_SIZE -> $GCP_ALIGNED_SIZE bytes)"
-      cp --reflink=auto --sparse=always "$INPUT_RAW" "$gcp_stage/disk.raw"
-      truncate -s "$GCP_ALIGNED_SIZE" "$gcp_stage/disk.raw"
-      relocate_backup_gpt "$gcp_stage/disk.raw"
+      cp --reflink=auto --sparse=always "$INPUT_RAW" "$stage/disk.raw"
+      truncate -s "$GCP_ALIGNED" "$stage/disk.raw"
+      relocate_backup_gpt "$stage/disk.raw"
     fi
-    tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf "$tmp_out" -C "$gcp_stage" disk.raw
-    rm -rf "$gcp_stage"
-    mv -f "$tmp_out" "$out"
+    tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf "$tmp" -C "$stage" disk.raw
+    rm -rf "$stage"
     ;;
   vhd)
-    echo "Exporting vhd (Azure fixed-size 1 MiB-aligned): $out"
+    echo "Exporting vhd (Azure fixed 1 MiB-aligned): $out"
     vhd_src="$INPUT_RAW"
-    if (( RAW_SIZE != VHD_ALIGNED_SIZE )); then
-      echo "Aligning VHD source to 1 MiB boundary ($RAW_SIZE -> $VHD_ALIGNED_SIZE bytes)"
+    if (( RAW_SIZE != VHD_ALIGNED )); then
       vhd_src="$WORK_DIR/vhd-aligned.raw"
       cp --reflink=auto --sparse=always "$INPUT_RAW" "$vhd_src"
-      truncate -s "$VHD_ALIGNED_SIZE" "$vhd_src"
+      truncate -s "$VHD_ALIGNED" "$vhd_src"
       relocate_backup_gpt "$vhd_src"
     fi
-    qemu-img convert -f raw -O vpc -o subformat=fixed,force_size "$vhd_src" "$tmp_out"
-    if [[ $vhd_src != "$INPUT_RAW" ]]; then
-      rm -f "$vhd_src"
-    fi
-    vhd_bytes=$(stat -c '%s' "$tmp_out")
-    if (( vhd_bytes < MIB + 512 || (vhd_bytes - 512) % MIB != 0 )); then
-      rm -f "$tmp_out"
-      die "generated VHD is not 1 MiB aligned + 512-byte footer ($vhd_bytes bytes)"
-    fi
-    mv -f "$tmp_out" "$out"
+    qemu-img convert -f raw -O vpc -o subformat=fixed,force_size "$vhd_src" "$tmp"
+    [[ $vhd_src != "$INPUT_RAW" ]] && rm -f "$vhd_src"
+    vhd_bytes=$(stat -c '%s' "$tmp")
+    (( vhd_bytes >= MIB + 512 && (vhd_bytes - 512) % MIB == 0 )) || die "generated VHD is not 1 MiB aligned + 512-byte footer"
     ;;
   esac
 
-  CURRENT_TMP_OUT=""
-  ARTIFACT_SHA256["$fmt"]=$(write_sha256_sidecar "$out")
-  ARTIFACT_SIZES["$fmt"]=$(stat -c '%s' "$out")
-  echo "  SHA256: ${ARTIFACT_SHA256[$fmt]}  (${ARTIFACT_SIZES[$fmt]} bytes)"
+  mv -f "$tmp" "$out"
+  CURRENT_TMP=""
+  sum=$(sha256sum "$out"); sum=${sum%% *}
+  printf '%s  %s\n' "$sum" "${out##*/}" >"$out.sha256"
+  ARTIFACTS+=("$out")
 done
 
 if (( SIGN == 1 )); then
-  echo "Signing ${#ORDERED_ARTIFACTS[@]} artifact(s) with omarchy-iso-sign"
-  "$SIGN_SCRIPT" "${ORDERED_ARTIFACTS[@]}"
-fi
-
-if (( WRITE_MANIFEST == 1 )); then
-  mkdir -p "$(dirname -- "$MANIFEST_PATH")"
-  records=()
-  for fmt in "${FORMATS[@]}"; do
-    out="${ARTIFACT_PATHS[$fmt]}"
-    sig_name=""
-    if (( SIGN == 1 )) && [[ -f "$out.sig" ]]; then
-      sig_name="${out##*/}.sig"
-    fi
-    records+=("$fmt" "$out" "${ARTIFACT_SIZES[$fmt]}" "${ARTIFACT_SHA256[$fmt]}" "$sig_name")
-  done
-
-  python3 - "$MANIFEST_PATH" "$INPUT_RAW" "$RAW_SIZE" "$SOURCE_SHA256" "${VERSION:-}" "${ARCH:-}" "$CHANNEL" "$BUILDINFO_FILE" "${records[@]}" <<'PYEOF'
-import datetime
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-manifest_path, input_raw, raw_size_s, source_sha, version, arch, channel, buildinfo_file = args[:8]
-flat = args[8:]
-
-buildinfo = {}
-if os.path.isfile(buildinfo_file):
-    dbs = []
-    with open(buildinfo_file, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("db "):
-                parts = line.split()
-                if len(parts) >= 3:
-                    dbs.append({"url": parts[1], "sha256": parts[2]})
-            elif "=" in line:
-                k, v = line.split("=", 1)
-                buildinfo[k] = v
-    if dbs:
-        buildinfo["db"] = dbs
-
-artifacts = []
-for idx in range(0, len(flat), 5):
-    fmt, path, size_s, sha, sig_name = flat[idx:idx + 5]
-    artifacts.append({
-        "format": fmt,
-        "filename": os.path.basename(path),
-        "path": path,
-        "size_bytes": int(size_s),
-        "sha256": sha,
-        "sha256_file": os.path.basename(path) + ".sha256",
-        "sig_file": sig_name or None,
-    })
-
-manifest = {
-    "schema_version": 1,
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "dry_run": False,
-    "source": {
-        "filename": os.path.basename(input_raw),
-        "path": input_raw,
-        "size_bytes": int(raw_size_s),
-        "sha256": source_sha,
-        "buildinfo": buildinfo or None,
-    },
-    "metadata": {
-        "version": version or None,
-        "arch": arch or None,
-        "channel": channel or None,
-    },
-    "artifacts": artifacts,
-}
-
-tmp_path = f"{manifest_path}.tmp.{os.getpid()}"
-with open(tmp_path, "w", encoding="utf-8") as out:
-    json.dump(manifest, out, indent=2)
-    out.write("\n")
-os.replace(tmp_path, manifest_path)
-PYEOF
-  echo "Wrote manifest: $MANIFEST_PATH"
+  "$SIGN_SCRIPT" "${ARTIFACTS[@]}"
 fi

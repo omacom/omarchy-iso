@@ -257,12 +257,15 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
     cloud-init cloud-guest-utils dhcpcd tailscale gliff hyprland seatd openssh \
     omarchy-tiny-background omarchy-tiny-status omarchy-tiny-launcher omarchy-hyprland-titlebars \
     gnome-keyring libsecret xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
-    hyprland-guiutils hyprpicker fontconfig woff2-font-awesome gnome-themes-extra \
+    hyprland-guiutils hyprland-preview-share-picker hyprpicker qt6-wayland qt6-imageformats \
+    fontconfig noto-fonts-cjk-vf maplemono-nf-cn-basic terminus-font woff2-font-awesome gnome-themes-extra \
     fastfetch inxi tldr plocate tobi-try usage tree-sitter-cli omarchy-nvim \
     imagemagick inotify-tools socat yay herdr ufw ufw-docker qrencode zbar yt-dlp disktree-bin \
-    cmake nodejs ruby uv libyaml libvips mariadb-libs postgresql-libs pi-coding-agent; do
+    cmake nodejs ruby uv libyaml libvips mariadb-libs postgresql-libs playwright-cli pi-coding-agent; do
     assert_grep "cloud-tiny.packages includes $pkg" "^[[:space:]]*${pkg}([[:space:]]|$)" "$PKG_LIST"
   done
+  assert_grep "builder installs google-chrome on x86_64" 'packages\+=\(google-chrome\)' "$BUILD_SH"
+  assert_grep "builder installs chromium on aarch64" 'packages\+=\(chromium archlinuxarm-keyring\)' "$BUILD_SH"
 
   dup_pkgs=$(grep -hv '^[[:space:]]*#\|^[[:space:]]*$' "$PKG_LIST" | sort | uniq -d || true)
   if [[ -z $dup_pkgs ]]; then
@@ -273,7 +276,7 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
 
   # Physical-hardware and heavy desktop-app bloat MUST be absent from builder/cloud-tiny.packages
   assert_not_grep "cloud-tiny.packages excludes physical-hardware & desktop/office/printer/audio bloat" \
-    '^[[:space:]]*(linux-firmware|libreoffice|cups|system-config-printer|bluez|brightnessctl|ddcutil|asdcontrol|bolt|wireless-regdb|networkmanager|plymouth|greetd|omarchy-boot-secure|omarchy-screensaver|omarchy-splashd|omarchy-themes-intros|omarchy-themes-loops|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|pamixer|rtkit|gpu-screen-recorder|cliamp|flowtunes|fantasi|omacalc|omacut|omawrite|omaview|omasnap|monologue|folio|hype|plain|signed|pinta|papers|aether|quickshell|sway|gvfs-|udisks2|gnome-disk-utility|ssh-tpm-agent|omarchy-local-ai|google-chrome|steam|spotify|1password|vlc|gimp|kdenlive|obs-studio|thunderbird)' \
+    '^[[:space:]]*(linux-firmware|libreoffice|cups|system-config-printer|bluez|brightnessctl|ddcutil|asdcontrol|bolt|wireless-regdb|networkmanager|plymouth|greetd|omarchy-boot-secure|omarchy-screensaver|omarchy-splashd|omarchy-themes-intros|omarchy-themes-loops|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|pamixer|rtkit|gpu-screen-recorder|cliamp|flowtunes|fantasi|omacalc|omacut|omawrite|omaview|omasnap|monologue|folio|hype|plain|signed|pinta|papers|aether|quickshell|sway|gvfs-|udisks2|gnome-disk-utility|ssh-tpm-agent|omarchy-local-ai|steam|spotify|1password|vlc|gimp|kdenlive|obs-studio|thunderbird)' \
     "$PKG_LIST"
 
   # Cloud-init, systemd, ACPI, vkms, and live EC2 regression checks

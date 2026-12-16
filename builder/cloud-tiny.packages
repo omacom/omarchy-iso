@@ -12,11 +12,12 @@
 #     omarchy-splashd, omarchy-themes-intros, omarchy-themes-loops, udisks2,
 #     gvfs-*, ssh-tpm-agent)
 #   - No heavy desktop/GUI app bloat (libreoffice-fresh, obsidian, localsend,
-#     superwhisper-bin, fcitx5*, google-chrome, gpu-screen-recorder, cliamp,
-#     flowtunes, fantasi, omacalc, omacut, omawrite, omaview, omasnap,
-#     monologue, folio, hype, plain, signed, pinta, papers, aether, quickshell,
-#     sway, gnome-disk-utility, omarchy-local-ai)
-#   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), Omarchy runtime
+#     superwhisper-bin, fcitx5*, gpu-screen-recorder, cliamp, flowtunes,
+#     fantasi, omacalc, omacut, omawrite, omaview, omasnap, monologue, folio,
+#     hype, plain, signed, pinta, papers, aether, quickshell, sway,
+#     gnome-disk-utility, omarchy-local-ai)
+#   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), browser
+#     (google-chrome on x86_64, chromium on aarch64), Omarchy runtime
 #     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or
 #     omarchy-settings-dev) are added by builder/build-cloud-image.sh.
 
@@ -67,9 +68,12 @@ omarchy-hyprland-titlebars
 gliff
 hyprland
 hyprland-guiutils
+hyprland-preview-share-picker
 hyprpicker
 xdg-desktop-portal-hyprland
 xdg-desktop-portal-gtk
+qt6-wayland
+qt6-imageformats
 gnome-keyring
 libsecret
 gnome-themes-extra
@@ -86,7 +90,10 @@ wtype
 adwaita-cursors
 fontconfig
 noto-fonts
+noto-fonts-cjk-vf
 noto-fonts-emoji
+maplemono-nf-cn-basic
+terminus-font
 ttf-jetbrains-mono-nerd-basic
 woff2-font-awesome
 xdg-terminal-exec
@@ -142,6 +149,7 @@ libyaml
 libvips
 mariadb-libs
 postgresql-libs
+playwright-cli
 pi-coding-agent
 docker
 docker-buildx

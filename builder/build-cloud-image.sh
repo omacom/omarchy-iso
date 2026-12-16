@@ -413,10 +413,12 @@ packages+=(
   "$OMARCHY_SETTINGS_PACKAGE"
 )
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
-  packages+=(archlinuxarm-keyring)
+  packages+=(chromium archlinuxarm-keyring)
   # shellcheck source=aarch64-package-filter.sh
   source /builder/aarch64-package-filter.sh
   mapfile -t packages < <(filter_aarch64_packages "$OMARCHY_CLOUD_KERNEL" "${packages[@]}")
+else
+  packages+=(google-chrome)
 fi
 
 # On non-edge channels (e.g. stable before promotion), skip Tiny companion

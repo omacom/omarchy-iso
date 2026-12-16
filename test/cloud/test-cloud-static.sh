@@ -223,8 +223,10 @@ fi
 
 # 3c. omarchy-cloud-seal (guards, --root validation, Arch dbus machine-id symlink, intra-home file/dir dotfiles scrub, independent home/system escape refusals)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/dbus,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config,home/omarchy/dotfiles/gh,home/omarchy/dotfiles/keys}
+mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,tmp,var/tmp,var/lib/dbus,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config,home/omarchy/dotfiles/gh,home/omarchy/dotfiles/keys}
 ln -sfn "/etc/machine-id" "$SEAL_ROOT/var/lib/dbus/machine-id"
+ln -sfn "../etc" "$SEAL_ROOT/tmp/link-to-etc"
+ln -sfn "/usr" "$SEAL_ROOT/var/tmp/link-to-usr"
 ln -sfn "../dotfiles/gh" "$SEAL_ROOT/home/omarchy/.config/gh"
 ln -sfn "../dotfiles/keys/id_ed25519" "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519"
 printf 'abcd\n' >"$SEAL_ROOT/etc/machine-id"
@@ -261,6 +263,7 @@ else
 fi
 "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L "$SEAL_ROOT/var/lib/dbus/machine-id" ]] &&
+   [[ ! -L "$SEAL_ROOT/tmp/link-to-etc" && ! -L "$SEAL_ROOT/var/tmp/link-to-usr" && -f "$SEAL_ROOT/etc/passwd" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/sudoers.d/90-cloud-init-users" && ! -e "$SEAL_ROOT/var/lib/dhcpcd/duid" ]] &&
    [[ ! -e "$SEAL_ROOT/var/log/cloud-init.log" && ! -e "$SEAL_ROOT/var/log/cloud-init-output.log" && ! -e "$SEAL_ROOT/var/log/journal/abc" ]] &&
@@ -277,20 +280,40 @@ if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L
 else
   fail "omarchy-cloud-seal left stale state or missed intra-home dotfiles symlink"
 fi
-SEAL_HOME_ESC="$WORK_DIR/seal-home-escape" SEAL_HOME_EXT="$WORK_DIR/seal-home-external"
-mkdir -p "$SEAL_HOME_ESC"/{etc,home/symuser/.ssh} "$SEAL_HOME_EXT"/{ssh,aws,cache}
-printf 'keep-ssh\n' >"$SEAL_HOME_EXT/ssh/secret_key"
-printf 'keep-aws\n' >"$SEAL_HOME_EXT/aws/credentials"
-printf 'keep-cache\n' >"$SEAL_HOME_EXT/cache/file"
-ln -sfn "$SEAL_HOME_EXT/ssh/secret_key" "$SEAL_HOME_ESC/home/symuser/.ssh/id_ed25519"
-ln -sfn "$SEAL_HOME_EXT/aws" "$SEAL_HOME_ESC/home/symuser/.aws"
-ln -sfn "$SEAL_HOME_EXT/cache" "$SEAL_HOME_ESC/home/symuser/.cache"
-printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_HOME_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_HOME_ESC" --keep-users >/dev/null 2>&1 &&
-   [[ -f "$SEAL_HOME_EXT/ssh/secret_key" && -f "$SEAL_HOME_EXT/aws/credentials" && -f "$SEAL_HOME_EXT/cache/file" ]]; then
-  pass "omarchy-cloud-seal independently refuses escaping home file/dir symlinks with non-zero exit"
+SEAL_FILE_ESC="$WORK_DIR/seal-file-escape" SEAL_FILE_EXT="$WORK_DIR/seal-file-external"
+mkdir -p "$SEAL_FILE_ESC"/{etc,home/symuser/.ssh} "$SEAL_FILE_EXT"
+printf 'keep-ssh\n' >"$SEAL_FILE_EXT/secret_key"
+ln -sfn "$SEAL_FILE_EXT/secret_key" "$SEAL_FILE_ESC/home/symuser/.ssh/id_ed25519"
+printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_FILE_ESC/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_FILE_ESC" --keep-users >/dev/null 2>&1 &&
+   [[ -f "$SEAL_FILE_EXT/secret_key" ]]; then
+  pass "omarchy-cloud-seal independently refuses escaping home file symlinks with non-zero exit"
 else
-  fail "omarchy-cloud-seal did not refuse escaping home symlinks or modified external files"
+  fail "omarchy-cloud-seal did not refuse escaping home file symlink or modified external file"
+fi
+SEAL_SELF_ESC="$WORK_DIR/seal-self-escape"
+mkdir -p "$SEAL_SELF_ESC"/{etc,home/symuser/.ssh}
+printf 'keep-home-file\n' >"$SEAL_SELF_ESC/home/symuser/important.txt"
+ln -sfn ".." "$SEAL_SELF_ESC/home/symuser/.ssh/self"
+printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_SELF_ESC/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SELF_ESC" --keep-users >/dev/null 2>&1 &&
+   [[ -f "$SEAL_SELF_ESC/home/symuser/important.txt" ]]; then
+  pass "omarchy-cloud-seal refuses credential symlink targeting home directory itself"
+else
+  fail "omarchy-cloud-seal followed symlink targeting home directory"
+fi
+SEAL_DIR_ESC="$WORK_DIR/seal-dir-escape" SEAL_DIR_EXT="$WORK_DIR/seal-dir-external"
+mkdir -p "$SEAL_DIR_ESC"/{etc,home/symuser} "$SEAL_DIR_EXT"/{aws,cache}
+printf 'keep-aws\n' >"$SEAL_DIR_EXT/aws/credentials"
+printf 'keep-cache\n' >"$SEAL_DIR_EXT/cache/file"
+ln -sfn "$SEAL_DIR_EXT/aws" "$SEAL_DIR_ESC/home/symuser/.aws"
+ln -sfn "$SEAL_DIR_EXT/cache" "$SEAL_DIR_ESC/home/symuser/.cache"
+printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_DIR_ESC/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DIR_ESC" --keep-users >/dev/null 2>&1 &&
+   [[ -f "$SEAL_DIR_EXT/aws/credentials" && -f "$SEAL_DIR_EXT/cache/file" ]]; then
+  pass "omarchy-cloud-seal independently refuses escaping home directory symlinks with non-zero exit"
+else
+  fail "omarchy-cloud-seal did not refuse escaping home directory symlinks or modified external files"
 fi
 SEAL_SYS_ESC="$WORK_DIR/seal-sys-escape" SEAL_SYS_EXT="$WORK_DIR/seal-sys-external"
 mkdir -p "$SEAL_SYS_ESC/etc" "$SEAL_SYS_EXT/etc-ssh"

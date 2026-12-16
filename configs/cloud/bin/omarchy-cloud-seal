@@ -98,7 +98,7 @@ refuse_escape() {
 safe_rm_confined() {
   local base="$1" target="$2" resolved
   [[ -e $target || -L $target ]] || return 0
-  if ! resolved=$(resolve_confined "$base" "$target"); then
+  if ! resolved=$(resolve_confined "$base" "$target") || [[ $resolved == "$base" ]]; then
     refuse_escape "$base" "$target"
     return 0
   fi
@@ -118,7 +118,26 @@ safe_unlink_confined() {
   run_cmd rm -f "${resolved_parent}/$(basename -- "$target")"
 }
 
+# Clear entries inside a confined directory without following entry symlinks
+# (safe for /tmp, /var/tmp, caches, and system state dirs).
 safe_clear_dir_confined() {
+  local base="$1" dir="$2" resolved entry
+  [[ -e $dir || -L $dir ]] || return 0
+  if ! resolved=$(resolve_confined "$base" "$dir"); then
+    refuse_escape "$base" "$dir"
+    return 0
+  fi
+  [[ -d $resolved ]] || return 0
+  for entry in "$resolved"/* "$resolved"/.*; do
+    [[ -e $entry || -L $entry ]] || continue
+    case "${entry##*/}" in .|..) continue ;; esac
+    run_cmd rm -rf "$entry"
+  done
+}
+
+# Clear entries inside a confined credential directory, resolving intra-home
+# symlinks to scrub their targets while refusing any symlink escaping $base.
+safe_clear_cred_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
   if ! resolved=$(resolve_confined "$base" "$dir"); then
@@ -182,7 +201,7 @@ scrub_home_credentials() {
       done
     fi
   fi
-  safe_clear_dir_confined "$resolved_home" "$resolved_home/.local/share/keyrings"
+  safe_clear_cred_dir_confined "$resolved_home" "$resolved_home/.local/share/keyrings"
   safe_clear_dir_confined "$resolved_home" "$resolved_home/.cache"
   for rel in \
     .gnupg .git-credentials .netrc \

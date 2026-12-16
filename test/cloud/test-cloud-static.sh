@@ -106,6 +106,7 @@ assert_not_grep "BIOS-only DigitalOcean removed from datasource_list" 'DigitalOc
 assert_grep "logind enables ACPI HandlePowerKey=poweroff" '^HandlePowerKey=poweroff$' "$CLOUD_CFG/logind.conf.d/90-omarchy-cloud.conf"
 assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{DEVTYPE\}=="drm_minor".*SYMLINK\+="dri/vkms"' "$CLOUD_CFG/udev/70-omarchy-vkms.rules"
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+assert_grep "docs Option B runs seal and poweroff inside a single root shell" "sudo sh -c 'omarchy-cloud-seal --keep-users && poweroff'" "$REPO_ROOT/docs/cloud-images.md"
 
 if command -v udevadm >/dev/null 2>&1; then
   if udevadm verify "$CLOUD_CFG/udev/70-omarchy-vkms.rules" "$CLOUD_CFG/udev/75-omarchy-cloud-network-fallback.rules" >/dev/null 2>&1; then
@@ -220,10 +221,12 @@ else
   fail "omarchy-cloud-exec legacy fallback failed (env=$legacy_env)"
 fi
 
-# 3c. omarchy-cloud-seal (guards, --root validation, intra-home dotfiles scrub, escaping home/system symlink refusal, sudoers/cloud-init/dhcpcd/journal)
+# 3c. omarchy-cloud-seal (guards, --root validation, Arch dbus machine-id symlink, intra-home file/dir dotfiles scrub, independent home/system escape refusals)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config,home/omarchy/dotfiles/gh}
+mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/dbus,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config,home/omarchy/dotfiles/gh,home/omarchy/dotfiles/keys}
+ln -sfn "/etc/machine-id" "$SEAL_ROOT/var/lib/dbus/machine-id"
 ln -sfn "../dotfiles/gh" "$SEAL_ROOT/home/omarchy/.config/gh"
+ln -sfn "../dotfiles/keys/id_ed25519" "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519"
 printf 'abcd\n' >"$SEAL_ROOT/etc/machine-id"
 touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" \
   "$SEAL_ROOT/etc/sudoers.d/90-cloud-init-users" "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" \
@@ -233,6 +236,7 @@ touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/ssh/sshd_config.
   "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/root/.ssh/custom_key" \
   "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" "$SEAL_ROOT/root/.netrc" \
   "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" \
+  "$SEAL_ROOT/home/omarchy/dotfiles/keys/id_ed25519" \
   "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" \
   "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" \
   "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
@@ -256,7 +260,7 @@ else
   fail "omarchy-cloud-seal missed retained human user without home directory"
 fi
 "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
-if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
+if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L "$SEAL_ROOT/var/lib/dbus/machine-id" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/sudoers.d/90-cloud-init-users" && ! -e "$SEAL_ROOT/var/lib/dhcpcd/duid" ]] &&
    [[ ! -e "$SEAL_ROOT/var/log/cloud-init.log" && ! -e "$SEAL_ROOT/var/log/cloud-init-output.log" && ! -e "$SEAL_ROOT/var/log/journal/abc" ]] &&
@@ -264,31 +268,40 @@ if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
    [[ ! -e "$SEAL_ROOT/var/lib/waagent/provisioned" && ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" ]] &&
    [[ ! -e "$SEAL_ROOT/root/.ssh/custom_key" && ! -e "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/root/.netrc" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" && ! -e "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/dotfiles/keys/id_ed25519" && ! -L "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.docker/config.json" && ! -e "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]]; then
-  pass "omarchy-cloud-seal scrubs sudoers/cloud-init/dhcpcd/journal, credentials, and intra-home dotfiles symlinks"
+  pass "omarchy-cloud-seal scrubs Arch dbus machine-id symlink, sudoers/cloud-init/dhcpcd/journal, and intra-home file/dir dotfiles symlinks"
 else
   fail "omarchy-cloud-seal left stale state or missed intra-home dotfiles symlink"
 fi
-SEAL_ESC="$WORK_DIR/seal-escape" SEAL_EXT="$WORK_DIR/seal-external"
-mkdir -p "$SEAL_ESC"/{etc,home/symuser} "$SEAL_EXT"/{etc-ssh,ssh,aws,cache}
-printf 'keep-host-key\n' >"$SEAL_EXT/etc-ssh/ssh_host_ed25519_key"
-printf 'keep-ssh\n' >"$SEAL_EXT/ssh/secret_key"
-printf 'keep-aws\n' >"$SEAL_EXT/aws/credentials"
-printf 'keep-cache\n' >"$SEAL_EXT/cache/file"
-ln -sfn "$SEAL_EXT/etc-ssh" "$SEAL_ESC/etc/ssh"
-ln -sfn "$SEAL_EXT/ssh" "$SEAL_ESC/home/symuser/.ssh"
-ln -sfn "$SEAL_EXT/aws" "$SEAL_ESC/home/symuser/.aws"
-ln -sfn "$SEAL_EXT/cache" "$SEAL_ESC/home/symuser/.cache"
-printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ESC" --keep-users >/dev/null 2>&1 &&
-   [[ -f "$SEAL_EXT/etc-ssh/ssh_host_ed25519_key" && -f "$SEAL_EXT/ssh/secret_key" &&
-      -f "$SEAL_EXT/aws/credentials" && -f "$SEAL_EXT/cache/file" ]]; then
-  pass "omarchy-cloud-seal refuses escaping home/system symlinks with non-zero exit without touching external files"
+SEAL_HOME_ESC="$WORK_DIR/seal-home-escape" SEAL_HOME_EXT="$WORK_DIR/seal-home-external"
+mkdir -p "$SEAL_HOME_ESC"/{etc,home/symuser/.ssh} "$SEAL_HOME_EXT"/{ssh,aws,cache}
+printf 'keep-ssh\n' >"$SEAL_HOME_EXT/ssh/secret_key"
+printf 'keep-aws\n' >"$SEAL_HOME_EXT/aws/credentials"
+printf 'keep-cache\n' >"$SEAL_HOME_EXT/cache/file"
+ln -sfn "$SEAL_HOME_EXT/ssh/secret_key" "$SEAL_HOME_ESC/home/symuser/.ssh/id_ed25519"
+ln -sfn "$SEAL_HOME_EXT/aws" "$SEAL_HOME_ESC/home/symuser/.aws"
+ln -sfn "$SEAL_HOME_EXT/cache" "$SEAL_HOME_ESC/home/symuser/.cache"
+printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_HOME_ESC/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_HOME_ESC" --keep-users >/dev/null 2>&1 &&
+   [[ -f "$SEAL_HOME_EXT/ssh/secret_key" && -f "$SEAL_HOME_EXT/aws/credentials" && -f "$SEAL_HOME_EXT/cache/file" ]]; then
+  pass "omarchy-cloud-seal independently refuses escaping home file/dir symlinks with non-zero exit"
 else
-  fail "omarchy-cloud-seal did not refuse escaping symlinks or modified external files"
+  fail "omarchy-cloud-seal did not refuse escaping home symlinks or modified external files"
+fi
+SEAL_SYS_ESC="$WORK_DIR/seal-sys-escape" SEAL_SYS_EXT="$WORK_DIR/seal-sys-external"
+mkdir -p "$SEAL_SYS_ESC/etc" "$SEAL_SYS_EXT/etc-ssh"
+printf 'keep-host-key\n' >"$SEAL_SYS_EXT/etc-ssh/ssh_host_ed25519_key"
+ln -sfn "$SEAL_SYS_EXT/etc-ssh" "$SEAL_SYS_ESC/etc/ssh"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_SYS_ESC/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SYS_ESC" >/dev/null 2>&1 &&
+   [[ -f "$SEAL_SYS_EXT/etc-ssh/ssh_host_ed25519_key" ]]; then
+  pass "omarchy-cloud-seal independently refuses escaping system symlinks under --root with non-zero exit"
+else
+  fail "omarchy-cloud-seal did not refuse escaping system symlinks or modified external files"
 fi
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
@@ -421,6 +434,9 @@ case "$*" in
 *"s3 cp"*) [[ ${MOCK_MODE:-ok} == s3fail ]] && exit 1 || exit 0 ;;
 *"s3api head-object"*)
   if [[ ${MOCK_MODE:-ok} == versioned ]]; then echo "ver-987654"
+  elif [[ ${MOCK_MODE:-ok} == headretry ]]; then
+    if [[ ! -f "$MOCK_AWS_LOG.headseen" ]]; then touch "$MOCK_AWS_LOG.headseen"; exit 1; fi
+    echo "ver-retry-777"
   elif [[ ${MOCK_MODE:-ok} == headfail ]]; then exit 1
   else echo "None"; fi ;;
 *"ec2 import-snapshot"*) echo "import-snap-123" ;;
@@ -431,10 +447,12 @@ case "$*" in
   else echo "completed 100 snap-123"; fi ;;
 *"ec2 register-image"*) [[ ${MOCK_MODE:-ok} == regfail ]] && exit 1 || echo "ami-123" ;;
 *"ec2 describe-images"*)
-  if [[ ${MOCK_MODE:-ok} == transient && ! -f "$MOCK_AWS_LOG.seen" ]]; then
+  if [[ ${MOCK_MODE:-ok} == waitfail ]]; then echo "failed"
+  elif [[ ${MOCK_MODE:-ok} == transient && ! -f "$MOCK_AWS_LOG.seen" ]]; then
     touch "$MOCK_AWS_LOG.seen"; echo "InvalidAMIID.NotFound" >&2; exit 1
-  fi
-  echo "available" ;;
+  else
+    echo "available"
+  fi ;;
 *) exit 0 ;;
 esac
 MOCK
@@ -494,12 +512,33 @@ else
 fi
 
 : >"$MOCK_AWS_LOG"
+rm -f "$MOCK_AWS_LOG.headseen"
+if PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=headretry OMARCHY_AWS_POLL_INTERVAL=0 \
+     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
+   grep -q "s3api delete-object --bucket test-bucket --key .* --version-id ver-retry-777" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws retries S3 VersionId lookup during cleanup and deletes exact recovered version"
+else
+  fail "aws head-object retry during cleanup failed"
+fi
+
+: >"$MOCK_AWS_LOG"
 headfail_out=$(PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=headfail OMARCHY_AWS_POLL_INTERVAL=0 \
   "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" 2>&1) && headfail_rc=0 || headfail_rc=$?
-if (( headfail_rc != 0 )) && grep -q "could not query S3 VersionId" <<<"$headfail_out"; then
-  pass "omarchy-cloud-publish-aws fails loudly if S3 VersionId lookup fails instead of silently masking versioned cleanup"
+if (( headfail_rc != 0 )) && grep -q "could not query S3 VersionId" <<<"$headfail_out" &&
+   ! grep -q "Partial publish failed" <<<"$headfail_out" &&
+   (( $(grep -c "s3api head-object" "$MOCK_AWS_LOG") == 2 )); then
+  pass "omarchy-cloud-publish-aws retries S3 VersionId lookup once and fails loudly on persistent lookup failure"
 else
   fail "aws head-object failure check (rc=$headfail_rc)"
+fi
+
+: >"$MOCK_AWS_LOG"
+waitfail_out=$(PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=waitfail OMARCHY_AWS_POLL_INTERVAL=0 \
+  "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" 2>&1) && waitfail_rc=0 || waitfail_rc=$?
+if (( waitfail_rc != 0 )) && grep -q "us-east-2: ami-123" <<<"$waitfail_out"; then
+  pass "omarchy-cloud-publish-aws records primary AMI before availability wait and reports it on wait failure"
+else
+  fail "aws primary AMI wait failure report (rc=$waitfail_rc)"
 fi
 
 : >"$MOCK_AWS_LOG"

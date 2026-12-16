@@ -107,6 +107,17 @@ safe_rm_confined() {
   return 0
 }
 
+safe_unlink_confined() {
+  local base="$1" target="$2" parent resolved_parent
+  [[ -e $target || -L $target ]] || return 0
+  parent=$(dirname -- "$target")
+  if ! resolved_parent=$(resolve_confined "$base" "$parent"); then
+    refuse_escape "$base" "$target"
+    return 0
+  fi
+  run_cmd rm -f "${resolved_parent}/$(basename -- "$target")"
+}
+
 safe_clear_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
@@ -118,7 +129,7 @@ safe_clear_dir_confined() {
   for entry in "$resolved"/* "$resolved"/.*; do
     [[ -e $entry || -L $entry ]] || continue
     case "${entry##*/}" in .|..) continue ;; esac
-    run_cmd rm -rf "$entry"
+    safe_rm_confined "$base" "$entry"
   done
 }
 
@@ -167,7 +178,7 @@ scrub_home_credentials() {
         .|..) continue ;;
         authorized_keys) (( KEEP_AUTH_KEYS == 1 )) && continue ;;
         esac
-        run_cmd rm -rf "$ssh_entry"
+        safe_rm_confined "$resolved_home" "$ssh_entry"
       done
     fi
   fi
@@ -246,7 +257,7 @@ if (( HAS_ROOT == 0 )) && command -v journalctl >/dev/null 2>&1 && [[ -d /run/sy
 fi
 safe_rm_confined "$ROOT_BASE" "${ROOT}/boot/loader/random-seed"
 safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/systemd/random-seed"
-safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/dbus/machine-id"
+safe_unlink_confined "$ROOT_BASE" "${ROOT}/var/lib/dbus/machine-id"
 
 # 6. Reset pacman keyring and re-arm deferred per-instance keyring provisioning.
 (( HAS_ROOT == 0 )) && [[ -d /etc/pacman.d/gnupg ]] && command -v gpgconf >/dev/null 2>&1 && { run_cmd gpgconf --homedir /etc/pacman.d/gnupg --kill all || true; }

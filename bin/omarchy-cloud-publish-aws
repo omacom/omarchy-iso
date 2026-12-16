@@ -244,8 +244,9 @@ query_s3_version() {
 
 cleanup() {
   local rc=$?
+  local publish_rc=$rc
   set +e
-  if (( rc != 0 )) && [[ -n $ACTIVE_IMPORT_TASK_ID ]]; then
+  if (( publish_rc != 0 )) && [[ -n $ACTIVE_IMPORT_TASK_ID ]]; then
     aws_cmd "$REGION" ec2 cancel-import-task --import-task-id "$ACTIVE_IMPORT_TASK_ID" \
       --cancel-reason "omarchy-cloud-publish-aws aborted" >/dev/null 2>&1 || true
   fi
@@ -263,11 +264,11 @@ cleanup() {
       (( rc == 0 )) && rc=1
     fi
   fi
-  if (( rc != 0 )) && [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
+  if (( publish_rc != 0 )) && [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
     aws_cmd "$REGION" ec2 delete-snapshot --snapshot-id "$CREATED_SNAPSHOT_ID" >/dev/null 2>&1 ||
       echo "Warning: failed to delete orphaned snapshot $CREATED_SNAPSHOT_ID" >&2
   fi
-  if (( rc != 0 && ${#REGION_AMIS[@]} > 0 )); then
+  if (( publish_rc != 0 && ${#REGION_AMIS[@]} > 0 )); then
     echo "Partial publish failed; already-created AMIs (manual cleanup may be required):" >&2
     local r
     for r in "${!REGION_AMIS[@]}"; do

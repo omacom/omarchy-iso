@@ -39,3 +39,16 @@ rm -f \
   "${ROOT}/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" \
   "${ROOT}/etc/pacman.d/hooks/90-mkinitcpio-install.hook" \
   "${ROOT}/usr/lib/snapper/plugins/20-omarchy-boot"
+
+# Preserve Virtual-1 1920x1080@60 scale=1 cloud default in /etc/skel/.config/hypr/monitors.lua
+# across omarchy-settings / omarchy-settings-dev package upgrades (otherwise vkms falls back
+# to its 1024x768 preferred mode at GDK_SCALE=2).
+skel_monitors="${ROOT}/etc/skel/.config/hypr/monitors.lua"
+if [[ -f $skel_monitors ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$skel_monitors"; then
+  cat >>"$skel_monitors" <<'MONITORS'
+
+-- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
+hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
+hl.env("GDK_SCALE", "1")
+MONITORS
+fi

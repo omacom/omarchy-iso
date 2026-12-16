@@ -9,6 +9,6 @@ Target = omarchy-settings
 Target = omarchy-settings-dev
 
 [Action]
-Description = Preserving Omarchy Tiny Cloud mkinitcpio NoExtract guard...
+Description = Preserving Omarchy Tiny Cloud boot and monitor defaults...
 When = PostTransaction
 Exec = /usr/local/bin/omarchy-cloud-boot-guard

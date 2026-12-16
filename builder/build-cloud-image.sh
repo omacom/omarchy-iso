@@ -573,15 +573,18 @@ else
   # Fallback for older published Omarchy packages predating upstream cloud profile.
   install -d -m 0755 "$mount_root/etc/omarchy"
   printf 'cloud\n' >"$mount_root/etc/omarchy/profile"
-  if [[ -f "$mount_root/etc/skel/.config/hypr/monitors.lua" ]]; then
-    if ! grep -q 'Virtual-1' "$mount_root/etc/skel/.config/hypr/monitors.lua"; then
-      cat >>"$mount_root/etc/skel/.config/hypr/monitors.lua" <<'MONITORS'
+fi
+
+# Always ensure /etc/skel/.config/hypr/monitors.lua pins vkms Virtual-1 to
+# 1920x1080@60 scale=1 + GDK_SCALE=1 (otherwise vkms defaults to 1024x768 at scale 2).
+if [[ -f "$mount_root/etc/skel/.config/hypr/monitors.lua" ]]; then
+  if ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mount_root/etc/skel/.config/hypr/monitors.lua"; then
+    cat >>"$mount_root/etc/skel/.config/hypr/monitors.lua" <<'MONITORS'
 
 -- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
 hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
 hl.env("GDK_SCALE", "1")
 MONITORS
-    fi
   fi
 fi
 

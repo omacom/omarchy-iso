@@ -557,7 +557,7 @@ fi
 
 upload_via_ebs_direct() {
   local state_file="$1"
-  python3 - "$INPUT_RAW" "$REGION" "$PROFILE" "$VOLUME_SIZE_GIB" "$AMI_DESC" "$CONCURRENCY" "$ENCRYPTED" "$KMS_KEY_ARN" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$state_file" <<'PYEOF'
+  python3 -u - "$INPUT_RAW" "$REGION" "$PROFILE" "$VOLUME_SIZE_GIB" "$AMI_DESC" "$CONCURRENCY" "$ENCRYPTED" "$KMS_KEY_ARN" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$state_file" <<'PYEOF'
 import base64
 import concurrent.futures
 import hashlib

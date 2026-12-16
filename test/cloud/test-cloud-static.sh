@@ -293,6 +293,9 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
   assert_grep "builder pre-seeds Tokyo Night foot.ini in /etc/skel" 'etc/skel/\.local/state/omarchy/current/theme/foot\.ini' "$BUILD_SH"
   assert_grep "builder seeds unlocked passwordless default keyring in /etc/skel" 'etc/skel/\.local/share/keyrings/Default_keyring\.keyring' "$BUILD_SH"
   assert_grep "omarchy-cloud-tiny-setup seeds unlocked passwordless default keyring" 'Default_keyring\.keyring' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  assert_grep "omarchy-cloud-tiny-setup invokes real headless omarchy-theme-set" 'OMARCHY_THEME_HEADLESS=1' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  assert_grep "omarchy-cloud-tiny-exec invokes real headless omarchy-theme-set" 'OMARCHY_THEME_HEADLESS=1' "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec"
+  assert_grep "omarchy-cloud-publish-aws runs EBS Direct Python helper unbuffered (-u)" 'python3 -u -' "$REPO_ROOT/bin/omarchy-cloud-publish-aws"
   assert_grep "builder NoExtract excludes omarchy-boot-systemd snapper backend marker" 'usr/lib/snapper/plugins/20-omarchy-boot' "$BUILD_SH"
   assert_not_grep "sysctl drop-in does not set ineffective vm.swappiness" '^vm\.swappiness' "$CLOUD_CFG/sysctl.d/90-omarchy-cloud.conf"
   # shellcheck disable=SC2016 # regex intentionally matches literal $PATH / ${PATH
@@ -310,7 +313,9 @@ mkdir -p \
   "$TINY_ROOT/home/omarchy" \
   "$TINY_ROOT/home/customdev"
 cp "$CLOUD_CFG/skel/foot.ini" "$TINY_ROOT/etc/skel/.local/state/omarchy/current/theme/foot.ini"
+printf '# bashrc\n' >"$TINY_ROOT/etc/skel/.bashrc"
 printf '# hypr\n' >"$TINY_ROOT/etc/skel/.config/hypr/hyprland.conf"
+printf '%s\n' '-- default monitors without Virtual-1' >"$TINY_ROOT/etc/skel/.config/hypr/monitors.lua"
 printf 'iid-instance-001\n' >"$TINY_ROOT/var/lib/cloud/data/instance-id"
 uid_now=$(id -u)
 gid_now=$(id -g)
@@ -324,14 +329,17 @@ EOF
 if (( uid_now >= 1000 && uid_now < 65534 )); then
   OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
   if [[ -f "$TINY_ROOT/home/customdev/.local/state/omarchy/tiny" ]] &&
+     [[ -s "$TINY_ROOT/home/customdev/.bashrc" ]] &&
      [[ -s "$TINY_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
      [[ -s "$TINY_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
      [[ -f "$TINY_ROOT/home/customdev/.config/hypr/hyprland.conf" ]] &&
+     grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$TINY_ROOT/home/customdev/.config/hypr/monitors.lua" &&
+     grep -q 'hl.env("GDK_SCALE", "1")' "$TINY_ROOT/home/customdev/.config/hypr/monitors.lua" &&
      [[ -L "$TINY_ROOT/home/customdev/.config/omarchy/current/theme" ]] &&
      [[ -f "$TINY_ROOT/var/lib/systemd/linger/customdev" ]] &&
      [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-instance-001/customdev" ]] &&
      [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-instance-001/omarchy" ]]; then
-    pass "omarchy-cloud-tiny-setup provisions custom & default users (foot.ini, keyring, hypr, theme, linger, per-instance stamp)"
+    pass "omarchy-cloud-tiny-setup provisions custom & default users (.bashrc, monitors.lua Virtual-1, foot.ini, keyring, hypr, theme, linger, per-instance stamp)"
   else
     fail "omarchy-cloud-tiny-setup failed to provision custom/default users cleanly"
   fi
@@ -461,19 +469,22 @@ else
   fail "omarchy-cloud-network-fallback kept fallback despite 10-cloud-init-*.network"
 fi
 
-# 5d. omarchy-cloud-boot-guard functional test (channel switch / pacman.conf rewrite)
+# 5d. omarchy-cloud-boot-guard functional test (channel switch / pacman.conf rewrite / monitors.lua)
 GUARD_ROOT="$WORK_DIR/guard-root"
-mkdir -p "$GUARD_ROOT/etc/pacman.d/hooks" "$GUARD_ROOT/usr/lib/snapper/plugins" "$GUARD_ROOT/var/lib/omarchy/image"
+mkdir -p "$GUARD_ROOT/etc/pacman.d/hooks" "$GUARD_ROOT/etc/skel/.config/hypr" "$GUARD_ROOT/usr/lib/snapper/plugins" "$GUARD_ROOT/var/lib/omarchy/image"
 printf 'format=1\nplatform=x86\nprofile=cloud\n' >"$GUARD_ROOT/var/lib/omarchy/image/target.booted"
 printf '[options]\nHoldPkg = pacman glibc\n' >"$GUARD_ROOT/etc/pacman.conf"
+printf '%s\n' '-- overwritten by omarchy-settings upgrade' >"$GUARD_ROOT/etc/skel/.config/hypr/monitors.lua"
 touch "$GUARD_ROOT/usr/lib/snapper/plugins/20-omarchy-boot" "$GUARD_ROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
 OMARCHY_CLOUD_ROOT="$GUARD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-boot-guard"
 if grep -q '^NoExtract = .*usr/lib/snapper/plugins/20-omarchy-boot' "$GUARD_ROOT/etc/pacman.conf" &&
+   grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$GUARD_ROOT/etc/skel/.config/hypr/monitors.lua" &&
+   grep -q 'hl.env("GDK_SCALE", "1")' "$GUARD_ROOT/etc/skel/.config/hypr/monitors.lua" &&
    [[ ! -e "$GUARD_ROOT/usr/lib/snapper/plugins/20-omarchy-boot" ]] &&
    [[ ! -e "$GUARD_ROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" ]]; then
-  pass "omarchy-cloud-boot-guard restores NoExtract and strips desktop UKI hooks on cloud images"
+  pass "omarchy-cloud-boot-guard restores NoExtract, preserves Virtual-1 monitors.lua, and strips desktop UKI hooks on cloud images"
 else
-  fail "omarchy-cloud-boot-guard failed to protect cloud NoExtract/boot hooks"
+  fail "omarchy-cloud-boot-guard failed to protect cloud NoExtract/boot hooks/monitors.lua"
 fi
 
 echo "=== 6. CLI --dry-run, exporter & mocked publisher regression tests ==="
@@ -1098,8 +1109,53 @@ try:
     assert boto3_deleted == ["snap-boto3fail888"], f"expected boto3 cleanup under stderr ENOSPC, got {boto3_deleted}"
 finally:
     sys.stderr = orig_stderr
+
+# Subprocess regression test: python3 -u - with stderr redirected to /dev/full must exit 0
+# (unbuffered stderr avoids interpreter-shutdown buffered flush exiting 120 under ENOSPC).
+if os.path.exists("/dev/full"):
+    import subprocess
+    devfull_bin = os.path.join(work_dir, "devfull-aws-bin")
+    os.makedirs(devfull_bin, exist_ok=True)
+    mock_aws = os.path.join(devfull_bin, "aws")
+    with open(mock_aws, "w", encoding="utf-8") as fh:
+        fh.write(
+            "#!/bin/bash\n"
+            "args=(\"$@\")\n"
+            "i=0\n"
+            "while (( i < ${#args[@]} )); do\n"
+            "  case \"${args[$i]}\" in\n"
+            "  --profile|--region) i=$((i + 2)) ;;\n"
+            "  --no-cli-pager) i=$((i + 1)) ;;\n"
+            "  *) break ;;\n"
+            "  esac\n"
+            "done\n"
+            "case \"${args[$i]:-}:${args[$((i+1))]:-}\" in\n"
+            "ebs:start-snapshot) echo '{\"SnapshotId\":\"snap-devfull001\"}' ;;\n"
+            "ebs:put-snapshot-block) echo '{}' ;;\n"
+            "ebs:complete-snapshot) echo '{}' ;;\n"
+            "esac\n"
+        )
+    os.chmod(mock_aws, 0o755)
+    devfull_state = os.path.join(work_dir, "devfull-state.txt")
+    env = dict(os.environ)
+    env["PATH"] = f"{devfull_bin}:{env.get('PATH', '')}"
+    env["PYTHONPATH"] = os.path.join(work_dir, "no-boto3")
+    with open("/dev/full", "wb") as err_full:
+        proc = subprocess.run(
+            [
+                "python3", "-u", "-",
+                sparse_file, "us-east-2", "", "1", "desc", "1", "0", "",
+                "ami-devfull", "2026.12.16", "stable", "x86_64", "deadbeef", devfull_state,
+            ],
+            input=ebs_block.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=err_full,
+            env=env,
+        )
+    assert proc.returncode == 0, f"python3 -u - exited {proc.returncode} under /dev/full stderr"
+    assert proc.stdout.decode("utf-8").strip() == "snap-devfull001", f"unexpected stdout under /dev/full: {proc.stdout!r}"
 PYEOF
-  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification & CLI/boto3 EBS state recovery verified"
+  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification, /dev/full unbuffered stderr & CLI/boto3 EBS state recovery verified"
 fi
 
 # 6d. bin/omarchy-cloud-publish-gcp --dry-run, negative & mocked gcloud tests

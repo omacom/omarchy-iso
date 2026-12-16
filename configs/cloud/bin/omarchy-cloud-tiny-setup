@@ -71,6 +71,8 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   user_ok=1
 
   user_groups_changed=0
+  monitors_updated=0
+  theme_initialized=0
   # 1. Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
   if [[ -z $ROOT ]]; then
     for grp in seat video render input; do
@@ -94,13 +96,37 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
     done
   fi
 
-  # 2. Ensure base Omarchy Tiny config files from /etc/skel exist for custom cloud-init users.
-  seed_skel_dir_missing "$SKEL_DIR/.config/hypr" "$target_home/.config/hypr" "$uid" "$gid"
-  seed_skel_dir_missing "$SKEL_DIR/.config/foot" "$target_home/.config/foot" "$uid" "$gid"
-  seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
-    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644
+  # 2. Ensure base Omarchy shell & Tiny config files from /etc/skel exist for custom cloud-init users.
+  for skel_rc in .bashrc .bash_profile .bash_logout; do
+    seed_skel_file "$SKEL_DIR/$skel_rc" "$target_home/$skel_rc" "$uid" "$gid" 0644
+  done
+  if [[ -d "$SKEL_DIR/.config" ]]; then
+    for skel_entry in "$SKEL_DIR/.config"/*; do
+      [[ -e $skel_entry ]] || continue
+      entry_name="${skel_entry##*/}"
+      if [[ -d $skel_entry ]]; then
+        seed_skel_dir_missing "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid"
+      elif [[ -f $skel_entry ]]; then
+        seed_skel_file "$skel_entry" "$target_home/.config/$entry_name" "$uid" "$gid" 0644
+      fi
+    done
+  fi
   seed_skel_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
     "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755
+
+  # Ensure vkms Virtual-1 defaults (1920x1080@60, scale 1, GDK_SCALE=1) exist even
+  # if an omarchy-settings upgrade overwrote /etc/skel/.config/hypr/monitors.lua.
+  if [[ -f "$target_home/.config/hypr/monitors.lua" ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$target_home/.config/hypr/monitors.lua"; then
+    cat >>"$target_home/.config/hypr/monitors.lua" <<'MONITORS'
+
+-- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
+hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
+hl.env("GDK_SCALE", "1")
+MONITORS
+    chown "$uid:$gid" "$target_home/.config/hypr/monitors.lua"
+    chmod 0644 "$target_home/.config/hypr/monitors.lua"
+    monitors_updated=1
+  fi
 
   # 3. Arm Tiny state for this user.
   install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"
@@ -108,7 +134,42 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
     install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
   fi
 
-  # 4. Seed default Omarchy theme symlink when /etc/skel did not already populate one.
+  # 4. Initialize the real stock Omarchy theme (Tokyo Night by default) via
+  # omarchy-theme-set so theme.name, hyprland.lua, foot.ini, btop.theme, borders,
+  # and wallpaper are generated identically to stock Omarchy Tiny. Use a private
+  # per-user XDG_RUNTIME_DIR so concurrent or multi-user runs never collide on
+  # /tmp/omarchy-theme-set.lock under fs.protected_regular=1.
+  if [[ -z $ROOT && ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]]; then
+    default_theme=""
+    if [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]]; then
+      default_theme=$(OMARCHY_PATH=/usr/share/omarchy /usr/share/omarchy/bin/omarchy-theme-default 2>/dev/null || true)
+    fi
+    default_theme="${default_theme:-tokyo-night}"
+    if command -v runuser >/dev/null 2>&1; then
+      theme_runtime_dir=$(mktemp -d)
+      chown "$uid:$gid" "$theme_runtime_dir"
+      chmod 0700 "$theme_runtime_dir"
+      runuser -u "$username" -- env \
+        HOME="$homedir" \
+        USER="$username" \
+        XDG_CONFIG_HOME="$homedir/.config" \
+        XDG_STATE_HOME="$homedir/.local/state" \
+        XDG_CACHE_HOME="$homedir/.cache" \
+        XDG_DATA_HOME="$homedir/.local/share" \
+        XDG_RUNTIME_DIR="$theme_runtime_dir" \
+        OMARCHY_PATH=/usr/share/omarchy \
+        OMARCHY_THEME_HEADLESS=1 \
+        PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
+        /usr/share/omarchy/bin/omarchy-theme-set "$default_theme" >/dev/null 2>&1 || true
+      rm -rf "$theme_runtime_dir"
+      if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then
+        theme_initialized=1
+      fi
+    fi
+  fi
+  # Fallback foot.ini if omarchy-theme-set was unavailable (e.g. offline/minimal root).
+  seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
+    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644
   if [[ ! -e $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes" ]]; then
     default_theme=""
     for candidate in tokyo-night catppuccin gruvbox everforest; do
@@ -184,7 +245,7 @@ EOF
 
     if systemctl is-active --quiet "user@${uid}.service"; then
       need_restart=0
-      if (( was_active == 1 && user_groups_changed == 1 )); then
+      if (( was_active == 1 && (user_groups_changed == 1 || monitors_updated == 1 || theme_initialized == 1) )); then
         need_restart=1
       fi
       if (( need_restart == 0 )); then

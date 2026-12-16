@@ -1,7 +1,8 @@
 #!/bin/bash
-# Pin AQ_DRM_DEVICES to the vkms DRM card before launching headless Hyprland
-# so UEFI simpledrm (simple-framebuffer) or virtual VGA devices (e.g. Unknown-1
-# on AWS EC2 / QEMU virtio-vga) are never selected as the compositor output.
+# Pin AQ_DRM_DEVICES to the vkms DRM card, mark the runtime Tiny session, and
+# ensure the real Omarchy default theme (Tokyo Night) is applied before
+# launching headless Hyprland so UEFI simpledrm (simple-framebuffer) or virtual
+# VGA devices (e.g. Unknown-1 on AWS EC2 / QEMU virtio-vga) are never selected.
 
 set -euo pipefail
 
@@ -45,6 +46,29 @@ if [[ -z ${AQ_DRM_DEVICES:-} || ${AQ_DRM_DEVICES:-} == "/dev/dri/vkms" ]]; then
   elif [[ -e /dev/dri/vkms ]]; then
     export AQ_DRM_DEVICES="/dev/dri/vkms"
   fi
+fi
+
+# Match upstream omarchy-tiny-headless runtime markers and first-boot theme
+# initialization so fallback cloud sessions behave identically to stock Tiny.
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -d $runtime_dir || -w $(dirname -- "$runtime_dir") ]]; then
+  mkdir -p "$runtime_dir" 2>/dev/null || true
+  if [[ -d $runtime_dir && -w $runtime_dir ]]; then
+    export XDG_RUNTIME_DIR="$runtime_dir"
+    touch "$runtime_dir/omarchy-tiny" "$runtime_dir/omarchy-tiny-headless" 2>/dev/null || true
+  fi
+fi
+
+if [[ -n ${HOME:-} && ! -s "$HOME/.local/state/omarchy/current/theme.name" && -x "$OMARCHY_PATH/bin/omarchy-theme-set" ]]; then
+  default_theme=""
+  if [[ -x "$OMARCHY_PATH/bin/omarchy-theme-default" ]]; then
+    default_theme=$("$OMARCHY_PATH/bin/omarchy-theme-default" 2>/dev/null || true)
+  fi
+  default_theme="${default_theme:-tokyo-night}"
+  OMARCHY_THEME_HEADLESS=1 \
+    PATH="${OMARCHY_PATH}/bin:${PATH}" \
+    "$OMARCHY_PATH/bin/omarchy-theme-set" "$default_theme" >/dev/null 2>&1 || true
 fi
 
 if (( $# == 0 )); then

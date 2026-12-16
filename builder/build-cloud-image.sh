@@ -652,6 +652,7 @@ stop_image_gpg_agents
 rm -rf \
   "$mount_root/etc/pacman.d/gnupg" \
   "$mount_root/etc/ssh/ssh_host_"* \
+  "$mount_root/boot/loader/random-seed" \
   "$mount_root/var/lib/dbus/machine-id" \
   "$mount_root/var/lib/systemd/random-seed" \
   "$mount_root/var/lib/tailscale"/* \

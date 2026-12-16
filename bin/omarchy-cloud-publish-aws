@@ -226,10 +226,21 @@ done
 
 STAGED_S3_URI=""
 STAGED_S3_VERSION_ID=""
+S3_VERSION_KNOWN=0
 ACTIVE_IMPORT_TASK_ID=""
 CREATED_SNAPSHOT_ID=""
 REGISTERED_AMI_ID=""
 declare -A REGION_AMIS=()
+
+query_s3_version() {
+  local ver
+  if ver=$(aws_cmd "$REGION" s3api head-object --bucket "$S3_BUCKET" --key "$S3_KEY" --query VersionId --output text 2>/dev/null); then
+    S3_VERSION_KNOWN=1
+    [[ -n $ver && $ver != "None" && $ver != "null" ]] && STAGED_S3_VERSION_ID="$ver"
+    return 0
+  fi
+  return 1
+}
 
 cleanup() {
   local rc=$?
@@ -239,12 +250,17 @@ cleanup() {
       --cancel-reason "omarchy-cloud-publish-aws aborted" >/dev/null 2>&1 || true
   fi
   if [[ -n $STAGED_S3_URI ]] && (( KEEP_S3_OBJECT == 0 )); then
+    (( S3_VERSION_KNOWN == 0 )) && query_s3_version
     if [[ -n $STAGED_S3_VERSION_ID ]]; then
       aws_cmd "$REGION" s3api delete-object --bucket "$S3_BUCKET" --key "$S3_KEY" \
         --version-id "$STAGED_S3_VERSION_ID" >/dev/null 2>&1 ||
         echo "Warning: failed to delete $STAGED_S3_URI (version $STAGED_S3_VERSION_ID)" >&2
-    else
+    elif (( S3_VERSION_KNOWN == 1 )); then
       aws_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 || echo "Warning: failed to delete $STAGED_S3_URI" >&2
+    else
+      aws_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 || true
+      echo "Error: could not query S3 VersionId for $STAGED_S3_URI; if $S3_BUCKET has versioning enabled, delete the noncurrent object version manually." >&2
+      (( rc == 0 )) && rc=1
     fi
   fi
   if (( rc != 0 )) && [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
@@ -292,8 +308,7 @@ s3_uri="s3://${S3_BUCKET}/${S3_KEY}"
 echo "Uploading $INPUT_RAW -> $s3_uri" >&2
 aws_cmd "$REGION" s3 cp "$INPUT_RAW" "$s3_uri" >&2
 STAGED_S3_URI="$s3_uri"
-s3_ver=$(aws_cmd "$REGION" s3api head-object --bucket "$S3_BUCKET" --key "$S3_KEY" --query VersionId --output text 2>/dev/null || true)
-[[ -n $s3_ver && $s3_ver != "None" && $s3_ver != "null" ]] && STAGED_S3_VERSION_ID="$s3_ver"
+query_s3_version || echo "Warning: failed to query S3 VersionId for $s3_uri; will retry during cleanup" >&2
 
 disk_container=$(jq -nc --arg desc "$AMI_DESC" --arg b "$S3_BUCKET" --arg k "$S3_KEY" \
   '{Description:$desc, Format:"raw", UserBucket:{S3Bucket:$b, S3Key:$k}}')
@@ -363,10 +378,10 @@ AMI_ID=$(aws_cmd "$REGION" ec2 register-image \
   --tag-specifications "$tag_specs" --query ImageId --output text)
 [[ $AMI_ID == ami-* ]] || die "unexpected AMI ID: $AMI_ID"
 REGISTERED_AMI_ID="$AMI_ID"
+REGION_AMIS["$REGION"]="$AMI_ID"
 wait_image_available "$REGION" "$AMI_ID"
 
 # 3. Copy to additional Regions and optionally promote to public.
-REGION_AMIS["$REGION"]="$AMI_ID"
 for r in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
   copy_args=(ec2 copy-image --source-region "$REGION" --source-image-id "$AMI_ID"
     --name "$AMI_NAME" --description "$AMI_DESC" --copy-image-tags --query ImageId --output text)

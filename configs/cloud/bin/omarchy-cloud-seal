@@ -75,58 +75,104 @@ run_cmd() {
   fi
 }
 
-no_symlink_under() {
-  local base="$1" target="$2" cur="$1" rel part
-  [[ -d $base && ! -L $base ]] || return 1
-  [[ $target == "$base" || $target == "${base%/}/"* ]] || return 1
-  rel="${target#"$base"}"; rel="${rel#/}"
-  local -a parts=()
-  IFS='/' read -r -a parts <<<"$rel"
-  for part in "${parts[@]}"; do
-    [[ -n $part ]] || continue
-    [[ $part != "." && $part != ".." ]] || return 1
-    cur="${cur%/}/$part"
-    [[ ! -L $cur ]] || return 1
-  done
+ROOT_BASE="${ROOT:-/}"
+SEAL_ERRORS=0
+
+path_within() {
+  local base="$1" path="$2"
+  [[ $path == "$base" || $path == "${base%/}/"* ]]
 }
 
-safe_rm_under() {
-  local base="$1" target="$2" parent
+resolve_confined() {
+  local base="$1" target="$2" resolved
+  resolved=$(realpath -m -- "$target" 2>/dev/null || true)
+  [[ -n $resolved ]] && path_within "$base" "$resolved" || return 1
+  printf '%s\n' "$resolved"
+}
+
+refuse_escape() {
+  echo "Error: refusing to touch path escaping $1: $2" >&2
+  SEAL_ERRORS=$((SEAL_ERRORS + 1))
+}
+
+safe_rm_confined() {
+  local base="$1" target="$2" resolved
   [[ -e $target || -L $target ]] || return 0
-  parent=$(dirname -- "$target")
-  no_symlink_under "$base" "$parent" || return 0
-  run_cmd rm -rf "$target"
+  if ! resolved=$(resolve_confined "$base" "$target"); then
+    refuse_escape "$base" "$target"
+    return 0
+  fi
+  run_cmd rm -rf "$resolved"
+  [[ -L $target && $target != "$resolved" ]] && run_cmd rm -f "$target"
+  return 0
 }
 
-safe_clear_dir_under() {
-  local base="$1" dir="$2" entry
-  [[ -d $dir && ! -L $dir ]] || return 0
-  no_symlink_under "$base" "$dir" || return 0
-  for entry in "$dir"/* "$dir"/.*; do
+safe_clear_dir_confined() {
+  local base="$1" dir="$2" resolved entry
+  [[ -e $dir || -L $dir ]] || return 0
+  if ! resolved=$(resolve_confined "$base" "$dir"); then
+    refuse_escape "$base" "$dir"
+    return 0
+  fi
+  [[ -d $resolved ]] || return 0
+  for entry in "$resolved"/* "$resolved"/.*; do
     [[ -e $entry || -L $entry ]] || continue
     case "${entry##*/}" in .|..) continue ;; esac
     run_cmd rm -rf "$entry"
   done
 }
 
-scrub_home_credentials() {
-  local root_base="${ROOT:-/}" home="$1"
-  [[ -d $home && ! -L $home ]] || return 0
-  no_symlink_under "$root_base" "$home" || return 0
-  if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]] && no_symlink_under "$home" "$home/.ssh"; then
-    local ssh_entry
-    for ssh_entry in "$home/.ssh"/* "$home/.ssh"/.*; do
-      [[ -e $ssh_entry || -L $ssh_entry ]] || continue
-      case "${ssh_entry##*/}" in
-      .|..) continue ;;
-      authorized_keys) (( KEEP_AUTH_KEYS == 1 )) && continue ;;
-      esac
-      run_cmd rm -rf "$ssh_entry"
-    done
+safe_rm_glob_confined() {
+  local base="$1" dir="$2" pattern="$3" resolved f
+  [[ -e $dir || -L $dir ]] || return 0
+  if ! resolved=$(resolve_confined "$base" "$dir"); then
+    refuse_escape "$base" "$dir"
+    return 0
   fi
-  safe_clear_dir_under "$home" "$home/.local/share/keyrings"
-  safe_clear_dir_under "$home" "$home/.cache"
-  local rel
+  [[ -d $resolved ]] || return 0
+  local -a matches=()
+  shopt -s nullglob
+  # shellcheck disable=SC2206 # intentional glob expansion inside confined directory
+  matches=("$resolved"/$pattern)
+  shopt -u nullglob
+  for f in "${matches[@]}"; do
+    safe_rm_confined "$base" "$f"
+  done
+}
+
+safe_mkdir_confined() {
+  local base="$1" dir="$2" resolved
+  if ! resolved=$(resolve_confined "$base" "$dir"); then
+    refuse_escape "$base" "$dir"
+    return 1
+  fi
+  run_cmd mkdir -p "$resolved"
+}
+
+scrub_home_credentials() {
+  local home="$1" resolved_home ssh_dir ssh_entry rel
+  [[ -e $home || -L $home ]] || return 0
+  if ! resolved_home=$(resolve_confined "$ROOT_BASE" "$home"); then
+    refuse_escape "$ROOT_BASE" "$home"
+    return 0
+  fi
+  [[ -d $resolved_home ]] || return 0
+  if [[ -e "$resolved_home/.ssh" || -L "$resolved_home/.ssh" ]]; then
+    if ! ssh_dir=$(resolve_confined "$resolved_home" "$resolved_home/.ssh"); then
+      refuse_escape "$resolved_home" "$resolved_home/.ssh"
+    elif [[ -d $ssh_dir ]]; then
+      for ssh_entry in "$ssh_dir"/* "$ssh_dir"/.*; do
+        [[ -e $ssh_entry || -L $ssh_entry ]] || continue
+        case "${ssh_entry##*/}" in
+        .|..) continue ;;
+        authorized_keys) (( KEEP_AUTH_KEYS == 1 )) && continue ;;
+        esac
+        run_cmd rm -rf "$ssh_entry"
+      done
+    fi
+  fi
+  safe_clear_dir_confined "$resolved_home" "$resolved_home/.local/share/keyrings"
+  safe_clear_dir_confined "$resolved_home" "$resolved_home/.cache"
   for rel in \
     .gnupg .git-credentials .netrc \
     .aws/credentials .aws/login .aws/sso .aws/cli \
@@ -135,7 +181,7 @@ scrub_home_credentials() {
     .config/gh/hosts.yml .config/gcloud \
     .config/google-chrome .config/chromium \
     .bash_history .zsh_history; do
-    safe_rm_under "$home" "$home/$rel"
+    safe_rm_confined "$resolved_home" "$resolved_home/$rel"
   done
 }
 
@@ -166,21 +212,19 @@ done
 if (( HAS_ROOT == 0 )) && command -v cloud-init >/dev/null 2>&1; then
   run_cmd cloud-init clean --logs --seed --configs all
 else
-  run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init" \
-    "${ROOT}/var/log/cloud-init.log" "${ROOT}/var/log/cloud-init-output.log"
-  run_cmd mkdir -p "${ROOT}/var/lib/cloud"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/run/cloud-init"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init.log"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init-output.log"
+  safe_mkdir_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud" || true
 fi
-shopt -s nullglob
-net_files=(
-  "${ROOT}/etc/systemd/network/10-cloud-init-"*.network
-  "${ROOT}/etc/systemd/network/10-cloud-init-"*.netdev
-  "${ROOT}/run/systemd/network/10-cloud-init-"*.network
-  "${ROOT}/run/systemd/network/10-cloud-init-"*.netdev
-  "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
-  "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
-  "${ROOT}/etc/sudoers.d/90-cloud-init-users"
-)
-(( ${#net_files[@]} > 0 )) && run_cmd rm -f "${net_files[@]}"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.network"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.netdev"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.network"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.netdev"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/sudoers.d/90-cloud-init-users"
 
 # 4. Scrub known credential stores identically for /root and retained users.
 scrub_home_credentials "${ROOT}/root"
@@ -193,42 +237,53 @@ if [[ -r "${ROOT}/etc/passwd" ]]; then
 fi
 
 # 5. Clear SSH host keys, Tailscale/waagent/dhcpcd/linger state, journals, random seeds, tmp.
-clear_globs=(
-  "${ROOT}/etc/ssh/ssh_host_"*
-  "${ROOT}/var/lib/tailscale"/*
-  "${ROOT}/var/lib/waagent"/*
-  "${ROOT}/var/lib/dhcpcd"/*
-  "${ROOT}/var/lib/systemd/linger"/*
-  "${ROOT}/var/log/journal"/*
-  "${ROOT}/tmp"/* "${ROOT}/var/tmp"/*
-)
-shopt -u nullglob
-(( ${#clear_globs[@]} > 0 )) && run_cmd rm -rf "${clear_globs[@]}"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/ssh" "ssh_host_*"
+for d in var/lib/tailscale var/lib/waagent var/lib/dhcpcd var/lib/systemd/linger var/log/journal tmp var/tmp; do
+  safe_clear_dir_confined "$ROOT_BASE" "${ROOT}/${d}"
+done
 if (( HAS_ROOT == 0 )) && command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   run_cmd journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 fi
-run_cmd rm -rf "${ROOT}/boot/loader/random-seed" "${ROOT}/var/lib/systemd/random-seed" "${ROOT}/var/lib/dbus/machine-id"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/boot/loader/random-seed"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/systemd/random-seed"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/dbus/machine-id"
 
 # 6. Reset pacman keyring and re-arm deferred per-instance keyring provisioning.
 (( HAS_ROOT == 0 )) && [[ -d /etc/pacman.d/gnupg ]] && command -v gpgconf >/dev/null 2>&1 && { run_cmd gpgconf --homedir /etc/pacman.d/gnupg --kill all || true; }
-run_cmd rm -rf "${ROOT}/etc/pacman.d/gnupg"
-run_cmd mkdir -p "${ROOT}/var/lib/omarchy/image"
-if [[ -f "${ROOT}/var/lib/omarchy/image/target.booted" && ! -f "${ROOT}/var/lib/omarchy/image/target" ]]; then
-  run_cmd mv -f "${ROOT}/var/lib/omarchy/image/target.booted" "${ROOT}/var/lib/omarchy/image/target"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/pacman.d/gnupg"
+if img_dir=$(resolve_confined "$ROOT_BASE" "${ROOT}/var/lib/omarchy/image"); then
+  run_cmd mkdir -p "$img_dir"
+  if [[ -f "$img_dir/target.booted" && ! -L "$img_dir/target.booted" && ! -e "$img_dir/target" ]]; then
+    run_cmd mv -f "$img_dir/target.booted" "$img_dir/target"
+  fi
+  if [[ -L "$img_dir/pacman-keyring" ]]; then
+    refuse_escape "$ROOT_BASE" "$img_dir/pacman-keyring"
+  else
+    run_cmd install -m 0644 /dev/null "$img_dir/pacman-keyring"
+  fi
+else
+  refuse_escape "$ROOT_BASE" "${ROOT}/var/lib/omarchy/image"
 fi
-run_cmd install -m 0644 /dev/null "${ROOT}/var/lib/omarchy/image/pacman-keyring"
 if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 &&
    [[ -f /etc/systemd/system/omarchy-provision-hardware.service || -f /usr/lib/systemd/system/omarchy-provision-hardware.service ]]; then
   run_cmd systemctl enable omarchy-provision-hardware.service
 fi
 
 # 7. Truncate /etc/machine-id to empty (0 bytes) for fresh clone identity.
-if (( DRY_RUN == 1 )); then
-  echo "[dry-run] truncate -s 0 ${ROOT}/etc/machine-id && chmod 0444 ${ROOT}/etc/machine-id"
+if mid_path=$(resolve_confined "$ROOT_BASE" "${ROOT}/etc/machine-id") && [[ ! -L "${ROOT}/etc/machine-id" ]]; then
+  if (( DRY_RUN == 1 )); then
+    echo "[dry-run] truncate -s 0 $mid_path && chmod 0444 $mid_path"
+  else
+    mkdir -p "$(dirname -- "$mid_path")"
+    : >"$mid_path"
+    chmod 0444 "$mid_path"
+  fi
 else
-  mkdir -p "${ROOT}/etc"
-  : >"${ROOT}/etc/machine-id"
-  chmod 0444 "${ROOT}/etc/machine-id"
+  refuse_escape "$ROOT_BASE" "${ROOT}/etc/machine-id"
+fi
+if (( SEAL_ERRORS > 0 )); then
+  echo "Error: omarchy-cloud-seal refused $SEAL_ERRORS path(s) escaping confinement; image is NOT cleanly sealed." >&2
+  exit 1
 fi
 if (( ${#retained_users[@]} > 0 )); then
   echo "Note: retained user(s) (${retained_users[*]}): known credential stores were scrubbed; review any custom files before sharing." >&2

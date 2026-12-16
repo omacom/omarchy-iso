@@ -88,8 +88,8 @@ Before snapshotting a customized VM into a reusable image, close other interacti
 # Option A: remove temporary build user and power off cleanly
 sudo systemd-run --collect --unit=omarchy-seal /bin/sh -c 'omarchy-cloud-seal --remove-user <build-user> && poweroff'
 
-# Option B: seal while keeping existing human users (scrubs known credential stores)
-unset HISTFILE && sudo omarchy-cloud-seal --keep-users && sudo poweroff
+# Option B: seal while keeping existing human users (single root shell, since seal removes cloud-init sudoers)
+unset HISTFILE && sudo sh -c 'omarchy-cloud-seal --keep-users && poweroff'
 ```
 
 ## Verification suite

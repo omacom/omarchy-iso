@@ -1075,6 +1075,29 @@ try:
 except OSError:
     pass
 assert boto3_deleted == ["snap-boto3fail888"], f"expected delete_snapshot on boto3 state-write failure, got {boto3_deleted}"
+
+# Exercise ENOSPC on stderr: diagnostic writes must never bypass state persistence or cleanup
+import errno, io
+class EnospcStream(io.StringIO):
+    def write(self, s):
+        raise OSError(errno.ENOSPC, "No space left on device")
+orig_stderr = sys.stderr
+try:
+    sys.stderr = EnospcStream()
+    cli_deleted.clear()
+    try:
+        ns["upload_with_aws_cli"](sparse_file, "us-east-2", "", 1, "desc", 1, False, "", [], state_file)
+    except RuntimeError:
+        pass
+    assert cli_deleted == ["snap-ebsfail999"], f"expected CLI cleanup under stderr ENOSPC, got {cli_deleted}"
+    boto3_deleted.clear()
+    try:
+        ns["upload_with_boto3"](sparse_file, "us-east-2", "", 1, "desc", 1, False, "", [], bad_state_path)
+    except OSError:
+        pass
+    assert boto3_deleted == ["snap-boto3fail888"], f"expected boto3 cleanup under stderr ENOSPC, got {boto3_deleted}"
+finally:
+    sys.stderr = orig_stderr
 PYEOF
   pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification & CLI/boto3 EBS state recovery verified"
 fi

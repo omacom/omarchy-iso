@@ -604,17 +604,32 @@ def iter_nonzero_blocks(path: str):
         yield 0, ZERO_BLOCK
 
 
+def log_stderr(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
 def record_snapshot_state(state_file: str, snapshot_id: str) -> None:
     if not state_file:
         return
     tmp_path = f"{state_file}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(snapshot_id)
-        if snapshot_id:
-            fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, state_file)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(snapshot_id)
+            if snapshot_id:
+                fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, state_file)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def upload_with_boto3(
@@ -660,7 +675,6 @@ def upload_with_boto3(
 
     start_resp = ebs.start_snapshot(**start_kwargs)
     snapshot_id = start_resp["SnapshotId"]
-    print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB)", file=sys.stderr)
 
     def put_one(block_index: int, data: bytes) -> int:
         checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
@@ -677,6 +691,7 @@ def upload_with_boto3(
     uploaded = 0
     try:
         record_snapshot_state(state_file, snapshot_id)
+        log_stderr(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB)")
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             pending: set[concurrent.futures.Future] = set()
             max_in_flight = concurrency * 2
@@ -697,9 +712,8 @@ def upload_with_boto3(
             SnapshotId=snapshot_id,
             ChangedBlocksCount=uploaded,
         )
-        print(
-            f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)",
-            file=sys.stderr,
+        log_stderr(
+            f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)"
         )
         return snapshot_id
     except Exception:
@@ -709,13 +723,16 @@ def upload_with_boto3(
                 record_snapshot_state(state_file, "")
             except OSError:
                 pass
-            print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
+            log_stderr(f"Deleted incomplete snapshot {snapshot_id}")
         except Exception as cleanup_err:
-            print(
-                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
-                file=sys.stderr,
+            log_stderr(
+                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}"
             )
-            print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", file=sys.stderr)
+            log_stderr(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}")
+            try:
+                print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", flush=True)
+            except OSError:
+                pass
         raise
 
 
@@ -797,11 +814,11 @@ def upload_with_aws_cli(
 
     start_resp = json.loads(run_aws_cli(base_cmd, start_args))
     snapshot_id = start_resp["SnapshotId"]
-    print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB, aws-cli fallback)", file=sys.stderr)
 
     uploaded = 0
     try:
         record_snapshot_state(state_file, snapshot_id)
+        log_stderr(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB, aws-cli fallback)")
         with tempfile.TemporaryDirectory(prefix="omarchy-ebs-") as tmpdir:
             def put_one(block_index: int, data: bytes) -> int:
                 checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
@@ -860,9 +877,8 @@ def upload_with_aws_cli(
                     str(uploaded),
                 ],
             )
-            print(
-                f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)",
-                file=sys.stderr,
+            log_stderr(
+                f"Completed EBS Direct upload for {snapshot_id} ({uploaded} non-zero 512 KiB blocks)"
             )
             return snapshot_id
     except Exception:
@@ -872,13 +888,16 @@ def upload_with_aws_cli(
                 record_snapshot_state(state_file, "")
             except OSError:
                 pass
-            print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
+            log_stderr(f"Deleted incomplete snapshot {snapshot_id}")
         except Exception as cleanup_err:
-            print(
-                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
-                file=sys.stderr,
+            log_stderr(
+                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}"
             )
-            print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", file=sys.stderr)
+            log_stderr(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}")
+            try:
+                print(f"UNRECORDED_SNAPSHOT_ID={snapshot_id}", flush=True)
+            except OSError:
+                pass
         raise
 
 
@@ -929,7 +948,7 @@ def main() -> int:
                     state_file,
                 )
             except ClientError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                log_stderr(f"Error: {exc}")
                 return 1
         else:
             snapshot_id = upload_with_aws_cli(
@@ -948,7 +967,7 @@ def main() -> int:
         print(snapshot_id)
         return 0
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        log_stderr(f"Error: {exc}")
         return 1
 
 
@@ -1304,21 +1323,19 @@ echo "Publishing $INPUT_RAW to AWS Region $REGION ($AWS_ARCH, $UPLOAD_METHOD)"
 SNAPSHOT_ID=""
 if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
   EBS_STATE_FILE=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-state.XXXXXX")
-  ebs_err_log=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-err.XXXXXX")
   ebs_rc=0
-  SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE" 2>"$ebs_err_log") || ebs_rc=$?
-  cat "$ebs_err_log" >&2
+  ebs_out=$(upload_via_ebs_direct "$EBS_STATE_FILE") || ebs_rc=$?
   if (( ebs_rc != 0 )); then
-    # Prefer the complete UNRECORDED_SNAPSHOT_ID sentinel whenever Python reported
-    # unsuccessful deletion (avoiding any partial/stale state-file contents).
-    fallback_snap=$(awk -F= '/^UNRECORDED_SNAPSHOT_ID=snap-[A-Za-z0-9]+$/ { print $2; exit }' "$ebs_err_log" 2>/dev/null || true)
+    # Prefer the complete UNRECORDED_SNAPSHOT_ID sentinel emitted over the
+    # in-memory stdout pipe (independent of /tmp disk space), avoiding any
+    # partial/stale state-file contents.
+    fallback_snap=$(awk -F= '/^UNRECORDED_SNAPSHOT_ID=snap-[A-Za-z0-9]+$/ { print $2; exit }' <<<"$ebs_out")
     if [[ -n $fallback_snap ]]; then
       CREATED_SNAPSHOT_ID="$fallback_snap"
     fi
-    rm -f "$ebs_err_log"
     die "EBS Direct snapshot upload failed"
   fi
-  rm -f "$ebs_err_log"
+  SNAPSHOT_ID=$(awk 'NF { line = $0 } END { print line }' <<<"$ebs_out")
 else
   upload_via_s3_import
 fi

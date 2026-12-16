@@ -451,6 +451,8 @@ install -Dm0644 /configs/cloud/modules-load.d/vkms.conf \
   "$mount_root/etc/modules-load.d/vkms.conf"
 install -Dm0644 /configs/cloud/udev/70-omarchy-vkms.rules \
   "$mount_root/etc/udev/rules.d/70-omarchy-vkms.rules"
+install -Dm0644 /configs/cloud/udev/75-omarchy-cloud-network-fallback.rules \
+  "$mount_root/etc/udev/rules.d/75-omarchy-cloud-network-fallback.rules"
 install -Dm0644 /configs/cloud/logind.conf.d/90-omarchy-cloud.conf \
   "$mount_root/etc/systemd/logind.conf.d/90-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/sysctl.d/90-omarchy-cloud.conf \
@@ -479,10 +481,18 @@ install -Dm0644 /configs/cloud/systemd/omarchy-cloud-tiny-setup.service \
   "$mount_root/etc/systemd/system/omarchy-cloud-tiny-setup.service"
 install -Dm0644 /configs/cloud/systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf \
   "$mount_root/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf"
+install -Dm0644 /configs/cloud/systemd/cloud-config.service.d/10-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf"
+install -Dm0644 /configs/cloud/systemd/cloud-final.service.d/10-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/system/cloud-final.service.d/10-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf \
   "$mount_root/etc/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/pacman/hooks/95-omarchy-cloud-boot-guard.hook \
   "$mount_root/etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook"
+install -Dm0755 /configs/cloud/hooks/10-omarchy-cloud-boot-guard \
+  "$mount_root/etc/skel/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard"
+install -Dm0755 /configs/cloud/hooks/10-omarchy-cloud-boot-guard \
+  "$mount_root/root/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard"
 
 # Mask Arch's sshdgenkeys.service so cloud-init owns SSH host key generation
 # (honoring ssh_genkeytypes: [ed25519, rsa] without ECDSA/ML-DSA surprises).
@@ -939,6 +949,14 @@ printf '%s  %s\n' "$image_sha" "$image_filename" >"${out_image}.sha256"
 
 {
   printf 'commit=%s\n' "$OMARCHY_ISO_COMMIT"
+  if [[ -d /omarchy-source ]]; then
+    local_omarchy_rev=$(git -C /omarchy-source rev-parse HEAD 2>/dev/null || echo "unknown")
+    printf 'local_omarchy_commit=%s\n' "$local_omarchy_rev"
+  fi
+  if [[ -d /omarchy-pkgs ]]; then
+    local_pkgs_rev=$(git -C /omarchy-pkgs rev-parse HEAD 2>/dev/null || echo "unknown")
+    printf 'local_pkgs_commit=%s\n' "$local_pkgs_rev"
+  fi
   printf 'channel=%s\n' "$OMARCHY_MIRROR"
   printf 'ref=%s\n' "$OMARCHY_CLOUD_REF"
   printf 'arch=%s\n' "$OMARCHY_ARCH"

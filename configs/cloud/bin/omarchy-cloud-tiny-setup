@@ -96,6 +96,8 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   seed_skel_dir_missing "$SKEL_DIR/.config/foot" "$target_home/.config/foot" "$uid" "$gid"
   seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
     "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644
+  seed_skel_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
+    "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755
 
   # 3. Arm Tiny state for this user.
   install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"

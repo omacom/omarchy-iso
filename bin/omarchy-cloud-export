@@ -446,11 +446,29 @@ for fmt in "${FORMATS[@]}"; do
   ORDERED_ARTIFACTS+=("${ARTIFACT_PATHS[$fmt]}")
 done
 
-# Compute and verify source SHA-256 against .buildinfo if present.
+# Compute and verify source SHA-256 against .buildinfo and/or .sha256 sidecars.
 SOURCE_SHA256=$(sha256sum "$INPUT_RAW")
 SOURCE_SHA256=${SOURCE_SHA256%% *}
-if (( SKIP_VERIFY == 0 )) && [[ -n $BUILDINFO_SHA256 && $BUILDINFO_SHA256 != "$SOURCE_SHA256" ]]; then
-  die "$BUILDINFO_FILE sha256 ($BUILDINFO_SHA256) does not match $INPUT_RAW ($SOURCE_SHA256)"
+SHA256_FILE="$INPUT_RAW.sha256"
+if (( SKIP_VERIFY == 0 )); then
+  sidecar_sha=""
+  if [[ -f $SHA256_FILE ]]; then
+    sidecar_sha=$(awk '{print $1; exit}' "$SHA256_FILE")
+    [[ $sidecar_sha =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed SHA-256 digest in $SHA256_FILE"
+  fi
+  if [[ -n $BUILDINFO_SHA256 ]]; then
+    [[ $BUILDINFO_SHA256 =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed sha256 value in $BUILDINFO_FILE"
+  fi
+  if [[ -n $BUILDINFO_SHA256 && -n $sidecar_sha && ${BUILDINFO_SHA256,,} != "${sidecar_sha,,}" ]]; then
+    die "conflicting checksums: $BUILDINFO_FILE has $BUILDINFO_SHA256 but $SHA256_FILE has $sidecar_sha"
+  fi
+  expected_sha="${BUILDINFO_SHA256:-$sidecar_sha}"
+  if [[ -z $expected_sha ]]; then
+    die "no SHA-256 digest found in $BUILDINFO_FILE or $SHA256_FILE; keep build sidecars alongside $INPUT_RAW or pass --skip-verify"
+  fi
+  if [[ ${expected_sha,,} != "${SOURCE_SHA256,,}" ]]; then
+    die "checksum mismatch for $INPUT_RAW: expected $expected_sha, got $SOURCE_SHA256"
+  fi
 fi
 
 # Copy .buildinfo sidecar alongside exports when writing to a new directory.

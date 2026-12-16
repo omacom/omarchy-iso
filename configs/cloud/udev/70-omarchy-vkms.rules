@@ -1,4 +1,4 @@
 # Stable symlink for the virtual KMS (vkms) DRM card so headless Hyprland
 # pins AQ_DRM_DEVICES to vkms and ignores UEFI simpledrm (simple-framebuffer)
 # or virtual VGA cards that may claim /dev/dri/card0 on cloud VMs.
-ACTION=="add|change", SUBSYSTEM=="drm", DEVTYPE=="drm_minor", KERNEL=="card[0-9]*", KERNELS=="vkms*", SYMLINK+="dri/vkms"
+ACTION=="add|change", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", KERNELS=="vkms*", SYMLINK+="dri/vkms"

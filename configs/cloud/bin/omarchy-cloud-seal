@@ -4,7 +4,7 @@
 #
 # Clears every per-instance identity and secret so cloned VMs boot cleanly as
 # fresh instances with unique machine IDs, SSH host keys, pacman master keys,
-# Tailscale node identities, and authorized_keys.
+# Tailscale node identities, networkd configs, random seeds, and authorized_keys.
 
 set -euo pipefail
 
@@ -16,8 +16,10 @@ Generalize a running Omarchy Tiny Cloud VM before capturing a Layer-2 golden
 image snapshot.
 
 Options:
-  --remove-user USER   Delete a temporary build user and its home directory
-                       (may be passed multiple times)
+  --remove-user USER   Stop sessions/linger and delete a temporary build user
+                       and its home directory (must be invoked from a separate
+                       privileged context, not from an active session owned by
+                       USER; may be passed multiple times)
   --keep-authorized-keys
                        Do not remove ~/.ssh/authorized_keys from existing users
   --root DIR           Operate on an alternate root directory (for testing)
@@ -68,6 +70,17 @@ if [[ -z $ROOT && $EUID -ne 0 && $DRY_RUN -eq 0 ]]; then
   exit 1
 fi
 
+# Guard upfront against trying to remove the user running our own sudo/SSH session.
+if [[ -z $ROOT && -n ${SUDO_USER:-} ]]; then
+  for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
+    if [[ $u == "$SUDO_USER" ]]; then
+      echo "Error: cannot --remove-user '$u' from a sudo session owned by '$u' (active login/SSH processes block userdel)." >&2
+      echo "Run omarchy-cloud-seal --remove-user '$u' from an independent root context (e.g. root login, cloud-init/SSM, or a detached systemd-run unit), or omit --remove-user to strip keys/state from '$u'." >&2
+      exit 1
+    fi
+  done
+fi
+
 run_cmd() {
   if (( DRY_RUN == 1 )); then
     printf '[dry-run]'
@@ -78,19 +91,41 @@ run_cmd() {
   fi
 }
 
-echo "Sealing Omarchy Tiny Cloud image${ROOT:+ (root=$ROOT)}${DRY_RUN:+ [dry-run]}..."
+dry_label=""
+(( DRY_RUN == 1 )) && dry_label=" [dry-run]"
+echo "Sealing Omarchy Tiny Cloud image${ROOT:+ (root=$ROOT)}${dry_label}..."
 
-# 1. Stop Tailscale so it does not re-write state after cleanup.
+# 1. Stop Tailscale and systemd-random-seed so shutdown does not re-write state
+#    or re-save /var/lib/systemd/random-seed after we delete them.
 if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   if systemctl is-active --quiet tailscaled.service 2>/dev/null; then
     run_cmd systemctl stop tailscaled.service
   fi
+  if systemctl is-active --quiet systemd-random-seed.service 2>/dev/null; then
+    run_cmd systemctl stop systemd-random-seed.service
+  fi
 fi
 
-# 2. Remove requested temporary build users (e.g. Packer SSH user).
+# 2. Remove requested temporary build users (after disabling lingering and
+#    terminating user@<uid>.service + any lingering headless Hyprland processes).
 for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   if [[ -z $ROOT ]]; then
     if id "$u" >/dev/null 2>&1; then
+      u_uid=$(id -u "$u")
+      if command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        run_cmd loginctl disable-linger "$u" || true
+        run_cmd loginctl terminate-user "$u" || true
+      fi
+      run_cmd rm -f "/var/lib/systemd/linger/$u"
+      if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        run_cmd systemctl stop "user@${u_uid}.service" || true
+      fi
+      if (( DRY_RUN == 0 )) && command -v pgrep >/dev/null 2>&1; then
+        for _ in $(seq 1 20); do
+          pgrep -u "$u_uid" >/dev/null 2>&1 || break
+          sleep 0.25
+        done
+      fi
       run_cmd userdel -r "$u"
     fi
   else
@@ -98,13 +133,23 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   fi
 done
 
-# 3. Clean cloud-init state, logs, and seed caches.
+# 3. Clean cloud-init state, logs, seed caches, and generated MAC-specific
+#    network configs (--configs network) so clones re-detect networking cleanly.
 if [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1; then
-  run_cmd cloud-init clean --logs --seed
+  run_cmd cloud-init clean --logs --seed --configs network
 else
   run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init"
   run_cmd mkdir -p "${ROOT}/var/lib/cloud"
 fi
+
+shopt -s nullglob
+ci_net_files=(
+  "${ROOT}/etc/systemd/network/10-cloud-init-"*.network
+  "${ROOT}/run/systemd/network/10-cloud-init-"*.network
+  "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
+)
+shopt -u nullglob
+(( ${#ci_net_files[@]} > 0 )) && run_cmd rm -f "${ci_net_files[@]}"
 
 # 4. Remove authorized_keys and shell histories for root and all human users.
 if (( KEEP_AUTH_KEYS == 0 )); then

@@ -76,11 +76,10 @@ Each build writes three files to `--output-dir` (default `release/`):
 
 ### Rebuilding from `.buildinfo` provenance
 
-Every build clamps file mtimes to `SOURCE_DATE_EPOCH`, derives deterministic GPT/filesystem UUIDs and ext4 `hash_seed`, and records all build parameters and repository database hashes in `.buildinfo`. Note that because `ext4` is populated online through a live mount (recording filesystem ctime/crtime), rebuilding produces deterministic content and metadata but is not guaranteed to yield a byte-identical disk image hash. To rebuild with the exact recorded inputs and compare against the original `.buildinfo`:
+Every build clamps file mtimes to `SOURCE_DATE_EPOCH`, derives deterministic GPT/filesystem UUIDs and ext4 `hash_seed`, and records build parameters, local source revisions (when `--local-source` is used), and repository database digests in `.buildinfo`. Note that live mirror channels are not historically pinned and `ext4` is populated online through a live mount (recording filesystem ctime/crtime), so rebuilding from `.buildinfo` is **provenance-guided**, not a guarantee of byte-identical image hashes across runs:
 
 ```bash
 buildinfo=release/omarchy-tiny-cloud-4.6.0-edge-x86_64.raw.buildinfo
-orig_sha=$(awk -F= '$1=="sha256"{print $2}' "$buildinfo")
 channel=$(awk -F= '$1=="channel"{print $2}' "$buildinfo")
 channel_flag=(); [[ $channel == edge ]] && channel_flag=(--edge); [[ $channel == rc ]] && channel_flag=(--rc)
 
@@ -95,9 +94,6 @@ SOURCE_DATE_EPOCH="$(awk -F= '$1=="source_date_epoch"{print $2}' "$buildinfo")" 
   --disk-size "$(awk -F= '$1=="disk_size"{print $2}' "$buildinfo")" \
   --output-dir release/rebuild \
   --no-cache
-
-printf '%s  release/rebuild/%s\n' "$orig_sha" "$(basename "${buildinfo%.buildinfo}")"
-sha256sum "release/rebuild/$(basename "${buildinfo%.buildinfo}")"
 ```
 
 ## Exporting multi-cloud formats
@@ -163,7 +159,7 @@ By default it uses the **EBS Direct API** (`ebs:StartSnapshot` with an idempoten
 
 Notes for AWS operators:
 
-- **Tags**: Every AMI and backing snapshot is tagged with `Name`, `OmarchyVersion`, `OmarchyChannel`, `OmarchyArch`, and (when `.buildinfo` is present) `OmarchyCommit`.
+- **Tags**: The primary AMI and its backing snapshot are explicitly tagged with `Name`, `OmarchyVersion`, `OmarchyChannel`, `OmarchyArch`, and (when `.buildinfo` is present) `OmarchyCommit`. Cross-Region copies preserve the AMI tags via `--copy-image-tags`.
 - **Single-Region AWS projects**: If your AWS project is restricted to a single selected Region (confirm under AWS Settings or `~/.aws/config`), omit `--copy-regions` and publish only in that Region.
 - **Private vs public encryption**: AMIs are private unless `--public` is passed. `--encrypted` cannot be combined with `--public`. To share an encrypted private AMI with another AWS account, pass `--encrypted --kms-key-arn <customer-managed-key-arn>` (snapshots encrypted with the default `aws/ebs` key cannot be shared cross-account). `--kms-key-arn` cannot be combined with `--copy-regions` because KMS keys are Region-scoped.
 - **Failure cleanup & recovery**: Unregistered snapshots and staged S3 objects are cleaned up automatically on failure, and `--output-json` writes a `"status": "failed"` recovery manifest if any resource was already created.
@@ -332,7 +328,13 @@ Owned by each organization in its own cloud account or project, built directly o
   ```
 - **Option B — Pre-baked golden image (Packer or EC2 Image Builder)**: Boot a temporary VM from Layer 1, provision heavy dependencies (Docker images, language runtimes, internal CA certificates, pre-warmed caches), and generalize the VM with `omarchy-cloud-seal` before powering off and snapshotting:
   ```bash
-  sudo omarchy-cloud-seal --remove-user packer-build
+  # When keeping the default 'omarchy' account (strips authorized_keys, linger, host keys, history):
+  sudo omarchy-cloud-seal
   sudo poweroff
+
+  # To also delete a temporary build user, invoke from an independent root context
+  # (not from an active SSH/sudo session owned by that user, which blocks userdel):
+  omarchy-cloud-seal --remove-user packer-build
+  poweroff
   ```
-  `omarchy-cloud-seal` runs `cloud-init clean --logs --seed`, strips `~/.ssh/authorized_keys` and shell histories, deletes SSH host keys, Tailscale node state, Tiny setup stamps, user linger files, random seeds, and `/etc/pacman.d/gnupg`, re-arms `/var/lib/omarchy/image/pacman-keyring` and `omarchy-provision-hardware.service`, and truncates `/etc/machine-id` to 0 bytes so every clone boots with fresh per-instance identities.
+  `omarchy-cloud-seal` stops `tailscaled` and `systemd-random-seed`, disables lingering and terminates user sessions before deleting any `--remove-user`, runs `cloud-init clean --logs --seed --configs network`, removes MAC-specific `10-cloud-init-*.network` files, strips `~/.ssh/authorized_keys` and shell histories, deletes SSH host keys, Tailscale node state, Tiny setup stamps, user linger files, random seeds, and `/etc/pacman.d/gnupg`, re-arms `/var/lib/omarchy/image/pacman-keyring` and `omarchy-provision-hardware.service`, and truncates `/etc/machine-id` to 0 bytes so every clone boots with fresh per-instance identities.

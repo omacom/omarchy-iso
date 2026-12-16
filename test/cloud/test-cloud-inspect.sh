@@ -382,17 +382,22 @@ else
 fi
 
 if [[ -f "$WORK/mnt/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf" ]] &&
-   grep -q 'Before=cloud-config.service cloud-final.service' "$WORK/mnt/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf"; then
-  pass "omarchy-provision-hardware.service ordered before cloud-config/cloud-final"
+   grep -q 'Before=cloud-config.service cloud-final.service' "$WORK/mnt/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf" &&
+   [[ -f "$WORK/mnt/etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf" ]] &&
+   grep -q '^Requires=omarchy-provision-hardware.service$' "$WORK/mnt/etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf" &&
+   [[ -f "$WORK/mnt/etc/systemd/system/cloud-final.service.d/10-omarchy-cloud.conf" ]] &&
+   grep -q '^Requires=omarchy-provision-hardware.service$' "$WORK/mnt/etc/systemd/system/cloud-final.service.d/10-omarchy-cloud.conf"; then
+  pass "omarchy-provision-hardware.service required and ordered before cloud-config/cloud-final"
 else
-  fail "missing omarchy-provision-hardware.service cloud-init ordering drop-in"
+  fail "missing omarchy-provision-hardware.service Requires/Before drop-ins for cloud-config/cloud-final"
 fi
 
 if [[ -f "$WORK/mnt/etc/udev/rules.d/70-omarchy-vkms.rules" ]] &&
+   grep -q 'ENV{DEVTYPE}=="drm_minor"' "$WORK/mnt/etc/udev/rules.d/70-omarchy-vkms.rules" &&
    grep -q 'SYMLINK+="dri/vkms"' "$WORK/mnt/etc/udev/rules.d/70-omarchy-vkms.rules"; then
-  pass "vkms udev symlink rule (/dev/dri/vkms) installed"
+  pass "vkms udev symlink rule (/dev/dri/vkms) installed with valid ENV{DEVTYPE} match"
 else
-  fail "missing /etc/udev/rules.d/70-omarchy-vkms.rules"
+  fail "missing or invalid /etc/udev/rules.d/70-omarchy-vkms.rules"
 fi
 
 if [[ -s "$WORK/mnt/etc/skel/.local/state/omarchy/current/theme/foot.ini" ]]; then
@@ -421,15 +426,24 @@ else
   fail "static wildcard /etc/systemd/network/20-cloud-dhcp.network should not be installed"
 fi
 
-# Verify mandatory systemd units are enabled
+# Verify mandatory systemd units are enabled (in *.wants/ and not masked to /dev/null)
+unit_is_enabled() {
+  local unit=$1
+  local mask_path="$WORK/mnt/etc/systemd/system/$unit"
+  if [[ -L $mask_path && $(readlink "$mask_path") == "/dev/null" ]]; then
+    return 1
+  fi
+  local found
+  found=$(find "$WORK/mnt/etc/systemd/system" -mindepth 2 -maxdepth 2 -type l -path "*/systemd/system/*.wants/$unit")
+  [[ -n $found ]]
+}
+
 check_enabled() {
   local unit=$1
-  local found
-  found=$(find "$WORK/mnt/etc/systemd/system" -maxdepth 2 -type l -name "$unit")
-  if [[ -n $found ]]; then
+  if unit_is_enabled "$unit"; then
     pass "systemd unit enabled: $unit"
   else
-    fail "mandatory systemd unit NOT enabled: $unit"
+    fail "mandatory systemd unit NOT enabled (or masked): $unit"
   fi
 }
 
@@ -447,12 +461,13 @@ for unit in \
   check_enabled "$unit"
 done
 
-cloud_init_net_found=$(find "$WORK/mnt/etc/systemd/system" -maxdepth 2 -type l \
-  \( -name "cloud-init-main.service" -o -name "cloud-init-network.service" -o -name "cloud-init.service" \))
-if [[ -n $cloud_init_net_found ]]; then
-  pass "cloud-init network/main stage systemd unit enabled"
+if [[ -f "$WORK/mnt/usr/lib/systemd/system/cloud-init-main.service" ]]; then
+  check_enabled cloud-init-main.service
+  check_enabled cloud-init-network.service
+elif [[ -f "$WORK/mnt/usr/lib/systemd/system/cloud-init.service" ]]; then
+  check_enabled cloud-init.service
 else
-  fail "no cloud-init network/main stage systemd unit enabled"
+  fail "no cloud-init network/main stage unit found under /usr/lib/systemd/system"
 fi
 
 if [[ -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service" ]]; then
@@ -462,10 +477,11 @@ else
 fi
 
 if [[ ! -e "$WORK/mnt/usr/lib/snapper/plugins/20-omarchy-boot" ]] &&
-   [[ -f "$WORK/mnt/etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook" ]]; then
-  pass "omarchy-boot-systemd snapper UKI marker excluded and boot-guard hook installed"
+   [[ -f "$WORK/mnt/etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook" ]] &&
+   [[ -x "$WORK/mnt/etc/skel/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" ]]; then
+  pass "omarchy-boot-systemd snapper UKI marker excluded and pre-refresh/post-tx boot-guard hooks installed"
 else
-  fail "usr/lib/snapper/plugins/20-omarchy-boot present or boot-guard hook missing"
+  fail "usr/lib/snapper/plugins/20-omarchy-boot present or boot-guard hooks missing"
 fi
 
 echo "=== Inspect Summary: $PASS_COUNT passed, $FAIL_COUNT failed ==="

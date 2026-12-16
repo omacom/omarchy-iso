@@ -569,11 +569,16 @@ done
 [[ -f /var/lib/omarchy/image/target.booted ]] || { echo "missing /var/lib/omarchy/image/target.booted" >&2; exit 1; }
 [[ ! -e /var/lib/omarchy/image/pacman-keyring ]] || { echo "deferred pacman-keyring marker still present (keyring init failed or did not run)" >&2; exit 1; }
 sudo pacman-key --list-keys 40DFB630FF42BCFFB047046CF0134EE680CAC571 >/dev/null || { echo "Omarchy key missing from pacman keyring" >&2; exit 1; }
-# Verify baked default groups, linger, and passwordless sudo
+# Verify groups, linger, and passwordless sudo
 user_groups=" \$(id -nG) "
-for grp in wheel seat video render input; do
-  [[ \$user_groups == *" \$grp "* ]] || { echo "user missing group \$grp (\$user_groups)" >&2; exit 1; }
+for grp in seat video render input; do
+  [[ \$user_groups == *" \$grp "* ]] || { echo "user missing required DRM/seat group \$grp (\$user_groups)" >&2; exit 1; }
 done
+if [[ "${CLOUD_USER}" == "omarchy" ]]; then
+  for grp in wheel docker; do
+    [[ \$user_groups == *" \$grp "* ]] || { echo "default omarchy user missing baked group \$grp (\$user_groups)" >&2; exit 1; }
+  done
+fi
 [[ -f "/var/lib/systemd/linger/${CLOUD_USER}" ]] || { echo "linger not enabled for ${CLOUD_USER}" >&2; exit 1; }
 sudo -n true || { echo "passwordless sudo failed for ${CLOUD_USER}" >&2; exit 1; }
 REMOTE
@@ -652,13 +657,19 @@ info "6. Verifying omarchy-tiny-headless.service and Virtual-1 1080p output (vkm
 verify_headless_tiny || die "omarchy-tiny-headless.service / Hyprland Virtual-1 verification failed"
 pass "omarchy-tiny-headless.service active with Virtual-1 @ 1920x1080 (zero Unknown-* outputs)"
 
-info "7. Running gliff-probe all (strict 10/10 frame verification)"
+info "7. Running gliff-probe all (compositor protocols + CPU 10/10 frame round-trip)"
 probe_out=$(guest_ssh "gliff-probe all" 2>&1) || die "gliff-probe all failed: $probe_out"
-if grep -qiE '(^|[[:space:]])FAIL([[:space:]:]|$)' <<<"$probe_out" || ! grep -Eq '10/10' <<<"$probe_out"; then
+# On software-rendered vkms cloud VMs, gliff-probe deliberately logs an expected
+# GPU-tier unavailable diagnostic before running the CPU round-trip. Reject any
+# other FAIL line and require the explicit 10/10 decoded frames + PSNR PASS lines.
+unexpected_fails=$(grep -E '^FAIL ' <<<"$probe_out" | grep -Ev '^FAIL (GPU tier unavailable|GPU round trip failed|VA-API )' || true)
+if [[ -n $unexpected_fails ]] ||
+   ! grep -qx 'PASS decoded 10/10 frames' <<<"$probe_out" ||
+   ! grep -Eq '^PASS min RGB PSNR ' <<<"$probe_out"; then
   echo "$probe_out" >&2
-  die "gliff-probe all output did not confirm 10/10 passing frames without failures"
+  die "gliff-probe all failed required compositor/CPU round-trip checks${unexpected_fails:+ (unexpected failures: $unexpected_fails)}"
 fi
-pass "gliff-probe all passed ($probe_out)"
+pass "gliff-probe all passed (compositor checks + CPU decoded 10/10 frames)"
 
 if (( DO_REBOOT == 1 )); then
   info "8. Rebooting guest and verifying second-boot persistence"

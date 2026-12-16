@@ -252,17 +252,28 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
   done
   assert_grep "builder enforces fatal required_cloud_modules matrix including gve and hv_*" 'required_cloud_modules=.*gve.*hv_vmbus.*hv_storvsc.*hv_netvsc' "$BUILD_SH"
 
-  # Essential packages in builder/cloud-tiny.packages (plus dynamic channel packages in build-cloud-image.sh)
-  for pkg in cloud-init cloud-guest-utils dhcpcd tailscale gliff hyprland seatd openssh omarchy-tiny-background; do
+  # Essential packages in builder/cloud-tiny.packages (stock Omarchy Tiny + cloud stack)
+  for pkg in \
+    cloud-init cloud-guest-utils dhcpcd tailscale gliff hyprland seatd openssh \
+    omarchy-tiny-background omarchy-tiny-status omarchy-tiny-launcher omarchy-hyprland-titlebars \
+    gnome-keyring libsecret xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
+    hyprland-guiutils hyprpicker fontconfig woff2-font-awesome gnome-themes-extra \
+    fastfetch inxi tldr plocate tobi-try usage tree-sitter-cli omarchy-nvim \
+    imagemagick inotify-tools socat yay herdr ufw ufw-docker qrencode zbar yt-dlp disktree-bin \
+    cmake nodejs ruby uv libyaml libvips mariadb-libs postgresql-libs pi-coding-agent; do
     assert_grep "cloud-tiny.packages includes $pkg" "^[[:space:]]*${pkg}([[:space:]]|$)" "$PKG_LIST"
   done
-  for pkg in omarchy-tiny-status omarchy-tiny-launcher; do
-    assert_grep "cloud build includes $pkg" "\\b${pkg}\\b" "$PKG_LIST" "$BUILD_SH"
-  done
 
-  # Bloat packages MUST be absent from builder/cloud-tiny.packages
-  assert_not_grep "cloud-tiny.packages excludes desktop/office/printer/audio bloat" \
-    '^[[:space:]]*(libreoffice|cups|bluez|obsidian|steam|spotify|1password|vlc|gimp|kdenlive|obs-studio|thunderbird)' \
+  dup_pkgs=$(grep -hv '^[[:space:]]*#\|^[[:space:]]*$' "$PKG_LIST" | sort | uniq -d || true)
+  if [[ -z $dup_pkgs ]]; then
+    pass "cloud-tiny.packages has no duplicate package entries"
+  else
+    fail "cloud-tiny.packages has duplicate entries: $dup_pkgs"
+  fi
+
+  # Physical-hardware and heavy desktop-app bloat MUST be absent from builder/cloud-tiny.packages
+  assert_not_grep "cloud-tiny.packages excludes physical-hardware & desktop/office/printer/audio bloat" \
+    '^[[:space:]]*(linux-firmware|libreoffice|cups|system-config-printer|bluez|brightnessctl|ddcutil|asdcontrol|bolt|wireless-regdb|networkmanager|plymouth|greetd|omarchy-boot-secure|omarchy-screensaver|omarchy-splashd|omarchy-themes-intros|omarchy-themes-loops|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|pamixer|rtkit|gpu-screen-recorder|cliamp|flowtunes|fantasi|omacalc|omacut|omawrite|omaview|omasnap|monologue|folio|hype|plain|signed|pinta|papers|aether|quickshell|sway|gvfs-|udisks2|gnome-disk-utility|ssh-tpm-agent|omarchy-local-ai|google-chrome|steam|spotify|1password|vlc|gimp|kdenlive|obs-studio|thunderbird)' \
     "$PKG_LIST"
 
   # Cloud-init, systemd, ACPI, vkms, and live EC2 regression checks

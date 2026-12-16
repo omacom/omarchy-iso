@@ -1,10 +1,21 @@
 # Omarchy Tiny Cloud Image package list (generic Layer-1 image).
 #
-# Kept intentionally lean for headless UEFI cloud VMs (AWS EC2, GCP, Azure Gen 2,
-# Hetzner Cloud ARM64, OVH/OpenStack, Proxmox OVMF, QEMU/KVM) on x86_64 and aarch64:
-#   - No physical hardware firmware bloat (linux-firmware)
-#   - No desktop/office/printing/audio-desktop bloat (LibreOffice, CUPS,
-#     Bluetooth, Obsidian, Google Chrome, fcitx5, LocalSend, Superwhisper)
+# Ships the full stock Omarchy Tiny CLI, Wayland/Tiny UX, and developer runtime
+# package set (aligned with omarchy-base.packages) for headless UEFI cloud VMs
+# (AWS EC2, GCP, Azure Gen 2, Hetzner Cloud ARM64, OVH/OpenStack, Proxmox OVMF,
+# QEMU/KVM) on x86_64 and aarch64, while excluding physical-hardware and heavy
+# desktop-app bloat:
+#   - No physical hardware / local firmware / local audio / printing bloat
+#     (linux-firmware, bluez*, cups*, brightnessctl, ddcutil, asdcontrol, bolt,
+#     wireless-regdb, networkmanager, alsa-utils, wireplumber, pamixer, rtkit,
+#     plymouth, greetd, omarchy-boot-secure, omarchy-screensaver,
+#     omarchy-splashd, omarchy-themes-intros, omarchy-themes-loops, udisks2,
+#     gvfs-*, ssh-tpm-agent)
+#   - No heavy desktop/GUI app bloat (libreoffice-fresh, obsidian, localsend,
+#     superwhisper-bin, fcitx5*, google-chrome, gpu-screen-recorder, cliamp,
+#     flowtunes, fantasi, omacalc, omacut, omawrite, omaview, omasnap,
+#     monologue, folio, hype, plain, signed, pinta, papers, aether, quickshell,
+#     sway, gnome-disk-utility, omarchy-local-ai)
 #   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), Omarchy runtime
 #     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or
 #     omarchy-settings-dev) are added by builder/build-cloud-image.sh.
@@ -22,17 +33,20 @@ gptfdisk
 parted
 zram-generator
 
-# Cloud provisioning, networking, SSH, and Tailscale
+# Cloud provisioning, networking, SSH, firewall, and Tailscale
 cloud-init
 cloud-guest-utils
 # Explicit DHCP client for cloud-init early datasources (Azure, Hetzner)
 dhcpcd
 openssh
 tailscale
+ufw
+ufw-docker
 ca-certificates
 curl
 wget
 rsync
+socat
 iproute2
 iputils
 bind
@@ -43,32 +57,45 @@ polkit
 dbus-broker
 dbus-broker-units
 
-# Omarchy Tiny headless compositor + gliff streaming stack
+# Omarchy Tiny headless compositor, portals, keyring, fonts, and gliff stack
 omarchy-keyring
 omarchy-boot-systemd
 omarchy-tiny-background
+omarchy-tiny-launcher
+omarchy-tiny-status
+omarchy-hyprland-titlebars
 gliff
 hyprland
+hyprland-guiutils
+hyprpicker
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+gnome-keyring
+libsecret
+gnome-themes-extra
 mesa
 seatd
 vulkan-swrast
 ffmpeg
+imagemagick
 foot
 wl-clipboard
 grim
 slurp
 wtype
 adwaita-cursors
+fontconfig
 noto-fonts
 noto-fonts-emoji
 ttf-jetbrains-mono-nerd-basic
+woff2-font-awesome
 xdg-terminal-exec
 xdg-user-dirs
 lua51
 luarocks
 python
 
-# Core CLI & developer ergonomics
+# Stock Omarchy Tiny CLI & ergonomics
 bash-completion
 git
 jq
@@ -76,20 +103,46 @@ gum
 less
 man-db
 neovim
+omarchy-nvim
+tree-sitter-cli
 ripgrep
 fd
 fzf
 bat
 eza
 btop
+fastfetch
+inxi
+tldr
+plocate
+tobi-try
+usage
 tmux
 lazygit
 starship
 zoxide
 unzip
+inotify-tools
 pacman-contrib
 expac
+yay
+herdr
+qrencode
+zbar
+yt-dlp
+disktree-bin
 mise-bin
+
+# Developer runtimes, libraries, containers, and coding agents
+cmake
+nodejs
+ruby
+uv
+libyaml
+libvips
+mariadb-libs
+postgresql-libs
+pi-coding-agent
 docker
 docker-buildx
 docker-compose

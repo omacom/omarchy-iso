@@ -419,12 +419,26 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   mapfile -t packages < <(filter_aarch64_packages "$OMARCHY_CLOUD_KERNEL" "${packages[@]}")
 fi
 
-# Include Tiny status/launcher packages when published in the selected channel.
-for opt_pkg in omarchy-tiny-status omarchy-tiny-launcher; do
-  if pacman --config "$effective_online_conf" -Si "$opt_pkg" >/dev/null 2>&1; then
-    packages+=("$opt_pkg")
-  fi
-done
+# On non-edge channels (e.g. stable before promotion), skip Tiny companion
+# packages that have not yet been promoted from edge; on edge they are mandatory.
+if [[ $OMARCHY_MIRROR != edge ]]; then
+  filtered_packages=()
+  for pkg in "${packages[@]}"; do
+    case "$pkg" in
+      omarchy-tiny-status|omarchy-tiny-launcher)
+        if pacman --config "$effective_online_conf" -Si "$pkg" >/dev/null 2>&1; then
+          filtered_packages+=("$pkg")
+        else
+          echo "Note: skipping $pkg (not yet published on channel=${OMARCHY_MIRROR})"
+        fi
+        ;;
+      *)
+        filtered_packages+=("$pkg")
+        ;;
+    esac
+  done
+  packages=("${filtered_packages[@]}")
+fi
 
 # Preflight: validate that every required package resolves in the selected channel + arch
 # repositories before starting pacstrap so unsupported channel/arch combinations fail fast

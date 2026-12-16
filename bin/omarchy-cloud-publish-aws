@@ -250,13 +250,18 @@ trap 'exit 143' TERM INT
 POLL_INTERVAL="${OMARCHY_AWS_POLL_INTERVAL:-15}"
 
 wait_image_available() {
-  local r="$1" ami="$2" deadline=$(( SECONDS + WAIT_TIMEOUT )) state
+  local r="$1" ami="$2" deadline=$(( SECONDS + WAIT_TIMEOUT )) state="" err_count=0
   while true; do
-    state=$(aws_cmd "$r" ec2 describe-images --image-ids "$ami" --query 'Images[0].State' --output text)
-    case "$state" in
-    available) return 0 ;;
-    failed|invalid|deregistered|error|disabled) die "AMI $ami in $r entered terminal state: $state" ;;
-    esac
+    if state=$(aws_cmd "$r" ec2 describe-images --image-ids "$ami" --query 'Images[0].State' --output text 2>&1); then
+      err_count=0
+      case "$state" in
+      available) return 0 ;;
+      failed|invalid|deregistered|error|disabled) die "AMI $ami in $r entered terminal state: $state" ;;
+      esac
+    else
+      err_count=$((err_count + 1))
+      (( err_count < 5 )) || die "repeated errors polling AMI $ami in $r: $state"
+    fi
     (( SECONDS < deadline )) || die "timed out waiting for AMI $ami in $r"
     sleep "$POLL_INTERVAL"
   done
@@ -283,24 +288,38 @@ echo "Waiting for import-snapshot task $task_id..." >&2
 
 deadline=$(( SECONDS + IMPORT_TIMEOUT ))
 SNAPSHOT_ID=""
+import_err_count=0
 while true; do
-  read -r status progress snap_id <<<"$(aws_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+  if poll_out=$(aws_cmd "$REGION" ec2 describe-import-snapshot-tasks \
     --import-task-ids "$task_id" \
-    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' --output text)"
-  case "$status" in
-  completed)
-    ACTIVE_IMPORT_TASK_ID=""
-    [[ $snap_id == snap-* ]] || die "import task $task_id completed without valid SnapshotId"
-    SNAPSHOT_ID="$snap_id"
-    break
-    ;;
-  deleted|deleting|failed|cancelled|canceled)
-    ACTIVE_IMPORT_TASK_ID=""
-    die "import-snapshot task $task_id failed ($status)"
-    ;;
-  esac
+    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' --output text 2>&1); then
+    import_err_count=0
+    status="" progress="" snap_id=""
+    read -r status progress snap_id <<<"$poll_out"
+    case "$status" in
+    completed)
+      ACTIVE_IMPORT_TASK_ID=""
+      [[ $snap_id == snap-* ]] || die "import task $task_id completed without valid SnapshotId"
+      SNAPSHOT_ID="$snap_id"
+      break
+      ;;
+    deleted|deleting|failed|cancelled|canceled)
+      ACTIVE_IMPORT_TASK_ID=""
+      die "import-snapshot task $task_id failed ($status)"
+      ;;
+    active|pending|converting|updating|booting|preparing)
+      echo "  $task_id: $status (${progress:-0}%)" >&2
+      ;;
+    *)
+      import_err_count=$((import_err_count + 1))
+      (( import_err_count < 5 )) || die "unexpected import-snapshot status '${status:-<empty>}' for $task_id"
+      ;;
+    esac
+  else
+    import_err_count=$((import_err_count + 1))
+    (( import_err_count < 5 )) || die "repeated errors polling import-snapshot task $task_id: $poll_out"
+  fi
   (( SECONDS < deadline )) || die "timed out waiting for import-snapshot task $task_id"
-  echo "  $task_id: $status (${progress:-0}%)" >&2
   sleep "$POLL_INTERVAL"
 done
 CREATED_SNAPSHOT_ID="$SNAPSHOT_ID"

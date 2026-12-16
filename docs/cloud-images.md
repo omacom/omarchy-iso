@@ -11,7 +11,7 @@ Images carry no default password, no pre-baked human users (root is locked), no 
 - **Boot & storage**: 1 MiB-aligned GPT disk with a 512 MiB FAT32 ESP and `ext4` (default) or `btrfs` root. Kernels (`linux-lts` on `x86_64`, `linux-omarchy` on `aarch64`) are verified upfront for `nvme`, `ena`, `gve`, `virtio_blk`, `virtio_net`, `virtio_scsi`, `hv_vmbus`, `hv_storvsc`, `hv_netvsc`, `vkms`, and the root filesystem.
 - **First-boot provisioning**: `cloud-init` (`NoCloud`, `ConfigDrive`, `Ec2`, `GCE`, `Azure`, `Hetzner`, `OpenStack`, `None`) + `dhcpcd`, locked `omarchy` default user (passwordless sudo, SSH key auth), fresh `ed25519` + `rsa` SSH host keys (`sshdgenkeys.service` masked), `growpart`/`resizefs`, ACPI `HandlePowerKey=poweroff`, primary-NIC-only DHCP fallback (`omarchy-cloud-network-fallback`), and deferred `pacman` keyring init before `cloud-config`/`cloud-final`.
 - **Headless Omarchy Tiny**: `seatd.service`, `sshd.service` (`UsePAM yes`, `/etc/security/pam_env.conf` exposing `OMARCHY_PATH` + `PATH` for non-interactive SSH), `tailscaled.service`, and `docker.socket`. `/etc/udev/rules.d/70-omarchy-vkms.rules` pins `AQ_DRM_DEVICES` to `/dev/dri/vkms` so Hyprland ignores `simpledrm` (`Unknown-1`). `/etc/skel` pre-seeds `Virtual-1` (`1920x1080@60`, `scale = 1`, `GDK_SCALE = 1`, also guarded across `omarchy-settings` upgrades by `omarchy-cloud-boot-guard`), fallback Tokyo Night `foot.ini`, and an unlocked passwordless GNOME keyring. `omarchy-cloud-tiny-setup.service` idempotently provisions both `omarchy` and custom cloud-init usernames with DRM/seat groups, shell/Tiny configs, real headless `omarchy-theme-set`, keyring, linger, and `user@<uid>.service`.
-- **Lean Omarchy Tiny packages**: `builder/cloud-tiny.packages` ships the stock Omarchy Tiny CLI & ergonomics (`fastfetch`, `inxi`, `tldr`, `plocate`, `omarchy-nvim`, `tree-sitter-cli`, `imagemagick`, `yay`, `herdr`, `ufw`, `ufw-docker`, `disktree-bin`), browser (`google-chrome` on `x86_64`, `chromium` on `aarch64`), stock fonts (`noto-fonts-cjk-vf`, `maplemono-nf-cn-basic`, `terminus-font`, `ttf-jetbrains-mono-nerd-basic`), Wayland/Tiny runtime (`omarchy-tiny-background`, `omarchy-tiny-launcher`, `omarchy-tiny-status`, `omarchy-hyprland-titlebars`, `gnome-keyring`, `libsecret`, `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-gtk`, `qt6-wayland`, `qt6-imageformats`, `hyprland-guiutils`, `hyprland-preview-share-picker`, `hyprpicker`), and dev runtimes (`cmake`, `nodejs`, `ruby`, `uv`, `libyaml`, `libvips`, `mariadb-libs`, `postgresql-libs`, `playwright-cli`, `pi-coding-agent`, Docker), while excluding physical-hardware and heavy desktop-app bloat.
+- **Lean Omarchy Tiny packages**: `builder/cloud-tiny.packages` ships the stock Omarchy Tiny CLI & ergonomics (`fastfetch`, `inxi`, `tldr`, `plocate`, `omarchy-nvim`, `tree-sitter-cli`, `imagemagick`, `yay`, `herdr`, `ufw`, `ufw-docker`, `disktree-bin`), browser (`google-chrome` on `x86_64`, `chromium` on `aarch64`), stock fonts (`noto-fonts-cjk-vf`, `maplemono-nf-cn-basic`, `terminus-font`, `ttf-jetbrains-mono-nerd-basic`), Wayland/Tiny runtime (`omarchy-tiny-background`, `omarchy-tiny-launcher`, `omarchy-tiny-status`, `omarchy-hyprland-titlebars`, `gnome-keyring`, `libsecret`, `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-gtk`, `qt6-wayland`, `qt6-imageformats`, `hyprland-guiutils`, `hyprland-preview-share-picker`, `hyprpicker`), and dev runtimes (`cmake`, `nodejs`, `ruby`, `uv`, `libyaml`, `libvips`, `mariadb-libs`, `postgresql-libs`, `playwright-cli`, `pi-coding-agent`, Docker), while omitting physical-hardware and heavy desktop/office packages (`linux-firmware`, Bluetooth, CUPS, LibreOffice, Obsidian, `fcitx5*`, standalone GUI apps) and disabling desktop-only services at build time.
 
 ## Building
 
@@ -55,7 +55,7 @@ Pass `--sign` to sign emitted artifacts with `bin/omarchy-iso-sign`.
   release/omarchy-tiny-cloud-<ver>-x86_64.raw
 ```
 
-Uploads to S3, imports the snapshot via `ec2 import-snapshot`, registers a UEFI/ENA/IMDSv2 AMI, optionally copies to additional Regions, and cleans up the S3 staging object (and any failed/unregistered snapshot) on exit. Add `--public` for public launch permission or `--encrypted` for encrypted private AMIs.
+Uploads to S3, imports the snapshot via `ec2 import-snapshot` (requires the AWS `vmimport` IAM service role in the target account), registers a UEFI/ENA/IMDSv2 AMI, optionally copies to additional Regions, and cleans up the S3 staging object (and any failed/unregistered snapshot) on exit. Add `--public` for public launch permission or `--encrypted` for encrypted private AMIs.
 
 ### Google Compute Engine (GCP)
 
@@ -82,7 +82,7 @@ gliff omarchy@<host>
 
 ## Sealing a Layer-2 golden image
 
-Before snapshotting a customized VM into a reusable image, clear all per-instance state and re-arm first-boot provisioning:
+Before snapshotting a customized VM into a reusable image, clear all per-instance state and sensitive user credentials (prefer `--remove-user <build-user>` from an independent root context when baking via a temporary user):
 
 ```bash
 sudo omarchy-cloud-seal
@@ -96,5 +96,5 @@ sudo poweroff
 ./test/unit/cloud-static-test.sh
 
 # Full static + image inspection + QEMU UEFI NoCloud boot verification
-./test/cloud/run-all.sh release/omarchy-tiny-cloud-<ver>-x86_64.raw
+./test/cloud/run-all.sh --image release/omarchy-tiny-cloud-<ver>-x86_64.raw --boot
 ```

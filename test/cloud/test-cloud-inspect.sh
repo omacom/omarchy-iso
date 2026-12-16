@@ -86,6 +86,8 @@ if [[ $EXPECTED_ARCH == aarch64 ]]; then
   source "$REPO_ROOT/builder/arm64-kernel-image.sh"
   check "aarch64 kernel has ARMd magic" is_raw_arm64_kernel_image "$kernel_img"
 fi
+check "non-empty initramfs present" test -s "$initrd_img"
+check "lsinitcpio available for initramfs driver check" command -v lsinitcpio
 if [[ -s $initrd_img ]] && command -v lsinitcpio >/dev/null 2>&1; then
   initrd_list=$(lsinitcpio "$initrd_img")
   kver=$(basename "$(find "$WORK/mnt/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d | head -n1)")

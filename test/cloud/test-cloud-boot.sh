@@ -190,17 +190,18 @@ ci_out=$(guest_ssh "timeout ${CLOUD_TIMEOUT} cloud-init status --wait" 2>&1) || 
 grep -q "status: done" <<<"$ci_out" || die "unexpected cloud-init status: $ci_out"
 pass "cloud-init completed ($ci_out)"
 
-guest_ssh bash -s "$CLOUD_USER" "$TEST_PACKAGE" "$BASE_BYTES" "$GROW_GIB" <<'REMOTE'
+guest_ssh bash -s "$CLOUD_USER" "$BASE_BYTES" "$GROW_GIB" "$TEST_PACKAGE" <<'REMOTE'
 set -euo pipefail
-cloud_user="$1" test_pkg="$2" base_bytes="$3" grow_gib="$4"
+cloud_user="$1" base_bytes="$2" grow_gib="$3" test_pkg="${4:-}"
 [[ -s /etc/machine-id ]]
 [[ -f /etc/ssh/ssh_host_ed25519_key.pub && -f /etc/ssh/ssh_host_rsa_key.pub && ! -e /etc/ssh/ssh_host_ecdsa_key ]]
 for _ in $(seq 1 30); do [[ ! -e /var/lib/omarchy/image/pacman-keyring ]] && break; sleep 1; done
 [[ -f /var/lib/omarchy/image/target.booted && ! -e /var/lib/omarchy/image/pacman-keyring ]]
 sudo pacman-key --list-keys 40DFB630FF42BCFFB047046CF0134EE680CAC571 >/dev/null
 for grp in seat video render input; do [[ " $(id -nG) " == *" $grp "* ]]; done
-[[ -f "/var/lib/systemd/linger/$cloud_user" ]] && sudo -n true
-[[ -z $test_pkg ]] || pacman -Qi "$test_pkg" >/dev/null
+[[ -f "/var/lib/systemd/linger/$cloud_user" ]]
+sudo -n true
+if [[ -n $test_pkg ]]; then pacman -Qi "$test_pkg" >/dev/null; fi
 if (( grow_gib > 0 )); then
   root_bytes=$(df -B1 --output=size / | tail -n 1 | tr -d ' ')
   (( root_bytes >= base_bytes + (grow_gib - 1) * 1024 * 1024 * 1024 ))
@@ -223,9 +224,16 @@ for _ in $(seq 1 30); do
       sig=$(basename "$d")
       mons=$(HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl monitors -j 2>/dev/null || true)
       if jq -e '.[] | select(.name == "Virtual-1" and .width == 1920 and .height == 1080)' <<<"$mons" >/dev/null 2>&1; then
-        ! jq -e '.[] | select(.name == "Unknown-1")' <<<"$mons" >/dev/null 2>&1
+        if jq -e '.[] | select(.name == "Unknown-1")' <<<"$mons" >/dev/null 2>&1; then
+          echo "unexpected Unknown-1 monitor present" >&2
+          exit 1
+        fi
         for sub in protocols outputs permissions; do
-          out=$(gliff-probe "$sub" 2>&1); ! grep -q '^FAIL ' <<<"$out"
+          out=$(gliff-probe "$sub" 2>&1)
+          if grep -q '^FAIL ' <<<"$out"; then
+            echo "gliff-probe $sub failed: $out" >&2
+            exit 1
+          fi
         done
         all_out=$(gliff-probe all 2>&1)
         grep -q '^PASS decoded 10/10 frames' <<<"$all_out"
@@ -243,12 +251,14 @@ pass "omarchy-tiny-headless active on Virtual-1 (1920x1080, no Unknown-1) & glif
 
 if (( DO_REBOOT == 1 )); then
   mid1=$(guest_ssh cat /etc/machine-id)
+  boot1=$(guest_ssh cat /proc/sys/kernel/random/boot_id)
   guest_ssh "sudo systemctl reboot" >/dev/null 2>&1 || true
   sleep 5
   wait_ssh
+  [[ $(guest_ssh cat /proc/sys/kernel/random/boot_id) != "$boot1" ]] || die "guest boot_id did not change across reboot"
   [[ $(guest_ssh cat /etc/machine-id) == "$mid1" ]] || die "machine-id changed across reboot"
   verify_tiny
-  pass "reboot persistence verified (same machine-id & headless Tiny)"
+  pass "reboot persistence verified (new boot_id, same machine-id & headless Tiny)"
 fi
 
 # Clean ACPI poweroff via QMP system_powerdown

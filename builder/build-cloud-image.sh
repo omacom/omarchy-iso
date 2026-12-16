@@ -190,22 +190,15 @@ if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
   effective_online_conf="$work/pacman-online-local.conf"
 fi
 
-# Record repository DB digests before pacstrap for .buildinfo provenance.
+# Sync pacman databases before package validation and record their exact digests.
+pacman --config "$effective_online_conf" --noconfirm -Sy >/dev/null
 db_hashes_file="$work/repo-dbs.txt"
 : >"$db_hashes_file"
-repo=""
-while IFS= read -r line; do
-  if [[ $line =~ ^\[([^]]+)\]$ ]]; then repo="${BASH_REMATCH[1]}"; continue; fi
-  [[ -z $repo || $repo =~ ^(options|local-cloud|platform)$ ]] && continue
-  if [[ $line =~ ^Server[[:space:]]*=[[:space:]]*(https://[^[:space:]]+) ]]; then
-    server="${BASH_REMATCH[1]//\$repo/$repo}"
-    url="${server//\$arch/$OMARCHY_ARCH}/${repo}.db"
-    if curl -fsSL --retry 3 -o "$work/repo.db" "$url"; then
-      printf 'db %s %s\n' "$url" "$(sha256sum "$work/repo.db" | awk '{print $1}')" >>"$db_hashes_file"
-    fi
-    repo=""
-  fi
-done <"$effective_online_conf"
+shopt -s nullglob
+for dbfile in /var/lib/pacman/sync/*.db; do
+  printf 'db %s %s\n' "${dbfile##*/}" "$(sha256sum "$dbfile" | awk '{print $1}')" >>"$db_hashes_file"
+done
+shopt -u nullglob
 for fname in "${verified_bundle_names[@]}"; do
   printf 'bundle %s %s\n' "$fname" "${verified_bundle_hashes[$fname]}" >>"$db_hashes_file"
 done
@@ -264,8 +257,6 @@ mkdir -p /var/cache/omarchy-cloud-target-pkg
 pacstrap_conf="$work/pacman-pacstrap.conf"
 sed "/^\[options\]/a CacheDir = /var/cache/omarchy-cloud-target-pkg/\nHookDir = $work/hooks/\nNoExtract = $cloud_noextract" \
   "$effective_online_conf" >"$pacstrap_conf"
-
-pacman --config "$effective_online_conf" --noconfirm -Sy >/dev/null
 
 # Assemble and validate final package list before pacstrap.
 mapfile -t packages < <(grep -hv '^\s*#\|^\s*$' /builder/cloud-tiny.packages)
@@ -372,23 +363,15 @@ if [[ -f "$mount_root/usr/share/omarchy/install/helpers/image-target.sh" ]] &&
     /usr/share/omarchy/bin/omarchy-apply-system --defer-provisioning --first-install
   stop_image_gpg_agents
   rm -rf "$mount_root/etc/pacman.d/gnupg"
-  grep -q '20-omarchy-boot' "$mount_root/etc/pacman.conf" ||
-    sed -i "/^\[options\]/a NoExtract = $cloud_noextract" "$mount_root/etc/pacman.conf"
 else
   install -d -m 0755 "$mount_root/etc/omarchy"
   printf 'cloud\n' >"$mount_root/etc/omarchy/profile"
 fi
 
-# Always ensure /etc/skel has Virtual-1 1920x1080@60 scale=1, PAM SSH PATH, and unlocked keyring.
-if [[ -f "$mount_root/etc/skel/.config/hypr/monitors.lua" ]] &&
-   ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mount_root/etc/skel/.config/hypr/monitors.lua"; then
-  cat >>"$mount_root/etc/skel/.config/hypr/monitors.lua" <<'MONITORS'
+# Enforce NoExtract + Virtual-1 1920x1080@60 scale=1 in /etc/skel via the cloud boot guard.
+OMARCHY_CLOUD_ROOT="$mount_root" /configs/cloud/bin/omarchy-cloud-boot-guard
 
--- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
-hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
-hl.env("GDK_SCALE", "1")
-MONITORS
-fi
+# Always ensure PAM SSH PATH and an unlocked passwordless GNOME keyring in /etc/skel.
 if [[ -f $mount_root/etc/security/pam_env.conf ]]; then
   grep -q '/usr/share/omarchy/bin' "$mount_root/etc/security/pam_env.conf" ||
     printf '\nPATH DEFAULT=@{HOME}/.local/state/omarchy/agent-accounts/bin:@{HOME}/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/share/omarchy/bin:@{HOME}/.local/bin\n' >>"$mount_root/etc/security/pam_env.conf"

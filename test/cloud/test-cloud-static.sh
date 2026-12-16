@@ -98,7 +98,8 @@ assert_grep "builder supports aarch64 BOOTAA64.EFI & dual serial consoles" 'cons
 assert_grep "builder enforces fatal required cloud driver matrix" 'required_cloud_modules=.*nvme.*ena.*gve.*hv_vmbus.*hv_storvsc.*hv_netvsc.*vkms' "$BUILD_SH"
 assert_grep "builder installs google-chrome on x86_64" 'packages\+=\(google-chrome\)' "$BUILD_SH"
 assert_grep "builder installs chromium on aarch64" 'packages\+=\(chromium archlinuxarm-keyring\)' "$BUILD_SH"
-assert_grep "builder preserves Virtual-1 1920x1080@60 scale=1 in /etc/skel" 'output = "Virtual-1", mode = "1920x1080@60"' "$BUILD_SH"
+assert_grep "builder preserves Virtual-1 1920x1080@60 scale=1 via boot guard" 'omarchy-cloud-boot-guard' "$BUILD_SH"
+assert_grep "boot guard preserves Virtual-1 1920x1080@60 scale=1 in /etc/skel" 'output = "Virtual-1", mode = "1920x1080@60"' "$CLOUD_CFG/bin/omarchy-cloud-boot-guard"
 assert_grep "builder pre-seeds foot.ini & passwordless keyring in /etc/skel" 'Default_keyring\.keyring' "$BUILD_SH"
 assert_grep "cloud-init uses single-line datasource_list (no BIOS-only DigitalOcean)" '^datasource_list:[[:space:]]*\[.*NoCloud.*Ec2.*GCE.*Azure.*\]' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
 assert_not_grep "BIOS-only DigitalOcean removed from datasource_list" 'DigitalOcean' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
@@ -167,7 +168,6 @@ EOF
      [[ -s "$TINY_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
      grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$TINY_ROOT/home/customdev/.config/hypr/monitors.lua" &&
      [[ -f "$TINY_ROOT/var/lib/systemd/linger/customdev" ]] &&
-     [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-001/customdev" ]] &&
      grep -qx '# custom user hypr' "$TINY_ROOT/home/partialdev/.config/hypr/hyprland.conf" &&
      grep -q 'output = "Virtual-1"' "$TINY_ROOT/home/partialdev/.config/hypr/monitors.lua" &&
      ! grep -q 'Virtual-1' "$WORK_DIR/ext-mon.lua" &&
@@ -207,24 +207,28 @@ else
   fail "concurrent theme init race detected"
 fi
 
-# 3c. omarchy-cloud-seal
+# 3c. omarchy-cloud-seal (clears machine-id, host keys, user secrets/keyrings, cloud-init, Tailscale, re-arms keyring)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,boot/loader,root/.ssh,home/omarchy/.ssh}
+mkdir -p "$SEAL_ROOT"/{etc/ssh,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,boot/loader,root/.ssh,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws,home/omarchy/.config/gh}
 printf 'abcd\n' >"$SEAL_ROOT/etc/machine-id"
 touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" \
   "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" \
   "$SEAL_ROOT/var/lib/waagent/provisioned" "$SEAL_ROOT/var/lib/systemd/linger/omarchy" \
-  "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys"
+  "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" \
+  "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519" "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" \
+  "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml"
 printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
-"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null
+"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" && ! -e "$SEAL_ROOT/var/lib/waagent/provisioned" ]] &&
    [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" && ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519" && ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]]; then
-  pass "omarchy-cloud-seal clears machine-id, keys, cloud-init network/.netdev, waagent, Tailscale, and re-arms keyring"
+  pass "omarchy-cloud-seal clears machine-id, host keys, user secrets/keyrings/tokens, cloud-init network/.netdev, waagent, Tailscale, and re-arms keyring"
 else
-  fail "omarchy-cloud-seal left stale instance state"
+  fail "omarchy-cloud-seal left stale instance or credential state"
 fi
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
@@ -278,10 +282,11 @@ printf 'arch=x86_64\nversion=2026.12.16\nchannel=stable\ncommit=deadbeef\nsha256
 RAW_ARM_SHA=$(sha256sum "$RAW_ARM" | awk '{print $1}')
 printf 'arch=aarch64\nversion=2026.12.16-edge\nchannel=edge\ncommit=deadbeef\nsha256=%s\n' "$RAW_ARM_SHA" >"$RAW_ARM.buildinfo"
 
-# 4a. omarchy-cloud-make --dry-run & strict --package-dir check
-make_x86=$("$MAKE_BIN" --dry-run --arch x86_64 --version 2026.12.16)
-if grep -q "omarchy-tiny-cloud-2026.12.16-x86_64.raw" <<<"$make_x86"; then
-  pass "omarchy-cloud-make --dry-run (x86_64)"
+# 4a. omarchy-cloud-make --dry-run (without creating output dir, leading-zero --disk-size 08G) & strict --package-dir check
+DRY_OUT="$WORK_DIR/should-not-exist"
+make_x86=$("$MAKE_BIN" --dry-run --arch x86_64 --version 2026.12.16 --disk-size 08G --output-dir "$DRY_OUT" )
+if grep -q "omarchy-tiny-cloud-2026.12.16-x86_64.raw" <<<"$make_x86" && [[ ! -e $DRY_OUT ]]; then
+  pass "omarchy-cloud-make --dry-run (x86_64, 08G octal-safe, does not create --output-dir)"
 else
   fail "omarchy-cloud-make --dry-run (x86_64)"
 fi
@@ -355,9 +360,13 @@ case "$*" in
 *"ec2 describe-images"*"--owners self"*) [[ ${MOCK_MODE:-ok} == dup ]] && echo "ami-existing" || echo "" ;;
 *"s3 cp"*) [[ ${MOCK_MODE:-ok} == s3fail ]] && exit 1 || exit 0 ;;
 *"ec2 import-snapshot"*) echo "import-snap-123" ;;
-*"ec2 describe-import-snapshot-tasks"*) echo "completed 100 snap-123" ;;
+*"ec2 describe-import-snapshot-tasks"*) [[ ${MOCK_MODE:-ok} == pollfail ]] && { echo "Throttling" >&2; exit 1; } || echo "completed 100 snap-123" ;;
 *"ec2 register-image"*) [[ ${MOCK_MODE:-ok} == regfail ]] && exit 1 || echo "ami-123" ;;
-*"ec2 describe-images"*) echo "available" ;;
+*"ec2 describe-images"*)
+  if [[ ${MOCK_MODE:-ok} == transient && ! -f "$MOCK_AWS_LOG.seen" ]]; then
+    touch "$MOCK_AWS_LOG.seen"; echo "InvalidAMIID.NotFound" >&2; exit 1
+  fi
+  echo "available" ;;
 *) exit 0 ;;
 esac
 MOCK
@@ -380,12 +389,22 @@ else
 fi
 
 : >"$MOCK_AWS_LOG"
-if PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" OMARCHY_AWS_POLL_INTERVAL=0 \
+rm -f "$MOCK_AWS_LOG.seen"
+if PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=transient OMARCHY_AWS_POLL_INTERVAL=0 \
      "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket --public "$RAW_X86" >/dev/null &&
    grep -q "modify-image-attribute --image-id ami-123" "$MOCK_AWS_LOG" && grep -q "s3 rm" "$MOCK_AWS_LOG"; then
-  pass "omarchy-cloud-publish-aws happy path registers AMI, promotes --public, and cleans S3 staging"
+  pass "omarchy-cloud-publish-aws tolerates transient describe-images error, promotes --public, and cleans S3 staging"
 else
-  fail "aws happy path"
+  fail "aws transient happy path"
+fi
+
+: >"$MOCK_AWS_LOG"
+if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollfail OMARCHY_AWS_POLL_INTERVAL=0 \
+     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
+   grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws aborts after repeated import-snapshot poll errors and cancels task"
+else
+  fail "aws persistent poll failure check"
 fi
 
 # 4d. omarchy-cloud-publish-gcp (--dry-run & mocked generation-scoped cleanup)

@@ -1,21 +1,15 @@
 # Omarchy Tiny Cloud Image package list (generic Layer-1 image).
 #
-# Ships the full stock Omarchy Tiny CLI, Wayland/Tiny UX, and developer runtime
-# package set (aligned with omarchy-base.packages) for headless UEFI cloud VMs
-# (AWS EC2, GCP, Azure Gen 2, Hetzner Cloud ARM64, OVH/OpenStack, Proxmox OVMF,
-# QEMU/KVM) on x86_64 and aarch64, while excluding physical-hardware and heavy
-# desktop-app bloat:
-#   - No physical hardware / local firmware / local audio / printing bloat
-#     (linux-firmware, bluez*, cups*, brightnessctl, ddcutil, asdcontrol, bolt,
-#     wireless-regdb, networkmanager, alsa-utils, wireplumber, pamixer, rtkit,
-#     plymouth, greetd, omarchy-boot-secure, omarchy-screensaver,
-#     omarchy-splashd, omarchy-themes-intros, omarchy-themes-loops, udisks2,
-#     gvfs-*, ssh-tpm-agent)
-#   - No heavy desktop/GUI app bloat (libreoffice-fresh, obsidian, localsend,
-#     superwhisper-bin, fcitx5*, gpu-screen-recorder, cliamp, flowtunes,
-#     fantasi, omacalc, omacut, omawrite, omaview, omasnap, monologue, folio,
-#     hype, plain, signed, pinta, papers, aether, quickshell, sway,
-#     gnome-disk-utility, omarchy-local-ai)
+# Ships the stock Omarchy Tiny CLI, Wayland/Tiny UX, and developer runtime
+# package set for headless UEFI cloud VMs (AWS EC2, GCP, Azure Gen 2, Hetzner
+# Cloud ARM64, OVH/OpenStack, Proxmox OVMF, QEMU/KVM) on x86_64 and aarch64.
+#
+# Physical-hardware and heavy desktop/office packages (linux-firmware, bluez*,
+# cups*, libreoffice-fresh, obsidian, fcitx5*, localsend, superwhisper-bin,
+# omarchy-local-ai, standalone Omarchy GUI apps, etc.) are intentionally omitted
+# from this manifest; desktop-only services (greetd, NetworkManager, bluetooth,
+# cups, avahi-daemon, ufw) are also disabled at build time even if any package
+# is pulled transitively by the upstream omarchy runtime package.
 #   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), browser
 #     (google-chrome on x86_64, chromium on aarch64), Omarchy runtime
 #     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or

@@ -6,20 +6,10 @@
 set -euo pipefail
 
 ROOT="${OMARCHY_CLOUD_ROOT:-}"
-STAMP_BASE="${ROOT}/var/lib/omarchy/cloud-tiny-users"
 LINGER_DIR="${ROOT}/var/lib/systemd/linger"
 SKEL_DIR="${ROOT}/etc/skel"
 
-mkdir -p "$STAMP_BASE" "$LINGER_DIR"
-
-resolve_instance_id() {
-  local iid=""
-  [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1 && iid=$(cloud-init query instance_id 2>/dev/null || true)
-  [[ -z $iid && -r "${ROOT}/var/lib/cloud/data/instance-id" ]] && iid=$(tr -d '[:space:]' <"${ROOT}/var/lib/cloud/data/instance-id" 2>/dev/null || true)
-  [[ -z $iid && -r "${ROOT}/etc/machine-id" ]] && iid=$(tr -d '[:space:]' <"${ROOT}/etc/machine-id" 2>/dev/null || true)
-  iid="${iid:-default}"
-  printf '%s\n' "${iid//[^A-Za-z0-9._-]/_}"
-}
+mkdir -p "$LINGER_DIR"
 
 no_symlink_under() {
   local base="$1" target="$2" cur="$1" rel part
@@ -77,8 +67,6 @@ seed_dir_merge() {
   done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
 }
 
-INSTANCE_STAMP_DIR="${STAMP_BASE}/$(resolve_instance_id)"
-mkdir -p "$INSTANCE_STAMP_DIR"
 errors=0
 
 while IFS=: read -r username _ uid gid _ homedir shell; do
@@ -121,8 +109,6 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
       fi
     done
   fi
-  seed_file "$SKEL_DIR/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" \
-    "$target_home/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard" "$uid" "$gid" 0755 "$target_home"
 
   # Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
   mon="$target_home/.config/hypr/monitors.lua"
@@ -160,7 +146,7 @@ MONITORS
       XDG_CACHE_HOME="$homedir/.cache" XDG_DATA_HOME="$homedir/.local/share" \
       OMARCHY_PATH=/usr/share/omarchy OMARCHY_THEME_HEADLESS=1 \
       PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
-      bash -c 'set -e; mkdir -p "$HOME/.local/state/omarchy"; exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"; flock 7; [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0; /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-' _ "$default_theme" >/dev/null 2>&1 || true
+      bash -c 'set -e; mkdir -p "$HOME/.local/state/omarchy"; exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"; flock 7; [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0; /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-' _ "$default_theme" </dev/null >/dev/null 2>&1 || true
     [[ -n $rt_tmp ]] && rm -rf "$rt_tmp"
     [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]] && theme_initialized=1
   fi
@@ -227,12 +213,7 @@ MONITORS
     systemctl is-active --quiet "user@${uid}.service" || user_ok=0
   fi
 
-  if (( user_ok == 1 )); then
-    touch "${INSTANCE_STAMP_DIR}/${username}"
-  else
-    rm -f "${INSTANCE_STAMP_DIR}/${username}"
-    errors=$((errors + 1))
-  fi
+  (( user_ok == 1 )) || errors=$((errors + 1))
 done <"${ROOT}/etc/passwd"
 
 (( errors == 0 )) || { echo "ERROR: omarchy-cloud-tiny-setup failed for $errors user(s)" >&2; exit 1; }

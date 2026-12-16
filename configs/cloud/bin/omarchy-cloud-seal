@@ -8,6 +8,12 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: omarchy-cloud-seal [--remove-user USER]... [--keep-authorized-keys] [--root DIR] [--dry-run]
+
+Clears per-instance identity and sensitive user state (authorized_keys, SSH
+private keys, populated GNOME keyrings, git/AWS/gh tokens, browser profiles,
+histories, caches, Tailscale/waagent/cloud-init state, pacman keyring, machine-id).
+Prefer --remove-user <build-user> when sealing a Layer-2 golden image built via a
+temporary user so no leftover home files are baked into clones.
 EOF
 }
 
@@ -79,17 +85,36 @@ net_files=(
 )
 (( ${#net_files[@]} > 0 )) && run_cmd rm -f "${net_files[@]}"
 
-# 4. Clear authorized_keys and shell histories for root and human users.
+# 4. Clear sensitive user state (SSH keys, populated keyrings, CLI/git/browser
+#    credentials, histories, caches) for root and any retained human users.
 (( KEEP_AUTH_KEYS == 0 )) && run_cmd rm -f "${ROOT}/root/.ssh/authorized_keys"
-run_cmd rm -f "${ROOT}/root/.bash_history" "${ROOT}/root/.zsh_history"
+run_cmd rm -rf "${ROOT}/root/.ssh/id_"* "${ROOT}/root/.ssh/known_hosts" \
+  "${ROOT}/root/.git-credentials" "${ROOT}/root/.aws/credentials" "${ROOT}/root/.aws/login" \
+  "${ROOT}/root/.config/gh/hosts.yml" "${ROOT}/root/.bash_history" "${ROOT}/root/.zsh_history"
+retained_users=()
 if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r _ _ uid _ _ homedir _; do
+  while IFS=: read -r username _ uid _ _ homedir _; do
     [[ $uid =~ ^[0-9]+$ ]] || continue
     (( uid >= 1000 && uid < 65534 )) || continue
-    [[ -d "${ROOT}${homedir}" ]] || continue
-    (( KEEP_AUTH_KEYS == 0 )) && run_cmd rm -f "${ROOT}${homedir}/.ssh/authorized_keys"
-    run_cmd rm -f "${ROOT}${homedir}/.bash_history" "${ROOT}${homedir}/.zsh_history"
+    home="${ROOT}${homedir}"
+    [[ -d $home ]] || continue
+    retained_users+=("$username")
+    (( KEEP_AUTH_KEYS == 0 )) && run_cmd rm -f "$home/.ssh/authorized_keys"
+    user_secrets=(
+      "$home/.ssh/id_"* "$home/.ssh/known_hosts"
+      "$home/.local/share/keyrings"/*
+      "$home/.git-credentials" "$home/.netrc"
+      "$home/.aws/credentials" "$home/.aws/login"
+      "$home/.config/gh/hosts.yml"
+      "$home/.config/google-chrome" "$home/.config/chromium"
+      "$home/.bash_history" "$home/.zsh_history"
+      "$home/.cache"/*
+    )
+    (( ${#user_secrets[@]} > 0 )) && run_cmd rm -rf "${user_secrets[@]}"
   done <"${ROOT}/etc/passwd"
+fi
+if (( ${#retained_users[@]} > 0 )); then
+  echo "Note: retained human user(s): ${retained_users[*]} (sensitive keys/keyrings/tokens scrubbed; pass --remove-user <user> for a clean golden image)." >&2
 fi
 
 # 5. Clear SSH host keys, Tailscale/waagent/linger state, stamps, random seeds, tmp.

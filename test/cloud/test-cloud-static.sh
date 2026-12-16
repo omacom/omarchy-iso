@@ -369,8 +369,59 @@ if (( uid_now >= 1000 && uid_now < 65534 )); then
   else
     fail "omarchy-cloud-tiny-setup failed partial .config/hypr recursive merge"
   fi
+  # Symlinked monitors.lua and existing Default_keyring.keyring (with missing selector) must never be mutated/truncated
+  mkdir -p "$TINY_ROOT/home/symdev/.config/hypr" "$TINY_ROOT/home/symdev/.local/share/keyrings"
+  printf '%s\n' '-- external dotfile target' >"$WORK_DIR/external-monitors.lua"
+  ln -sfn "$WORK_DIR/external-monitors.lua" "$TINY_ROOT/home/symdev/.config/hypr/monitors.lua"
+  printf '[keyring]\ndisplay-name=Existing\nsecret-entry=keep-me\n' >"$TINY_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring"
+  printf 'symdev:x:%s:%s:Symlink Dev:/home/symdev:/bin/bash\n' "$uid_now" "$gid_now" >>"$TINY_ROOT/etc/passwd"
+  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  if [[ -L "$TINY_ROOT/home/symdev/.config/hypr/monitors.lua" ]] &&
+     ! grep -q 'Virtual-1' "$WORK_DIR/external-monitors.lua" &&
+     grep -qx 'secret-entry=keep-me' "$TINY_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring" &&
+     [[ $(<"$TINY_ROOT/home/symdev/.local/share/keyrings/default") == "Default_keyring" ]]; then
+    pass "omarchy-cloud-tiny-setup skips symlinked monitors.lua and preserves existing Default_keyring.keyring when restoring default selector"
+  else
+    fail "omarchy-cloud-tiny-setup mutated symlinked monitors.lua or truncated existing Default_keyring.keyring"
+  fi
 else
   skip "omarchy-cloud-tiny-setup chown test skipped for non-human UID $uid_now"
+fi
+
+# 5a2. Concurrent theme initialization serialization (even when omarchy-theme-set reopens FD 9)
+THEME_RACE_HOME="$WORK_DIR/theme-race-home"
+THEME_RACE_RUNTIME="$WORK_DIR/theme-race-runtime"
+THEME_RACE_OMARCHY="$WORK_DIR/theme-race-omarchy"
+THEME_RACE_LOG="$WORK_DIR/theme-race.log"
+mkdir -p "$THEME_RACE_HOME" "$THEME_RACE_RUNTIME" "$THEME_RACE_OMARCHY/bin"
+cat >"$THEME_RACE_OMARCHY/bin/omarchy-theme-default" <<'MOCK'
+#!/bin/bash
+echo "tokyo-night"
+MOCK
+cat >"$THEME_RACE_OMARCHY/bin/omarchy-theme-set" <<'MOCK'
+#!/bin/bash
+exec 9>/dev/null
+echo "RUN:$1" >>"$THEME_RACE_LOG"
+sleep 0.2
+mkdir -p "$HOME/.local/state/omarchy/current/theme"
+printf '%s\n' "$1" >"$HOME/.local/state/omarchy/current/theme.name"
+MOCK
+chmod +x "$THEME_RACE_OMARCHY/bin/omarchy-theme-default" "$THEME_RACE_OMARCHY/bin/omarchy-theme-set"
+: >"$THEME_RACE_LOG"
+HOME="$THEME_RACE_HOME" XDG_RUNTIME_DIR="$THEME_RACE_RUNTIME" OMARCHY_PATH="$THEME_RACE_OMARCHY" \
+  THEME_RACE_LOG="$THEME_RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec" true &
+pid_t1=$!
+HOME="$THEME_RACE_HOME" XDG_RUNTIME_DIR="$THEME_RACE_RUNTIME" OMARCHY_PATH="$THEME_RACE_OMARCHY" \
+  THEME_RACE_LOG="$THEME_RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec" true &
+pid_t2=$!
+rc_t1=0; wait "$pid_t1" || rc_t1=$?
+rc_t2=0; wait "$pid_t2" || rc_t2=$?
+run_count=$(wc -l <"$THEME_RACE_LOG" | tr -d ' ')
+if (( rc_t1 == 0 && rc_t2 == 0 && run_count == 1 )) &&
+   [[ $(<"$THEME_RACE_HOME/.local/state/omarchy/current/theme.name") == "tokyo-night" ]]; then
+  pass "omarchy-cloud-tiny-exec serializes concurrent theme init via FD 7 even when omarchy-theme-set reopens FD 9"
+else
+  fail "concurrent theme init race detected (rc1=$rc_t1 rc2=$rc_t2 runs=$run_count)"
 fi
 
 # 5b. omarchy-cloud-seal functional test against fake root

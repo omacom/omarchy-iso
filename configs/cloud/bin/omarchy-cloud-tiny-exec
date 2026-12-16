@@ -68,12 +68,12 @@ if [[ -n ${HOME:-} && ! -s "$HOME/.local/state/omarchy/current/theme.name" && -x
   default_theme="${default_theme:-tokyo-night}"
   (
     mkdir -p "$HOME/.local/state/omarchy" 2>/dev/null || exit 0
-    exec 9>"$HOME/.local/state/omarchy/cloud-theme-init.lock" || exit 0
-    flock 9 || exit 0
+    exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock" || exit 0
+    flock 7 || exit 0
     [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
     OMARCHY_THEME_HEADLESS=1 \
       PATH="${OMARCHY_PATH}/bin:${PATH}" \
-      "$OMARCHY_PATH/bin/omarchy-theme-set" "$default_theme" >/dev/null 2>&1 || true
+      "$OMARCHY_PATH/bin/omarchy-theme-set" "$default_theme" 7>&- >/dev/null 2>&1 || true
   ) || true
 fi
 

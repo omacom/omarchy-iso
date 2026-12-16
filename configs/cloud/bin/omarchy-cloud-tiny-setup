@@ -34,9 +34,10 @@ resolve_instance_id() {
 
 seed_skel_file() {
   local src="$1" dst="$2" uid="$3" gid="$4" mode="$5"
-  [[ -f $src && ! -e $dst ]] || return 0
+  [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
   local parent
   parent=$(dirname -- "$dst")
+  [[ ! -L $parent ]] || return 0
   install -d -m 0755 -o "$uid" -g "$gid" "$parent"
   install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
 }
@@ -131,7 +132,9 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
 
   # Ensure vkms Virtual-1 defaults (1920x1080@60, scale 1, GDK_SCALE=1) exist even
   # if an omarchy-settings upgrade overwrote /etc/skel/.config/hypr/monitors.lua.
-  if [[ -f "$target_home/.config/hypr/monitors.lua" ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$target_home/.config/hypr/monitors.lua"; then
+  # Never traverse or mutate symlinked config directories or monitor files.
+  if [[ ! -L "$target_home/.config" && ! -L "$target_home/.config/hypr" && ! -L "$target_home/.config/hypr/monitors.lua" && -f "$target_home/.config/hypr/monitors.lua" ]] &&
+     ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$target_home/.config/hypr/monitors.lua"; then
     cat >>"$target_home/.config/hypr/monitors.lua" <<'MONITORS'
 
 -- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
@@ -186,11 +189,12 @@ MONITORS
         OMARCHY_THEME_HEADLESS=1 \
         PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
         bash -c '
+          set -e
           mkdir -p "$HOME/.local/state/omarchy"
-          exec 9>"$HOME/.local/state/omarchy/cloud-theme-init.lock"
-          flock 9
+          exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"
+          flock 7
           [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
-          exec /usr/share/omarchy/bin/omarchy-theme-set "$1"
+          /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-
         ' _ "$default_theme" >/dev/null 2>&1 || true
       [[ -n $theme_runtime_tmp ]] && rm -rf "$theme_runtime_tmp"
       if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then
@@ -223,10 +227,16 @@ MONITORS
   # 5. Seed an unlocked passwordless GNOME keyring because headless cloud logins
   # bypass greetd/PAM password unlock; prevents Chromium and other libsecret
   # apps from prompting "Choose password for new keyring" on first launch.
-  if [[ ! -e $target_home/.local/share/keyrings/default ]]; then
-    install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/share"
-    install -d -m 0700 -o "$uid" -g "$gid" "$target_home/.local/share/keyrings"
-    cat >"$target_home/.local/share/keyrings/Default_keyring.keyring" <<EOF
+  # Create the keyring file and default selector independently so a missing
+  # selector never truncates an existing keyring, and never follow symlinks.
+  if [[ ! -L "$target_home/.local" && ! -L "$target_home/.local/share" && ! -L "$target_home/.local/share/keyrings" ]]; then
+    keyring_file="$target_home/.local/share/keyrings/Default_keyring.keyring"
+    keyring_default="$target_home/.local/share/keyrings/default"
+    if [[ ( ! -e $keyring_file && ! -L $keyring_file ) || ( ! -e $keyring_default && ! -L $keyring_default ) ]]; then
+      install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/share"
+      install -d -m 0700 -o "$uid" -g "$gid" "$target_home/.local/share/keyrings"
+      if [[ ! -e $keyring_file && ! -L $keyring_file ]]; then
+        cat >"$keyring_file" <<EOF
 [keyring]
 display-name=Default keyring
 ctime=$(date +%s)
@@ -234,13 +244,15 @@ mtime=0
 lock-on-idle=false
 lock-after=false
 EOF
-    printf 'Default_keyring' >"$target_home/.local/share/keyrings/default"
-    chown "$uid:$gid" \
-      "$target_home/.local/share/keyrings/Default_keyring.keyring" \
-      "$target_home/.local/share/keyrings/default"
-    chmod 0600 \
-      "$target_home/.local/share/keyrings/Default_keyring.keyring" \
-      "$target_home/.local/share/keyrings/default"
+        chown "$uid:$gid" "$keyring_file"
+        chmod 0600 "$keyring_file"
+      fi
+      if [[ ! -e $keyring_default && ! -L $keyring_default ]]; then
+        printf 'Default_keyring' >"$keyring_default"
+        chown "$uid:$gid" "$keyring_default"
+        chmod 0600 "$keyring_default"
+      fi
+    fi
   fi
 
   # 6. Enable linger so omarchy-tiny-headless.service stays up without an interactive login.

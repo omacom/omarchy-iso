@@ -329,10 +329,12 @@ for hook in "${deferred_boot_hooks[@]}"; do
   ln -s /dev/null "$work/hooks/$hook"
 done
 
+cloud_noextract="etc/pacman.d/hooks/60-mkinitcpio-remove.hook etc/pacman.d/hooks/90-mkinitcpio-install.hook usr/lib/snapper/plugins/20-omarchy-boot"
+
 target_pkg_cache="/var/cache/omarchy-cloud-target-pkg"
 mkdir -p "$target_pkg_cache"
 pacstrap_conf="$work/pacman-pacstrap.conf"
-sed "/^\[options\]/a CacheDir = $target_pkg_cache/\nHookDir = $work/hooks/\nNoExtract = etc/pacman.d/hooks/60-mkinitcpio-remove.hook etc/pacman.d/hooks/90-mkinitcpio-install.hook" \
+sed "/^\[options\]/a CacheDir = $target_pkg_cache/\nHookDir = $work/hooks/\nNoExtract = $cloud_noextract" \
   "$effective_online_conf" >"$pacstrap_conf"
 
 # Sync pacman databases for availability checks of optional channel packages.
@@ -364,10 +366,11 @@ stop_image_gpg_agents
 rm -rf "$mount_root/etc/pacman.d/gnupg"
 
 # Write clean target /etc/pacman.conf without build-only [platform]/[local-cloud]
-# sections, preserving NoExtract for omarchy-boot-systemd's desktop UKI hooks so
-# future kernel updates use stock mkinitcpio with zz-omarchy-cloud.conf.
+# sections, preserving NoExtract for omarchy-boot-systemd's desktop UKI hooks and
+# snapper marker so omarchy-boot-backend returns 'none' and future kernel/settings
+# updates use stock mkinitcpio with zz-omarchy-cloud.conf.
 awk '/^\[(platform|local-cloud)\]$/ { skip = 1; next } /^\[/ { skip = 0 } !skip' "$channel_pacman_conf" |
-  sed '/^\[options\]/a NoExtract = etc/pacman.d/hooks/60-mkinitcpio-remove.hook etc/pacman.d/hooks/90-mkinitcpio-install.hook' \
+  sed "/^\[options\]/a NoExtract = $cloud_noextract" \
   >"$mount_root/etc/pacman.conf"
 
 # Write target mirrorlist pointing at the build channel's Omarchy mirror.
@@ -443,8 +446,8 @@ if [[ -f "$mount_root/usr/share/omarchy/install/helpers/image-target.sh" ]] &&
   stop_image_gpg_agents
   rm -rf "$mount_root/etc/pacman.d/gnupg"
   # Re-apply NoExtract on /etc/pacman.conf if post-install/pacman.sh rewrote it.
-  if [[ -f "$mount_root/etc/pacman.conf" ]] && ! grep -q '60-mkinitcpio-remove.hook' "$mount_root/etc/pacman.conf"; then
-    sed -i '/^\[options\]/a NoExtract = etc/pacman.d/hooks/60-mkinitcpio-remove.hook etc/pacman.d/hooks/90-mkinitcpio-install.hook' \
+  if [[ -f "$mount_root/etc/pacman.conf" ]] && ! grep -q '20-omarchy-boot' "$mount_root/etc/pacman.conf"; then
+    sed -i "/^\[options\]/a NoExtract = $cloud_noextract" \
       "$mount_root/etc/pacman.conf"
   fi
 else
@@ -464,13 +467,13 @@ MONITORS
 fi
 
 # Ensure non-interactive SSH commands (e.g. `gliff user@host`) have /usr/share/omarchy/bin
-# and OMARCHY_PATH via PAM environment (in case an older runtime omitted them).
+# and OMARCHY_PATH via PAM environment (aligned with install/config/ssh-command-path.sh).
 if [[ -f $mount_root/etc/security/pam_env.conf ]]; then
   if ! grep -q '/usr/share/omarchy/bin' "$mount_root/etc/security/pam_env.conf"; then
     cat >>"$mount_root/etc/security/pam_env.conf" <<'PAMENV'
 
 # Omarchy Tiny Cloud: expose Omarchy and gliff-server binaries to non-interactive SSH
-PATH DEFAULT=/usr/share/omarchy/bin:@{HOME}/.local/state/omarchy/agent-accounts/bin:@{HOME}/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/bin:@{HOME}/.local/bin
+PATH DEFAULT=@{HOME}/.local/state/omarchy/agent-accounts/bin:@{HOME}/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/share/omarchy/bin:@{HOME}/.local/bin
 PAMENV
   fi
   if ! grep -q '^OMARCHY_PATH[[:space:]]' "$mount_root/etc/security/pam_env.conf"; then
@@ -600,7 +603,7 @@ fi
 
 # Verify critical cloud modules are either built into the kernel or packed in the initramfs.
 initrd_listing=$(arch-chroot "$mount_root" lsinitcpio "/boot/initramfs-${image_pkgbase}.img")
-for req_mod in nvme ena virtio_blk virtio_net vkms "$OMARCHY_CLOUD_FS"; do
+for req_mod in nvme ena virtio_blk virtio_scsi virtio_net vkms "$OMARCHY_CLOUD_FS"; do
   mod_file=$(arch-chroot "$mount_root" modinfo -k "$image_kver" -F filename "$req_mod" 2>/dev/null | head -n1 || true)
   if [[ $mod_file == "(builtin)" ]]; then
     continue

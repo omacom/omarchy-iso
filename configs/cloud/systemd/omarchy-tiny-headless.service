@@ -4,8 +4,8 @@
 [Unit]
 Description=Omarchy Tiny Headless Hyprland Session (vkms)
 ConditionUser=!@system
-ConditionPathExists=/dev/dri/card0
-After=graphical-session-pre.target
+After=graphical-session-pre.target dbus.socket
+Requires=dbus.socket
 Conflicts=wayland-wm@hyprland.desktop.service
 
 [Service]
@@ -17,7 +17,7 @@ Environment=OMARCHY_TINY_HEADLESS=1
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 Environment=HYPRLAND_NO_RT=1
 Environment=GDK_SCALE=1
-Environment=PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
+Environment=PATH=%h/.local/state/omarchy/agent-accounts/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/share/omarchy/bin:%h/.local/bin
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/omarchy
 ExecStartPre=/usr/bin/touch %h/.local/state/omarchy/tiny
 ExecStart=/usr/bin/Hyprland

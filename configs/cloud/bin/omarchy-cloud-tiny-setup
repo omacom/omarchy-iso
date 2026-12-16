@@ -51,13 +51,33 @@ path_has_no_symlink_under() {
   return 0
 }
 
+# Create every missing directory component from base down to target owned by
+# uid:gid (GNU `install -d -o -g a/b/c` only chowns the leaf directory, which
+# would leave intermediate directories root-owned and break user writes).
+ensure_user_dir() {
+  local base="$1" target="$2" uid="$3" gid="$4"
+  path_has_no_symlink_under "$base" "$target" || return 1
+  local rel="${target#"$base"}"
+  rel="${rel#/}"
+  local cur="$base" part
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || continue
+    cur="$cur/$part"
+    if [[ ! -d $cur ]]; then
+      install -d -m 0755 -o "$uid" -g "$gid" "$cur"
+    fi
+  done
+}
+
 seed_skel_file() {
   local src="$1" dst="$2" uid="$3" gid="$4" mode="$5" home_base="$6"
   [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
   path_has_no_symlink_under "$home_base" "$dst" || return 0
   local parent
   parent=$(dirname -- "$dst")
-  install -d -m 0755 -o "$uid" -g "$gid" "$parent"
+  ensure_user_dir "$home_base" "$parent" "$uid" "$gid" || return 0
   install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
 }
 
@@ -68,7 +88,7 @@ seed_skel_dir_missing() {
   if [[ ! -e $dst && ! -L $dst ]]; then
     local parent
     parent=$(dirname -- "$dst")
-    install -d -m 0755 -o "$uid" -g "$gid" "$parent"
+    ensure_user_dir "$home_base" "$parent" "$uid" "$gid" || return 0
     cp -a "$src" "$dst"
     chown -Rh "$uid:$gid" "$dst"
     return 0
@@ -169,7 +189,7 @@ MONITORS
 
   # 3. Arm Tiny state for this user (never traverse symlinked .local/state ancestors).
   if path_has_no_symlink_under "$target_home" "$target_home/.local/state/omarchy/tiny"; then
-    install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"
+    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy" "$uid" "$gid"
     if [[ ! -e $target_home/.local/state/omarchy/tiny ]]; then
       install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
     fi
@@ -242,7 +262,7 @@ MONITORS
       default_theme="${default_theme#"$ROOT"}"
     fi
     if [[ -n $default_theme ]]; then
-      install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.config" "$target_home/.config/omarchy" "$target_home/.config/omarchy/current"
+      ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
       ln -sfn "$default_theme" "$target_home/.config/omarchy/current/theme"
       chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"
     fi

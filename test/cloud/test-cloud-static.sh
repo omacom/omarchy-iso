@@ -391,9 +391,9 @@ if (( uid_now >= 1000 && uid_now < 65534 )); then
   printf 'symancestordev:x:%s:%s:Symlink Ancestor Dev:/home/symancestordev:/bin/bash\n' "$uid_now" "$gid_now" >>"$TINY_ROOT/etc/passwd"
   OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
   if [[ -z $(find "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
-    pass "omarchy-cloud-tiny-setup never traverses symlinked .config or .local ancestor directories"
+    pass "omarchy-cloud-tiny-setup leaves external targets of symlinked .config and .local empty"
   else
-    fail "omarchy-cloud-tiny-setup wrote through symlinked .config or .local ancestor directories"
+    fail "omarchy-cloud-tiny-setup wrote into external targets of symlinked .config or .local"
   fi
 else
   skip "omarchy-cloud-tiny-setup chown test skipped for non-human UID $uid_now"

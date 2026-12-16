@@ -917,3 +917,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # Required status check rollup for branch rulesets. Uses !cancelled() so it
+  # runs when upstream jobs skip or fail (preventing docs-only and single-arch
+  # PRs from deadlocking) while superseded or cancelled runs end as cancelled
+  # instead of false failures.
+  result:
+    name: result
+    needs: [arches, build-x86_64, build-aarch64, install, free-space, provision, install-aarch64]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Check install test results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key)=\(.value.result)"' <<<"$NEEDS_JSON"
+          jq -e '
+            . as $n |
+            .arches.result == "success"
+            and (.arches.outputs.x86_64 | IN("true", "false"))
+            and (.arches.outputs.aarch64 | IN("true", "false"))
+            and all(to_entries[];
+              .value.result == "success"
+              or (.value.result == "skipped" and .key != "arches" and
+                  $n.arches.outputs[if (.key | contains("aarch64")) then "aarch64" else "x86_64" end] == "false")
+            )
+          ' >/dev/null <<<"$NEEDS_JSON" || { echo "::error::install test failed, was cancelled, or skipped a requested architecture"; exit 1; }

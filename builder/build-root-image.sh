@@ -991,6 +991,14 @@ sanitize_pacman_log() {
     "$log"
 }
 
+# Match mkarchiso's /usr/lib/clock-epoch so the installed system starts with
+# the same clock floor on first boot and dedup drops the duplicate live copy.
+stamp_clock_epoch() {
+  local target_root=$1
+  [[ -n ${SOURCE_DATE_EPOCH:-} ]] || return 0
+  (umask 022; touch -m -d "@$SOURCE_DATE_EPOCH" "$target_root/usr/lib/clock-epoch")
+}
+
 # Clamp entries created or modified during this build to SOURCE_DATE_EPOCH
 # before shrinking so build-time files and directories carry deterministic
 # mtimes without altering packaged files' .MTREE mtimes (pacman -Qkk).
@@ -1737,6 +1745,7 @@ join_prebuilt_boot_images() {
 join_stage_consumers
 join_prebuilt_boot_images "$stage"
 
+stamp_clock_epoch "$stage"
 clamp_root_mtimes "$stage" "$build_start_epoch"
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   touch -h -m -d "@$SOURCE_DATE_EPOCH" "$stage" "$stage_parent"

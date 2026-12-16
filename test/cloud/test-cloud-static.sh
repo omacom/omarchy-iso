@@ -302,6 +302,19 @@ if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SELF_ESC" --keep-users >/
 else
   fail "omarchy-cloud-seal followed symlink targeting home directory"
 fi
+for self_dir in .cache .ssh .local/share/keyrings; do
+  SEAL_DSELF="$WORK_DIR/seal-dself-${self_dir//\//-}"
+  mkdir -p "$SEAL_DSELF"/{etc,home/symuser/.local/share}
+  printf 'keep-home-file\n' >"$SEAL_DSELF/home/symuser/important.txt"
+  ln -sfn "$SEAL_DSELF/home/symuser" "$SEAL_DSELF/home/symuser/$self_dir"
+  printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_DSELF/etc/passwd"
+  if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DSELF" --keep-users >/dev/null 2>&1 &&
+     [[ -f "$SEAL_DSELF/home/symuser/important.txt" ]]; then
+    pass "omarchy-cloud-seal refuses $self_dir symlink resolving to home directory itself"
+  else
+    fail "omarchy-cloud-seal cleared home directory via $self_dir self-symlink"
+  fi
+done
 SEAL_DIR_ESC="$WORK_DIR/seal-dir-escape" SEAL_DIR_EXT="$WORK_DIR/seal-dir-external"
 mkdir -p "$SEAL_DIR_ESC"/{etc,home/symuser} "$SEAL_DIR_EXT"/{aws,cache}
 printf 'keep-aws\n' >"$SEAL_DIR_EXT/aws/credentials"

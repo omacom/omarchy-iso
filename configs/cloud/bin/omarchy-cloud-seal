@@ -123,7 +123,7 @@ safe_unlink_confined() {
 safe_clear_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
-  if ! resolved=$(resolve_confined "$base" "$dir"); then
+  if ! resolved=$(resolve_confined "$base" "$dir") || [[ $resolved == "$base" ]]; then
     refuse_escape "$base" "$dir"
     return 0
   fi
@@ -140,7 +140,7 @@ safe_clear_dir_confined() {
 safe_clear_cred_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
-  if ! resolved=$(resolve_confined "$base" "$dir"); then
+  if ! resolved=$(resolve_confined "$base" "$dir") || [[ $resolved == "$base" ]]; then
     refuse_escape "$base" "$dir"
     return 0
   fi
@@ -188,15 +188,22 @@ scrub_home_credentials() {
   fi
   [[ -d $resolved_home ]] || return 0
   if [[ -e "$resolved_home/.ssh" || -L "$resolved_home/.ssh" ]]; then
-    if ! ssh_dir=$(resolve_confined "$resolved_home" "$resolved_home/.ssh"); then
+    if ! ssh_dir=$(resolve_confined "$resolved_home" "$resolved_home/.ssh") || [[ $ssh_dir == "$resolved_home" ]]; then
       refuse_escape "$resolved_home" "$resolved_home/.ssh"
     elif [[ -d $ssh_dir ]]; then
+      local auth_keys_real=""
+      (( KEEP_AUTH_KEYS == 1 )) && [[ -e "$ssh_dir/authorized_keys" ]] && auth_keys_real=$(realpath -m -- "$ssh_dir/authorized_keys" 2>/dev/null || true)
       for ssh_entry in "$ssh_dir"/* "$ssh_dir"/.*; do
         [[ -e $ssh_entry || -L $ssh_entry ]] || continue
         case "${ssh_entry##*/}" in
         .|..) continue ;;
         authorized_keys) (( KEEP_AUTH_KEYS == 1 )) && continue ;;
         esac
+        if (( KEEP_AUTH_KEYS == 1 )) && [[ -n $auth_keys_real && -L $ssh_entry ]] &&
+           [[ $(realpath -m -- "$ssh_entry" 2>/dev/null || true) == "$auth_keys_real" ]]; then
+          run_cmd rm -f "$ssh_entry"
+          continue
+        fi
         safe_rm_confined "$resolved_home" "$ssh_entry"
       done
     fi

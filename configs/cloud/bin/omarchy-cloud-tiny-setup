@@ -50,6 +50,29 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
     fi
   fi
 
+  # Seed an unlocked passwordless GNOME keyring because headless cloud logins
+  # bypass greetd/PAM password unlock; prevents Chromium and other libsecret
+  # apps from prompting "Choose password for new keyring" on first launch.
+  if [[ ! -e $homedir/.local/share/keyrings/default ]]; then
+    install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.local" "$homedir/.local/share"
+    install -d -m 0700 -o "$uid" -g "$gid" "$homedir/.local/share/keyrings"
+    cat >"$homedir/.local/share/keyrings/Default_keyring.keyring" <<EOF
+[keyring]
+display-name=Default keyring
+ctime=$(date +%s)
+mtime=0
+lock-on-idle=false
+lock-after=false
+EOF
+    printf 'Default_keyring' >"$homedir/.local/share/keyrings/default"
+    chown "$uid:$gid" \
+      "$homedir/.local/share/keyrings/Default_keyring.keyring" \
+      "$homedir/.local/share/keyrings/default"
+    chmod 0600 \
+      "$homedir/.local/share/keyrings/Default_keyring.keyring" \
+      "$homedir/.local/share/keyrings/default"
+  fi
+
   # Enable linger so omarchy-tiny-headless.service stays up without an interactive login.
   if command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$username" || touch "/var/lib/systemd/linger/$username"

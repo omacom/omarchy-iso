@@ -481,6 +481,24 @@ PAMENV
   fi
 fi
 
+# Seed an unlocked passwordless GNOME keyring in /etc/skel so users created via
+# cloud-init or useradd on headless cloud VMs (no greetd/PAM password login)
+# do not get a "Choose password for new keyring" dialog from Chromium/libsecret.
+install -d -m 0755 "$mount_root/etc/skel/.local" "$mount_root/etc/skel/.local/share"
+install -d -m 0700 "$mount_root/etc/skel/.local/share/keyrings"
+cat >"$mount_root/etc/skel/.local/share/keyrings/Default_keyring.keyring" <<'KEYRING'
+[keyring]
+display-name=Default keyring
+ctime=0
+mtime=0
+lock-on-idle=false
+lock-after=false
+KEYRING
+printf 'Default_keyring' >"$mount_root/etc/skel/.local/share/keyrings/default"
+chmod 0600 \
+  "$mount_root/etc/skel/.local/share/keyrings/Default_keyring.keyring" \
+  "$mount_root/etc/skel/.local/share/keyrings/default"
+
 # Wire headless Omarchy Tiny user service: prefer upstream Omarchy's unit when
 # present, otherwise install the fallback unit from configs/cloud/systemd/.
 upstream_tiny_unit=""

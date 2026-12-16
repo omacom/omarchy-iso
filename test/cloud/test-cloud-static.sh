@@ -243,6 +243,8 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
   assert_not_grep "fallback omarchy-tiny-headless.service avoids silent ConditionPathExists race" 'ConditionPathExists=/dev/dri/card0' "$CLOUD_CFG/systemd/omarchy-tiny-headless.service"
   # shellcheck disable=SC2016 # regex intentionally matches literal $PATH / ${PATH
   assert_grep "environment.d preserves mise/local user PATH entries" 'mise/shims|\$PATH|\$\{PATH' "$CLOUD_CFG/environment.d/50-omarchy-cloud.conf"
+  assert_grep "omarchy-cloud-tiny-setup seeds unlocked passwordless default keyring" 'Default_keyring\.keyring' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  assert_grep "builder seeds unlocked passwordless default keyring in /etc/skel" 'etc/skel/\.local/share/keyrings/Default_keyring\.keyring' "$BUILD_SH"
 fi
 
 echo "=== 5. CLI --dry-run & functional contract tests ==="

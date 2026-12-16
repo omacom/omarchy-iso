@@ -36,12 +36,20 @@ fi
 export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
 export OMARCHY_CLOUD=1
 export OMARCHY_CLOUD_OUTPUT="${OMARCHY_CLOUD_OUTPUT:-Virtual-1}"
+# Compatibility shim for runtimes predating standalone cloud.lua (omarchy#23428):
+# fall back to Tiny markers so Hyprland stays headless instead of launching full desktop autostart.
+legacy_tiny=0
+if [[ ! -f "$OMARCHY_PATH/default/hypr/cloud.lua" && -f "$OMARCHY_PATH/default/hypr/tiny.lua" ]]; then
+  export OMARCHY_TINY=1
+  legacy_tiny=1
+fi
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [[ -d $runtime_dir || -w $(dirname -- "$runtime_dir") ]]; then
   mkdir -p "$runtime_dir" 2>/dev/null || true
   if [[ -d $runtime_dir && -w $runtime_dir ]]; then
     export XDG_RUNTIME_DIR="$runtime_dir"
     touch "$runtime_dir/omarchy-cloud" "$runtime_dir/omarchy-cloud-headless" 2>/dev/null || true
+    (( legacy_tiny == 1 )) && touch "$runtime_dir/omarchy-tiny" "$runtime_dir/omarchy-tiny-headless" 2>/dev/null || true
   fi
 fi
 

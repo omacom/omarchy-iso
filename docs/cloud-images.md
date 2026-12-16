@@ -55,7 +55,7 @@ Pass `--sign` to sign emitted artifacts with `bin/omarchy-iso-sign`.
   release/omarchy-cloud-<ver>-x86_64.raw
 ```
 
-Uploads to S3, imports the snapshot via `ec2 import-snapshot` (requires the AWS `vmimport` IAM service role in the target account), registers a UEFI/ENA/IMDSv2 AMI, optionally copies to additional Regions, and cleans up the S3 staging object (and any failed/unregistered snapshot) on exit. Add `--public` for public launch permission or `--encrypted` for encrypted private AMIs.
+Uploads to S3 under a unique per-run key, imports the snapshot via `ec2 import-snapshot` (requires the AWS `vmimport` IAM service role in the target account), registers a UEFI/ENA/IMDSv2 AMI, optionally copies to additional Regions, and removes the staged S3 object (including its exact object version in versioned buckets) on exit. If `register-image` fails, the orphaned snapshot is deleted; once an AMI is registered, its backing snapshot is retained and any later copy/promotion failure lists already-created AMIs for manual recovery. Add `--public` for public launch permission or `--encrypted` for encrypted private AMIs.
 
 ### Google Compute Engine (GCP)
 
@@ -67,7 +67,7 @@ Uploads to S3, imports the snapshot via `ec2 import-snapshot` (requires the AWS 
   release/omarchy-cloud-<ver>-x86_64-gcp.tar.gz
 ```
 
-Uploads with `--if-generation-match=0`, registers a Compute Engine image with `UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`, and removes the exact uploaded GCS generation on exit when `--delete-gcs-object` is set.
+Uploads with `--if-generation-match=0 --print-created-message`, registers a Compute Engine image with `UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`, and removes the exact created GCS generation on exit when `--delete-gcs-object` is set.
 
 ### Azure Gen 2 & UEFI qcow2 clouds
 
@@ -86,7 +86,7 @@ Before snapshotting a customized VM into a reusable image, close other interacti
 
 ```bash
 # Option A: remove temporary build user and power off cleanly
-sudo systemd-run --unit=omarchy-seal /bin/sh -c 'omarchy-cloud-seal --remove-user <build-user> && poweroff'
+sudo systemd-run --collect --unit=omarchy-seal /bin/sh -c 'omarchy-cloud-seal --remove-user <build-user> && poweroff'
 
 # Option B: seal while keeping existing human users (scrubs known credential stores)
 unset HISTFILE && sudo omarchy-cloud-seal --keep-users && sudo poweroff

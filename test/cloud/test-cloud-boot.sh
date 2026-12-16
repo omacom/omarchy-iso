@@ -64,6 +64,18 @@ done
 [[ -n $IMAGE && -f $IMAGE ]] || { usage >&2; exit 1; }
 [[ $STORAGE =~ ^(virtio|nvme|scsi)$ ]] || die "invalid --storage: $STORAGE"
 [[ $VGA_MODE =~ ^(none|virtio)$ ]] || die "invalid --vga: $VGA_MODE"
+for opt_pair in "grow-gib:$GROW_GIB" "memory:$MEMORY_MB" "cpus:$CPUS" "boot-timeout:$BOOT_TIMEOUT" "cloud-timeout:$CLOUD_TIMEOUT"; do
+  opt_name="${opt_pair%%:*}"; opt_val="${opt_pair#*:}"
+  [[ $opt_val =~ ^[0-9]+$ ]] || die "invalid --$opt_name: $opt_val"
+done
+GROW_GIB=$((10#$GROW_GIB)); MEMORY_MB=$((10#$MEMORY_MB)); CPUS=$((10#$CPUS))
+BOOT_TIMEOUT=$((10#$BOOT_TIMEOUT)); CLOUD_TIMEOUT=$((10#$CLOUD_TIMEOUT))
+(( MEMORY_MB >= 512 && CPUS >= 1 && BOOT_TIMEOUT >= 10 && CLOUD_TIMEOUT >= 10 )) || die "numeric option out of valid range"
+if [[ -n $SSH_PORT ]]; then
+  [[ $SSH_PORT =~ ^[0-9]+$ ]] || die "invalid --ssh-port: $SSH_PORT"
+  SSH_PORT=$((10#$SSH_PORT))
+  (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || die "invalid --ssh-port: $SSH_PORT"
+fi
 IMAGE=$(realpath "$IMAGE")
 
 if [[ -z $ARCH ]]; then
@@ -116,7 +128,11 @@ else
   QEMU_ARGS+=(-machine "virt" -cpu "max")
   [[ -r /dev/kvm && -w /dev/kvm && $(uname -m) == aarch64 ]] && QEMU_ARGS+=(-accel kvm)
 fi
-[[ $VGA_MODE == virtio ]] && QEMU_ARGS+=(-device "virtio-vga")
+if [[ $VGA_MODE == virtio ]]; then
+  QEMU_ARGS+=(-device "virtio-vga")
+else
+  QEMU_ARGS+=(-vga none)
+fi
 
 case "$STORAGE" in
 virtio) QEMU_ARGS+=(-drive "if=virtio,file=$OVERLAY,format=qcow2") ;;
@@ -226,6 +242,10 @@ for _ in $(seq 1 30); do
       if jq -e '.[] | select(.name == "Virtual-1" and .width == 1920 and .height == 1080)' <<<"$mons" >/dev/null 2>&1; then
         if jq -e '.[] | select(.name == "Unknown-1")' <<<"$mons" >/dev/null 2>&1; then
           echo "unexpected Unknown-1 monitor present" >&2
+          exit 1
+        fi
+        if pgrep -u "$(id -u)" -x quickshell >/dev/null 2>&1; then
+          echo "unexpected desktop quickshell running in Cloud headless session" >&2
           exit 1
         fi
         for sub in protocols outputs permissions; do

@@ -73,6 +73,7 @@ done
 
 [[ -n $INPUT_RAW ]] || { usage >&2; exit 1; }
 [[ -f $INPUT_RAW ]] || die "input raw image not found: $INPUT_RAW"
+ZSTD_LEVEL=$((10#$ZSTD_LEVEL))
 (( ZSTD_LEVEL >= 1 && ZSTD_LEVEL <= 19 )) || die "--compression-level must be 1-19"
 
 INPUT_RAW=$(realpath "$INPUT_RAW")

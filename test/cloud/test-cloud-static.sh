@@ -183,9 +183,10 @@ else
   skip "omarchy-cloud-setup fake-root test skipped for non-human UID $uid_now"
 fi
 
-# 3b. Concurrent theme init serialization & runtime markers in omarchy-cloud-exec (even if theme-set reopens FD 9)
+# 3b. Concurrent theme init serialization, runtime markers, and cloud.lua / legacy tiny.lua compatibility in omarchy-cloud-exec
 RACE_HOME="$WORK_DIR/race-home" RACE_RT="$WORK_DIR/race-rt" RACE_OM="$WORK_DIR/race-om" RACE_LOG="$WORK_DIR/race.log"
-mkdir -p "$RACE_HOME" "$RACE_RT" "$RACE_OM/bin"
+mkdir -p "$RACE_HOME" "$RACE_RT" "$RACE_OM/bin" "$RACE_OM/default/hypr"
+touch "$RACE_OM/default/hypr/cloud.lua" "$RACE_OM/default/hypr/tiny.lua"
 printf '#!/bin/bash\necho tokyo-night\n' >"$RACE_OM/bin/omarchy-theme-default"
 cat >"$RACE_OM/bin/omarchy-theme-set" <<'MOCK'
 #!/bin/bash
@@ -202,20 +203,39 @@ p1=$!
 HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" RACE_LOG="$RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-exec" true &
 p2=$!
 wait "$p1" && wait "$p2"
+cloud_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
 if [[ $(wc -l <"$RACE_LOG" | tr -d ' ') == "1" && $(<"$RACE_HOME/.local/state/omarchy/current/theme.name") == "tokyo-night" &&
-      -f "$RACE_RT/omarchy-cloud" && -f "$RACE_RT/omarchy-cloud-headless" ]]; then
-  pass "omarchy-cloud-exec serializes concurrent theme init via FD 7 and creates cloud runtime markers"
+      -f "$RACE_RT/omarchy-cloud" && -f "$RACE_RT/omarchy-cloud-headless" && ! -e "$RACE_RT/omarchy-tiny" && $cloud_env == "1:" ]]; then
+  pass "omarchy-cloud-exec serializes concurrent theme init via FD 7 and runs pure Cloud mode when cloud.lua exists"
 else
-  fail "concurrent theme init race or missing cloud runtime markers detected"
+  fail "omarchy-cloud-exec native cloud.lua mode check failed (env=$cloud_env)"
+fi
+LEGACY_RT="$WORK_DIR/legacy-rt" LEGACY_OM="$WORK_DIR/legacy-om"
+mkdir -p "$LEGACY_RT" "$LEGACY_OM/default/hypr"
+touch "$LEGACY_OM/default/hypr/tiny.lua"
+legacy_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$LEGACY_RT" OMARCHY_PATH="$LEGACY_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
+if [[ $legacy_env == "1:1" && -f "$LEGACY_RT/omarchy-cloud" && -f "$LEGACY_RT/omarchy-tiny" ]]; then
+  pass "omarchy-cloud-exec activates legacy OMARCHY_TINY=1 fallback when runtime lacks cloud.lua"
+else
+  fail "omarchy-cloud-exec legacy fallback failed (env=$legacy_env)"
 fi
 
-# 3c. omarchy-cloud-seal (requires --keep-users or --remove-user, rejects --root+--remove-user, scrubs known credential stores)
+# 3c. omarchy-cloud-seal (guards, --root validation, symlink confinement, sudoers/cloud-init/dhcpcd/journal & credential scrub)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config/gh}
+SEAL_EXT="$WORK_DIR/seal-external"
+mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config/gh,home/symuser} "$SEAL_EXT"/{ssh,aws,cache}
+printf 'keep-ssh\n' >"$SEAL_EXT/ssh/secret_key"
+printf 'keep-aws\n' >"$SEAL_EXT/aws/credentials"
+printf 'keep-cache\n' >"$SEAL_EXT/cache/file"
+ln -sfn "$SEAL_EXT/ssh" "$SEAL_ROOT/home/symuser/.ssh"
+ln -sfn "$SEAL_EXT/aws" "$SEAL_ROOT/home/symuser/.aws"
+ln -sfn "$SEAL_EXT/cache" "$SEAL_ROOT/home/symuser/.cache"
 printf 'abcd\n' >"$SEAL_ROOT/etc/machine-id"
-touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" \
+touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" \
+  "$SEAL_ROOT/etc/sudoers.d/90-cloud-init-users" "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" \
   "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" \
-  "$SEAL_ROOT/var/lib/waagent/provisioned" "$SEAL_ROOT/var/lib/systemd/linger/omarchy" \
+  "$SEAL_ROOT/var/lib/waagent/provisioned" "$SEAL_ROOT/var/lib/dhcpcd/duid" "$SEAL_ROOT/var/lib/systemd/linger/omarchy" \
+  "$SEAL_ROOT/var/log/cloud-init.log" "$SEAL_ROOT/var/log/cloud-init-output.log" "$SEAL_ROOT/var/log/journal/abc/system.journal" \
   "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/root/.ssh/custom_key" \
   "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" "$SEAL_ROOT/root/.netrc" \
   "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" \
@@ -223,11 +243,13 @@ touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/systemd/network/
   "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" \
   "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
   "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml"
-printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\nnohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
+printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\nsymuser:x:1002:1002::/home/symuser:/bin/bash\nnohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
 if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1 &&
    ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --remove-user omarchy --dry-run >/dev/null 2>&1; then
-  pass "omarchy-cloud-seal refuses unacknowledged retained users and --root (including /) with --remove-user"
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --remove-user omarchy --dry-run >/dev/null 2>&1 &&
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --keep-users --dry-run >/dev/null 2>&1 &&
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$WORK_DIR/nonexistent-root" --dry-run >/dev/null 2>&1; then
+  pass "omarchy-cloud-seal rejects unacknowledged users, --root /, nonexistent --root, and --root+--remove-user"
 else
   fail "omarchy-cloud-seal did not enforce user-retention / --root guards"
 fi
@@ -241,18 +263,21 @@ else
 fi
 "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
-   [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" ]] &&
-   [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" && ! -e "$SEAL_ROOT/var/lib/waagent/provisioned" ]] &&
-   [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" && ! -e "$SEAL_ROOT/root/.ssh/custom_key" ]] &&
-   [[ ! -e "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/root/.netrc" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/sudoers.d/90-cloud-init-users" && ! -e "$SEAL_ROOT/var/lib/dhcpcd/duid" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/log/cloud-init.log" && ! -e "$SEAL_ROOT/var/log/cloud-init-output.log" && ! -e "$SEAL_ROOT/var/log/journal/abc" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" && ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/waagent/provisioned" && ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" ]] &&
+   [[ ! -e "$SEAL_ROOT/root/.ssh/custom_key" && ! -e "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/root/.netrc" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" && ! -e "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.docker/config.json" && ! -e "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml" ]] &&
+   [[ -f "$SEAL_EXT/ssh/secret_key" && -f "$SEAL_EXT/aws/credentials" && -f "$SEAL_EXT/cache/file" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]]; then
-  pass "omarchy-cloud-seal scrubs root & user known credential stores (SSH, keyrings, Docker, Pi, AWS SSO, gh) and re-arms keyring"
+  pass "omarchy-cloud-seal scrubs sudoers/cloud-init/dhcpcd/journal & credentials without traversing symlinked dirs"
 else
-  fail "omarchy-cloud-seal left stale instance or credential state"
+  fail "omarchy-cloud-seal left stale state or traversed symlinked external targets"
 fi
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
@@ -335,7 +360,7 @@ fi
 # 4b. omarchy-cloud-export real gcp + raw.zst + GPT relocation + checksum rejection
 EXPORT_BIN="$REPO_ROOT/bin/omarchy-cloud-export"
 OUT_DIR="$WORK_DIR/exports"
-"$EXPORT_BIN" --formats gcp,raw.zst --fast --output-dir "$OUT_DIR" "$RAW_X86" >/dev/null
+"$EXPORT_BIN" --formats gcp,raw.zst --compression-level 08 --output-dir "$OUT_DIR" "$RAW_X86" >/dev/null
 GCP_TAR="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64-gcp.tar.gz"
 ZST_IMG="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64.raw.zst"
 if (cd "$OUT_DIR" && sha256sum -c "$(basename "$GCP_TAR").sha256" "$(basename "$ZST_IMG").sha256" >/dev/null); then
@@ -383,6 +408,7 @@ echo "CALL: $*" >>"$MOCK_AWS_LOG"
 case "$*" in
 *"ec2 describe-images"*"--owners self"*) [[ ${MOCK_MODE:-ok} == dup ]] && echo "ami-existing" || echo "" ;;
 *"s3 cp"*) [[ ${MOCK_MODE:-ok} == s3fail ]] && exit 1 || exit 0 ;;
+*"s3api head-object"*) [[ ${MOCK_MODE:-ok} == versioned ]] && echo "ver-987654" || echo "None" ;;
 *"ec2 import-snapshot"*) echo "import-snap-123" ;;
 *"ec2 describe-import-snapshot-tasks"*)
   if [[ ${MOCK_MODE:-ok} == pollfail ]]; then echo "Throttling" >&2; exit 1
@@ -443,7 +469,16 @@ else
   fail "aws unexpected status poll check"
 fi
 
-# 4d. omarchy-cloud-publish-gcp (--dry-run & mocked generation-scoped cleanup)
+: >"$MOCK_AWS_LOG"
+if PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=versioned OMARCHY_AWS_POLL_INTERVAL=0 \
+     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null &&
+   grep -q "s3api delete-object --bucket test-bucket --key .* --version-id ver-987654" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws deletes exact object version in versioned S3 buckets"
+else
+  fail "aws versioned S3 cleanup failed"
+fi
+
+# 4d. omarchy-cloud-publish-gcp (--dry-run, duplicate check & mocked created-message generation cleanup)
 GCP_BIN="$REPO_ROOT/bin/omarchy-cloud-publish-gcp"
 gcp_dry=$("$GCP_BIN" --dry-run --bucket test-bucket --public --delete-gcs-object "$GCP_TAR")
 if grep -q "UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE" <<<"$gcp_dry"; then
@@ -457,26 +492,41 @@ cat >"$MOCK_GCP/gcloud" <<'MOCK'
 #!/bin/bash
 echo "CALL: $*" >>"$MOCK_GCP_LOG"
 case "$*" in
-*"storage objects describe"*) echo "1734321000123" ;;
+*"compute images describe"*) [[ ${MOCK_GCP_MODE:-ok} == dup ]] && exit 0 || exit 1 ;;
+*"storage cp"*)
+  dst="${*: -1}"
+  echo "Created: ${dst}#1734321000123"
+  exit 0 ;;
 *"compute images create"*) exit 1 ;;
 *) exit 0 ;;
 esac
 MOCK
 chmod +x "$MOCK_GCP/gcloud"
 : >"$MOCK_GCP_LOG"
+if ! PATH="$MOCK_GCP:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" MOCK_GCP_MODE=dup "$GCP_BIN" --bucket test-bucket "$GCP_TAR" >/dev/null 2>&1 &&
+   ! grep -q "storage cp" "$MOCK_GCP_LOG"; then
+  pass "omarchy-cloud-publish-gcp rejects duplicate image before uploading"
+else
+  fail "gcp duplicate check"
+fi
+: >"$MOCK_GCP_LOG"
 if ! PATH="$MOCK_GCP:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" "$GCP_BIN" --bucket test-bucket --delete-gcs-object "$GCP_TAR" >/dev/null 2>&1 &&
-   grep -q -- "--if-generation-match=0" "$MOCK_GCP_LOG" && grep -q "storage rm .*#1734321000123" "$MOCK_GCP_LOG"; then
-  pass "omarchy-cloud-publish-gcp uploads with --if-generation-match=0 and deletes exact generation on failure"
+   grep -q -- "--if-generation-match=0 --print-created-message" "$MOCK_GCP_LOG" &&
+   grep -q "storage rm .*#1734321000123" "$MOCK_GCP_LOG" &&
+   ! grep -q "storage objects describe" "$MOCK_GCP_LOG"; then
+  pass "omarchy-cloud-publish-gcp captures created generation directly from cp and deletes exact generation on failure"
 else
   fail "gcp cleanup"
 fi
 
-# 4e. test-cloud-boot.sh --dry-run
+# 4e. test-cloud-boot.sh --dry-run (VGA selection & numeric validation)
 BOOT_BIN="$REPO_ROOT/test/cloud/test-cloud-boot.sh"
 boot_x86=$("$BOOT_BIN" --dry-run --storage nvme --vga virtio "$RAW_X86")
-boot_arm=$("$BOOT_BIN" --dry-run --storage scsi "$RAW_ARM")
-if grep -q "qemu-system-x86_64" <<<"$boot_x86" && grep -q "qemu-system-aarch64" <<<"$boot_arm"; then
-  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio & aarch64 scsi)"
+boot_arm=$("$BOOT_BIN" --dry-run --storage scsi --vga none --memory 04096 "$RAW_ARM")
+if grep -q "qemu-system-x86_64" <<<"$boot_x86" && grep -q -- "-device virtio-vga" <<<"$boot_x86" &&
+   grep -q "qemu-system-aarch64" <<<"$boot_arm" && grep -q -- "-vga none" <<<"$boot_arm" &&
+   ! "$BOOT_BIN" --dry-run --cpus 0 "$RAW_X86" >/dev/null 2>&1; then
+  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio, aarch64 scsi+-vga none, octal-safe & range validation)"
 else
   fail "test-cloud-boot.sh --dry-run"
 fi

@@ -17,18 +17,25 @@ pass --keep-users to explicitly acknowledge sealing with retained human users.
 EOF
 }
 
-REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" HAS_ROOT=0 DRY_RUN=0
+REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" ROOT_RAW="" HAS_ROOT=0 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --remove-user) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }; REMOVE_USERS+=("$2"); shift 2 ;;
   --keep-users) KEEP_USERS=1; shift ;;
   --keep-authorized-keys) KEEP_AUTH_KEYS=1; shift ;;
-  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT="${2%/}"; HAS_ROOT=1; shift 2 ;;
+  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT_RAW="$2"; HAS_ROOT=1; shift 2 ;;
   --dry-run) DRY_RUN=1; shift ;;
   -h|--help) usage; exit 0 ;;
   *) echo "Error: unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+if (( HAS_ROOT == 1 )); then
+  [[ -d $ROOT_RAW ]] || { echo "Error: --root directory not found: $ROOT_RAW" >&2; exit 1; }
+  ROOT=$(cd -- "$ROOT_RAW" && pwd -P)
+  [[ $ROOT != "/" ]] || { echo "Error: --root cannot target the live root filesystem '/'" >&2; exit 1; }
+  [[ -f "${ROOT}/etc/passwd" ]] || { echo "Error: --root does not look like a Linux rootfs (missing ${ROOT}/etc/passwd)" >&2; exit 1; }
+fi
 
 (( HAS_ROOT == 1 || EUID == 0 || DRY_RUN == 1 )) || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
 if (( HAS_ROOT == 1 && ${#REMOVE_USERS[@]} > 0 )); then
@@ -68,10 +75,45 @@ run_cmd() {
   fi
 }
 
+no_symlink_under() {
+  local base="$1" target="$2" cur="$1" rel part
+  [[ -d $base && ! -L $base ]] || return 1
+  [[ $target == "$base" || $target == "${base%/}/"* ]] || return 1
+  rel="${target#"$base"}"; rel="${rel#/}"
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"$rel"
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || continue
+    [[ $part != "." && $part != ".." ]] || return 1
+    cur="${cur%/}/$part"
+    [[ ! -L $cur ]] || return 1
+  done
+}
+
+safe_rm_under() {
+  local base="$1" target="$2" parent
+  [[ -e $target || -L $target ]] || return 0
+  parent=$(dirname -- "$target")
+  no_symlink_under "$base" "$parent" || return 0
+  run_cmd rm -rf "$target"
+}
+
+safe_clear_dir_under() {
+  local base="$1" dir="$2" entry
+  [[ -d $dir && ! -L $dir ]] || return 0
+  no_symlink_under "$base" "$dir" || return 0
+  for entry in "$dir"/* "$dir"/.*; do
+    [[ -e $entry || -L $entry ]] || continue
+    case "${entry##*/}" in .|..) continue ;; esac
+    run_cmd rm -rf "$entry"
+  done
+}
+
 scrub_home_credentials() {
-  local home="$1"
-  [[ -d $home ]] || return 0
-  if [[ -d "$home/.ssh" ]]; then
+  local root_base="${ROOT:-/}" home="$1"
+  [[ -d $home && ! -L $home ]] || return 0
+  no_symlink_under "$root_base" "$home" || return 0
+  if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]] && no_symlink_under "$home" "$home/.ssh"; then
     local ssh_entry
     for ssh_entry in "$home/.ssh"/* "$home/.ssh"/.*; do
       [[ -e $ssh_entry || -L $ssh_entry ]] || continue
@@ -82,22 +124,19 @@ scrub_home_credentials() {
       run_cmd rm -rf "$ssh_entry"
     done
   fi
-  local stores=(
-    "$home/.local/share/keyrings"/*
-    "$home/.gnupg"
-    "$home/.git-credentials" "$home/.netrc"
-    "$home/.aws/credentials" "$home/.aws/login" "$home/.aws/sso" "$home/.aws/cli"
-    "$home/.docker/config.json"
-    "$home/.pi/agent/auth.json"
-    "$home/.claude/.credentials.json"
-    "$home/.codex/auth.json"
-    "$home/.config/gh/hosts.yml"
-    "$home/.config/gcloud"
-    "$home/.config/google-chrome" "$home/.config/chromium"
-    "$home/.bash_history" "$home/.zsh_history"
-    "$home/.cache"/*
-  )
-  (( ${#stores[@]} > 0 )) && run_cmd rm -rf "${stores[@]}"
+  safe_clear_dir_under "$home" "$home/.local/share/keyrings"
+  safe_clear_dir_under "$home" "$home/.cache"
+  local rel
+  for rel in \
+    .gnupg .git-credentials .netrc \
+    .aws/credentials .aws/login .aws/sso .aws/cli \
+    .docker/config.json \
+    .pi/agent/auth.json .claude/.credentials.json .codex/auth.json \
+    .config/gh/hosts.yml .config/gcloud \
+    .config/google-chrome .config/chromium \
+    .bash_history .zsh_history; do
+    safe_rm_under "$home" "$home/$rel"
+  done
 }
 
 # 1. Stop services that would rewrite cleared state on shutdown.
@@ -123,11 +162,12 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   fi
 done
 
-# 3. Clean cloud-init state, logs, seeds, and generated network configs.
+# 3. Clean cloud-init state, logs, seeds, and generated network/SSH/sudo configs.
 if (( HAS_ROOT == 0 )) && command -v cloud-init >/dev/null 2>&1; then
-  run_cmd cloud-init clean --logs --seed --configs network
+  run_cmd cloud-init clean --logs --seed --configs all
 else
-  run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init"
+  run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init" \
+    "${ROOT}/var/log/cloud-init.log" "${ROOT}/var/log/cloud-init-output.log"
   run_cmd mkdir -p "${ROOT}/var/lib/cloud"
 fi
 shopt -s nullglob
@@ -137,6 +177,8 @@ net_files=(
   "${ROOT}/run/systemd/network/10-cloud-init-"*.network
   "${ROOT}/run/systemd/network/10-cloud-init-"*.netdev
   "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
+  "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
+  "${ROOT}/etc/sudoers.d/90-cloud-init-users"
 )
 (( ${#net_files[@]} > 0 )) && run_cmd rm -f "${net_files[@]}"
 
@@ -150,16 +192,21 @@ if [[ -r "${ROOT}/etc/passwd" ]]; then
   done <"${ROOT}/etc/passwd"
 fi
 
-# 5. Clear SSH host keys, Tailscale/waagent/linger state, stamps, random seeds, tmp.
+# 5. Clear SSH host keys, Tailscale/waagent/dhcpcd/linger state, journals, random seeds, tmp.
 clear_globs=(
   "${ROOT}/etc/ssh/ssh_host_"*
   "${ROOT}/var/lib/tailscale"/*
   "${ROOT}/var/lib/waagent"/*
+  "${ROOT}/var/lib/dhcpcd"/*
   "${ROOT}/var/lib/systemd/linger"/*
+  "${ROOT}/var/log/journal"/*
   "${ROOT}/tmp"/* "${ROOT}/var/tmp"/*
 )
 shopt -u nullglob
 (( ${#clear_globs[@]} > 0 )) && run_cmd rm -rf "${clear_globs[@]}"
+if (( HAS_ROOT == 0 )) && command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  run_cmd journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
+fi
 run_cmd rm -rf "${ROOT}/boot/loader/random-seed" "${ROOT}/var/lib/systemd/random-seed" "${ROOT}/var/lib/dbus/machine-id"
 
 # 6. Reset pacman keyring and re-arm deferred per-instance keyring provisioning.

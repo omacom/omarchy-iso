@@ -1,7 +1,7 @@
 #!/bin/bash
-# Build a generic, reproducible UEFI GPT Omarchy Tiny Cloud disk image
+# Build a generic, deterministic UEFI GPT Omarchy Tiny Cloud disk image
 # (disk.raw) for x86_64 or aarch64, ready to export to AWS AMI, GCP,
-# Hetzner/OVH qcow2, and Azure VHD.
+# Azure Gen 2 VHD, and UEFI qcow2/raw clouds (OpenStack/OVH, Proxmox, Hetzner ARM64).
 
 set -euo pipefail
 
@@ -333,6 +333,16 @@ fi
 DOCKER=(docker)
 if ! docker version &>/dev/null; then
   DOCKER=(sudo docker)
+fi
+
+# Preflight cross-architecture execution when building aarch64 on a non-ARM host.
+HOST_ARCH=$(uname -m)
+if [[ $OMARCHY_ARCH == aarch64 && $HOST_ARCH != aarch64 && $HOST_ARCH != arm64 ]]; then
+  if ! "${DOCKER[@]}" run --rm "${CONTAINER_PLATFORM_ARGS[@]}" "$CONTAINER_IMAGE" /usr/bin/true >/dev/null 2>&1; then
+    echo "Error: cannot execute linux/arm64 container binaries on host architecture '$HOST_ARCH'." >&2
+    echo "Build on a native ARM64 host or install/register qemu-user-static with binfmt_misc." >&2
+    exit 1
+  fi
 fi
 
 "${DOCKER[@]}" run "${CONTAINER_PLATFORM_ARGS[@]}" "${DOCKER_ARGS[@]}" "$CONTAINER_IMAGE" "/$BUILD_SCRIPT"

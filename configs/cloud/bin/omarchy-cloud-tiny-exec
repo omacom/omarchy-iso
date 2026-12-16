@@ -1,0 +1,55 @@
+#!/bin/bash
+# Pin AQ_DRM_DEVICES to the vkms DRM card before launching headless Hyprland
+# so UEFI simpledrm (simple-framebuffer) or virtual VGA devices (e.g. Unknown-1
+# on AWS EC2 / QEMU virtio-vga) are never selected as the compositor output.
+
+set -euo pipefail
+
+resolve_vkms_card() {
+  local target card dev_path
+  if [[ -e /dev/dri/vkms ]]; then
+    target=$(readlink -f /dev/dri/vkms 2>/dev/null || true)
+    if [[ -c $target ]]; then
+      printf '%s\n' "$target"
+      return 0
+    fi
+  fi
+
+  for card in /sys/class/drm/card[0-9]*; do
+    [[ $card =~ ^/sys/class/drm/card[0-9]+$ ]] || continue
+    [[ -L "$card/device" ]] || continue
+    dev_path=$(readlink -f "$card/device" 2>/dev/null || true)
+    case "$dev_path" in
+    */vkms|*/vkms.*)
+      target="/dev/dri/${card##*/}"
+      if [[ -c $target ]]; then
+        printf '%s\n' "$target"
+        return 0
+      fi
+      ;;
+    esac
+  done
+  return 1
+}
+
+if [[ -z ${AQ_DRM_DEVICES:-} || ${AQ_DRM_DEVICES:-} == "/dev/dri/vkms" ]]; then
+  vkms_card=""
+  for _ in $(seq 1 25); do
+    if vkms_card=$(resolve_vkms_card); then
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ -n $vkms_card ]]; then
+    export AQ_DRM_DEVICES="$vkms_card"
+  elif [[ -e /dev/dri/vkms ]]; then
+    export AQ_DRM_DEVICES="/dev/dri/vkms"
+  fi
+fi
+
+if (( $# == 0 )); then
+  echo "Usage: omarchy-cloud-tiny-exec <command> [args...]" >&2
+  exit 1
+fi
+
+exec "$@"

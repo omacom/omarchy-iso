@@ -9,7 +9,8 @@ usage() {
   cat <<'EOF'
 Usage: test-cloud-inspect.sh <image.raw>
 
-Verify partition layout, UEFI bootloader, initramfs cloud modules, and machine
+Verify partition layout, UEFI bootloader and kernel architecture, boot
+identifiers, initramfs required-driver matrix, service enablement, and machine
 identity hygiene of a built Omarchy Tiny Cloud raw disk image (read-only).
 EOF
 }
@@ -23,6 +24,8 @@ IMAGE="${1:-}"
 [[ -n $IMAGE ]] || { usage >&2; exit 1; }
 [[ -f $IMAGE ]] || { echo "FAIL: image not found: $IMAGE" >&2; exit 1; }
 IMAGE=$(realpath "$IMAGE")
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 
 if (( EUID != 0 )); then
   if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
@@ -46,18 +49,76 @@ fail() {
   printf 'FAIL - %s\n' "$*" >&2
 }
 
+read_buildinfo_key() {
+  local file="$1" key="$2"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+pe_coff_machine() {
+  local file=$1
+  local magic pe_off pe_sig mach
+  magic=$(dd if="$file" bs=1 count=2 status=none | od -An -tx1 | tr -d ' \n')
+  [[ $magic == 4d5a ]] || return 1
+  pe_off=$(dd if="$file" bs=1 skip=60 count=4 status=none | od -An -tu4 | tr -d ' \n')
+  [[ $pe_off =~ ^[0-9]+$ ]] || return 1
+  pe_sig=$(dd if="$file" bs=1 skip="$pe_off" count=4 status=none | od -An -tx1 | tr -d ' \n')
+  [[ $pe_sig == 50450000 ]] || return 1
+  mach=$(dd if="$file" bs=1 skip="$((pe_off + 4))" count=2 status=none | od -An -tx2 | tr -d ' \n')
+  printf '%s\n' "$mach"
+}
+
+# Determine expected architecture from .buildinfo or image filename.
+EXPECTED_ARCH=""
+if [[ -f "$IMAGE.buildinfo" ]]; then
+  EXPECTED_ARCH=$(read_buildinfo_key "$IMAGE.buildinfo" arch)
+fi
+if [[ -z $EXPECTED_ARCH ]]; then
+  case "$(basename -- "$IMAGE")" in
+  *aarch64*|*arm64*) EXPECTED_ARCH="aarch64" ;;
+  *x86_64*|*amd64*)  EXPECTED_ARCH="x86_64" ;;
+  esac
+fi
+
+case "$EXPECTED_ARCH" in
+x86_64)
+  EXPECTED_EFI="BOOTX64.EFI"
+  EXPECTED_PE_MACHINE="8664"
+  EXPECTED_ROOT_GPT_TYPE="4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
+  ;;
+aarch64|arm64)
+  EXPECTED_ARCH="aarch64"
+  EXPECTED_EFI="BOOTAA64.EFI"
+  EXPECTED_PE_MACHINE="aa64"
+  EXPECTED_ROOT_GPT_TYPE="B921B045-1DF0-41C3-AF44-4C6F280D3FAE"
+  ;;
+*)
+  echo "FAIL: could not determine expected architecture from .buildinfo or filename: $IMAGE" >&2
+  exit 1
+  ;;
+esac
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-cloud-inspect.XXXXXX")
 ESP_LOOP=""
 ROOT_LOOP=""
 cleanup() {
-  umount -R "$WORK/mnt" 2>/dev/null || true
-  [[ -n $ESP_LOOP ]] && losetup -d "$ESP_LOOP" 2>/dev/null || true
-  [[ -n $ROOT_LOOP ]] && losetup -d "$ROOT_LOOP" 2>/dev/null || true
-  rm -rf "$WORK"
+  local unmount_failed=0
+  if mountpoint -q "$WORK/mnt/boot" 2>/dev/null; then
+    umount "$WORK/mnt/boot" || unmount_failed=1
+  fi
+  if mountpoint -q "$WORK/mnt" 2>/dev/null; then
+    umount -R "$WORK/mnt" || unmount_failed=1
+  fi
+  if (( unmount_failed == 0 )); then
+    [[ -n $ESP_LOOP ]] && losetup -d "$ESP_LOOP" 2>/dev/null || true
+    [[ -n $ROOT_LOOP ]] && losetup -d "$ROOT_LOOP" 2>/dev/null || true
+    rm -rf --one-file-system "$WORK"
+  else
+    echo "WARNING: mount still active under $WORK/mnt; leaving workdir in place" >&2
+  fi
 }
 trap cleanup EXIT
 
-echo "=== Inspecting $IMAGE ==="
+echo "=== Inspecting $IMAGE (expected arch: $EXPECTED_ARCH) ==="
 
 # 1. Size alignment (1 MiB for Azure VHD) & GPT verification
 raw_bytes=$(stat -c '%s' "$IMAGE")
@@ -85,14 +146,32 @@ part_json=$(sfdisk --json "$IMAGE")
 sec=$(jq -r '.partitiontable.sectorsize // 512' <<<"$part_json")
 esp_off=$(( $(jq -r '.partitiontable.partitions[0].start' <<<"$part_json") * sec ))
 esp_len=$(( $(jq -r '.partitiontable.partitions[0].size' <<<"$part_json") * sec ))
+esp_type=$(jq -r '.partitiontable.partitions[0].type' <<<"$part_json" | tr '[:lower:]' '[:upper:]')
 root_off=$(( $(jq -r '.partitiontable.partitions[1].start' <<<"$part_json") * sec ))
 root_len=$(( $(jq -r '.partitiontable.partitions[1].size' <<<"$part_json") * sec ))
+root_type=$(jq -r '.partitiontable.partitions[1].type' <<<"$part_json" | tr '[:lower:]' '[:upper:]')
+root_partuuid=$(jq -r '.partitiontable.partitions[1].uuid' <<<"$part_json" | tr '[:upper:]' '[:lower:]')
+
+if [[ $esp_type == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ]]; then
+  pass "partition 1 GPT type is EFI System Partition"
+else
+  fail "partition 1 GPT type mismatch: $esp_type"
+fi
+
+if [[ $root_type == "$EXPECTED_ROOT_GPT_TYPE" ]]; then
+  pass "partition 2 GPT type matches $EXPECTED_ARCH root GUID ($root_type)"
+else
+  fail "partition 2 GPT type mismatch for $EXPECTED_ARCH (got $root_type, expected $EXPECTED_ROOT_GPT_TYPE)"
+fi
 
 ESP_LOOP=$(losetup --find --show -r --offset "$esp_off" --sizelimit "$esp_len" "$IMAGE")
 ROOT_LOOP=$(losetup --find --show -r --offset "$root_off" --sizelimit "$root_len" "$IMAGE")
 mkdir -p "$WORK/mnt"
 
+esp_fs_uuid=$(blkid -s UUID -o value "$ESP_LOOP" 2>/dev/null || true)
+root_fs_uuid=$(blkid -s UUID -o value "$ROOT_LOOP" 2>/dev/null || true)
 root_fstype=$(blkid -s TYPE -o value "$ROOT_LOOP" 2>/dev/null || echo "ext4")
+
 if [[ $root_fstype == "ext4" ]]; then
   mount -o ro,noload "$ROOT_LOOP" "$WORK/mnt"
 else
@@ -100,17 +179,78 @@ else
 fi
 mount -o ro "$ESP_LOOP" "$WORK/mnt/boot"
 
-# 2. UEFI boot artifacts
-if [[ -s "$WORK/mnt/boot/EFI/BOOT/BOOTX64.EFI" || -s "$WORK/mnt/boot/EFI/BOOT/BOOTAA64.EFI" ]]; then
-  pass "UEFI removable fallback binary present (BOOTX64.EFI / BOOTAA64.EFI)"
+# 2. UEFI boot artifacts & architecture-matched PE headers + boot identifiers
+efi_bin="$WORK/mnt/boot/EFI/BOOT/$EXPECTED_EFI"
+if [[ -s $efi_bin ]]; then
+  efi_mach=$(pe_coff_machine "$efi_bin" || true)
+  if [[ $efi_mach == "$EXPECTED_PE_MACHINE" ]]; then
+    pass "UEFI removable fallback $EXPECTED_EFI present with PE machine 0x$efi_mach"
+  else
+    fail "$EXPECTED_EFI has wrong PE machine (expected 0x$EXPECTED_PE_MACHINE, got '${efi_mach:-non-PE}')"
+  fi
 else
-  fail "missing UEFI removable fallback binary under /boot/EFI/BOOT/"
+  fail "missing expected $EXPECTED_ARCH UEFI removable fallback /boot/EFI/BOOT/$EXPECTED_EFI"
 fi
 
-if [[ -s "$WORK/mnt/boot/loader/entries/omarchy-cloud.conf" ]]; then
+entry_file="$WORK/mnt/boot/loader/entries/omarchy-cloud.conf"
+if [[ -s $entry_file ]]; then
   pass "systemd-boot loader entry omarchy-cloud.conf present"
+  entry_linux=$(awk '$1 == "linux" { print $2; exit }' "$entry_file")
+  entry_initrd=$(awk '$1 == "initrd" { print $2; exit }' "$entry_file")
+  entry_opts=$(awk '$1 == "options" { sub(/^options[[:space:]]+/, ""); print; exit }' "$entry_file")
+
+  if [[ $entry_opts == *"root=PARTUUID=${root_partuuid}"* ]] ||
+     grep -qi "root=PARTUUID=${root_partuuid}" <<<"$entry_opts"; then
+    pass "loader entry root=PARTUUID matches GPT partition 2 UUID ($root_partuuid)"
+  else
+    fail "loader entry options do not match GPT root PARTUUID ($root_partuuid): $entry_opts"
+  fi
+
+  if [[ $EXPECTED_ARCH == aarch64 ]]; then
+    if [[ $entry_opts == *"console=ttyAMA0,115200n8"* && $entry_opts == *"console=ttyS0,115200n8"* ]]; then
+      pass "aarch64 kernel cmdline includes both ttyAMA0 and ttyS0 serial consoles"
+    else
+      fail "aarch64 kernel cmdline missing ttyAMA0 or ttyS0: $entry_opts"
+    fi
+  fi
+
+  kernel_file="$WORK/mnt/boot${entry_linux}"
+  if [[ -s $kernel_file ]]; then
+    kern_mach=$(pe_coff_machine "$kernel_file" || true)
+    if [[ $kern_mach == "$EXPECTED_PE_MACHINE" ]]; then
+      if [[ $EXPECTED_ARCH == aarch64 ]]; then
+        # shellcheck source=../../builder/arm64-kernel-image.sh
+        source "$REPO_ROOT/builder/arm64-kernel-image.sh"
+        if is_raw_arm64_kernel_image "$kernel_file"; then
+          pass "kernel $entry_linux verified ARM64 EFI-stub PE image (0x$kern_mach + ARMd)"
+        else
+          fail "aarch64 kernel $entry_linux missing ARMd header magic"
+        fi
+      else
+        pass "kernel $entry_linux verified $EXPECTED_ARCH EFI-stub PE image (0x$kern_mach)"
+      fi
+    else
+      fail "kernel $entry_linux has wrong PE machine (expected 0x$EXPECTED_PE_MACHINE, got '${kern_mach:-non-PE}')"
+    fi
+  else
+    fail "loader entry kernel missing on ESP: $entry_linux"
+  fi
 else
   fail "missing /boot/loader/entries/omarchy-cloud.conf"
+  entry_linux=""
+  entry_initrd=""
+fi
+
+# Verify /etc/fstab UUIDs match actual filesystem UUIDs
+if [[ -n $root_fs_uuid ]] && grep -q "UUID=${root_fs_uuid}" "$WORK/mnt/etc/fstab"; then
+  pass "/etc/fstab root UUID matches actual $root_fstype filesystem UUID"
+else
+  fail "/etc/fstab root UUID does not match blkid ($root_fs_uuid)"
+fi
+if [[ -n $esp_fs_uuid ]] && grep -q "UUID=${esp_fs_uuid}" "$WORK/mnt/etc/fstab"; then
+  pass "/etc/fstab /boot UUID matches actual FAT32 ESP UUID"
+else
+  fail "/etc/fstab /boot UUID does not match blkid ($esp_fs_uuid)"
 fi
 
 if [[ ! -e "$WORK/mnt/boot/loader/random-seed" ]]; then
@@ -119,7 +259,7 @@ else
   fail "baked /boot/loader/random-seed found on ESP"
 fi
 
-# 3. Machine identity hygiene
+# 3. Machine identity & account security hygiene
 if [[ -f "$WORK/mnt/etc/machine-id" && ! -s "$WORK/mnt/etc/machine-id" ]]; then
   pass "/etc/machine-id is empty (0 bytes)"
 else
@@ -152,6 +292,19 @@ else
   fail "pre-baked human user found in /etc/passwd"
 fi
 
+root_shadow=$(awk -F: '$1 == "root" { print $2; exit }' "$WORK/mnt/etc/shadow")
+if [[ $root_shadow == '!'* || $root_shadow == '*'* ]]; then
+  pass "root account is locked in /etc/shadow"
+else
+  fail "root account is NOT locked in /etc/shadow (field: '${root_shadow}')"
+fi
+
+if awk -F: '$2 == "" { exit 1 }' "$WORK/mnt/etc/shadow"; then
+  pass "no account in /etc/shadow has an empty password field"
+else
+  fail "/etc/shadow contains an account with an empty password field"
+fi
+
 # 4. Cold-boot optimization (ldconfig + /etc/.updated + /var/.updated >= /usr mtime)
 usr_mtime=$(stat -c '%Y' "$WORK/mnt/usr")
 etc_upd=$(stat -c '%Y' "$WORK/mnt/etc/.updated" 2>/dev/null || echo 0)
@@ -162,34 +315,53 @@ else
   fail "ld.so.cache or .updated timestamps invalid (usr=$usr_mtime etc=$etc_upd var=$var_upd)"
 fi
 
-# 5. Initramfs + builtin cloud driver verification
+# 5. Initramfs + builtin required-driver matrix (resolved from loader entry)
 initrd=""
-for candidate in "$WORK/mnt"/boot/initramfs-*.img; do
-  [[ -s $candidate ]] && { initrd="$candidate"; break; }
-done
+if [[ -n ${entry_initrd:-} && -s "$WORK/mnt/boot${entry_initrd}" ]]; then
+  initrd="$WORK/mnt/boot${entry_initrd}"
+fi
 if [[ -n $initrd ]]; then
-  kver=$(basename "$(find "$WORK/mnt/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d | head -n1)")
-  builtin_file="$WORK/mnt/usr/lib/modules/$kver/modules.builtin"
-  initrd_files=$(lsinitcpio "$initrd")
-  for mod in nvme ena virtio_blk virtio_scsi virtio_net vkms "$root_fstype"; do
-    alt="${mod//_/-}"
-    if grep -Eq "/(${mod}|${alt})\.ko" "$builtin_file" 2>/dev/null ||
-       grep -Eq "(^|/)(${mod}|${alt})\.ko" <<<"$initrd_files"; then
-      pass "cloud driver available (builtin or initramfs): $mod"
-    else
-      fail "required cloud driver missing from kernel builtin & initramfs: $mod"
+  expected_pkgbase="${entry_linux#/vmlinuz-}"
+  kver=""
+  for moddir in "$WORK/mnt"/usr/lib/modules/*; do
+    if [[ -f "$moddir/pkgbase" && $(<"$moddir/pkgbase") == "$expected_pkgbase" ]]; then
+      kver="${moddir##*/}"
+      break
     fi
   done
+  if [[ -n $kver ]]; then
+    builtin_file="$WORK/mnt/usr/lib/modules/$kver/modules.builtin"
+    initrd_files=$(lsinitcpio "$initrd")
+    for mod in nvme ena gve virtio_blk virtio_scsi virtio_net hv_vmbus hv_storvsc hv_netvsc vkms "$root_fstype"; do
+      alt="${mod//_/-}"
+      if grep -Eq "/(${mod}|${alt})\.ko" "$builtin_file" 2>/dev/null ||
+         grep -Eq "(^|/)(${mod}|${alt})\.ko" <<<"$initrd_files"; then
+        pass "cloud driver available (builtin or initramfs): $mod"
+      else
+        fail "required cloud driver missing from kernel builtin & initramfs: $mod"
+      fi
+    done
+  else
+    fail "could not match /usr/lib/modules/*/pkgbase to loader kernel '$expected_pkgbase'"
+  fi
 else
-  fail "no initramfs image found under /boot/"
+  fail "loader-referenced initramfs missing under /boot/ (${entry_initrd:-unset})"
 fi
 
-# 6. Key cloud binaries & enabled services
-for bin in gliff-server gliff-probe Hyprland omarchy-tiny-background cloud-init growpart tailscaled seatd; do
+# 6. Key cloud binaries, drop-ins, /etc/skel seeds, & enabled services
+for bin in gliff-server gliff-probe Hyprland omarchy-tiny-background cloud-init growpart tailscaled seatd dhcpcd; do
   if [[ -x "$WORK/mnt/usr/bin/$bin" || -x "$WORK/mnt/usr/share/omarchy/bin/$bin" ]]; then
     pass "binary present: $bin"
   else
     fail "binary missing: $bin"
+  fi
+done
+
+for bin in omarchy-cloud-tiny-setup omarchy-cloud-tiny-exec omarchy-cloud-seal omarchy-cloud-network-fallback omarchy-cloud-boot-guard; do
+  if [[ -x "$WORK/mnt/usr/local/bin/$bin" ]]; then
+    pass "cloud helper installed: /usr/local/bin/$bin"
+  else
+    fail "cloud helper missing: /usr/local/bin/$bin"
   fi
 done
 
@@ -201,18 +373,99 @@ for grp in wheel seat video render input; do
   fi
 done
 
-if [[ -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service" ]] &&
-   [[ -L "$WORK/mnt/etc/systemd/system/multi-user.target.wants/seatd.service" ]] &&
-   [[ -L "$WORK/mnt/etc/systemd/system/multi-user.target.wants/sshd.service" ]]; then
-  pass "core headless/cloud systemd units enabled (omarchy-tiny-headless, seatd, sshd)"
+# Cloud drop-ins and /etc/skel pre-seeds
+if [[ -f "$WORK/mnt/etc/systemd/logind.conf.d/90-omarchy-cloud.conf" ]] &&
+   grep -q '^HandlePowerKey=poweroff$' "$WORK/mnt/etc/systemd/logind.conf.d/90-omarchy-cloud.conf"; then
+  pass "logind HandlePowerKey=poweroff override installed"
 else
-  fail "missing enabled symlink for omarchy-tiny-headless, seatd, or sshd"
+  fail "missing /etc/systemd/logind.conf.d/90-omarchy-cloud.conf with HandlePowerKey=poweroff"
 fi
 
-if [[ ! -e "$WORK/mnt/usr/lib/snapper/plugins/20-omarchy-boot" ]]; then
-  pass "omarchy-boot-systemd snapper UKI marker excluded (stock mkinitcpio active)"
+if [[ -f "$WORK/mnt/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf" ]] &&
+   grep -q 'Before=cloud-config.service cloud-final.service' "$WORK/mnt/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf"; then
+  pass "omarchy-provision-hardware.service ordered before cloud-config/cloud-final"
 else
-  fail "usr/lib/snapper/plugins/20-omarchy-boot present (would trigger UKI backend on pacman -Syu)"
+  fail "missing omarchy-provision-hardware.service cloud-init ordering drop-in"
+fi
+
+if [[ -f "$WORK/mnt/etc/udev/rules.d/70-omarchy-vkms.rules" ]] &&
+   grep -q 'SYMLINK+="dri/vkms"' "$WORK/mnt/etc/udev/rules.d/70-omarchy-vkms.rules"; then
+  pass "vkms udev symlink rule (/dev/dri/vkms) installed"
+else
+  fail "missing /etc/udev/rules.d/70-omarchy-vkms.rules"
+fi
+
+if [[ -s "$WORK/mnt/etc/skel/.local/state/omarchy/current/theme/foot.ini" ]]; then
+  pass "/etc/skel Tokyo Night foot.ini pre-seeded"
+else
+  fail "missing /etc/skel/.local/state/omarchy/current/theme/foot.ini"
+fi
+
+if [[ -s "$WORK/mnt/etc/skel/.local/share/keyrings/Default_keyring.keyring" ]] &&
+   [[ -s "$WORK/mnt/etc/skel/.local/share/keyrings/default" ]]; then
+  pass "/etc/skel unlocked passwordless GNOME keyring pre-seeded"
+else
+  fail "missing /etc/skel unlocked passwordless GNOME keyring"
+fi
+
+if [[ -L "$WORK/mnt/etc/systemd/system/sshdgenkeys.service" ]] &&
+   [[ $(readlink "$WORK/mnt/etc/systemd/system/sshdgenkeys.service") == "/dev/null" ]]; then
+  pass "sshdgenkeys.service masked so cloud-init owns SSH host keys"
+else
+  fail "sshdgenkeys.service is not masked to /dev/null"
+fi
+
+if [[ ! -e "$WORK/mnt/etc/systemd/network/20-cloud-dhcp.network" ]]; then
+  pass "no static wildcard /etc/systemd/network/20-cloud-dhcp.network (handled dynamically per primary NIC)"
+else
+  fail "static wildcard /etc/systemd/network/20-cloud-dhcp.network should not be installed"
+fi
+
+# Verify mandatory systemd units are enabled
+check_enabled() {
+  local unit=$1
+  local found
+  found=$(find "$WORK/mnt/etc/systemd/system" -maxdepth 2 -type l -name "$unit")
+  if [[ -n $found ]]; then
+    pass "systemd unit enabled: $unit"
+  else
+    fail "mandatory systemd unit NOT enabled: $unit"
+  fi
+}
+
+for unit in \
+  seatd.service \
+  systemd-networkd.service \
+  systemd-resolved.service \
+  sshd.service \
+  omarchy-cloud-network-fallback.service \
+  omarchy-cloud-tiny-setup.service \
+  omarchy-provision-hardware.service \
+  cloud-init-local.service \
+  cloud-config.service \
+  cloud-final.service; do
+  check_enabled "$unit"
+done
+
+cloud_init_net_found=$(find "$WORK/mnt/etc/systemd/system" -maxdepth 2 -type l \
+  \( -name "cloud-init-main.service" -o -name "cloud-init-network.service" -o -name "cloud-init.service" \))
+if [[ -n $cloud_init_net_found ]]; then
+  pass "cloud-init network/main stage systemd unit enabled"
+else
+  fail "no cloud-init network/main stage systemd unit enabled"
+fi
+
+if [[ -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service" ]]; then
+  pass "user unit enabled: omarchy-tiny-headless.service"
+else
+  fail "missing enabled symlink for user unit omarchy-tiny-headless.service"
+fi
+
+if [[ ! -e "$WORK/mnt/usr/lib/snapper/plugins/20-omarchy-boot" ]] &&
+   [[ -f "$WORK/mnt/etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook" ]]; then
+  pass "omarchy-boot-systemd snapper UKI marker excluded and boot-guard hook installed"
+else
+  fail "usr/lib/snapper/plugins/20-omarchy-boot present or boot-guard hook missing"
 fi
 
 echo "=== Inspect Summary: $PASS_COUNT passed, $FAIL_COUNT failed ==="

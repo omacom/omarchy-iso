@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -euo pipefail
+shopt -s inherit_errexit
 
 usage() {
   cat <<'EOF'
@@ -28,15 +29,19 @@ Options:
   --upload-method METHOD  ebs-direct (default) or s3-import
   --s3-bucket BUCKET      S3 bucket for --upload-method s3-import
   --s3-prefix PREFIX      S3 key prefix for s3-import (default: omarchy-cloud-imports)
+  --keep-s3-object        Keep staged S3 object after s3-import completes
+  --import-timeout SEC    Max seconds to wait for ec2 import-snapshot (default: 3600)
+  --wait-timeout SEC      Max seconds to wait for snapshot/AMI availability (default: 3600)
   --concurrency N         Parallel block uploads for ebs-direct (default: 16)
   --volume-size GIB       Root EBS volume size in GiB (default: ceil(image size))
   --volume-type TYPE      Root EBS volume type (default: gp3)
   --encrypted             Encrypt the EBS snapshot (incompatible with --public)
-  --kms-key-arn ARN       Customer-managed KMS key ARN (requires --encrypted)
+  --kms-key-arn ARN       Customer-managed KMS key ARN (requires --encrypted; incompatible with --copy-regions)
   --copy-regions LIST     Comma-separated target Regions for ec2 copy-image
-  --no-wait-copies        Do not wait for copied AMIs to become available
-  --public                Opt-in: grant launch permission to all AWS accounts
-  --output-json PATH      Write published AMI map as JSON
+  --no-wait-copies        Do not wait for copied AMIs to become available (incompatible with --public)
+  --public                Opt-in: grant launch permission to all AWS accounts (after all copies succeed)
+  --skip-verify           Skip .buildinfo/.sha256 artifact checksum & arch verification
+  --output-json PATH      Write published AMI map as JSON (also written on failure for recovery)
   --dry-run               Validate and print planned AWS calls without executing
   -h, --help              Show this help message
 EOF
@@ -79,6 +84,9 @@ AMI_DESC=""
 UPLOAD_METHOD="ebs-direct"
 S3_BUCKET=""
 S3_PREFIX="omarchy-cloud-imports"
+KEEP_S3_OBJECT=0
+IMPORT_TIMEOUT=3600
+WAIT_TIMEOUT=3600
 CONCURRENCY=16
 VOLUME_SIZE_OVERRIDE=""
 VOLUME_TYPE="gp3"
@@ -87,6 +95,7 @@ KMS_KEY_ARN=""
 COPY_REGIONS_ARG=""
 WAIT_COPIES=1
 PUBLIC=0
+SKIP_VERIFY=0
 OUTPUT_JSON=""
 DRY_RUN=0
 INPUT_RAW=""
@@ -144,6 +153,20 @@ while [[ $# -gt 0 ]]; do
     S3_PREFIX="${S3_PREFIX%/}"
     shift 2
     ;;
+  --keep-s3-object)
+    KEEP_S3_OBJECT=1
+    shift
+    ;;
+  --import-timeout)
+    [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--import-timeout requires a positive integer (seconds)"
+    IMPORT_TIMEOUT="$2"
+    shift 2
+    ;;
+  --wait-timeout)
+    [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--wait-timeout requires a positive integer (seconds)"
+    WAIT_TIMEOUT="$2"
+    shift 2
+    ;;
   --concurrency)
     [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--concurrency requires a positive integer"
     CONCURRENCY="$2"
@@ -180,6 +203,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --public)
     PUBLIC=1
+    shift
+    ;;
+  --skip-verify)
+    SKIP_VERIFY=1
     shift
     ;;
   --output-json)
@@ -227,17 +254,22 @@ INPUT_RAW=$(realpath "$INPUT_RAW")
 INPUT_BASE=$(basename -- "$INPUT_RAW")
 STEM="${INPUT_BASE%.raw}"
 BUILDINFO_FILE="$INPUT_RAW.buildinfo"
+SHA256_FILE="$INPUT_RAW.sha256"
 
 VERSION=""
 ARCH=""
+BUILDINFO_ARCH=""
+BUILDINFO_SHA256=""
 CHANNEL=""
 COMMIT=""
 
 if [[ -f $BUILDINFO_FILE ]]; then
   VERSION=$(read_buildinfo_key "$BUILDINFO_FILE" version)
-  ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
+  BUILDINFO_ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
+  ARCH="$BUILDINFO_ARCH"
   CHANNEL=$(read_buildinfo_key "$BUILDINFO_FILE" channel)
   COMMIT=$(read_buildinfo_key "$BUILDINFO_FILE" commit)
+  BUILDINFO_SHA256=$(read_buildinfo_key "$BUILDINFO_FILE" sha256)
 fi
 
 if [[ -z $ARCH ]]; then
@@ -267,6 +299,14 @@ aarch64|arm64)
   die "could not determine architecture; pass --arch x86_64 or --arch aarch64 (got '${ARCH:-}')"
   ;;
 esac
+
+if (( SKIP_VERIFY == 0 )) && [[ -n $BUILDINFO_ARCH ]]; then
+  norm_bi_arch="$BUILDINFO_ARCH"
+  [[ $norm_bi_arch == arm64 ]] && norm_bi_arch="aarch64"
+  if [[ $norm_bi_arch != "$CANONICAL_ARCH" ]]; then
+    die "architecture mismatch: --arch resolved to $CANONICAL_ARCH but $BUILDINFO_FILE records arch=$BUILDINFO_ARCH (pass --skip-verify to override)"
+  fi
+fi
 
 if [[ -z $VERSION ]]; then
   VERSION=$(date -u +%Y.%m.%d)
@@ -347,9 +387,19 @@ if [[ -n $COPY_REGIONS_ARG ]]; then
   done
 fi
 
+if (( ${#COPY_REGIONS[@]} > 0 )); then
+  if [[ -n $KMS_KEY_ARN ]]; then
+    die "--kms-key-arn cannot be combined with --copy-regions (KMS keys are Region-scoped; cross-Region encrypted copies require per-Region KMS keys)"
+  fi
+  if (( PUBLIC == 1 && WAIT_COPIES == 0 )); then
+    die "--public cannot be combined with --no-wait-copies (public promotion is deferred until all copied AMIs are available)"
+  fi
+fi
+
 if (( DRY_RUN == 0 )); then
   require_cmd aws
   require_cmd python3
+  require_cmd sha256sum
 fi
 
 aws_base_cmd() {
@@ -363,8 +413,13 @@ aws_base_cmd() {
   "${cmd[@]}"
 }
 
+# Unique staging S3 key per publish invocation so a failed upload can never
+# import a stale object from an earlier run.
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM}"
+S3_KEY="${S3_PREFIX:+${S3_PREFIX}/}${RUN_ID}/${INPUT_BASE}"
+
 IFS=$'\t' read -r SNAP_TAGS_JSON IMAGE_TAG_SPEC_JSON BDM_JSON_TEMPLATE DISK_CONTAINER_JSON < <(
-  python3 - "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$VOLUME_SIZE_GIB" "$VOLUME_TYPE" "$S3_BUCKET" "${S3_PREFIX:+${S3_PREFIX}/}${INPUT_BASE}" <<'PYEOF'
+  python3 - "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$VOLUME_SIZE_GIB" "$VOLUME_TYPE" "$S3_BUCKET" "$S3_KEY" <<'PYEOF'
 import json
 import sys
 
@@ -403,7 +458,6 @@ print(
 )
 PYEOF
 )
-S3_KEY="${S3_PREFIX:+${S3_PREFIX}/}${INPUT_BASE}"
 
 if (( DRY_RUN == 1 )); then
   echo "[dry-run] AWS AMI publish plan"
@@ -469,13 +523,18 @@ if (( DRY_RUN == 1 )); then
   fi
   for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
     echo "  # 3. Copy AMI to $target_region"
-    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image \
-      --source-region "$REGION" \
-      --source-image-id "<ami-id>" \
-      --name "$AMI_NAME" \
-      --description "$AMI_DESC" \
-      --copy-image-tags)"
+    dry_copy=(aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image
+      --source-region "$REGION"
+      --source-image-id "<ami-id>"
+      --name "$AMI_NAME"
+      --description "$AMI_DESC"
+      --copy-image-tags)
+    if (( ENCRYPTED == 1 )); then
+      dry_copy+=(--encrypted)
+    fi
+    echo "  $(format_cmd "${dry_copy[@]}")"
     if (( PUBLIC == 1 )); then
+      echo "  #    (deferred until primary and all copies are available)"
       echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 modify-image-attribute --image-id "<copied-ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
     fi
   done
@@ -493,6 +552,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 BLOCK_SIZE = 512 * 1024
 ZERO_BLOCK = b"\x00" * BLOCK_SIZE
@@ -557,10 +617,12 @@ def upload_with_boto3(
     ebs = session.client("ebs", config=client_config)
     ec2 = session.client("ec2", config=client_config)
 
+    client_token = str(uuid.uuid4())
     start_kwargs = {
         "VolumeSize": volume_size_gib,
         "Description": description,
         "Tags": tags,
+        "ClientToken": client_token,
     }
     if encrypted:
         start_kwargs["Encrypted"] = True
@@ -622,6 +684,25 @@ def upload_with_boto3(
         raise
 
 
+NON_RETRYABLE_AWS_ERRORS = (
+    "AccessDenied",
+    "UnauthorizedOperation",
+    "InvalidParameter",
+    "ValidationException",
+    "UnrecognizedClientException",
+    "ExpiredToken",
+    "InvalidClientTokenId",
+    "SignatureDoesNotMatch",
+    "OptInRequired",
+    "RequestExpired",
+    "ResourceNotFoundException",
+)
+
+
+def is_non_retryable_aws_error(err: str) -> bool:
+    return any(token in err for token in NON_RETRYABLE_AWS_ERRORS)
+
+
 def run_aws_cli(base_cmd: list[str], args: list[str], retries: int = 5) -> str:
     last_err = ""
     for attempt in range(retries):
@@ -634,6 +715,8 @@ def run_aws_cli(base_cmd: list[str], args: list[str], retries: int = 5) -> str:
         if proc.returncode == 0:
             return proc.stdout
         last_err = proc.stderr.strip() or proc.stdout.strip()
+        if is_non_retryable_aws_error(last_err):
+            break
         if attempt + 1 < retries:
             time.sleep(min(2**attempt, 16))
     raise RuntimeError(f"aws CLI command failed: {last_err}")
@@ -656,6 +739,7 @@ def upload_with_aws_cli(
     base_cmd += ["--region", region, "--no-cli-pager"]
 
     tag_arg = json.dumps(tags)
+    client_token = str(uuid.uuid4())
     start_args = [
         "ebs",
         "start-snapshot",
@@ -665,6 +749,8 @@ def upload_with_aws_cli(
         description,
         "--tags",
         tag_arg,
+        "--client-token",
+        client_token,
         "--output",
         "json",
     ]
@@ -826,9 +912,214 @@ if __name__ == "__main__":
 PYEOF
 }
 
+# Verify artifact checksum against .buildinfo and/or .sha256 before creating any AWS resources.
+if (( SKIP_VERIFY == 0 )); then
+  expected_sha=""
+  expected_src=""
+  if [[ -n $BUILDINFO_SHA256 ]]; then
+    expected_sha="$BUILDINFO_SHA256"
+    expected_src="$BUILDINFO_FILE"
+  elif [[ -f $SHA256_FILE ]]; then
+    expected_sha=$(awk '{print $1; exit}' "$SHA256_FILE")
+    expected_src="$SHA256_FILE"
+  fi
+  if [[ -n $expected_sha ]]; then
+    echo "Verifying SHA-256 of $INPUT_RAW against $expected_src..."
+    actual_sha=$(sha256sum "$INPUT_RAW" | awk '{print $1}')
+    if [[ $actual_sha != "$expected_sha" ]]; then
+      die "checksum mismatch for $INPUT_RAW: expected $expected_sha (from $expected_src), got $actual_sha"
+    fi
+  fi
+fi
+
+# Resource tracking for cleanup and recovery manifest on failure.
+STAGED_S3_URI=""
+CREATED_SNAPSHOT_ID=""
+REGISTERED_AMI_ID=""
+PUBLISH_STATUS="in_progress"
+declare -A REGION_AMIS=()
+
+write_manifest_json() {
+  local status="$1"
+  [[ -n $OUTPUT_JSON ]] || return 0
+  local pairs=()
+  if [[ -n $REGISTERED_AMI_ID ]]; then
+    pairs+=("$REGION" "$REGISTERED_AMI_ID")
+  fi
+  local r
+  for r in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    if [[ -n ${REGION_AMIS[$r]:-} ]]; then
+      pairs+=("$r" "${REGION_AMIS[$r]}")
+    fi
+  done
+  python3 - "$OUTPUT_JSON" "$status" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$AWS_ARCH" "$REGION" "$CREATED_SNAPSHOT_ID" "$PUBLIC" "${pairs[@]+"${pairs[@]}"}" <<'PYEOF'
+import json
+import os
+import sys
+
+out_path, status, ami_name, version, channel, arch, aws_arch, primary_region, snap_id, pub_s = sys.argv[1:11]
+flat = sys.argv[11:]
+amis = {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
+
+payload = {
+    "status": status,
+    "name": ami_name,
+    "version": version,
+    "channel": channel,
+    "arch": arch,
+    "aws_architecture": aws_arch,
+    "primary_region": primary_region,
+    "primary_snapshot_id": snap_id or None,
+    "public": pub_s == "1" and status == "published",
+    "amis": amis,
+}
+os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+tmp_path = f"{out_path}.tmp.{os.getpid()}"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp_path, out_path)
+PYEOF
+}
+
+cleanup_aws_resources() {
+  local rc=$?
+  local had_activity=0
+  set +e
+  if [[ -n $STAGED_S3_URI || -n $CREATED_SNAPSHOT_ID || -n $REGISTERED_AMI_ID ]]; then
+    had_activity=1
+  fi
+  if [[ -n $STAGED_S3_URI && $KEEP_S3_OBJECT -eq 0 ]]; then
+    echo "Cleaning up staged S3 object $STAGED_S3_URI..." >&2
+    aws_base_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 ||
+      echo "Warning: failed to remove staged S3 object $STAGED_S3_URI" >&2
+    STAGED_S3_URI=""
+  fi
+  if (( rc != 0 )); then
+    if [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
+      echo "Cleaning up unregistered snapshot $CREATED_SNAPSHOT_ID in $REGION..." >&2
+      if aws_base_cmd "$REGION" ec2 delete-snapshot --snapshot-id "$CREATED_SNAPSHOT_ID" >/dev/null 2>&1; then
+        CREATED_SNAPSHOT_ID=""
+      else
+        echo "Warning: failed to delete orphaned snapshot $CREATED_SNAPSHOT_ID in $REGION" >&2
+      fi
+    fi
+    if (( had_activity == 1 )) && [[ -n $OUTPUT_JSON ]]; then
+      write_manifest_json "failed" || true
+      echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+    fi
+  fi
+  exit "$rc"
+}
+trap cleanup_aws_resources EXIT
+trap 'exit 143' TERM INT
+
+check_ami_name_available() {
+  local target_region="$1"
+  local existing
+  if ! existing=$(aws_base_cmd "$target_region" ec2 describe-images \
+    --owners self \
+    --filters "Name=name,Values=${AMI_NAME}" \
+    --query 'Images[].ImageId' \
+    --output text); then
+    die "failed to check existing AMIs in $target_region"
+  fi
+  if [[ -n $existing && $existing != "None" ]]; then
+    die "AMI named '$AMI_NAME' already exists in $target_region ($existing); pass a unique --name or deregister the existing AMI first"
+  fi
+}
+
+wait_snapshot_completed() {
+  local region="$1" snap_id="$2"
+  local deadline=$(( SECONDS + WAIT_TIMEOUT ))
+  local poll_out state progress err_count=0
+  while true; do
+    if poll_out=$(aws_base_cmd "$region" ec2 describe-snapshots \
+      --snapshot-ids "$snap_id" \
+      --query 'Snapshots[0].[State,Progress]' \
+      --output text 2>&1); then
+      err_count=0
+      read -r state progress <<<"$poll_out"
+      case "$state" in
+      completed)
+        return 0
+        ;;
+      error|recoverable|recovering)
+        die "snapshot $snap_id in $region entered terminal/error state: $state"
+        ;;
+      pending)
+        echo "  snapshot $snap_id ($region): $state (${progress:-0%})" >&2
+        ;;
+      *)
+        err_count=$((err_count + 1))
+        if (( err_count >= 5 )); then
+          die "unexpected snapshot state '$state' for $snap_id in $region"
+        fi
+        ;;
+      esac
+    else
+      err_count=$((err_count + 1))
+      if (( err_count >= 5 )); then
+        die "repeated errors polling snapshot $snap_id in $region: $poll_out"
+      fi
+      echo "  warning: transient error polling snapshot $snap_id ($err_count/5): $poll_out" >&2
+    fi
+    if (( SECONDS >= deadline )); then
+      die "timed out after ${WAIT_TIMEOUT}s waiting for snapshot $snap_id in $region to complete"
+    fi
+    sleep 15
+  done
+}
+
+wait_image_available() {
+  local region="$1" ami_id="$2"
+  local deadline=$(( SECONDS + WAIT_TIMEOUT ))
+  local poll_out state err_count=0
+  while true; do
+    if poll_out=$(aws_base_cmd "$region" ec2 describe-images \
+      --image-ids "$ami_id" \
+      --query 'Images[0].State' \
+      --output text 2>&1); then
+      err_count=0
+      state=$(awk '{print $1; exit}' <<<"$poll_out")
+      case "$state" in
+      available)
+        return 0
+        ;;
+      failed|invalid|deregistered|error|disabled)
+        die "AMI $ami_id in $region entered terminal state: $state"
+        ;;
+      pending|transient)
+        echo "  AMI $ami_id ($region): $state" >&2
+        ;;
+      *)
+        err_count=$((err_count + 1))
+        if (( err_count >= 5 )); then
+          die "unexpected AMI state '$state' for $ami_id in $region"
+        fi
+        ;;
+      esac
+    else
+      err_count=$((err_count + 1))
+      if (( err_count >= 5 )); then
+        die "repeated errors polling AMI $ami_id in $region: $poll_out"
+      fi
+      echo "  warning: transient error polling AMI $ami_id ($err_count/5): $poll_out" >&2
+    fi
+    if (( SECONDS >= deadline )); then
+      die "timed out after ${WAIT_TIMEOUT}s waiting for AMI $ami_id in $region to become available"
+    fi
+    sleep 15
+  done
+}
+
 upload_via_s3_import() {
-  echo "Uploading $INPUT_RAW to s3://${S3_BUCKET}/${S3_KEY}" >&2
-  aws_base_cmd "$REGION" s3 cp "$INPUT_RAW" "s3://${S3_BUCKET}/${S3_KEY}" >&2
+  local s3_uri="s3://${S3_BUCKET}/${S3_KEY}"
+  echo "Uploading $INPUT_RAW to $s3_uri" >&2
+  if ! aws_base_cmd "$REGION" s3 cp "$INPUT_RAW" "$s3_uri" >&2; then
+    die "failed to upload $INPUT_RAW to $s3_uri"
+  fi
+  STAGED_S3_URI="$s3_uri"
 
   local import_args=(
     ec2 import-snapshot
@@ -845,48 +1136,89 @@ upload_via_s3_import() {
   fi
 
   local task_id
-  task_id=$(aws_base_cmd "$REGION" "${import_args[@]}")
+  if ! task_id=$(aws_base_cmd "$REGION" "${import_args[@]}"); then
+    die "ec2 import-snapshot failed for $s3_uri"
+  fi
+  task_id=$(awk '{print $1; exit}' <<<"$task_id")
+  if [[ $task_id != import-snap-* ]]; then
+    die "unexpected import-snapshot task ID (expected import-snap-*): '${task_id:-<empty>}'"
+  fi
   echo "Started EC2 snapshot import task: $task_id" >&2
 
-  local status="" progress="" snap_id="" status_msg=""
+  local deadline=$(( SECONDS + IMPORT_TIMEOUT ))
+  local poll_out status="" progress="" snap_id="" status_msg="" err_count=0
   while true; do
-    read -r status progress snap_id < <(
-      aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
-        --import-task-ids "$task_id" \
-        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' \
-        --output text
-    )
-    case "$status" in
-    completed)
-      echo "Import task $task_id completed -> $snap_id" >&2
-      printf '%s\n' "$snap_id"
-      return 0
-      ;;
-    deleted|deleting)
-      status_msg=$(aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
-        --import-task-ids "$task_id" \
-        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.StatusMessage' \
-        --output text)
-      die "import-snapshot task $task_id failed ($status): $status_msg"
-      ;;
-    *)
-      echo "  import-snapshot $task_id: $status (${progress:-0}%)" >&2
-      sleep 15
-      ;;
-    esac
+    if poll_out=$(aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+      --import-task-ids "$task_id" \
+      --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' \
+      --output text 2>&1); then
+      status=""
+      progress=""
+      snap_id=""
+      read -r status progress snap_id <<<"$poll_out"
+      case "$status" in
+      completed)
+        if [[ $snap_id != snap-* ]]; then
+          die "import-snapshot task $task_id reported completed without a valid SnapshotId (got '${snap_id:-<empty>}')"
+        fi
+        echo "Import task $task_id completed -> $snap_id" >&2
+        SNAPSHOT_ID="$snap_id"
+        return 0
+        ;;
+      deleted|deleting|failed|cancelled|canceled)
+        status_msg=$(aws_base_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+          --import-task-ids "$task_id" \
+          --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.StatusMessage' \
+          --output text 2>/dev/null || true)
+        die "import-snapshot task $task_id failed ($status): ${status_msg:-no status message}"
+        ;;
+      active|pending|converting|updating|booting|preparing)
+        err_count=0
+        echo "  import-snapshot $task_id: $status (${progress:-0}%)" >&2
+        ;;
+      *)
+        err_count=$((err_count + 1))
+        if (( err_count >= 5 )); then
+          die "import-snapshot task $task_id returned unexpected/empty status '${status:-<empty>}' (raw: $poll_out)"
+        fi
+        echo "  warning: unexpected status '${status:-<empty>}' for $task_id ($err_count/5)" >&2
+        ;;
+      esac
+    else
+      err_count=$((err_count + 1))
+      if (( err_count >= 5 )); then
+        die "repeated errors polling import-snapshot task $task_id: $poll_out"
+      fi
+      echo "  warning: transient error polling $task_id ($err_count/5): $poll_out" >&2
+    fi
+
+    if (( SECONDS >= deadline )); then
+      die "timed out after ${IMPORT_TIMEOUT}s waiting for import-snapshot task $task_id"
+    fi
+    sleep 15
   done
 }
 
+# Preflight duplicate AMI name checks in primary and all copy Regions before uploading.
+check_ami_name_available "$REGION"
+for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  check_ami_name_available "$target_region"
+done
+
 echo "Publishing $INPUT_RAW to AWS Region $REGION ($AWS_ARCH, $UPLOAD_METHOD)"
+SNAPSHOT_ID=""
 if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
-  SNAPSHOT_ID=$(upload_via_ebs_direct)
+  if ! SNAPSHOT_ID=$(upload_via_ebs_direct); then
+    die "EBS Direct snapshot upload failed"
+  fi
 else
-  SNAPSHOT_ID=$(upload_via_s3_import)
+  upload_via_s3_import
 fi
-[[ $SNAPSHOT_ID == snap-* ]] || die "unexpected snapshot ID: $SNAPSHOT_ID"
+[[ $SNAPSHOT_ID == snap-* ]] || die "unexpected snapshot ID: ${SNAPSHOT_ID:-<empty>}"
+CREATED_SNAPSHOT_ID="$SNAPSHOT_ID"
 
 echo "Waiting for snapshot $SNAPSHOT_ID to complete..."
-aws_base_cmd "$REGION" ec2 wait snapshot-completed --snapshot-ids "$SNAPSHOT_ID"
+wait_snapshot_completed "$REGION" "$SNAPSHOT_ID"
 
 aws_base_cmd "$REGION" ec2 create-tags --resources "$SNAPSHOT_ID" --tags "$SNAP_TAGS_JSON"
 
@@ -906,19 +1238,12 @@ AMI_ID=$(aws_base_cmd "$REGION" ec2 register-image \
   --query ImageId \
   --output text)
 [[ $AMI_ID == ami-* ]] || die "unexpected AMI ID: $AMI_ID"
+REGISTERED_AMI_ID="$AMI_ID"
+REGION_AMIS["$REGION"]="$AMI_ID"
+write_manifest_json "in_progress"
 
 echo "Waiting for AMI $AMI_ID in $REGION to become available..."
-aws_base_cmd "$REGION" ec2 wait image-available --image-ids "$AMI_ID"
-
-if (( PUBLIC == 1 )); then
-  echo "Granting public launch permission on $AMI_ID ($REGION)..."
-  aws_base_cmd "$REGION" ec2 modify-image-attribute \
-    --image-id "$AMI_ID" \
-    --launch-permission '{"Add":[{"Group":"all"}]}'
-fi
-
-declare -A REGION_AMIS=()
-REGION_AMIS["$REGION"]="$AMI_ID"
+wait_image_available "$REGION" "$AMI_ID"
 
 for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
   echo "Copying $AMI_ID ($REGION) -> $target_region..."
@@ -932,24 +1257,40 @@ for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
     --query ImageId
     --output text
   )
+  if (( ENCRYPTED == 1 )); then
+    copy_args+=(--encrypted)
+  fi
   copied_ami=$(aws_base_cmd "$target_region" "${copy_args[@]}")
+  [[ $copied_ami == ami-* ]] || die "unexpected copied AMI ID in $target_region: $copied_ami"
   REGION_AMIS["$target_region"]="$copied_ami"
   echo "  $target_region: $copied_ami"
+  write_manifest_json "in_progress"
 done
 
 if (( ${#COPY_REGIONS[@]} > 0 )) && (( WAIT_COPIES == 1 || PUBLIC == 1 )); then
   for target_region in "${COPY_REGIONS[@]}"; do
     copied_ami="${REGION_AMIS[$target_region]}"
     echo "Waiting for copied AMI $copied_ami in $target_region..."
-    aws_base_cmd "$target_region" ec2 wait image-available --image-ids "$copied_ami"
-    if (( PUBLIC == 1 )); then
-      echo "Granting public launch permission on $copied_ami ($target_region)..."
-      aws_base_cmd "$target_region" ec2 modify-image-attribute \
-        --image-id "$copied_ami" \
-        --launch-permission '{"Add":[{"Group":"all"}]}'
-    fi
+    wait_image_available "$target_region" "$copied_ami"
   done
 fi
+
+# Defer public promotion until primary and all requested copies are verified available.
+if (( PUBLIC == 1 )); then
+  echo "Granting public launch permission on $AMI_ID ($REGION)..."
+  aws_base_cmd "$REGION" ec2 modify-image-attribute \
+    --image-id "$AMI_ID" \
+    --launch-permission '{"Add":[{"Group":"all"}]}'
+  for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    copied_ami="${REGION_AMIS[$target_region]}"
+    echo "Granting public launch permission on $copied_ami ($target_region)..."
+    aws_base_cmd "$target_region" ec2 modify-image-attribute \
+      --image-id "$copied_ami" \
+      --launch-permission '{"Add":[{"Group":"all"}]}'
+  done
+fi
+
+PUBLISH_STATUS="published"
 
 echo "Published Omarchy Tiny Cloud AMI:"
 echo "  Name:        $AMI_NAME"
@@ -962,35 +1303,6 @@ for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
 done
 
 if [[ -n $OUTPUT_JSON ]]; then
-  pairs=()
-  pairs+=("$REGION" "$AMI_ID")
-  for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
-    pairs+=("$target_region" "${REGION_AMIS[$target_region]}")
-  done
-  python3 - "$OUTPUT_JSON" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$AWS_ARCH" "$REGION" "$SNAPSHOT_ID" "$PUBLIC" "${pairs[@]}" <<'PYEOF'
-import json
-import os
-import sys
-
-out_path, ami_name, version, channel, arch, aws_arch, primary_region, snap_id, pub_s = sys.argv[1:10]
-flat = sys.argv[10:]
-amis = {flat[i]: flat[i + 1] for i in range(0, len(flat), 2)}
-
-payload = {
-    "name": ami_name,
-    "version": version,
-    "channel": channel,
-    "arch": arch,
-    "aws_architecture": aws_arch,
-    "primary_region": primary_region,
-    "primary_snapshot_id": snap_id,
-    "public": pub_s == "1",
-    "amis": amis,
-}
-os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
-PYEOF
+  write_manifest_json "$PUBLISH_STATUS"
   echo "Wrote publish manifest: $OUTPUT_JSON"
 fi

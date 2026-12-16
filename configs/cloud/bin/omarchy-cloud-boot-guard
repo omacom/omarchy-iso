@@ -1,0 +1,41 @@
+#!/bin/bash
+# Preserve cloud-image NoExtract protections across pacman channel switches
+# (omarchy-refresh-pacman / omarchy-channel-set) and omarchy-boot-systemd
+# upgrades so the cloud image stays on stock mkinitcpio + systemd-boot instead
+# of unexpectedly switching to desktop UKI boot paths on a 512 MiB ESP.
+
+set -euo pipefail
+
+ROOT="${OMARCHY_CLOUD_ROOT:-}"
+CLOUD_NOEXTRACT="etc/pacman.d/hooks/60-mkinitcpio-remove.hook etc/pacman.d/hooks/90-mkinitcpio-install.hook usr/lib/snapper/plugins/20-omarchy-boot"
+
+is_cloud_image=0
+for manifest in "${ROOT}/var/lib/omarchy/image/target" "${ROOT}/var/lib/omarchy/image/target.booted"; do
+  if [[ -f $manifest ]] && grep -qx 'profile=cloud' "$manifest" 2>/dev/null; then
+    is_cloud_image=1
+    break
+  fi
+done
+if (( is_cloud_image == 0 )) && [[ -f "${ROOT}/etc/omarchy/profile" ]] && grep -qx 'cloud' "${ROOT}/etc/omarchy/profile" 2>/dev/null; then
+  is_cloud_image=1
+fi
+
+(( is_cloud_image == 1 )) || exit 0
+
+# Re-insert NoExtract into /etc/pacman.conf if omarchy-refresh-pacman rewrote it.
+pacman_conf="${ROOT}/etc/pacman.conf"
+if [[ -f $pacman_conf ]] && ! grep -q 'usr/lib/snapper/plugins/20-omarchy-boot' "$pacman_conf"; then
+  tmp_conf="${pacman_conf}.cloud-guard.$$"
+  awk -v line="NoExtract = ${CLOUD_NOEXTRACT}" '
+    { print }
+    /^\[options\]$/ { print line }
+  ' "$pacman_conf" >"$tmp_conf"
+  chmod 0644 "$tmp_conf"
+  mv -f "$tmp_conf" "$pacman_conf"
+fi
+
+# Remove desktop UKI hooks/marker if an upgrade extracted them before NoExtract was restored.
+rm -f \
+  "${ROOT}/etc/pacman.d/hooks/60-mkinitcpio-remove.hook" \
+  "${ROOT}/etc/pacman.d/hooks/90-mkinitcpio-install.hook" \
+  "${ROOT}/usr/lib/snapper/plugins/20-omarchy-boot"

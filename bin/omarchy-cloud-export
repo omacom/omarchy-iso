@@ -10,11 +10,11 @@ Export a built Omarchy Tiny cloud raw disk image into native multi-cloud
 formats with .sha256 checksums, optional GPG .sig signatures (via
 bin/omarchy-iso-sign), and a JSON manifest.
 
-Supported formats:
-  qcow2    Compressed QCOW2 (Hetzner, OVH, Proxmox, OpenStack, DigitalOcean)
-  raw.zst  Zstandard-compressed raw disk image
+Supported formats (UEFI-only GPT cloud images; legacy BIOS clouds are unsupported):
+  qcow2    Compressed QCOW2 (OpenStack, OVH, Proxmox OVMF, Hetzner ARM64)
+  raw.zst  Zstandard-compressed raw disk image (Hetzner ARM64, custom upload)
   gcp      GNU oldgnu sparse tar.gz containing 1 GiB-aligned disk.raw (GCP)
-  vhd      Fixed-size 1 MiB-aligned VHD (Microsoft Azure)
+  vhd      Fixed-size 1 MiB-aligned VHD (Microsoft Azure Generation 2)
 
 Options:
   --formats LIST          Comma-separated formats (default: qcow2,raw.zst,gcp,vhd; or "all")
@@ -79,11 +79,13 @@ relocate_backup_gpt() {
     return 0
   fi
   if command -v sgdisk >/dev/null 2>&1; then
-    sgdisk -e "$img" >/dev/null
+    sgdisk -e "$img" >/dev/null || die "sgdisk failed to relocate backup GPT header on $img"
+    sgdisk -v "$img" >/dev/null || die "sgdisk verification failed after relocating backup GPT on $img"
   elif command -v sfdisk >/dev/null 2>&1; then
-    sfdisk --relocate gpt-bak-std "$img" >/dev/null
+    sfdisk --relocate gpt-bak-std "$img" >/dev/null || die "sfdisk failed to relocate backup GPT header on $img"
+    sfdisk --verify "$img" >/dev/null || die "sfdisk verification failed after relocating backup GPT on $img"
   else
-    echo "Warning: neither sgdisk nor sfdisk found; backup GPT header not relocated after padding $img" >&2
+    die "neither sgdisk nor sfdisk is available; cannot safely relocate backup GPT header after padding $img"
   fi
 }
 
@@ -456,7 +458,7 @@ if [[ -f $BUILDINFO_FILE && $OUTPUT_DIR != "$INPUT_DIR" ]]; then
   cp -f "$BUILDINFO_FILE" "$OUTPUT_DIR/$INPUT_BASE.buildinfo"
 fi
 
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-cloud-export.XXXXXX")
+WORK_DIR=$(mktemp -d "$OUTPUT_DIR/.omarchy-cloud-export.XXXXXX")
 
 declare -A ARTIFACT_SHA256=()
 declare -A ARTIFACT_SIZES=()

@@ -40,15 +40,18 @@ case "$OMARCHY_ARCH" in
 x86_64)
   online_pacman_conf="/configs/pacman-online-${OMARCHY_MIRROR}.conf"
   efi_fallback_name="BOOTX64.EFI"
+  expected_pe_machine="8664"
   root_gpt_type="4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
-  serial_console="ttyS0,115200n8"
+  serial_consoles="console=ttyS0,115200n8"
   image_target_platform="x86"
   ;;
 aarch64)
   online_pacman_conf="/configs/pacman-online-aarch64-${OMARCHY_MIRROR}.conf"
   efi_fallback_name="BOOTAA64.EFI"
+  expected_pe_machine="aa64"
   root_gpt_type="B921B045-1DF0-41C3-AF44-4C6F280D3FAE"
-  serial_console="ttyAMA0,115200n8"
+  # Include both PL011 (QEMU virt / Ampere) and 16550 UART (AWS Graviton).
+  serial_consoles="console=ttyAMA0,115200n8 console=ttyS0,115200n8"
   image_target_platform="aarch64"
   ;;
 *)
@@ -115,21 +118,39 @@ stop_image_gpg_agents() {
 
 cleanup() {
   local status=$?
+  local unmount_failed=0
   set +e
   stop_image_gpg_agents
   if mountpoint -q "$mount_root/boot" 2>/dev/null; then
-    umount "$mount_root/boot" || true
+    if ! umount "$mount_root/boot"; then
+      sleep 1
+      if ! umount "$mount_root/boot"; then
+        echo "WARNING: $mount_root/boot is still mounted; leaving $work in place" >&2
+        unmount_failed=1
+      fi
+    fi
   fi
   if mountpoint -q "$mount_root" 2>/dev/null; then
-    umount -R "$mount_root" || true
+    if ! umount -R "$mount_root"; then
+      sleep 1
+      if ! umount -R "$mount_root"; then
+        echo "WARNING: $mount_root is still mounted; leaving $work in place" >&2
+        unmount_failed=1
+      fi
+    fi
   fi
-  if [[ -n $esp_loop ]]; then
-    losetup -d "$esp_loop" 2>/dev/null || true
+  if (( unmount_failed == 0 )); then
+    if [[ -n $esp_loop ]]; then
+      losetup -d "$esp_loop" || echo "WARNING: failed to detach loop device $esp_loop" >&2
+    fi
+    if [[ -n $root_loop ]]; then
+      losetup -d "$root_loop" || echo "WARNING: failed to detach loop device $root_loop" >&2
+    fi
+    rm -rf --one-file-system "$work"
+  else
+    [[ -n $esp_loop ]] && echo "WARNING: retaining loop device $esp_loop" >&2
+    [[ -n $root_loop ]] && echo "WARNING: retaining loop device $root_loop" >&2
   fi
-  if [[ -n $root_loop ]]; then
-    losetup -d "$root_loop" 2>/dev/null || true
-  fi
-  rm -rf "$work"
   exit "$status"
 }
 trap cleanup EXIT
@@ -305,7 +326,8 @@ if [[ $OMARCHY_CLOUD_FS == btrfs ]]; then
   mkdir -p "$mount_root"
   mount -o compress=zstd:3,noatime "$root_loop" "$mount_root"
 else
-  mkfs.ext4 -q -F -L omarchy-root -U "$root_fs_uuid" -O ^metadata_csum_seed "$root_loop"
+  ext4_hash_seed=$(det_uuid "ext4-hash-seed")
+  mkfs.ext4 -q -F -L omarchy-root -U "$root_fs_uuid" -E "hash_seed=$ext4_hash_seed" -O ^metadata_csum_seed "$root_loop"
   mkdir -p "$mount_root"
   mount -o noatime "$root_loop" "$mount_root"
 fi
@@ -349,6 +371,9 @@ packages+=(
 )
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   packages+=(archlinuxarm-keyring)
+  # shellcheck source=aarch64-package-filter.sh
+  source /builder/aarch64-package-filter.sh
+  mapfile -t packages < <(filter_aarch64_packages "$OMARCHY_CLOUD_KERNEL" "${packages[@]}")
 fi
 
 # Include Tiny status/launcher packages when published in the selected channel.
@@ -357,6 +382,22 @@ for opt_pkg in omarchy-tiny-status omarchy-tiny-launcher; do
     packages+=("$opt_pkg")
   fi
 done
+
+# Preflight: validate that every required package resolves in the selected channel + arch
+# repositories before starting pacstrap so unsupported channel/arch combinations fail fast
+# with an actionable missing-package report.
+missing_pkgs=()
+for pkg in "${packages[@]}"; do
+  if ! pacman --config "$effective_online_conf" -Si "$pkg" >/dev/null 2>&1; then
+    missing_pkgs+=("$pkg")
+  fi
+done
+if (( ${#missing_pkgs[@]} > 0 )); then
+  echo "ERROR: ${#missing_pkgs[@]} required cloud package(s) are not available for arch=${OMARCHY_ARCH} channel=${OMARCHY_MIRROR}:" >&2
+  printf '  - %s\n' "${missing_pkgs[@]}" >&2
+  echo "Hint: if cloud packages have not yet been promoted to '${OMARCHY_MIRROR}', build with --edge or --local-source." >&2
+  exit 1
+fi
 
 echo "Pacstrapping ${#packages[@]} packages into cloud image (${OMARCHY_ARCH}, kernel=${OMARCHY_CLOUD_KERNEL}, fs=${OMARCHY_CLOUD_FS})"
 build_start_epoch=$(( $(date -u +%s) - 1 ))
@@ -400,27 +441,52 @@ if [[ -f $mount_root/etc/locale.gen ]] && grep -q '^#en_US.UTF-8 UTF-8' "$mount_
   arch-chroot "$mount_root" locale-gen >/dev/null
 fi
 
-# Install generic cloud-init, mkinitcpio, vkms, sysctl, networkd, sshd, and PATH drop-ins.
+# Install generic cloud-init, mkinitcpio, vkms, udev, logind, sysctl, network fallback,
+# sshd, pacman boot guard, and PATH drop-ins.
 install -Dm0644 /configs/cloud/cloud.cfg.d/99-omarchy.cfg \
   "$mount_root/etc/cloud/cloud.cfg.d/99-omarchy.cfg"
 install -Dm0644 /configs/cloud/mkinitcpio/zz-omarchy-cloud.conf \
   "$mount_root/etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/modules-load.d/vkms.conf \
   "$mount_root/etc/modules-load.d/vkms.conf"
+install -Dm0644 /configs/cloud/udev/70-omarchy-vkms.rules \
+  "$mount_root/etc/udev/rules.d/70-omarchy-vkms.rules"
+install -Dm0644 /configs/cloud/logind.conf.d/90-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/logind.conf.d/90-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/sysctl.d/90-omarchy-cloud.conf \
   "$mount_root/etc/sysctl.d/90-omarchy-cloud.conf"
-install -Dm0644 /configs/cloud/network/20-cloud-dhcp.network \
-  "$mount_root/etc/systemd/network/20-cloud-dhcp.network"
 install -Dm0644 /configs/cloud/ssh/50-omarchy-cloud.conf \
   "$mount_root/etc/ssh/sshd_config.d/50-omarchy-cloud.conf"
+install -Dm0644 /configs/cloud/systemd/sshd.service.d/10-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/system/sshd.service.d/10-omarchy-cloud.conf"
 install -Dm0644 /configs/cloud/profile.d/omarchy-cloud-path.sh \
   "$mount_root/etc/profile.d/omarchy-cloud-path.sh"
 install -Dm0644 /configs/cloud/environment.d/50-omarchy-cloud.conf \
   "$mount_root/etc/environment.d/50-omarchy-cloud.conf"
+install -Dm0755 /configs/cloud/bin/omarchy-cloud-tiny-exec \
+  "$mount_root/usr/local/bin/omarchy-cloud-tiny-exec"
 install -Dm0755 /configs/cloud/bin/omarchy-cloud-tiny-setup \
   "$mount_root/usr/local/bin/omarchy-cloud-tiny-setup"
+install -Dm0755 /configs/cloud/bin/omarchy-cloud-seal \
+  "$mount_root/usr/local/bin/omarchy-cloud-seal"
+install -Dm0755 /configs/cloud/bin/omarchy-cloud-network-fallback \
+  "$mount_root/usr/local/bin/omarchy-cloud-network-fallback"
+install -Dm0755 /configs/cloud/bin/omarchy-cloud-boot-guard \
+  "$mount_root/usr/local/bin/omarchy-cloud-boot-guard"
+install -Dm0644 /configs/cloud/systemd/omarchy-cloud-network-fallback.service \
+  "$mount_root/etc/systemd/system/omarchy-cloud-network-fallback.service"
 install -Dm0644 /configs/cloud/systemd/omarchy-cloud-tiny-setup.service \
   "$mount_root/etc/systemd/system/omarchy-cloud-tiny-setup.service"
+install -Dm0644 /configs/cloud/systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf"
+install -Dm0644 /configs/cloud/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf \
+  "$mount_root/etc/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf"
+install -Dm0644 /configs/cloud/pacman/hooks/95-omarchy-cloud-boot-guard.hook \
+  "$mount_root/etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook"
+
+# Mask Arch's sshdgenkeys.service so cloud-init owns SSH host key generation
+# (honoring ssh_genkeytypes: [ed25519, rsa] without ECDSA/ML-DSA surprises).
+ln -sfn /dev/null "$mount_root/etc/systemd/system/sshdgenkeys.service"
 
 # Declare image-target manifest BEFORE invoking upstream omarchy-apply-system
 # so omarchy_image_is_cloud / omarchy-apply-hardware / post-install/pacman.sh
@@ -481,6 +547,11 @@ PAMENV
   fi
 fi
 
+# Pre-seed Tokyo Night foot theme in /etc/skel so foot launches cleanly on
+# first boot (config/foot/foot.ini includes ~/.local/state/omarchy/current/theme/foot.ini).
+install -Dm0644 /configs/cloud/skel/foot.ini \
+  "$mount_root/etc/skel/.local/state/omarchy/current/theme/foot.ini"
+
 # Seed an unlocked passwordless GNOME keyring in /etc/skel so users created via
 # cloud-init or useradd on headless cloud VMs (no greetd/PAM password login)
 # do not get a "Choose password for new keyring" dialog from Chromium/libsecret.
@@ -531,21 +602,40 @@ ln -sfn "$tiny_unit_target" \
 
 # Always request deferred per-instance pacman keyring generation on first boot
 # via upstream Omarchy's image-target.sh / omarchy-provision-hardware.service.
+# This is mandatory: we strip /etc/pacman.d/gnupg from the image, so a missing
+# provisioning unit would leave the booted system with an unusable pacman keyring.
 install -m 0644 -o 0 -g 0 /dev/null "$mount_root/var/lib/omarchy/image/pacman-keyring"
 
 if [[ -f "$mount_root/usr/share/omarchy/install/provisioning/omarchy-provision-hardware.service" ]]; then
   install -Dm0644 \
     "$mount_root/usr/share/omarchy/install/provisioning/omarchy-provision-hardware.service" \
     "$mount_root/etc/systemd/system/omarchy-provision-hardware.service"
+elif [[ ! -f "$mount_root/usr/lib/systemd/system/omarchy-provision-hardware.service" && ! -f "$mount_root/etc/systemd/system/omarchy-provision-hardware.service" ]]; then
+  echo "ERROR: omarchy-provision-hardware.service is missing from the installed Omarchy runtime ($OMARCHY_RUNTIME_PACKAGE); cannot guarantee deferred pacman keyring initialization" >&2
+  exit 1
 fi
 
 # Enable cloud services (including seatd.service for lingering headless Hyprland
 # under Arch libseat) and disable desktop-only units. Do NOT mask
 # systemd-networkd-wait-online.service so cloud-init IMDS waits for DHCP.
-enable_if_present() {
+unit_exists() {
   local unit=$1
-  if [[ -f "$mount_root/usr/lib/systemd/system/$unit" || -f "$mount_root/etc/systemd/system/$unit" ]]; then
-    arch-chroot "$mount_root" systemctl enable "$unit" >/dev/null 2>&1 || true
+  [[ -f "$mount_root/usr/lib/systemd/system/$unit" || -f "$mount_root/etc/systemd/system/$unit" ]]
+}
+
+enable_required() {
+  local unit=$1
+  if ! unit_exists "$unit"; then
+    echo "ERROR: mandatory systemd unit not found in image: $unit" >&2
+    exit 1
+  fi
+  arch-chroot "$mount_root" systemctl enable "$unit" >/dev/null
+}
+
+enable_optional() {
+  local unit=$1
+  if unit_exists "$unit"; then
+    arch-chroot "$mount_root" systemctl enable "$unit" >/dev/null
   fi
 }
 
@@ -559,17 +649,31 @@ for unit in \
   qemu-guest-agent.service \
   docker.socket \
   systemd-oomd.service \
+  omarchy-cloud-network-fallback.service \
   omarchy-cloud-tiny-setup.service \
   omarchy-provision-hardware.service \
   cloud-init-local.service \
-  cloud-init-main.service \
-  cloud-init-network.service \
-  cloud-init.service \
   cloud-config.service \
-  cloud-final.service \
-  cloud-init-hotplugd.socket; do
-  enable_if_present "$unit"
+  cloud-final.service; do
+  enable_required "$unit"
 done
+
+# Cloud-init's network stage unit name varies across upstream versions
+# (cloud-init-main.service + cloud-init-network.service in 25+, cloud-init.service in 24).
+# Require at least one to be present and enabled cleanly.
+cloud_init_net_enabled=0
+for unit in cloud-init-main.service cloud-init-network.service cloud-init.service; do
+  if unit_exists "$unit"; then
+    arch-chroot "$mount_root" systemctl enable "$unit" >/dev/null
+    cloud_init_net_enabled=$((cloud_init_net_enabled + 1))
+  fi
+done
+if (( cloud_init_net_enabled == 0 )); then
+  echo "ERROR: no cloud-init network-stage systemd unit found (checked cloud-init-main.service, cloud-init-network.service, cloud-init.service)" >&2
+  exit 1
+fi
+
+enable_optional cloud-init-hotplugd.socket
 
 for unit in \
   greetd.service \
@@ -586,21 +690,55 @@ done
 # Point /etc/resolv.conf at systemd-resolved's stub resolver.
 ln -sfn /run/systemd/resolve/stub-resolv.conf "$mount_root/etc/resolv.conf"
 
-# Detect installed kernel version and build the generic cloud initramfs.
-image_kver=""
+pe_coff_machine() {
+  local file=$1
+  local magic pe_off pe_sig mach
+  magic=$(dd if="$file" bs=1 count=2 status=none | od -An -tx1 | tr -d ' \n')
+  [[ $magic == 4d5a ]] || return 1
+  pe_off=$(dd if="$file" bs=1 skip=60 count=4 status=none | od -An -tu4 | tr -d ' \n')
+  [[ $pe_off =~ ^[0-9]+$ ]] || return 1
+  pe_sig=$(dd if="$file" bs=1 skip="$pe_off" count=4 status=none | od -An -tx1 | tr -d ' \n')
+  [[ $pe_sig == 50450000 ]] || return 1
+  mach=$(dd if="$file" bs=1 skip="$((pe_off + 4))" count=2 status=none | od -An -tx2 | tr -d ' \n')
+  printf '%s\n' "$mach"
+}
+
+# Resolve the exact installed kernel matching $OMARCHY_CLOUD_KERNEL and validate
+# its architecture and direct EFI-stub bootability before creating boot entries.
+matched_kvers=()
 for moddir in "$mount_root"/usr/lib/modules/*; do
-  if [[ -f "$moddir/vmlinuz" && -f "$moddir/pkgbase" ]]; then
-    image_kver="${moddir##*/}"
-    break
+  [[ -f "$moddir/vmlinuz" && -f "$moddir/pkgbase" ]] || continue
+  pkgbase=$(<"$moddir/pkgbase")
+  if [[ $pkgbase == "$OMARCHY_CLOUD_KERNEL" ]]; then
+    matched_kvers+=("${moddir##*/}")
   fi
 done
-if [[ -z $image_kver ]]; then
-  echo "ERROR: could not find installed kernel under /usr/lib/modules/*/vmlinuz" >&2
+if (( ${#matched_kvers[@]} == 0 )); then
+  echo "ERROR: could not find installed kernel for package '$OMARCHY_CLOUD_KERNEL' under /usr/lib/modules/*/pkgbase" >&2
+  exit 1
+elif (( ${#matched_kvers[@]} > 1 )); then
+  echo "ERROR: ambiguous kernel match for '$OMARCHY_CLOUD_KERNEL': ${matched_kvers[*]}" >&2
   exit 1
 fi
-image_pkgbase=$(<"$mount_root/usr/lib/modules/$image_kver/pkgbase")
+image_kver="${matched_kvers[0]}"
+image_pkgbase="$OMARCHY_CLOUD_KERNEL"
+kernel_src="$mount_root/usr/lib/modules/$image_kver/vmlinuz"
 
-cp "$mount_root/usr/lib/modules/$image_kver/vmlinuz" "$mount_root/boot/vmlinuz-$image_pkgbase"
+if [[ $OMARCHY_ARCH == aarch64 ]]; then
+  # shellcheck source=arm64-kernel-image.sh
+  source /builder/arm64-kernel-image.sh
+  if ! is_raw_arm64_kernel_image "$kernel_src"; then
+    echo "ERROR: aarch64 kernel $kernel_src is not an uncompressed ARM64 Image (missing ARMd magic)" >&2
+    exit 1
+  fi
+fi
+kernel_pe_machine=$(pe_coff_machine "$kernel_src" || true)
+if [[ $kernel_pe_machine != "$expected_pe_machine" ]]; then
+  echo "ERROR: kernel $kernel_src is not a valid EFI-stub PE/COFF binary for $OMARCHY_ARCH (expected machine 0x$expected_pe_machine, got '${kernel_pe_machine:-non-PE}')" >&2
+  exit 1
+fi
+
+cp "$kernel_src" "$mount_root/boot/vmlinuz-$image_pkgbase"
 
 mkdir -p "$mount_root/etc/mkinitcpio.d"
 cat >"$mount_root/etc/mkinitcpio.d/${image_pkgbase}.preset" <<PRESET
@@ -619,33 +757,54 @@ if [[ ! -s $initramfs_path ]]; then
   exit 1
 fi
 
-# Verify critical cloud modules are either built into the kernel or packed in the initramfs.
+# Fatal per-architecture required cloud driver matrix (AWS NVMe/ENA, GCP gVNIC,
+# VirtIO block/SCSI/net, Azure Hyper-V VMBus/storage/net, headless vkms, root fs).
+case "$OMARCHY_ARCH" in
+x86_64)
+  required_cloud_modules=(nvme ena gve virtio_blk virtio_scsi virtio_net hv_vmbus hv_storvsc hv_netvsc vkms "$OMARCHY_CLOUD_FS")
+  ;;
+aarch64)
+  required_cloud_modules=(nvme ena gve virtio_blk virtio_scsi virtio_net hv_vmbus hv_storvsc hv_netvsc vkms "$OMARCHY_CLOUD_FS")
+  ;;
+esac
+
 initrd_listing=$(arch-chroot "$mount_root" lsinitcpio "/boot/initramfs-${image_pkgbase}.img")
-for req_mod in nvme ena virtio_blk virtio_scsi virtio_net vkms "$OMARCHY_CLOUD_FS"; do
+missing_modules=()
+for req_mod in "${required_cloud_modules[@]}"; do
   mod_file=$(arch-chroot "$mount_root" modinfo -k "$image_kver" -F filename "$req_mod" 2>/dev/null | head -n1 || true)
   if [[ $mod_file == "(builtin)" ]]; then
     continue
   elif [[ $mod_file == /* ]]; then
     alt_mod="${req_mod//_/-}"
     if ! grep -Eq "(^|/)(${req_mod}|${alt_mod})\.ko" <<<"$initrd_listing"; then
-      echo "ERROR: required cloud module '$req_mod' missing from initramfs" >&2
-      exit 1
+      missing_modules+=("$req_mod (present in kernel, missing from initramfs)")
     fi
   else
-    echo "WARNING: module '$req_mod' not present in kernel $image_kver" >&2
+    missing_modules+=("$req_mod (not provided by kernel $image_kver)")
   fi
 done
+if (( ${#missing_modules[@]} > 0 )); then
+  echo "ERROR: required cloud kernel driver(s) missing for $OMARCHY_ARCH ($image_pkgbase $image_kver):" >&2
+  printf '  - %s\n' "${missing_modules[@]}" >&2
+  exit 1
+fi
 
 # Install UEFI systemd-boot (with default removable EFI fallback BOOTX64/BOOTAA64).
 echo "Installing UEFI systemd-boot ($efi_fallback_name)"
 arch-chroot "$mount_root" bootctl install --esp-path=/boot --no-variables
 
-if [[ ! -s "$mount_root/boot/EFI/BOOT/$efi_fallback_name" ]]; then
+efi_fallback_path="$mount_root/boot/EFI/BOOT/$efi_fallback_name"
+if [[ ! -s $efi_fallback_path ]]; then
   echo "ERROR: missing UEFI fallback bootloader /boot/EFI/BOOT/$efi_fallback_name" >&2
   exit 1
 fi
+efi_pe_machine=$(pe_coff_machine "$efi_fallback_path" || true)
+if [[ $efi_pe_machine != "$expected_pe_machine" ]]; then
+  echo "ERROR: UEFI fallback $efi_fallback_name has wrong PE architecture (expected 0x$expected_pe_machine, got '${efi_pe_machine:-non-PE}')" >&2
+  exit 1
+fi
 
-kernel_cmdline="root=PARTUUID=${root_partuuid} rw rootfstype=${OMARCHY_CLOUD_FS} console=tty0 console=${serial_console} omarchy.tiny"
+kernel_cmdline="root=PARTUUID=${root_partuuid} rw rootfstype=${OMARCHY_CLOUD_FS} console=tty0 ${serial_consoles} omarchy.tiny"
 mkdir -p "$mount_root/etc/kernel" "$mount_root/boot/loader/entries"
 printf '%s\n' "$kernel_cmdline" >"$mount_root/etc/kernel/cmdline"
 
@@ -684,7 +843,19 @@ rm -rf \
   "$mount_root/tmp"/* \
   "$mount_root/var/tmp"/*
 
-# Empty /etc/machine-id triggers systemd first-boot machine-id generation.
+# Explicitly lock the root account and verify no account in /etc/shadow has an
+# empty password field (Arch's system-auth includes nullok on local/serial TTYs).
+arch-chroot "$mount_root" passwd -l root >/dev/null
+if awk -F: '$2 == "" { exit 1 }' "$mount_root/etc/shadow"; then
+  :
+else
+  echo "ERROR: /etc/shadow contains an account with an empty password field" >&2
+  exit 1
+fi
+
+# Empty (0-byte) /etc/machine-id tells systemd to generate a fresh per-instance
+# machine ID on boot while leaving ConditionFirstBoot=yes false (deferred cloud
+# provisioning uses explicit marker files under /var/lib/omarchy/image/).
 : >"$mount_root/etc/machine-id"
 chmod 0444 "$mount_root/etc/machine-id"
 
@@ -744,7 +915,13 @@ if [[ $OMARCHY_CLOUD_FS == ext4 ]]; then
 else
   btrfs check --readonly "$root_loop" >/dev/null
 fi
-dosfsck -a "$esp_loop" >/dev/null 2>&1 || true
+fsck_fat_rc=0
+fsck.fat -a "$esp_loop" >/dev/null 2>&1 || fsck_fat_rc=$?
+if (( fsck_fat_rc > 1 )); then
+  echo "ERROR: fsck.fat -a failed on ESP with exit status $fsck_fat_rc" >&2
+  exit "$fsck_fat_rc"
+fi
+fsck.fat -n "$esp_loop" >/dev/null
 
 losetup -d "$esp_loop"
 esp_loop=""

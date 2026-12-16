@@ -1,62 +1,135 @@
 #!/bin/bash
-# Enable systemd user lingering and arm Omarchy Tiny for cloud-init users on first boot.
+# Idempotently configure Omarchy Tiny, DRM/seat groups, pre-seeded theme/foot,
+# unlocked passwordless keyring, systemd user lingering, and user@<uid>.service
+# for all human users provisioned by cloud-init (default 'omarchy' or any custom
+# username). Keyed per cloud-init instance ID and per username so clones with
+# new users or retries after partial failures always converge cleanly.
 
 set -euo pipefail
 
-STAMP="/var/lib/omarchy/cloud-tiny-initialized"
-[[ ! -f $STAMP ]] || exit 0
+ROOT="${OMARCHY_CLOUD_ROOT:-}"
+STAMP_BASE="${ROOT}/var/lib/omarchy/cloud-tiny-users"
+LINGER_DIR="${ROOT}/var/lib/systemd/linger"
+SKEL_DIR="${ROOT}/etc/skel"
 
-mkdir -p /var/lib/systemd/linger /var/lib/omarchy
+mkdir -p "$STAMP_BASE" "$LINGER_DIR"
 
-provisioned=0
+resolve_instance_id() {
+  local iid=""
+  if [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1; then
+    iid=$(cloud-init query instance_id 2>/dev/null || true)
+  fi
+  if [[ -z $iid && -r "${ROOT}/var/lib/cloud/data/instance-id" ]]; then
+    iid=$(tr -d '[:space:]' <"${ROOT}/var/lib/cloud/data/instance-id" 2>/dev/null || true)
+  fi
+  if [[ -z $iid && -r "${ROOT}/etc/machine-id" ]]; then
+    iid=$(tr -d '[:space:]' <"${ROOT}/etc/machine-id" 2>/dev/null || true)
+  fi
+  if [[ -z $iid ]]; then
+    iid="default"
+  fi
+  # Sanitize for safe directory naming.
+  printf '%s\n' "${iid//[^A-Za-z0-9._-]/_}"
+}
+
+seed_skel_file() {
+  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5"
+  [[ -f $src && ! -e $dst ]] || return 0
+  local parent
+  parent=$(dirname -- "$dst")
+  install -d -m 0755 -o "$uid" -g "$gid" "$parent"
+  install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
+}
+
+seed_skel_dir_missing() {
+  local src="$1" dst="$2" uid="$3" gid="$4"
+  [[ -d $src && ! -e $dst ]] || return 0
+  local parent
+  parent=$(dirname -- "$dst")
+  install -d -m 0755 -o "$uid" -g "$gid" "$parent"
+  cp -a "$src" "$dst"
+  chown -R "$uid:$gid" "$dst"
+}
+
+INSTANCE_ID=$(resolve_instance_id)
+INSTANCE_STAMP_DIR="${STAMP_BASE}/${INSTANCE_ID}"
+mkdir -p "$INSTANCE_STAMP_DIR"
+
+errors=0
+
 while IFS=: read -r username _ uid gid _ homedir shell; do
   [[ $uid =~ ^[0-9]+$ ]] || continue
   (( uid >= 1000 && uid < 65534 )) || continue
   case "$shell" in
     */nologin|*/false|"") continue ;;
   esac
-  [[ -d $homedir ]] || continue
 
-  # Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
-  user_groups=" $(id -nG "$username" 2>/dev/null || true) "
-  for grp in seat video render input; do
-    if getent group "$grp" >/dev/null 2>&1 && [[ $user_groups != *" $grp "* ]]; then
-      usermod -aG "$grp" "$username" || true
-    fi
-  done
+  target_home="${ROOT}${homedir}"
+  [[ -d $target_home ]] || continue
 
-  # Arm Tiny state for this user.
-  install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.local/state/omarchy"
-  if [[ ! -e $homedir/.local/state/omarchy/tiny ]]; then
-    install -m 0644 -o "$uid" -g "$gid" /dev/null "$homedir/.local/state/omarchy/tiny"
+  user_stamp="${INSTANCE_STAMP_DIR}/${username}"
+  user_ok=1
+
+  # 1. Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
+  if [[ -z $ROOT ]]; then
+    for grp in seat video render input; do
+      if getent group "$grp" >/dev/null 2>&1; then
+        user_groups=" $(id -nG "$username" 2>/dev/null || true) "
+        if [[ $user_groups != *" $grp "* ]]; then
+          if ! usermod -aG "$grp" "$username"; then
+            echo "ERROR: failed to add $username to group $grp" >&2
+            user_ok=0
+          fi
+        fi
+        # Re-verify effective membership in /etc/group + passwd.
+        user_groups=" $(id -nG "$username" 2>/dev/null || true) "
+        if [[ $user_groups != *" $grp "* ]]; then
+          echo "ERROR: user $username is still missing required group $grp" >&2
+          user_ok=0
+        fi
+      fi
+    done
   fi
 
-  # Seed default Omarchy theme symlink when /etc/skel did not already populate one.
-  if [[ ! -e $homedir/.config/omarchy/current/theme && -d /usr/share/omarchy/themes ]]; then
+  # 2. Ensure base Omarchy Tiny config files from /etc/skel exist for custom cloud-init users.
+  seed_skel_dir_missing "$SKEL_DIR/.config/hypr" "$target_home/.config/hypr" "$uid" "$gid"
+  seed_skel_dir_missing "$SKEL_DIR/.config/foot" "$target_home/.config/foot" "$uid" "$gid"
+  seed_skel_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
+    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644
+
+  # 3. Arm Tiny state for this user.
+  install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/state" "$target_home/.local/state/omarchy"
+  if [[ ! -e $target_home/.local/state/omarchy/tiny ]]; then
+    install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/tiny"
+  fi
+
+  # 4. Seed default Omarchy theme symlink when /etc/skel did not already populate one.
+  if [[ ! -e $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes" ]]; then
     default_theme=""
     for candidate in tokyo-night catppuccin gruvbox everforest; do
-      if [[ -d /usr/share/omarchy/themes/$candidate ]]; then
+      if [[ -d "${ROOT}/usr/share/omarchy/themes/$candidate" ]]; then
         default_theme="/usr/share/omarchy/themes/$candidate"
         break
       fi
     done
     if [[ -z $default_theme ]]; then
-      default_theme=$(find /usr/share/omarchy/themes -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | head -n1 || true)
+      default_theme=$(find "${ROOT}/usr/share/omarchy/themes" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort | head -n1 || true)
+      default_theme="${default_theme#"$ROOT"}"
     fi
     if [[ -n $default_theme ]]; then
-      install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.config/omarchy/current"
-      ln -sfn "$default_theme" "$homedir/.config/omarchy/current/theme"
-      chown -h "$uid:$gid" "$homedir/.config/omarchy/current/theme"
+      install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.config" "$target_home/.config/omarchy" "$target_home/.config/omarchy/current"
+      ln -sfn "$default_theme" "$target_home/.config/omarchy/current/theme"
+      chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"
     fi
   fi
 
-  # Seed an unlocked passwordless GNOME keyring because headless cloud logins
+  # 5. Seed an unlocked passwordless GNOME keyring because headless cloud logins
   # bypass greetd/PAM password unlock; prevents Chromium and other libsecret
   # apps from prompting "Choose password for new keyring" on first launch.
-  if [[ ! -e $homedir/.local/share/keyrings/default ]]; then
-    install -d -m 0755 -o "$uid" -g "$gid" "$homedir/.local" "$homedir/.local/share"
-    install -d -m 0700 -o "$uid" -g "$gid" "$homedir/.local/share/keyrings"
-    cat >"$homedir/.local/share/keyrings/Default_keyring.keyring" <<EOF
+  if [[ ! -e $target_home/.local/share/keyrings/default ]]; then
+    install -d -m 0755 -o "$uid" -g "$gid" "$target_home/.local" "$target_home/.local/share"
+    install -d -m 0700 -o "$uid" -g "$gid" "$target_home/.local/share/keyrings"
+    cat >"$target_home/.local/share/keyrings/Default_keyring.keyring" <<EOF
 [keyring]
 display-name=Default keyring
 ctime=$(date +%s)
@@ -64,30 +137,54 @@ mtime=0
 lock-on-idle=false
 lock-after=false
 EOF
-    printf 'Default_keyring' >"$homedir/.local/share/keyrings/default"
+    printf 'Default_keyring' >"$target_home/.local/share/keyrings/default"
     chown "$uid:$gid" \
-      "$homedir/.local/share/keyrings/Default_keyring.keyring" \
-      "$homedir/.local/share/keyrings/default"
+      "$target_home/.local/share/keyrings/Default_keyring.keyring" \
+      "$target_home/.local/share/keyrings/default"
     chmod 0600 \
-      "$homedir/.local/share/keyrings/Default_keyring.keyring" \
-      "$homedir/.local/share/keyrings/default"
+      "$target_home/.local/share/keyrings/Default_keyring.keyring" \
+      "$target_home/.local/share/keyrings/default"
   fi
 
-  # Enable linger so omarchy-tiny-headless.service stays up without an interactive login.
-  if command -v loginctl >/dev/null 2>&1; then
-    loginctl enable-linger "$username" || touch "/var/lib/systemd/linger/$username"
+  # 6. Enable linger so omarchy-tiny-headless.service stays up without an interactive login.
+  if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
+    if [[ -z $ROOT ]] && command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      if ! loginctl enable-linger "$username"; then
+        echo "ERROR: loginctl enable-linger failed for $username" >&2
+        user_ok=0
+      fi
+    else
+      touch "${LINGER_DIR}/${username}"
+    fi
+  fi
+  if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
+    echo "ERROR: linger file missing after enable-linger for $username" >&2
+    user_ok=0
+  fi
+
+  # 7. Bring up the user manager immediately if systemd is active so gliff works right away.
+  if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    if ! systemctl is-active --quiet "user@${uid}.service"; then
+      if ! systemctl start "user@${uid}.service"; then
+        echo "ERROR: failed to start user@${uid}.service for $username" >&2
+        user_ok=0
+      fi
+    fi
+    if ! systemctl is-active --quiet "user@${uid}.service"; then
+      echo "ERROR: user@${uid}.service is not active for $username" >&2
+      user_ok=0
+    fi
+  fi
+
+  if (( user_ok == 1 )); then
+    touch "$user_stamp"
   else
-    touch "/var/lib/systemd/linger/$username"
+    rm -f "$user_stamp"
+    errors=$((errors + 1))
   fi
+done <"${ROOT}/etc/passwd"
 
-  # Bring up the user manager immediately if systemd is active so gliff works right away.
-  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    systemctl start --no-block "user@${uid}.service" || true
-  fi
-
-  provisioned=$((provisioned + 1))
-done </etc/passwd
-
-if (( provisioned > 0 )); then
-  touch "$STAMP"
+if (( errors > 0 )); then
+  echo "ERROR: omarchy-cloud-tiny-setup failed for $errors user(s)" >&2
+  exit 1
 fi

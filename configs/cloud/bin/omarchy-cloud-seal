@@ -1,0 +1,179 @@
+#!/bin/bash
+# Seal / generalize an Omarchy Tiny Cloud VM before snapshotting it into a
+# Layer-2 golden image (Packer, EC2 Image Builder, GCE image, etc.).
+#
+# Clears every per-instance identity and secret so cloned VMs boot cleanly as
+# fresh instances with unique machine IDs, SSH host keys, pacman master keys,
+# Tailscale node identities, and authorized_keys.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-cloud-seal [OPTIONS]
+
+Generalize a running Omarchy Tiny Cloud VM before capturing a Layer-2 golden
+image snapshot.
+
+Options:
+  --remove-user USER   Delete a temporary build user and its home directory
+                       (may be passed multiple times)
+  --keep-authorized-keys
+                       Do not remove ~/.ssh/authorized_keys from existing users
+  --root DIR           Operate on an alternate root directory (for testing)
+  --dry-run            Print planned cleanup actions without modifying files
+  -h, --help           Show this help message
+EOF
+}
+
+REMOVE_USERS=()
+KEEP_AUTH_KEYS=0
+ROOT=""
+DRY_RUN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --remove-user)
+    [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }
+    REMOVE_USERS+=("$2")
+    shift 2
+    ;;
+  --keep-authorized-keys)
+    KEEP_AUTH_KEYS=1
+    shift
+    ;;
+  --root)
+    [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }
+    ROOT="${2%/}"
+    shift 2
+    ;;
+  --dry-run)
+    DRY_RUN=1
+    shift
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Error: unknown option: $1" >&2
+    usage >&2
+    exit 1
+    ;;
+  esac
+done
+
+if [[ -z $ROOT && $EUID -ne 0 && $DRY_RUN -eq 0 ]]; then
+  echo "Error: omarchy-cloud-seal must be run as root" >&2
+  exit 1
+fi
+
+run_cmd() {
+  if (( DRY_RUN == 1 )); then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+echo "Sealing Omarchy Tiny Cloud image${ROOT:+ (root=$ROOT)}${DRY_RUN:+ [dry-run]}..."
+
+# 1. Stop Tailscale so it does not re-write state after cleanup.
+if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  if systemctl is-active --quiet tailscaled.service 2>/dev/null; then
+    run_cmd systemctl stop tailscaled.service
+  fi
+fi
+
+# 2. Remove requested temporary build users (e.g. Packer SSH user).
+for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
+  if [[ -z $ROOT ]]; then
+    if id "$u" >/dev/null 2>&1; then
+      run_cmd userdel -r "$u"
+    fi
+  else
+    echo "Note: --remove-user $u skipped under --root mode" >&2
+  fi
+done
+
+# 3. Clean cloud-init state, logs, and seed caches.
+if [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1; then
+  run_cmd cloud-init clean --logs --seed
+else
+  run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init"
+  run_cmd mkdir -p "${ROOT}/var/lib/cloud"
+fi
+
+# 4. Remove authorized_keys and shell histories for root and all human users.
+if (( KEEP_AUTH_KEYS == 0 )); then
+  run_cmd rm -f "${ROOT}/root/.ssh/authorized_keys"
+fi
+run_cmd rm -f "${ROOT}/root/.bash_history" "${ROOT}/root/.zsh_history"
+
+if [[ -r "${ROOT}/etc/passwd" ]]; then
+  while IFS=: read -r _ _ uid _ _ homedir _; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    (( uid >= 1000 && uid < 65534 )) || continue
+    target_home="${ROOT}${homedir}"
+    [[ -d $target_home ]] || continue
+    if (( KEEP_AUTH_KEYS == 0 )); then
+      run_cmd rm -f "$target_home/.ssh/authorized_keys"
+    fi
+    run_cmd rm -f "$target_home/.bash_history" "$target_home/.zsh_history"
+  done <"${ROOT}/etc/passwd"
+fi
+
+# 5. Clear SSH host keys, Tailscale node state, Tiny setup stamps, linger files,
+#    and random seeds.
+shopt -s nullglob
+ssh_host_keys=("${ROOT}/etc/ssh/ssh_host_"*)
+tailscale_state=("${ROOT}/var/lib/tailscale"/*)
+linger_files=("${ROOT}/var/lib/systemd/linger"/*)
+tmp_entries=("${ROOT}/tmp"/* "${ROOT}/var/tmp"/*)
+shopt -u nullglob
+
+(( ${#ssh_host_keys[@]} > 0 )) && run_cmd rm -rf "${ssh_host_keys[@]}"
+(( ${#tailscale_state[@]} > 0 )) && run_cmd rm -rf "${tailscale_state[@]}"
+(( ${#linger_files[@]} > 0 )) && run_cmd rm -rf "${linger_files[@]}"
+run_cmd rm -rf \
+  "${ROOT}/var/lib/omarchy/cloud-tiny-users" \
+  "${ROOT}/var/lib/omarchy/cloud-tiny-initialized" \
+  "${ROOT}/boot/loader/random-seed" \
+  "${ROOT}/var/lib/systemd/random-seed" \
+  "${ROOT}/var/lib/dbus/machine-id"
+(( ${#tmp_entries[@]} > 0 )) && run_cmd rm -rf "${tmp_entries[@]}"
+
+# 6. Reset pacman keyring and re-arm deferred per-instance keyring generation.
+if [[ -z $ROOT && -d /etc/pacman.d/gnupg ]] && command -v gpgconf >/dev/null 2>&1; then
+  run_cmd gpgconf --homedir /etc/pacman.d/gnupg --kill all || true
+fi
+run_cmd rm -rf "${ROOT}/etc/pacman.d/gnupg"
+run_cmd mkdir -p "${ROOT}/var/lib/omarchy/image"
+if [[ -f "${ROOT}/var/lib/omarchy/image/target.booted" && ! -f "${ROOT}/var/lib/omarchy/image/target" ]]; then
+  run_cmd mv -f "${ROOT}/var/lib/omarchy/image/target.booted" "${ROOT}/var/lib/omarchy/image/target"
+fi
+if (( DRY_RUN == 1 )); then
+  echo "[dry-run] install -m 0644 /dev/null ${ROOT}/var/lib/omarchy/image/pacman-keyring"
+else
+  install -m 0644 /dev/null "${ROOT}/var/lib/omarchy/image/pacman-keyring"
+fi
+
+if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1; then
+  if [[ -f /etc/systemd/system/omarchy-provision-hardware.service || -f /usr/lib/systemd/system/omarchy-provision-hardware.service ]]; then
+    run_cmd systemctl enable omarchy-provision-hardware.service
+  fi
+fi
+
+# 7. Truncate /etc/machine-id to empty (0 bytes) so each clone generates a fresh
+#    machine ID on boot without triggering ConditionFirstBoot=yes surprises.
+if (( DRY_RUN == 1 )); then
+  echo "[dry-run] truncate -s 0 ${ROOT}/etc/machine-id && chmod 0444 ${ROOT}/etc/machine-id"
+else
+  mkdir -p "${ROOT}/etc"
+  : >"${ROOT}/etc/machine-id"
+  chmod 0444 "${ROOT}/etc/machine-id"
+fi
+
+echo "Image sealed cleanly. Power off this VM before capturing the snapshot."

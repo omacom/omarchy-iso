@@ -1,8 +1,8 @@
 #!/bin/bash
 #
 # Static, hygiene, and dry-run/functional contract tests for Omarchy Tiny Cloud
-# Images (builder, configs, exporters, AWS/GCP publishers, boot test harness,
-# and optional upstream Omarchy cloud-target contract).
+# Images (builder, configs, helpers, exporters, AWS/GCP publishers, boot test
+# harness, and optional upstream Omarchy cloud-target contract).
 
 set -euo pipefail
 
@@ -103,7 +103,12 @@ CLOUD_SCRIPTS=(
   "$REPO_ROOT/bin/omarchy-cloud-publish-gcp"
   "$REPO_ROOT/builder/build-cloud-image.sh"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-tiny-setup"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-tiny-exec"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-seal"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-network-fallback"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-boot-guard"
   "$REPO_ROOT/configs/cloud/profile.d/omarchy-cloud-path.sh"
+  "$REPO_ROOT/test/unit/cloud-static-test.sh"
   "$REPO_ROOT/test/cloud/run-all.sh"
   "$REPO_ROOT/test/cloud/test-cloud-static.sh"
   "$REPO_ROOT/test/cloud/test-cloud-inspect.sh"
@@ -127,7 +132,15 @@ done
 
 for required_file in \
   "$REPO_ROOT/builder/cloud-tiny.packages" \
-  "$REPO_ROOT/docs/cloud-images.md"; do
+  "$REPO_ROOT/docs/cloud-images.md" \
+  "$REPO_ROOT/configs/cloud/logind.conf.d/90-omarchy-cloud.conf" \
+  "$REPO_ROOT/configs/cloud/udev/70-omarchy-vkms.rules" \
+  "$REPO_ROOT/configs/cloud/skel/foot.ini" \
+  "$REPO_ROOT/configs/cloud/systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf" \
+  "$REPO_ROOT/configs/cloud/systemd/sshd.service.d/10-omarchy-cloud.conf" \
+  "$REPO_ROOT/configs/cloud/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf" \
+  "$REPO_ROOT/configs/cloud/systemd/omarchy-cloud-network-fallback.service" \
+  "$REPO_ROOT/configs/cloud/pacman/hooks/95-omarchy-cloud-boot-guard.hook"; do
   if [[ -f $required_file ]]; then
     pass "present: ${required_file#"$REPO_ROOT"/}"
   else
@@ -148,8 +161,11 @@ run_shellcheck() {
   for s in "${CLOUD_SCRIPTS[@]}"; do
     [[ -f $s ]] && rel_paths+=("${s#"$REPO_ROOT"/}")
   done
-  if command -v shellcheck >/dev/null 2>&1; then
+  if command -v shellcheck >/dev/null 2>&1 && shellcheck --version >/dev/null 2>&1; then
     (cd "$REPO_ROOT" && shellcheck "${rel_paths[@]}")
+    return $?
+  elif command -v mise >/dev/null 2>&1 && mise which shellcheck >/dev/null 2>&1; then
+    (cd "$REPO_ROOT" && mise exec -- shellcheck "${rel_paths[@]}")
     return $?
   elif command -v docker >/dev/null 2>&1 && docker image inspect koalaman/shellcheck:stable >/dev/null 2>&1; then
     docker run --rm -v "$REPO_ROOT:/mnt:ro" -w /mnt koalaman/shellcheck:stable "${rel_paths[@]}"
@@ -192,6 +208,7 @@ for t in \
   "$REPO_ROOT/builder/cloud-tiny.packages" \
   "$REPO_ROOT/configs/cloud" \
   "$REPO_ROOT/docs/cloud-images.md" \
+  "$REPO_ROOT/test/unit/cloud-static-test.sh" \
   "$REPO_ROOT/test/cloud/run-all.sh" \
   "$REPO_ROOT/test/cloud/test-cloud-inspect.sh" \
   "$REPO_ROOT/test/cloud/test-cloud-boot.sh"; do
@@ -206,23 +223,33 @@ PKG_LIST="$REPO_ROOT/builder/cloud-tiny.packages"
 CLOUD_CFG="$REPO_ROOT/configs/cloud"
 
 if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
-  assert_grep "builder clears /etc/machine-id to empty file" 'machine-id' "$BUILD_SH"
-  assert_grep "builder removes baked SSH host keys" 'ssh_host_' "$BUILD_SH"
+  assert_grep "builder truncates /etc/machine-id to empty 0-byte file" ': >"[$]mount_root/etc/machine-id"' "$BUILD_SH"
+  assert_grep "builder removes baked SSH host keys" '"[$]mount_root/etc/ssh/ssh_host_"\*' "$BUILD_SH"
+  assert_grep "builder explicitly locks root account and checks /etc/shadow" 'passwd -l root' "$BUILD_SH"
   assert_grep "builder writes /var/lib/omarchy/image/target with profile=cloud" 'profile=cloud' "$BUILD_SH"
   assert_grep "builder runs omarchy-apply-system --defer-provisioning --first-install" 'omarchy-apply-system.*--defer-provisioning' "$BUILD_SH"
-  assert_grep "builder runs ldconfig and stamps /etc/.updated & /var/.updated" 'ldconfig' "$BUILD_SH"
-  assert_grep "builder stamps /etc/.updated and /var/.updated" '\.updated' "$BUILD_SH"
-  assert_grep "builder supports UEFI fallback BOOTX64.EFI and BOOTAA64.EFI" 'BOOTX64\.EFI|BOOTAA64\.EFI' "$BUILD_SH"
+  assert_grep "builder runs ldconfig" 'arch-chroot "[$]mount_root" ldconfig' "$BUILD_SH"
+  assert_grep "builder stamps /etc/.updated and /var/.updated" '"[$]mount_root/etc/\.updated" "[$]mount_root/var/\.updated"' "$BUILD_SH"
+  assert_grep "builder supports UEFI x86_64 fallback BOOTX64.EFI" 'efi_fallback_name="BOOTX64\.EFI"' "$BUILD_SH"
+  assert_grep "builder supports UEFI aarch64 fallback BOOTAA64.EFI" 'efi_fallback_name="BOOTAA64\.EFI"' "$BUILD_SH"
+  assert_grep "builder configures both ttyAMA0 and ttyS0 serial consoles on aarch64" 'console=ttyAMA0,115200n8 console=ttyS0,115200n8' "$BUILD_SH"
+  assert_grep "builder validates ESP with fsck.fat -a and read-only fsck.fat -n" 'fsck\.fat -n "[$]esp_loop"' "$BUILD_SH"
+  assert_grep "builder guards cleanup rm -rf against live mounts" 'rm -rf --one-file-system "[$]work"' "$BUILD_SH"
+  assert_grep "builder fails on missing mandatory services (enable_required)" 'enable_required\(\)' "$BUILD_SH"
+  assert_grep "builder validates package availability upfront before pacstrap" 'required cloud package\(s\) are not available' "$BUILD_SH"
+  assert_grep "builder filters aarch64 packages via aarch64-package-filter.sh" 'aarch64-package-filter\.sh' "$BUILD_SH"
+  assert_grep "builder validates arm64 kernel image via arm64-kernel-image.sh" 'arm64-kernel-image\.sh' "$BUILD_SH"
   assert_grep "builder supports x86_64 and aarch64" 'aarch64' "$MAKE_BIN" "$BUILD_SH"
-  assert_grep "cloud-make emits .buildinfo reproducibility sidecar" 'buildinfo' "$MAKE_BIN" "$BUILD_SH"
+  assert_grep "cloud-make emits .buildinfo provenance sidecar" 'buildinfo' "$MAKE_BIN" "$BUILD_SH"
 
-  # Essential initramfs drivers for AWS Nitro, GCP, Hetzner, Azure, QEMU + vkms
-  for mod in nvme ena virtio_blk virtio_net virtio_scsi vkms ext4 btrfs; do
-    assert_grep "cloud initramfs/config includes driver/module: $mod" "\\b${mod}\\b" "$BUILD_SH" "$CLOUD_CFG"
+  # Essential initramfs drivers for AWS Nitro, GCP, Azure, Hetzner ARM64, QEMU + vkms
+  for mod in nvme ena gve virtio_blk virtio_net virtio_scsi hv_vmbus hv_storvsc hv_netvsc vkms ext4 btrfs; do
+    assert_grep "cloud initramfs/config includes driver/module: $mod" "\\b${mod}\\b" "$CLOUD_CFG/mkinitcpio/zz-omarchy-cloud.conf"
   done
+  assert_grep "builder enforces fatal required_cloud_modules matrix including gve and hv_*" 'required_cloud_modules=.*gve.*hv_vmbus.*hv_storvsc.*hv_netvsc' "$BUILD_SH"
 
   # Essential packages in builder/cloud-tiny.packages (plus dynamic channel packages in build-cloud-image.sh)
-  for pkg in cloud-init cloud-guest-utils tailscale gliff hyprland seatd openssh omarchy-tiny-background; do
+  for pkg in cloud-init cloud-guest-utils dhcpcd tailscale gliff hyprland seatd openssh omarchy-tiny-background; do
     assert_grep "cloud-tiny.packages includes $pkg" "^[[:space:]]*${pkg}([[:space:]]|$)" "$PKG_LIST"
   done
   for pkg in omarchy-tiny-status omarchy-tiny-launcher; do
@@ -234,20 +261,162 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
     '^[[:space:]]*(libreoffice|cups|bluez|obsidian|steam|spotify|1password|vlc|gimp|kdenlive|obs-studio|thunderbird)' \
     "$PKG_LIST"
 
-  # Cloud-init & systemd hygiene regression checks
-  assert_grep "cloud-init config enables growpart/resizefs" 'growpart|resizefs' "$CLOUD_CFG" "$BUILD_SH"
-  assert_grep "cloud-init config enables user linger for headless Tiny" 'enable-linger' "$CLOUD_CFG" "$BUILD_SH"
-  assert_grep "cloud-init config adds seat/video/render/input groups" 'seat' "$CLOUD_CFG" "$BUILD_SH"
-  assert_grep "builder NoExtract excludes omarchy-boot-systemd snapper backend marker" 'usr/lib/snapper/plugins/20-omarchy-boot' "$BUILD_SH"
-  assert_grep "omarchy-cloud-tiny-setup.service orders after seatd.service" 'After=.*seatd\.service' "$CLOUD_CFG/systemd/omarchy-cloud-tiny-setup.service"
+  # Cloud-init, systemd, ACPI, vkms, and live EC2 regression checks
+  assert_grep "cloud-init datasource_list uses single-line YAML flow sequence for ds-identify" '^datasource_list:[[:space:]]*\[.*NoCloud.*Ec2.*GCE.*Azure.*\]' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
+  assert_not_grep "BIOS-only DigitalOcean removed from cloud-init datasource_list" 'DigitalOcean' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
+  assert_grep "cloud-init config enables growpart/resizefs" 'growpart|resize_rootfs' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
+  assert_grep "logind drop-in enables ACPI HandlePowerKey=poweroff" '^HandlePowerKey=poweroff$' "$CLOUD_CFG/logind.conf.d/90-omarchy-cloud.conf"
+  assert_grep "pacman keyring provisioning ordered before cloud-config and cloud-final" '^Before=cloud-config\.service cloud-final\.service$' "$CLOUD_CFG/systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf"
+  assert_grep "sshdgenkeys.service masked in builder" 'ln -sfn /dev/null "[$]mount_root/etc/systemd/system/sshdgenkeys\.service"' "$BUILD_SH"
+  assert_grep "vkms udev rule matches drm_minor and creates /dev/dri/vkms symlink" 'DEVTYPE=="drm_minor".*KERNELS=="vkms\*".*SYMLINK\+="dri/vkms"' "$CLOUD_CFG/udev/70-omarchy-vkms.rules"
+  assert_grep "omarchy-tiny-headless pins AQ_DRM_DEVICES to /dev/dri/vkms" 'AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/omarchy-tiny-headless.service"
+  assert_grep "omarchy-tiny-headless drop-in sets StartLimitBurst and AQ_DRM_DEVICES" 'StartLimitBurst=5' "$CLOUD_CFG/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf"
+  assert_grep "fallback omarchy-tiny-headless.service bounds crash restarts" 'StartLimitIntervalSec=60' "$CLOUD_CFG/systemd/omarchy-tiny-headless.service"
   assert_not_grep "fallback omarchy-tiny-headless.service avoids silent ConditionPathExists race" 'ConditionPathExists=/dev/dri/card0' "$CLOUD_CFG/systemd/omarchy-tiny-headless.service"
+  assert_not_grep "omarchy-cloud-tiny-setup.service has no one-shot disk-wide ConditionPathExists stamp gate" 'ConditionPathExists=' "$CLOUD_CFG/systemd/omarchy-cloud-tiny-setup.service"
+  assert_grep "omarchy-cloud-tiny-setup.service orders after seatd.service" 'After=.*seatd\.service' "$CLOUD_CFG/systemd/omarchy-cloud-tiny-setup.service"
+  assert_grep "builder pre-seeds Tokyo Night foot.ini in /etc/skel" 'etc/skel/\.local/state/omarchy/current/theme/foot\.ini' "$BUILD_SH"
+  assert_grep "builder seeds unlocked passwordless default keyring in /etc/skel" 'etc/skel/\.local/share/keyrings/Default_keyring\.keyring' "$BUILD_SH"
+  assert_grep "omarchy-cloud-tiny-setup seeds unlocked passwordless default keyring" 'Default_keyring\.keyring' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  assert_grep "builder NoExtract excludes omarchy-boot-systemd snapper backend marker" 'usr/lib/snapper/plugins/20-omarchy-boot' "$BUILD_SH"
+  assert_not_grep "sysctl drop-in does not set ineffective vm.swappiness" '^vm\.swappiness' "$CLOUD_CFG/sysctl.d/90-omarchy-cloud.conf"
   # shellcheck disable=SC2016 # regex intentionally matches literal $PATH / ${PATH
   assert_grep "environment.d preserves mise/local user PATH entries" 'mise/shims|\$PATH|\$\{PATH' "$CLOUD_CFG/environment.d/50-omarchy-cloud.conf"
-  assert_grep "omarchy-cloud-tiny-setup seeds unlocked passwordless default keyring" 'Default_keyring\.keyring' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
-  assert_grep "builder seeds unlocked passwordless default keyring in /etc/skel" 'etc/skel/\.local/share/keyrings/Default_keyring\.keyring' "$BUILD_SH"
 fi
 
-echo "=== 5. CLI --dry-run & functional contract tests ==="
+echo "=== 5. Functional unit tests for cloud runtime helpers ==="
+# 5a. omarchy-cloud-tiny-setup: custom username + default omarchy + per-instance stamping
+TINY_ROOT="$WORK_DIR/tiny-root"
+mkdir -p \
+  "$TINY_ROOT/etc/skel/.config/hypr" \
+  "$TINY_ROOT/etc/skel/.local/state/omarchy/current/theme" \
+  "$TINY_ROOT/usr/share/omarchy/themes/tokyo-night" \
+  "$TINY_ROOT/var/lib/cloud/data" \
+  "$TINY_ROOT/home/omarchy" \
+  "$TINY_ROOT/home/customdev"
+cp "$CLOUD_CFG/skel/foot.ini" "$TINY_ROOT/etc/skel/.local/state/omarchy/current/theme/foot.ini"
+printf '# hypr\n' >"$TINY_ROOT/etc/skel/.config/hypr/hyprland.conf"
+printf 'iid-instance-001\n' >"$TINY_ROOT/var/lib/cloud/data/instance-id"
+uid_now=$(id -u)
+gid_now=$(id -g)
+cat >"$TINY_ROOT/etc/passwd" <<EOF
+root:x:0:0:root:/root:/bin/bash
+omarchy:x:${uid_now}:${gid_now}:Omarchy Cloud User:/home/omarchy:/bin/bash
+customdev:x:${uid_now}:${gid_now}:Custom Dev:/home/customdev:/bin/bash
+nobody:x:65534:65534:Nobody:/:/usr/bin/nologin
+EOF
+# Only run user/home ownership logic when current uid is in 1000..65533; otherwise pick 1000 via root check.
+if (( uid_now >= 1000 && uid_now < 65534 )); then
+  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  if [[ -f "$TINY_ROOT/home/customdev/.local/state/omarchy/tiny" ]] &&
+     [[ -s "$TINY_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
+     [[ -s "$TINY_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
+     [[ -f "$TINY_ROOT/home/customdev/.config/hypr/hyprland.conf" ]] &&
+     [[ -L "$TINY_ROOT/home/customdev/.config/omarchy/current/theme" ]] &&
+     [[ -f "$TINY_ROOT/var/lib/systemd/linger/customdev" ]] &&
+     [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-instance-001/customdev" ]] &&
+     [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-instance-001/omarchy" ]]; then
+    pass "omarchy-cloud-tiny-setup provisions custom & default users (foot.ini, keyring, hypr, theme, linger, per-instance stamp)"
+  else
+    fail "omarchy-cloud-tiny-setup failed to provision custom/default users cleanly"
+  fi
+  # Simulate cloned instance with new instance-id and a new user
+  printf 'iid-instance-002\n' >"$TINY_ROOT/var/lib/cloud/data/instance-id"
+  mkdir -p "$TINY_ROOT/home/seconddev"
+  printf 'seconddev:x:%s:%s:Second Dev:/home/seconddev:/bin/bash\n' "$uid_now" "$gid_now" >>"$TINY_ROOT/etc/passwd"
+  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  if [[ -f "$TINY_ROOT/var/lib/omarchy/cloud-tiny-users/iid-instance-002/seconddev" ]] &&
+     [[ -f "$TINY_ROOT/var/lib/systemd/linger/seconddev" ]] &&
+     [[ -s "$TINY_ROOT/home/seconddev/.local/state/omarchy/current/theme/foot.ini" ]]; then
+    pass "omarchy-cloud-tiny-setup enrolls new users on cloned instance IDs"
+  else
+    fail "omarchy-cloud-tiny-setup failed to enroll new user on new instance ID"
+  fi
+else
+  skip "omarchy-cloud-tiny-setup chown test skipped for non-human UID $uid_now"
+fi
+
+# 5b. omarchy-cloud-seal functional test against fake root
+SEAL_ROOT="$WORK_DIR/seal-root"
+mkdir -p \
+  "$SEAL_ROOT/etc/ssh" \
+  "$SEAL_ROOT/etc/pacman.d/gnupg" \
+  "$SEAL_ROOT/var/lib/tailscale" \
+  "$SEAL_ROOT/var/lib/systemd/linger" \
+  "$SEAL_ROOT/var/lib/omarchy/cloud-tiny-users/iid-1" \
+  "$SEAL_ROOT/var/lib/omarchy/image" \
+  "$SEAL_ROOT/var/lib/cloud/instances/iid-1" \
+  "$SEAL_ROOT/boot/loader" \
+  "$SEAL_ROOT/root/.ssh" \
+  "$SEAL_ROOT/home/omarchy/.ssh"
+printf '1234567890abcdef1234567890abcdef\n' >"$SEAL_ROOT/etc/machine-id"
+printf 'ssh-ed25519 AAAA test@host\n' >"$SEAL_ROOT/home/omarchy/.ssh/authorized_keys"
+printf 'ssh-ed25519 AAAA root@host\n' >"$SEAL_ROOT/root/.ssh/authorized_keys"
+printf 'PRIVATE\n' >"$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key"
+printf 'TS\n' >"$SEAL_ROOT/var/lib/tailscale/tailscaled.state"
+printf 'GPG\n' >"$SEAL_ROOT/etc/pacman.d/gnupg/pubring.gpg"
+touch "$SEAL_ROOT/var/lib/systemd/linger/omarchy" "$SEAL_ROOT/boot/loader/random-seed"
+printf 'format=1\nplatform=x86\nprofile=cloud\n' >"$SEAL_ROOT/var/lib/omarchy/image/target.booted"
+printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
+
+"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null
+if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" ]] &&
+   [[ ! -e "$SEAL_ROOT/root/.ssh/authorized_keys" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/pacman.d/gnupg" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/systemd/linger/omarchy" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/omarchy/cloud-tiny-users" ]] &&
+   [[ ! -e "$SEAL_ROOT/boot/loader/random-seed" ]] &&
+   [[ -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]] &&
+   [[ -e "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" ]]; then
+  pass "omarchy-cloud-seal wipes all per-instance state and re-arms pacman keyring + target"
+else
+  fail "omarchy-cloud-seal left stale per-instance state or failed to re-arm provisioning"
+fi
+
+# 5c. omarchy-cloud-network-fallback functional test (multi-NIC + cloud-init precedence)
+NET_ROOT="$WORK_DIR/net-root"
+FAKE_SYS_NET="$WORK_DIR/fake-sys-net"
+mkdir -p "$NET_ROOT/etc/systemd/network" "$NET_ROOT/run/systemd/network" \
+  "$FAKE_SYS_NET/lo" "$FAKE_SYS_NET/ens5/device" "$FAKE_SYS_NET/ens6/device"
+printf '772\n' >"$FAKE_SYS_NET/lo/type"; printf '1\n' >"$FAKE_SYS_NET/lo/ifindex"
+printf '1\n' >"$FAKE_SYS_NET/ens5/type"; printf '2\n' >"$FAKE_SYS_NET/ens5/ifindex"
+printf '1\n' >"$FAKE_SYS_NET/ens6/type"; printf '3\n' >"$FAKE_SYS_NET/ens6/ifindex"
+
+OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$FAKE_SYS_NET" "$CLOUD_CFG/bin/omarchy-cloud-network-fallback"
+if grep -qx 'Name=ens5' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" &&
+   ! grep -q 'ens6' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"; then
+  pass "omarchy-cloud-network-fallback scopes DHCP fallback to primary NIC (ens5) only on multi-NIC host"
+else
+  fail "omarchy-cloud-network-fallback did not scope fallback to primary NIC"
+fi
+
+printf '[Match]\nName=ens5\n' >"$NET_ROOT/etc/systemd/network/10-cloud-init-ens5.network"
+OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$FAKE_SYS_NET" "$CLOUD_CFG/bin/omarchy-cloud-network-fallback"
+if [[ ! -e "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" ]]; then
+  pass "omarchy-cloud-network-fallback removes fallback when cloud-init rendered 10-cloud-init-*.network"
+else
+  fail "omarchy-cloud-network-fallback kept fallback despite 10-cloud-init-*.network"
+fi
+
+# 5d. omarchy-cloud-boot-guard functional test (channel switch / pacman.conf rewrite)
+GUARD_ROOT="$WORK_DIR/guard-root"
+mkdir -p "$GUARD_ROOT/etc/pacman.d/hooks" "$GUARD_ROOT/usr/lib/snapper/plugins" "$GUARD_ROOT/var/lib/omarchy/image"
+printf 'format=1\nplatform=x86\nprofile=cloud\n' >"$GUARD_ROOT/var/lib/omarchy/image/target.booted"
+printf '[options]\nHoldPkg = pacman glibc\n' >"$GUARD_ROOT/etc/pacman.conf"
+touch "$GUARD_ROOT/usr/lib/snapper/plugins/20-omarchy-boot" "$GUARD_ROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+OMARCHY_CLOUD_ROOT="$GUARD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-boot-guard"
+if grep -q '^NoExtract = .*usr/lib/snapper/plugins/20-omarchy-boot' "$GUARD_ROOT/etc/pacman.conf" &&
+   [[ ! -e "$GUARD_ROOT/usr/lib/snapper/plugins/20-omarchy-boot" ]] &&
+   [[ ! -e "$GUARD_ROOT/etc/pacman.d/hooks/90-mkinitcpio-install.hook" ]]; then
+  pass "omarchy-cloud-boot-guard restores NoExtract and strips desktop UKI hooks on cloud images"
+else
+  fail "omarchy-cloud-boot-guard failed to protect cloud NoExtract/boot hooks"
+fi
+
+echo "=== 6. CLI --dry-run, exporter & mocked publisher regression tests ==="
 RAW_X86="$WORK_DIR/omarchy-tiny-cloud-2026.12.16-x86_64.raw"
 RAW_ARM="$WORK_DIR/omarchy-tiny-cloud-2026.12.16-aarch64.raw"
 truncate -s $((2 * 1024 * 1024)) "$RAW_X86"
@@ -283,7 +452,7 @@ source_date_epoch=1765843200
 sha256=$RAW_ARM_SHA
 EOF
 
-# 5a. bin/omarchy-cloud-make --dry-run (x86_64 and aarch64)
+# 6a. bin/omarchy-cloud-make --dry-run (x86_64 and aarch64)
 if [[ -x $MAKE_BIN ]]; then
   if out=$("$MAKE_BIN" --dry-run --arch x86_64 --version 2026.12.16 2>&1); then
     if grep -q "omarchy-tiny-cloud-2026.12.16-x86_64.raw" <<<"$out"; then
@@ -306,7 +475,7 @@ if [[ -x $MAKE_BIN ]]; then
   fi
 fi
 
-# 5b. bin/omarchy-cloud-export --dry-run + real raw.zst & gcp export
+# 6b. bin/omarchy-cloud-export --dry-run + real raw.zst & gcp export
 EXPORT_BIN="$REPO_ROOT/bin/omarchy-cloud-export"
 if [[ -x $EXPORT_BIN ]]; then
   exp_dry=$("$EXPORT_BIN" --dry-run --formats all --sign "$RAW_X86")
@@ -386,9 +555,22 @@ PYEOF
   else
     pass "omarchy-cloud-export rejects mismatched .buildinfo sha256"
   fi
+
+  # Negative test: padding a GPT image without sgdisk/sfdisk must fail instead of silently warning
+  NO_GPT_BIN="$WORK_DIR/no-gpt-bin"
+  mkdir -p "$NO_GPT_BIN"
+  for tool in bash env awk sed grep tr dd cp ln mv rm mkdir mktemp realpath dirname basename stat sha256sum tar gzip truncate python3; do
+    tpath=$(command -v "$tool" || true)
+    [[ -n $tpath ]] && ln -sfn "$tpath" "$NO_GPT_BIN/$tool"
+  done
+  if PATH="$NO_GPT_BIN" "$EXPORT_BIN" --formats gcp --no-manifest --output-dir "$WORK_DIR/no-gpt-out" "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-export did not fail when padding GPT image without sgdisk/sfdisk"
+  else
+    pass "omarchy-cloud-export fails when padding GPT image without sgdisk/sfdisk"
+  fi
 fi
 
-# 5c. bin/omarchy-cloud-publish-aws --dry-run, negative tests, & Python sparse-block test
+# 6c. bin/omarchy-cloud-publish-aws --dry-run, negative tests, mocked AWS CLI tests & Python tests
 AWS_BIN="$REPO_ROOT/bin/omarchy-cloud-publish-aws"
 if [[ -x $AWS_BIN ]]; then
   aws_x86=$("$AWS_BIN" --dry-run --region us-east-2 --copy-regions us-west-2 --public "$RAW_X86")
@@ -423,7 +605,7 @@ if [[ -x $AWS_BIN ]]; then
     fail "omarchy-cloud-publish-aws --dry-run (s3-import) missing expected commands"
   fi
 
-  # Negative tests
+  # CLI validation negative tests
   if "$AWS_BIN" --dry-run --region us-east-2 --public --encrypted "$RAW_X86" >/dev/null 2>&1; then
     fail "omarchy-cloud-publish-aws did not reject --public --encrypted"
   else
@@ -436,7 +618,174 @@ if [[ -x $AWS_BIN ]]; then
     pass "omarchy-cloud-publish-aws rejects s3-import without --s3-bucket"
   fi
 
-  # Verify embedded Python syntax and sparse block iterator logic
+  if "$AWS_BIN" --dry-run --region us-east-2 --encrypted --kms-key-arn arn:aws:kms:us-east-2:123456789012:key/test --copy-regions us-west-2 "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws did not reject --kms-key-arn with --copy-regions"
+  else
+    pass "omarchy-cloud-publish-aws rejects --kms-key-arn with --copy-regions"
+  fi
+
+  if "$AWS_BIN" --dry-run --region us-east-2 --public --no-wait-copies --copy-regions us-west-2 "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws did not reject --public --no-wait-copies with --copy-regions"
+  else
+    pass "omarchy-cloud-publish-aws rejects --public --no-wait-copies with --copy-regions"
+  fi
+
+  if "$AWS_BIN" --dry-run --region us-east-2 --arch aarch64 "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws did not reject mismatched --arch vs .buildinfo"
+  else
+    pass "omarchy-cloud-publish-aws rejects mismatched --arch vs .buildinfo"
+  fi
+
+  # Mocked AWS CLI tests (no real AWS calls)
+  MOCK_AWS_DIR="$WORK_DIR/mock-aws"
+  mkdir -p "$MOCK_AWS_DIR"
+  MOCK_AWS_LOG="$WORK_DIR/mock-aws.log"
+  cat >"$MOCK_AWS_DIR/aws" <<'MOCK'
+#!/bin/bash
+echo "CALL: $*" >>"$MOCK_AWS_LOG"
+mode="${MOCK_AWS_MODE:-ok}"
+# Strip --profile/--region/--no-cli-pager prefix to inspect service/action
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  case "${args[$i]}" in
+  --profile|--region) i=$((i + 2)) ;;
+  --no-cli-pager) i=$((i + 1)) ;;
+  *) break ;;
+  esac
+done
+svc="${args[$i]:-}"
+act="${args[$((i + 1))]:-}"
+
+case "$svc:$act" in
+ec2:describe-images)
+  if [[ $mode == "dup-ami" ]]; then
+    echo "ami-existing123"
+    exit 0
+  fi
+  echo ""
+  exit 0
+  ;;
+s3:cp)
+  if [[ $mode == "s3-cp-fail" ]]; then
+    echo "upload failed" >&2
+    exit 1
+  fi
+  exit 0
+  ;;
+s3:rm)
+  exit 0
+  ;;
+ec2:import-snapshot)
+  if [[ $mode == "import-fail" ]]; then
+    echo "import denied" >&2
+    exit 1
+  fi
+  echo "import-snap-test123"
+  exit 0
+  ;;
+ec2:describe-import-snapshot-tasks)
+  if [[ $mode == "poll-deleted" ]]; then
+    if [[ "$*" == *"StatusMessage"* ]]; then
+      echo "ClientError: invalid disk"
+    else
+      printf 'deleted\t0\tNone\n'
+    fi
+    exit 0
+  fi
+  printf 'completed\t100\tsnap-test123\n'
+  exit 0
+  ;;
+ec2:describe-snapshots)
+  printf 'completed\t100%%\n'
+  exit 0
+  ;;
+ec2:create-tags)
+  exit 0
+  ;;
+ec2:register-image)
+  if [[ $mode == "register-fail" ]]; then
+    echo "InvalidAMIName.Duplicate" >&2
+    exit 1
+  fi
+  echo "ami-new123"
+  exit 0
+  ;;
+ec2:delete-snapshot)
+  exit 0
+  ;;
+*)
+  exit 0
+  ;;
+esac
+MOCK
+  chmod +x "$MOCK_AWS_DIR/aws"
+
+  # 1) Failed s3 cp MUST fail and MUST NOT invoke ec2 import-snapshot
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="s3-cp-fail" \
+     "$AWS_BIN" --region us-east-2 --upload-method s3-import --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws succeeded despite failed s3 cp"
+  elif grep -q "import-snapshot" "$MOCK_AWS_LOG"; then
+    fail "omarchy-cloud-publish-aws called import-snapshot after s3 cp failed!"
+  else
+    pass "omarchy-cloud-publish-aws aborts on s3 cp failure and never calls import-snapshot"
+  fi
+
+  # 2) Failed import-snapshot cleans up staged S3 object and exits non-zero
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="import-fail" \
+     "$AWS_BIN" --region us-east-2 --upload-method s3-import --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws succeeded despite failed import-snapshot"
+  elif ! grep -q "s3 rm" "$MOCK_AWS_LOG"; then
+    fail "omarchy-cloud-publish-aws did not clean up staged S3 object after import-snapshot failure"
+  else
+    pass "omarchy-cloud-publish-aws fails fast on import-snapshot failure and cleans up staged S3 object"
+  fi
+
+  # 3) Terminal deleted import-snapshot task exits cleanly with error
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="poll-deleted" \
+     "$AWS_BIN" --region us-east-2 --upload-method s3-import --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws succeeded on deleted import-snapshot task"
+  else
+    pass "omarchy-cloud-publish-aws handles terminal import-snapshot failure cleanly"
+  fi
+
+  # 4) Duplicate AMI name rejected before upload
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="dup-ami" \
+     "$AWS_BIN" --region us-east-2 --upload-method s3-import --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws did not reject duplicate AMI name"
+  elif grep -q "s3 cp" "$MOCK_AWS_LOG"; then
+    fail "omarchy-cloud-publish-aws uploaded before checking duplicate AMI name"
+  else
+    pass "omarchy-cloud-publish-aws rejects duplicate AMI name before uploading"
+  fi
+
+  # 5) Failed register-image deletes unregistered snapshot and cleans S3 staging
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="register-fail" \
+     "$AWS_BIN" --region us-east-2 --upload-method s3-import --s3-bucket test-bucket --output-json "$WORK_DIR/fail-aws.json" "$RAW_X86" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws succeeded despite register-image failure"
+  elif grep -q "delete-snapshot --snapshot-id snap-test123" "$MOCK_AWS_LOG" && grep -q "s3 rm" "$MOCK_AWS_LOG"; then
+    pass "omarchy-cloud-publish-aws cleans up orphaned snapshot and S3 staging on register-image failure"
+  else
+    fail "omarchy-cloud-publish-aws leaked snapshot or S3 object on register-image failure"
+  fi
+
+  # 6) Mismatched .buildinfo sha256 rejected before any AWS API call
+  : >"$MOCK_AWS_LOG"
+  if PATH="$MOCK_AWS_DIR:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_AWS_MODE="ok" \
+     "$AWS_BIN" --region us-east-2 --arch x86_64 --upload-method s3-import --s3-bucket test-bucket "$WORK_DIR/bad.raw" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-aws did not reject mismatched .buildinfo sha256"
+  elif [[ -s $MOCK_AWS_LOG ]]; then
+    fail "omarchy-cloud-publish-aws made AWS calls before verifying checksum"
+  else
+    pass "omarchy-cloud-publish-aws verifies artifact SHA-256 before making AWS calls"
+  fi
+
+  # Verify embedded Python syntax, sparse block iterator, ClientToken, and non-retryable error classification
   python3 - "$AWS_BIN" "$WORK_DIR" <<'PYEOF'
 import ast, os, re, sys
 
@@ -447,8 +796,8 @@ assert len(blocks) >= 2, f"expected >=2 embedded Python blocks, found {len(block
 for idx, blk in enumerate(blocks):
     ast.parse(blk, filename=f"publish-aws-py-{idx}")
 
-# Execute the EBS Direct helper block in an isolated namespace to test iter_nonzero_blocks
 ebs_block = [b for b in blocks if "def iter_nonzero_blocks" in b][0]
+assert "ClientToken" in ebs_block and "--client-token" in ebs_block, "missing idempotent ClientToken"
 ns = {}
 exec(compile(ebs_block, "ebs_helper", "exec"), ns)
 
@@ -463,11 +812,13 @@ with open(sparse_file, "wb") as fh:
     fh.write(b"\xbb" * 32)
 got = [(idx, len(data)) for idx, data in ns["iter_nonzero_blocks"](sparse_file)]
 assert got == [(0, bs), (2, bs)], f"unexpected sparse blocks: {got}"
+assert ns["is_non_retryable_aws_error"]("An error occurred (AccessDeniedException)")
+assert not ns["is_non_retryable_aws_error"]("RequestThrottled: slow down")
 PYEOF
-  pass "omarchy-cloud-publish-aws embedded Python AST & sparse 512 KiB block iterator verified"
+  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken & retry classification verified"
 fi
 
-# 5d. bin/omarchy-cloud-publish-gcp --dry-run & negative tests
+# 6d. bin/omarchy-cloud-publish-gcp --dry-run, negative & mocked gcloud tests
 GCP_BIN="$REPO_ROOT/bin/omarchy-cloud-publish-gcp"
 if [[ -x $GCP_BIN && -f ${GCP_TAR:-} ]]; then
   gcp_x86=$("$GCP_BIN" --dry-run --bucket gs://test-omarchy-bucket --project test-proj --public --delete-gcs-object "$GCP_TAR")
@@ -481,11 +832,12 @@ if [[ -x $GCP_BIN && -f ${GCP_TAR:-} ]]; then
     fail "omarchy-cloud-publish-gcp --dry-run (x86_64) missing expected flags"
   fi
 
+  # Naming/metadata inference check for aarch64 -> ARM64 (does not claim ARM bootability)
   cp "$GCP_TAR" "$WORK_DIR/omarchy-tiny-cloud-2026.12.16-edge-aarch64-gcp.tar.gz"
   gcp_arm=$("$GCP_BIN" --dry-run --bucket test-omarchy-bucket "$WORK_DIR/omarchy-tiny-cloud-2026.12.16-edge-aarch64-gcp.tar.gz")
   if grep -q -- "--architecture=ARM64" <<<"$gcp_arm" &&
      grep -q -- "--family=omarchy-tiny-arm64" <<<"$gcp_arm"; then
-    pass "omarchy-cloud-publish-gcp --dry-run (aarch64 -> ARM64, family omarchy-tiny-arm64)"
+    pass "omarchy-cloud-publish-gcp --dry-run (aarch64 filename metadata -> ARM64, family omarchy-tiny-arm64)"
   else
     fail "omarchy-cloud-publish-gcp --dry-run (aarch64) missing expected flags"
   fi
@@ -502,23 +854,67 @@ if [[ -x $GCP_BIN && -f ${GCP_TAR:-} ]]; then
   else
     pass "omarchy-cloud-publish-gcp rejects non-.tar.gz input"
   fi
-fi
 
-# 5e. test-cloud-boot.sh --dry-run (x86_64 & aarch64)
-BOOT_BIN="$REPO_ROOT/test/cloud/test-cloud-boot.sh"
-if [[ -x $BOOT_BIN ]]; then
-  boot_x86=$("$BOOT_BIN" --dry-run "$RAW_X86")
-  boot_arm=$("$BOOT_BIN" --dry-run "$RAW_ARM")
-  if grep -q "qemu-system-x86_64" <<<"$boot_x86" && grep -q "qemu-system-aarch64" <<<"$boot_arm"; then
-    pass "test-cloud-boot.sh --dry-run works for x86_64 and aarch64"
+  # Mocked gcloud tests (checksum rejection + failure cleanup + recovery JSON)
+  MOCK_GCP_DIR="$WORK_DIR/mock-gcp"
+  mkdir -p "$MOCK_GCP_DIR"
+  MOCK_GCP_LOG="$WORK_DIR/mock-gcp.log"
+  cat >"$MOCK_GCP_DIR/gcloud" <<'MOCK'
+#!/bin/bash
+echo "CALL: $*" >>"$MOCK_GCP_LOG"
+if [[ "$*" == *"compute images create"* && ${MOCK_GCP_MODE:-ok} == "create-fail" ]]; then
+  echo "ERROR: image already exists" >&2
+  exit 1
+fi
+exit 0
+MOCK
+  chmod +x "$MOCK_GCP_DIR/gcloud"
+
+  cp "$GCP_TAR" "$WORK_DIR/bad-gcp.tar.gz"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  bad-gcp.tar.gz\n' >"$WORK_DIR/bad-gcp.tar.gz.sha256"
+  : >"$MOCK_GCP_LOG"
+  if PATH="$MOCK_GCP_DIR:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" \
+     "$GCP_BIN" --bucket test-bucket --arch x86_64 "$WORK_DIR/bad-gcp.tar.gz" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-gcp did not reject mismatched .sha256 sidecar"
+  elif [[ -s $MOCK_GCP_LOG ]]; then
+    fail "omarchy-cloud-publish-gcp invoked gcloud before verifying .sha256"
   else
-    fail "test-cloud-boot.sh --dry-run missing expected QEMU commands"
+    pass "omarchy-cloud-publish-gcp rejects mismatched .sha256 before uploading to GCS"
+  fi
+
+  : >"$MOCK_GCP_LOG"
+  if PATH="$MOCK_GCP_DIR:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" MOCK_GCP_MODE="create-fail" \
+     "$GCP_BIN" --bucket test-bucket --delete-gcs-object --output-json "$WORK_DIR/fail-gcp.json" "$GCP_TAR" >/dev/null 2>&1; then
+    fail "omarchy-cloud-publish-gcp succeeded despite images create failure"
+  elif grep -q "storage rm" "$MOCK_GCP_LOG" && grep -q '"status": "failed"' "$WORK_DIR/fail-gcp.json"; then
+    pass "omarchy-cloud-publish-gcp cleans up staged GCS object and writes failure recovery manifest"
+  else
+    fail "omarchy-cloud-publish-gcp failed to clean up GCS object or write recovery manifest on failure"
   fi
 fi
 
-# 6. Optional upstream Omarchy cloud-target contract verification
+# 6e. test-cloud-boot.sh --dry-run (x86_64, aarch64, nvme, scsi, virtio-vga, minimal seed)
+BOOT_BIN="$REPO_ROOT/test/cloud/test-cloud-boot.sh"
+if [[ -x $BOOT_BIN ]]; then
+  boot_x86=$("$BOOT_BIN" --dry-run --storage nvme --vga virtio "$RAW_X86")
+  boot_arm=$("$BOOT_BIN" --dry-run --storage scsi "$RAW_ARM")
+  if grep -q "qemu-system-x86_64" <<<"$boot_x86" &&
+     grep -Eq "Storage bus:[[:space:]]+nvme" <<<"$boot_x86" &&
+     grep -q "virtio-vga" <<<"$boot_x86" &&
+     grep -q "minimal seed" <<<"$boot_x86" &&
+     grep -q "qmp.sock" <<<"$boot_x86" &&
+     grep -q "qemu-system-aarch64" <<<"$boot_arm" &&
+     grep -Eq "Storage bus:[[:space:]]+scsi" <<<"$boot_arm" &&
+     grep -q "virtio-scsi-pci" <<<"$boot_arm"; then
+    pass "test-cloud-boot.sh --dry-run works for x86_64 (nvme+virtio-vga+QMP) and aarch64 (scsi)"
+  else
+    fail "test-cloud-boot.sh --dry-run missing expected QEMU/QMP/storage/VGA options"
+  fi
+fi
+
+# 7. Optional upstream Omarchy cloud-target contract verification
 if [[ -n $OMARCHY_DIR ]]; then
-  echo "=== 6. Upstream Omarchy cloud-target contract ($OMARCHY_DIR) ==="
+  echo "=== 7. Upstream Omarchy cloud-target contract ($OMARCHY_DIR) ==="
   for f in \
     "$OMARCHY_DIR/bin/omarchy-tiny-headless" \
     "$OMARCHY_DIR/default/systemd/user/omarchy-tiny-headless.service" \

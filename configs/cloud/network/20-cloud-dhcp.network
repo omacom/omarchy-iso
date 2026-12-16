@@ -1,5 +1,8 @@
-# Fallback DHCP configuration for cloud VMs when cloud-init does not write
-# a higher-priority (00-*..19-*) systemd-networkd profile.
+# Reference fallback DHCP profile for Omarchy Tiny Cloud VMs.
+# At boot, omarchy-cloud-network-fallback.service generates a runtime profile
+# under /run/systemd/network/20-cloud-dhcp.network scoped to the primary NIC
+# ONLY when cloud-init-local did not render 10-cloud-init-*.network configs,
+# preventing unmanaged secondary NICs from injecting unintended routes or DNS.
 [Match]
 Type=ether
 Name=en* eth*
@@ -12,7 +15,7 @@ IPv6AcceptRA=yes
 UseDNS=yes
 UseDomains=yes
 UseMTU=yes
-RouteMetric=100
+RouteMetric=1024
 
 [IPv6AcceptRA]
 UseDNS=yes

@@ -1,7 +1,7 @@
 # Omarchy Tiny Cloud Image package list (generic Layer-1 image).
 #
-# Kept intentionally lean for headless cloud VMs (AWS, GCP, Hetzner, OVH,
-# Azure, QEMU/KVM) on both x86_64 and aarch64:
+# Kept intentionally lean for headless UEFI cloud VMs (AWS EC2, GCP, Azure Gen 2,
+# Hetzner Cloud ARM64, OVH/OpenStack, Proxmox OVMF, QEMU/KVM) on x86_64 and aarch64:
 #   - No physical hardware firmware bloat (linux-firmware)
 #   - No desktop/office/printing/audio-desktop bloat (LibreOffice, CUPS,
 #     Bluetooth, Obsidian, Google Chrome, fcitx5, LocalSend, Superwhisper)
@@ -25,6 +25,8 @@ zram-generator
 # Cloud provisioning, networking, SSH, and Tailscale
 cloud-init
 cloud-guest-utils
+# Explicit DHCP client for cloud-init early datasources (Azure, Hetzner)
+dhcpcd
 openssh
 tailscale
 ca-certificates

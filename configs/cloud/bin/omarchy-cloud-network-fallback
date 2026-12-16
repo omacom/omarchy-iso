@@ -2,14 +2,16 @@
 # Generate a runtime fallback systemd-networkd DHCP profile ONLY when
 # cloud-init-local has not already rendered a 10-cloud-init-*.network config.
 # Scopes the fallback strictly to a single primary physical/virtual Ethernet NIC
-# (never emitting a wildcard Name=en* eth* profile) so unmanaged secondary NICs
-# on multi-NIC cloud VMs are never hijacked with unintended routes or DNS.
+# (never emitting a wildcard Name=en* eth* profile) and serializes selection
+# with flock so concurrent udev hotplug events cannot race or overwrite the
+# chosen primary interface.
 
 set -euo pipefail
 
 ROOT="${OMARCHY_CLOUD_ROOT:-}"
 RUNTIME_DIR="${ROOT}/run/systemd/network"
 FALLBACK_FILE="${RUNTIME_DIR}/20-cloud-dhcp.network"
+LOCK_FILE="${RUNTIME_DIR}/.20-cloud-dhcp.lock"
 SYS_NET="${OMARCHY_CLOUD_SYS_NET:-/sys/class/net}"
 NIC_WAIT_SEC="${OMARCHY_CLOUD_NIC_WAIT_SEC:-10}"
 HOTPLUG_IFACE=""
@@ -19,19 +21,13 @@ if [[ ${1:-} == "--hotplug-interface" ]]; then
   [[ -n $HOTPLUG_IFACE ]] || exit 0
 fi
 
-shopt -s nullglob
-ci_configs=("${ROOT}/etc/systemd/network/10-cloud-init-"*.network "${ROOT}/run/systemd/network/10-cloud-init-"*.network)
-shopt -u nullglob
-
-if (( ${#ci_configs[@]} > 0 )); then
-  rm -f "$FALLBACK_FILE"
-  exit 0
-fi
-
-# In hotplug mode, do not overwrite an already-selected primary NIC fallback.
-if [[ -n $HOTPLUG_IFACE && -f $FALLBACK_FILE ]]; then
-  exit 0
-fi
+has_cloud_init_network_config() {
+  local ci_configs=()
+  shopt -s nullglob
+  ci_configs=("${ROOT}/etc/systemd/network/10-cloud-init-"*.network "${ROOT}/run/systemd/network/10-cloud-init-"*.network)
+  shopt -u nullglob
+  (( ${#ci_configs[@]} > 0 ))
+}
 
 is_eligible_iface() {
   local iface="$1"
@@ -90,9 +86,23 @@ EOF
   mv -f "$tmp_file" "$FALLBACK_FILE"
 }
 
+mkdir -p "$RUNTIME_DIR"
+
 if [[ -n $HOTPLUG_IFACE ]]; then
+  exec 9>"$LOCK_FILE"
+  flock 9
+  if has_cloud_init_network_config; then
+    rm -f "$FALLBACK_FILE"
+    exit 0
+  fi
+  # Under lock: do not overwrite an already-selected primary NIC fallback.
+  if [[ -f $FALLBACK_FILE ]]; then
+    exit 0
+  fi
   if is_eligible_iface "$HOTPLUG_IFACE"; then
-    write_fallback_for_iface "$HOTPLUG_IFACE"
+    # Prefer the lowest-ifindex eligible interface if multiple arrived concurrently.
+    chosen_if=$(find_primary_iface || printf '%s\n' "$HOTPLUG_IFACE")
+    write_fallback_for_iface "$chosen_if"
     if [[ -z $ROOT ]] && command -v networkctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
       networkctl reload >/dev/null 2>&1 || true
     fi
@@ -100,8 +110,8 @@ if [[ -n $HOTPLUG_IFACE ]]; then
   exit 0
 fi
 
-# Wait briefly for udev/PCI enumeration so the primary Ethernet NIC is visible
-# before deciding (never falling back to a multi-NIC wildcard).
+# Wait briefly for udev/PCI enumeration before taking the lock so the primary
+# Ethernet NIC is visible (never falling back to a multi-NIC wildcard).
 if [[ -z $ROOT ]] && command -v udevadm >/dev/null 2>&1 && [[ -d /run/udev ]]; then
   udevadm settle --timeout=5 2>/dev/null || true
 fi
@@ -109,6 +119,9 @@ fi
 primary_if=""
 deadline=$(( SECONDS + NIC_WAIT_SEC ))
 while true; do
+  if has_cloud_init_network_config; then
+    break
+  fi
   if primary_if=$(find_primary_iface); then
     break
   fi
@@ -118,7 +131,15 @@ while true; do
   sleep 0.25
 done
 
-if [[ -n $primary_if ]]; then
+exec 9>"$LOCK_FILE"
+flock 9
+if has_cloud_init_network_config; then
+  rm -f "$FALLBACK_FILE"
+  exit 0
+fi
+
+# Re-check primary interface under lock in case a hotplug event raced us.
+if primary_if=$(find_primary_iface); then
   write_fallback_for_iface "$primary_if"
 else
   echo "Warning: no eligible Ethernet interface detected within ${NIC_WAIT_SEC}s; deferring fallback to udev hotplug" >&2

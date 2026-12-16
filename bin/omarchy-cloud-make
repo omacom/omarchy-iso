@@ -235,6 +235,17 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
       echo "Error: package bundle checksum verification failed in $PACKAGE_DIR" >&2
       exit 1
     fi
+    # Reject any package archive in $PACKAGE_DIR not covered by SHA256SUMS.
+    shopt -s nullglob
+    for archive in "$PACKAGE_DIR"/*.pkg.tar.*; do
+      [[ $archive != *.sig ]] || continue
+      arch_base="${archive##*/}"
+      if ! awk -v f="$arch_base" '$2 == f || $2 == ("*" f) { found = 1 } END { exit !found }' "$PACKAGE_DIR/SHA256SUMS"; then
+        echo "Error: unlisted package archive in $PACKAGE_DIR (absent from SHA256SUMS): $arch_base" >&2
+        exit 1
+      fi
+    done
+    shopt -u nullglob
   fi
   CONTAINER_IMAGE=ghcr.io/menci/archlinuxarm@sha256:3e1074c407fc1a57c2a2117af6920c96a7cc906fa6f1f2da8a4a7fd3aa2c2f4e
   CONTAINER_PLATFORM_ARGS=(--platform linux/arm64)
@@ -307,7 +318,11 @@ DOCKER_ARGS=(
 )
 
 if [[ -n $LOCAL_OMARCHY_PATH ]]; then
+  LOCAL_OMARCHY_COMMIT=$(git -C "$LOCAL_OMARCHY_PATH" rev-parse HEAD 2>/dev/null || echo "unknown")
+  LOCAL_PKGS_COMMIT=$(git -C "$LOCAL_PKGS_PATH" rev-parse HEAD 2>/dev/null || echo "unknown")
   DOCKER_ARGS+=(
+    -e "OMARCHY_LOCAL_OMARCHY_COMMIT=$LOCAL_OMARCHY_COMMIT"
+    -e "OMARCHY_LOCAL_PKGS_COMMIT=$LOCAL_PKGS_COMMIT"
     -v "$LOCAL_OMARCHY_PATH:/omarchy-source:ro"
     -v "$LOCAL_PKGS_PATH:/omarchy-pkgs:ro"
   )

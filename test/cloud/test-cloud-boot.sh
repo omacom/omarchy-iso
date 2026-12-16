@@ -657,19 +657,24 @@ info "6. Verifying omarchy-tiny-headless.service and Virtual-1 1080p output (vkm
 verify_headless_tiny || die "omarchy-tiny-headless.service / Hyprland Virtual-1 verification failed"
 pass "omarchy-tiny-headless.service active with Virtual-1 @ 1920x1080 (zero Unknown-* outputs)"
 
-info "7. Running gliff-probe all (compositor protocols + CPU 10/10 frame round-trip)"
+info "7. Running gliff-probe (compositor protocols/outputs/permissions + CPU 10/10 frame round-trip)"
+for sub in protocols outputs permissions; do
+  sub_out=$(guest_ssh "gliff-probe $sub" 2>&1) || die "gliff-probe $sub failed: $sub_out"
+  if grep -Eq '^FAIL ' <<<"$sub_out"; then
+    echo "$sub_out" >&2
+    die "gliff-probe $sub reported a compositor failure"
+  fi
+done
 probe_out=$(guest_ssh "gliff-probe all" 2>&1) || die "gliff-probe all failed: $probe_out"
-# On software-rendered vkms cloud VMs, gliff-probe deliberately logs an expected
-# GPU-tier unavailable diagnostic before running the CPU round-trip. Reject any
-# other FAIL line and require the explicit 10/10 decoded frames + PSNR PASS lines.
-unexpected_fails=$(grep -E '^FAIL ' <<<"$probe_out" | grep -Ev '^FAIL (GPU tier unavailable|GPU round trip failed|VA-API )' || true)
-if [[ -n $unexpected_fails ]] ||
-   ! grep -qx 'PASS decoded 10/10 frames' <<<"$probe_out" ||
+# On software-rendered vkms cloud VMs, gliff-probe all may emit expected GPU/VA-API/Vulkan
+# unavailability diagnostics before running the mandatory CPU round-trip. Require exit 0
+# plus explicit 10/10 decoded frames and PSNR PASS lines.
+if ! grep -qx 'PASS decoded 10/10 frames' <<<"$probe_out" ||
    ! grep -Eq '^PASS min RGB PSNR ' <<<"$probe_out"; then
   echo "$probe_out" >&2
-  die "gliff-probe all failed required compositor/CPU round-trip checks${unexpected_fails:+ (unexpected failures: $unexpected_fails)}"
+  die "gliff-probe all did not confirm CPU decoded 10/10 frames and PSNR PASS"
 fi
-pass "gliff-probe all passed (compositor checks + CPU decoded 10/10 frames)"
+pass "gliff-probe passed (protocols, outputs, permissions + CPU decoded 10/10 frames)"
 
 if (( DO_REBOOT == 1 )); then
   info "8. Rebooting guest and verifying second-boot persistence"

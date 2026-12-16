@@ -481,7 +481,7 @@ if (( DRY_RUN == 1 )); then
   echo "[dry-run] Planned commands:"
   if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
     echo "  # 1. EBS Direct API upload (512 KiB sparse blocks, concurrency=$CONCURRENCY)"
-    dry_start=(aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs start-snapshot --volume-size "$VOLUME_SIZE_GIB" --description "$AMI_DESC" --tags "$SNAP_TAGS_JSON")
+    dry_start=(aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs start-snapshot --volume-size "$VOLUME_SIZE_GIB" --description "$AMI_DESC" --tags "$SNAP_TAGS_JSON" --client-token "<uuid>")
     if (( ENCRYPTED == 1 )); then
       dry_start+=(--encrypted)
       if [[ -n $KMS_KEY_ARN ]]; then
@@ -491,7 +491,7 @@ if (( DRY_RUN == 1 )); then
     echo "  $(format_cmd "${dry_start[@]}")"
     echo "  #    parallel ebs put-snapshot-block (non-zero 512 KiB blocks with SHA256 checksums)"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ebs complete-snapshot --snapshot-id "<snap-id>" --changed-blocks-count "<non-zero-blocks>")"
-    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 wait snapshot-completed --snapshot-ids "<snap-id>")"
+    echo "  #    poll ec2 describe-snapshots until completed (timeout=${WAIT_TIMEOUT}s)"
   else
     echo "  # 1. S3 upload + EC2 snapshot import"
     echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" s3 cp "$INPUT_RAW" "s3://${S3_BUCKET}/${S3_KEY}")"
@@ -503,8 +503,10 @@ if (( DRY_RUN == 1 )); then
       fi
     fi
     echo "  $(format_cmd "${dry_import[@]}")"
+    echo "  #    poll ec2 describe-import-snapshot-tasks until completed (timeout=${IMPORT_TIMEOUT}s)"
   fi
-  echo "  # 2. Register UEFI + ENA + IMDSv2 AMI"
+  echo "  # 2. Tag snapshot & register UEFI + ENA + IMDSv2 AMI"
+  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "$SNAP_TAGS_JSON")"
   dry_bdm="${BDM_JSON_TEMPLATE/__SNAP_ID__/<snap-id>}"
   echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 register-image \
     --name "$AMI_NAME" \
@@ -517,10 +519,7 @@ if (( DRY_RUN == 1 )); then
     --root-device-name /dev/sda1 \
     --block-device-mappings "$dry_bdm" \
     --tag-specifications "$IMAGE_TAG_SPEC_JSON")"
-  echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 create-tags --resources "<snap-id>" --tags "$SNAP_TAGS_JSON")"
-  if (( PUBLIC == 1 )); then
-    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 modify-image-attribute --image-id "<ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
-  fi
+  echo "  #    poll ec2 describe-images in $REGION until available (timeout=${WAIT_TIMEOUT}s)"
   for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
     echo "  # 3. Copy AMI to $target_region"
     dry_copy=(aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 copy-image
@@ -533,16 +532,23 @@ if (( DRY_RUN == 1 )); then
       dry_copy+=(--encrypted)
     fi
     echo "  $(format_cmd "${dry_copy[@]}")"
-    if (( PUBLIC == 1 )); then
-      echo "  #    (deferred until primary and all copies are available)"
-      echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 modify-image-attribute --image-id "<copied-ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
+    if (( WAIT_COPIES == 1 || PUBLIC == 1 )); then
+      echo "  #    poll ec2 describe-images in $target_region until available (timeout=${WAIT_TIMEOUT}s)"
     fi
   done
+  if (( PUBLIC == 1 )); then
+    echo "  # 4. Promote AMIs to public (after primary and all copies are available)"
+    echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$REGION" ec2 modify-image-attribute --image-id "<ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
+    for target_region in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+      echo "  $(format_cmd aws "${AWS_PROFILE_ARGS[@]}" --region "$target_region" ec2 modify-image-attribute --image-id "<copied-ami-id>" --launch-permission '{"Add":[{"Group":"all"}]}')"
+    done
+  fi
   exit 0
 fi
 
 upload_via_ebs_direct() {
-  python3 - "$INPUT_RAW" "$REGION" "$PROFILE" "$VOLUME_SIZE_GIB" "$AMI_DESC" "$CONCURRENCY" "$ENCRYPTED" "$KMS_KEY_ARN" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" <<'PYEOF'
+  local state_file="$1"
+  python3 - "$INPUT_RAW" "$REGION" "$PROFILE" "$VOLUME_SIZE_GIB" "$AMI_DESC" "$CONCURRENCY" "$ENCRYPTED" "$KMS_KEY_ARN" "$AMI_NAME" "$VERSION" "$CHANNEL" "$CANONICAL_ARCH" "$COMMIT" "$state_file" <<'PYEOF'
 import base64
 import concurrent.futures
 import hashlib
@@ -589,6 +595,17 @@ def iter_nonzero_blocks(path: str):
         yield 0, ZERO_BLOCK
 
 
+def record_snapshot_state(state_file: str, snapshot_id: str) -> None:
+    if not state_file:
+        return
+    with open(state_file, "w", encoding="utf-8") as fh:
+        fh.write(snapshot_id)
+        if snapshot_id:
+            fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def upload_with_boto3(
     path: str,
     region: str,
@@ -599,6 +616,7 @@ def upload_with_boto3(
     encrypted: bool,
     kms_key_arn: str,
     tags: list[dict[str, str]],
+    state_file: str = "",
 ) -> str:
     import boto3
     from botocore.config import Config
@@ -631,6 +649,7 @@ def upload_with_boto3(
 
     start_resp = ebs.start_snapshot(**start_kwargs)
     snapshot_id = start_resp["SnapshotId"]
+    record_snapshot_state(state_file, snapshot_id)
     print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB)", file=sys.stderr)
 
     def put_one(block_index: int, data: bytes) -> int:
@@ -675,6 +694,7 @@ def upload_with_boto3(
     except Exception:
         try:
             ec2.delete_snapshot(SnapshotId=snapshot_id)
+            record_snapshot_state(state_file, "")
             print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
         except Exception as cleanup_err:
             print(
@@ -732,6 +752,7 @@ def upload_with_aws_cli(
     encrypted: bool,
     kms_key_arn: str,
     tags: list[dict[str, str]],
+    state_file: str = "",
 ) -> str:
     base_cmd = ["aws"]
     if profile:
@@ -761,41 +782,42 @@ def upload_with_aws_cli(
 
     start_resp = json.loads(run_aws_cli(base_cmd, start_args))
     snapshot_id = start_resp["SnapshotId"]
+    record_snapshot_state(state_file, snapshot_id)
     print(f"Started EBS snapshot {snapshot_id} ({volume_size_gib} GiB, aws-cli fallback)", file=sys.stderr)
 
-    with tempfile.TemporaryDirectory(prefix="omarchy-ebs-") as tmpdir:
-        def put_one(block_index: int, data: bytes) -> int:
-            checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
-            blk_path = os.path.join(tmpdir, f"blk-{block_index}.bin")
-            try:
-                with open(blk_path, "wb") as out:
-                    out.write(data)
-                run_aws_cli(
-                    base_cmd,
-                    [
-                        "ebs",
-                        "put-snapshot-block",
-                        "--snapshot-id",
-                        snapshot_id,
-                        "--block-index",
-                        str(block_index),
-                        "--block-data",
-                        blk_path,
-                        "--data-length",
-                        str(BLOCK_SIZE),
-                        "--checksum",
-                        checksum,
-                        "--checksum-algorithm",
-                        "SHA256",
-                    ],
-                )
-            finally:
-                if os.path.exists(blk_path):
-                    os.unlink(blk_path)
-            return block_index
+    uploaded = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="omarchy-ebs-") as tmpdir:
+            def put_one(block_index: int, data: bytes) -> int:
+                checksum = base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")
+                blk_path = os.path.join(tmpdir, f"blk-{block_index}.bin")
+                try:
+                    with open(blk_path, "wb") as out:
+                        out.write(data)
+                    run_aws_cli(
+                        base_cmd,
+                        [
+                            "ebs",
+                            "put-snapshot-block",
+                            "--snapshot-id",
+                            snapshot_id,
+                            "--block-index",
+                            str(block_index),
+                            "--block-data",
+                            blk_path,
+                            "--data-length",
+                            str(BLOCK_SIZE),
+                            "--checksum",
+                            checksum,
+                            "--checksum-algorithm",
+                            "SHA256",
+                        ],
+                    )
+                finally:
+                    if os.path.exists(blk_path):
+                        os.unlink(blk_path)
+                return block_index
 
-        uploaded = 0
-        try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
                 pending: set[concurrent.futures.Future] = set()
                 max_in_flight = concurrency * 2
@@ -828,16 +850,17 @@ def upload_with_aws_cli(
                 file=sys.stderr,
             )
             return snapshot_id
-        except Exception:
-            try:
-                run_aws_cli(base_cmd, ["ec2", "delete-snapshot", "--snapshot-id", snapshot_id], retries=2)
-                print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
-            except Exception as cleanup_err:
-                print(
-                    f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
-                    file=sys.stderr,
-                )
-            raise
+    except Exception:
+        try:
+            run_aws_cli(base_cmd, ["ec2", "delete-snapshot", "--snapshot-id", snapshot_id], retries=2)
+            record_snapshot_state(state_file, "")
+            print(f"Deleted incomplete snapshot {snapshot_id}", file=sys.stderr)
+        except Exception as cleanup_err:
+            print(
+                f"Warning: failed to delete incomplete snapshot {snapshot_id}: {cleanup_err}",
+                file=sys.stderr,
+            )
+        raise
 
 
 def main() -> int:
@@ -855,7 +878,8 @@ def main() -> int:
         channel,
         arch,
         commit,
-    ) = sys.argv[1:14]
+        state_file,
+    ) = sys.argv[1:15]
 
     volume_size_gib = int(volume_size_s)
     concurrency = int(concurrency_s)
@@ -883,6 +907,7 @@ def main() -> int:
                     encrypted,
                     kms_key_arn,
                     tags,
+                    state_file,
                 )
             except ClientError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
@@ -898,6 +923,7 @@ def main() -> int:
                 encrypted,
                 kms_key_arn,
                 tags,
+                state_file,
             )
 
         print(snapshot_id)
@@ -943,6 +969,7 @@ STAGED_S3_URI=""
 ACTIVE_IMPORT_TASK_ID=""
 CREATED_SNAPSHOT_ID=""
 REGISTERED_AMI_ID=""
+EBS_STATE_FILE=""
 PUBLISH_STATUS="in_progress"
 declare -A REGION_AMIS=()
 declare -A PUBLIC_REGIONS=()
@@ -1009,6 +1036,17 @@ cleanup_aws_resources() {
   local rc=$?
   local had_activity=0
   set +e
+  if [[ -z $CREATED_SNAPSHOT_ID && -n $EBS_STATE_FILE && -f $EBS_STATE_FILE ]]; then
+    local persisted_snap
+    persisted_snap=$(tr -d '[:space:]' <"$EBS_STATE_FILE" 2>/dev/null || true)
+    if [[ $persisted_snap == snap-* ]]; then
+      CREATED_SNAPSHOT_ID="$persisted_snap"
+    fi
+  fi
+  if [[ -n $EBS_STATE_FILE ]]; then
+    rm -f "$EBS_STATE_FILE"
+    EBS_STATE_FILE=""
+  fi
   if [[ -n $STAGED_S3_URI || -n $ACTIVE_IMPORT_TASK_ID || -n $CREATED_SNAPSHOT_ID || -n $REGISTERED_AMI_ID ]]; then
     had_activity=1
   fi
@@ -1243,7 +1281,8 @@ done
 echo "Publishing $INPUT_RAW to AWS Region $REGION ($AWS_ARCH, $UPLOAD_METHOD)"
 SNAPSHOT_ID=""
 if [[ $UPLOAD_METHOD == "ebs-direct" ]]; then
-  if ! SNAPSHOT_ID=$(upload_via_ebs_direct); then
+  EBS_STATE_FILE=$(mktemp "${TMPDIR:-/tmp}/omarchy-ebs-state.XXXXXX")
+  if ! SNAPSHOT_ID=$(upload_via_ebs_direct "$EBS_STATE_FILE"); then
     die "EBS Direct snapshot upload failed"
   fi
 else

@@ -359,6 +359,7 @@ mkdir -p \
   "$SEAL_ROOT/etc/systemd/network" \
   "$SEAL_ROOT/run/systemd/network" \
   "$SEAL_ROOT/var/lib/tailscale" \
+  "$SEAL_ROOT/var/lib/waagent" \
   "$SEAL_ROOT/var/lib/systemd/linger" \
   "$SEAL_ROOT/var/lib/omarchy/cloud-tiny-users/iid-1" \
   "$SEAL_ROOT/var/lib/omarchy/image" \
@@ -371,7 +372,9 @@ printf 'ssh-ed25519 AAAA test@host\n' >"$SEAL_ROOT/home/omarchy/.ssh/authorized_
 printf 'ssh-ed25519 AAAA root@host\n' >"$SEAL_ROOT/root/.ssh/authorized_keys"
 printf 'PRIVATE\n' >"$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key"
 printf '[Match]\nName=ens5\n' >"$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network"
+printf '[NetDev]\nName=bond0\n' >"$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev"
 printf '[Match]\nName=ens5\n' >"$SEAL_ROOT/run/systemd/network/20-cloud-dhcp.network"
+printf '<Environment/>\n' >"$SEAL_ROOT/var/lib/waagent/ovf-env.xml"
 printf 'TS\n' >"$SEAL_ROOT/var/lib/tailscale/tailscaled.state"
 printf 'GPG\n' >"$SEAL_ROOT/etc/pacman.d/gnupg/pubring.gpg"
 touch "$SEAL_ROOT/var/lib/systemd/linger/omarchy" "$SEAL_ROOT/boot/loader/random-seed"
@@ -385,7 +388,9 @@ if [[ $seal_out != *"[dry-run]"* ]] &&
    [[ ! -e "$SEAL_ROOT/root/.ssh/authorized_keys" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" ]] &&
+   [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" ]] &&
    [[ ! -e "$SEAL_ROOT/run/systemd/network/20-cloud-dhcp.network" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/waagent/ovf-env.xml" ]] &&
    [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/pacman.d/gnupg" ]] &&
    [[ ! -e "$SEAL_ROOT/var/lib/systemd/linger/omarchy" ]] &&
@@ -393,7 +398,7 @@ if [[ $seal_out != *"[dry-run]"* ]] &&
    [[ ! -e "$SEAL_ROOT/boot/loader/random-seed" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]] &&
    [[ -e "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" ]]; then
-  pass "omarchy-cloud-seal wipes all per-instance state (including network configs), avoids false [dry-run] banner, and re-arms pacman keyring + target"
+  pass "omarchy-cloud-seal wipes all per-instance state (including .network/.netdev and waagent), avoids false [dry-run] banner, and re-arms pacman keyring + target"
 else
   fail "omarchy-cloud-seal left stale per-instance state or printed wrong banner"
 fi
@@ -422,15 +427,19 @@ else
   fail "omarchy-cloud-network-fallback emitted a fallback file with zero NICs present"
 fi
 
+# Concurrent hotplug events must serialize via flock and pick the primary lowest-ifindex NIC (ens5)
 OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$FAKE_SYS_NET" \
-  "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens5
+  "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens6 &
+pid_h1=$!
 OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$FAKE_SYS_NET" \
-  "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens6
+  "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens5 &
+pid_h2=$!
+wait "$pid_h1" "$pid_h2"
 if grep -qx 'Name=ens5' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" &&
    ! grep -q 'ens6' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"; then
-  pass "omarchy-cloud-network-fallback hotplug locks onto first Ethernet NIC (ens5) and ignores secondary NIC (ens6)"
+  pass "omarchy-cloud-network-fallback concurrent hotplug serializes via flock and stays pinned to primary NIC (ens5)"
 else
-  fail "omarchy-cloud-network-fallback hotplug did not stay pinned to primary NIC"
+  fail "omarchy-cloud-network-fallback concurrent hotplug failed to stay pinned to primary NIC"
 fi
 rm -f "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"
 
@@ -623,17 +632,33 @@ PYEOF
     pass "omarchy-cloud-export rejects conflicting .buildinfo and .sha256 sidecars"
   fi
 
-  # Negative test: padding a GPT image without sgdisk/sfdisk must fail instead of silently warning
-  NO_GPT_BIN="$WORK_DIR/no-gpt-bin"
-  mkdir -p "$NO_GPT_BIN"
-  for tool in bash env awk sed grep tr dd cp ln mv rm mkdir mktemp realpath dirname basename stat sha256sum tar gzip truncate python3; do
-    tpath=$(command -v "$tool" || true)
-    [[ -n $tpath ]] && ln -sfn "$tpath" "$NO_GPT_BIN/$tool"
-  done
-  if PATH="$NO_GPT_BIN" "$EXPORT_BIN" --formats gcp --no-manifest --output-dir "$WORK_DIR/no-gpt-out" "$RAW_X86" >/dev/null 2>&1; then
-    fail "omarchy-cloud-export did not fail when padding GPT image without sgdisk/sfdisk"
+  # Negative test: --package-dir on aarch64 must reject any unlisted package archive absent from SHA256SUMS
+  BAD_PKG_DIR="$WORK_DIR/bad-pkg-dir"
+  mkdir -p "$BAD_PKG_DIR"
+  printf 'verified-pkg\n' >"$BAD_PKG_DIR/good-1.0-1-aarch64.pkg.tar.zst"
+  printf 'unlisted-pkg\n' >"$BAD_PKG_DIR/rogue-1.0-1-aarch64.pkg.tar.zst"
+  (cd "$BAD_PKG_DIR" && sha256sum good-1.0-1-aarch64.pkg.tar.zst >SHA256SUMS)
+  if "$MAKE_BIN" --dry-run --arch aarch64 --package-dir "$BAD_PKG_DIR" >/dev/null 2>&1; then
+    fail "omarchy-cloud-make did not reject unlisted archive in --package-dir"
   else
-    pass "omarchy-cloud-export fails when padding GPT image without sgdisk/sfdisk"
+    pass "omarchy-cloud-make rejects unlisted archive in --package-dir (exact SHA256SUMS match)"
+  fi
+
+  # Negative test: padding a GPT image without sgdisk/sfdisk must fail instead of silently warning
+  if command -v sfdisk >/dev/null 2>&1; then
+    NO_GPT_BIN="$WORK_DIR/no-gpt-bin"
+    mkdir -p "$NO_GPT_BIN"
+    for tool in bash env awk sed grep tr dd cp ln mv rm mkdir mktemp realpath dirname basename stat sha256sum tar gzip truncate python3; do
+      tpath=$(command -v "$tool" || true)
+      [[ -n $tpath ]] && ln -sfn "$tpath" "$NO_GPT_BIN/$tool"
+    done
+    if PATH="$NO_GPT_BIN" "$EXPORT_BIN" --formats gcp --no-manifest --output-dir "$WORK_DIR/no-gpt-out" "$RAW_X86" >/dev/null 2>&1; then
+      fail "omarchy-cloud-export did not fail when padding GPT image without sgdisk/sfdisk"
+    else
+      pass "omarchy-cloud-export fails when padding GPT image without sgdisk/sfdisk"
+    fi
+  else
+    skip "missing-GPT-tool export negative test skipped (sfdisk unavailable to create GPT fixture)"
   fi
 fi
 
@@ -646,6 +671,7 @@ if [[ -x $AWS_BIN ]]; then
      grep -q -- "--ena-support" <<<"$aws_x86" &&
      grep -q -- "--imds-support v2.0" <<<"$aws_x86" &&
      grep -q -- "--root-device-name /dev/sda1" <<<"$aws_x86" &&
+     grep -q -- "--client-token" <<<"$aws_x86" &&
      grep -q -- "ec2 copy-image" <<<"$aws_x86" &&
      grep -q -- "modify-image-attribute" <<<"$aws_x86" &&
      grep -q -- "OmarchyVersion" <<<"$aws_x86" &&
@@ -943,8 +969,30 @@ got = [(idx, len(data)) for idx, data in ns["iter_nonzero_blocks"](sparse_file)]
 assert got == [(0, bs), (2, bs)], f"unexpected sparse blocks: {got}"
 assert ns["is_non_retryable_aws_error"]("An error occurred (AccessDeniedException)")
 assert not ns["is_non_retryable_aws_error"]("RequestThrottled: slow down")
+
+# Exercise EBS Direct upload failure combined with failed snapshot deletion:
+# verify state_file retains the orphaned snap-* ID for bash recovery manifests.
+state_file = os.path.join(work_dir, "ebs-state.txt")
+def fake_run_aws_cli(base_cmd, args, retries=5):
+    if args[:2] == ["ebs", "start-snapshot"]:
+        return '{"SnapshotId": "snap-ebsfail999"}'
+    if args[:2] == ["ebs", "put-snapshot-block"]:
+        raise RuntimeError("AccessDeniedException: simulated block failure")
+    if args[:2] == ["ec2", "delete-snapshot"]:
+        raise RuntimeError("AccessDeniedException: simulated delete failure")
+    raise AssertionError(f"unexpected call: {args}")
+
+ns["run_aws_cli"] = fake_run_aws_cli
+failed_as_expected = False
+try:
+    ns["upload_with_aws_cli"](sparse_file, "us-east-2", "", 1, "desc", 1, False, "", [], state_file)
+except RuntimeError:
+    failed_as_expected = True
+assert failed_as_expected, "expected upload_with_aws_cli to raise"
+persisted = open(state_file, "r", encoding="utf-8").read().strip()
+assert persisted == "snap-ebsfail999", f"expected persisted snapshot ID on delete failure, got {persisted!r}"
 PYEOF
-  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken & retry classification verified"
+  pass "omarchy-cloud-publish-aws embedded Python AST, sparse blocks, ClientToken, retry classification & EBS state recovery verified"
 fi
 
 # 6d. bin/omarchy-cloud-publish-gcp --dry-run, negative & mocked gcloud tests

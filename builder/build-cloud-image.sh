@@ -176,11 +176,36 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
     (cd /packages && sha256sum --check --strict --quiet SHA256SUMS)
     bundle_index="$work/packages-index"
     mkdir -p "$bundle_index"
+    # Verify exact correspondence between package archives in /packages and SHA256SUMS;
+    # reject any unlisted archive and index only checksum-verified archives.
+    shopt -s nullglob
     for archive in /packages/*.pkg.tar.*; do
-      [[ -e $archive && $archive != *.sig ]] || continue
-      ln -s "$archive" "$bundle_index/${archive##*/}"
+      [[ $archive != *.sig ]] || continue
+      arch_base="${archive##*/}"
+      if ! awk -v f="$arch_base" '$2 == f || $2 == ("*" f) { found = 1 } END { exit !found }' /packages/SHA256SUMS; then
+        echo "ERROR: unlisted package archive in /packages (absent from SHA256SUMS): $arch_base" >&2
+        exit 1
+      fi
     done
-    repo-add -q "$bundle_index/platform.db.tar.gz" "$bundle_index"/*.pkg.tar.*
+    shopt -u nullglob
+    verified_bundle_pkgs=()
+    while read -r _sha fname; do
+      [[ -n ${fname:-} ]] || continue
+      fname="${fname#\*}"
+      case "$fname" in
+      *.pkg.tar.*)
+        [[ $fname != *.sig ]] || continue
+        [[ -f "/packages/$fname" ]] || { echo "ERROR: verified package missing: /packages/$fname" >&2; exit 1; }
+        ln -s "/packages/$fname" "$bundle_index/$fname"
+        verified_bundle_pkgs+=("$bundle_index/$fname")
+        ;;
+      esac
+    done </packages/SHA256SUMS
+    if (( ${#verified_bundle_pkgs[@]} == 0 )); then
+      echo "ERROR: /packages/SHA256SUMS contains no package archives" >&2
+      exit 1
+    fi
+    repo-add -q "$bundle_index/platform.db.tar.gz" "${verified_bundle_pkgs[@]}"
     sed "s|^Server = file:///packages$|Server = file://$bundle_index|" "$channel_pacman_conf" >"$effective_online_conf"
   else
     awk '/^\[platform\]$/ { skip = 1; next } /^\[/ { skip = 0 } !skip' \
@@ -268,6 +293,13 @@ record_repo_db_hashes() {
 
 db_hashes_file="$work/repo-dbs.txt"
 record_repo_db_hashes "$effective_online_conf" "$db_hashes_file"
+if [[ -f /packages/SHA256SUMS ]]; then
+  while read -r sha fname; do
+    [[ -n ${sha:-} && -n ${fname:-} ]] || continue
+    fname="${fname#\*}"
+    printf 'bundle %s %s\n' "$fname" "$sha" >>"$db_hashes_file"
+  done </packages/SHA256SUMS
+fi
 
 # Deterministic UUIDs derived from SOURCE_DATE_EPOCH + arch + version + fs.
 det_uuid() {
@@ -950,11 +982,11 @@ printf '%s  %s\n' "$image_sha" "$image_filename" >"${out_image}.sha256"
 {
   printf 'commit=%s\n' "$OMARCHY_ISO_COMMIT"
   if [[ -d /omarchy-source ]]; then
-    local_omarchy_rev=$(git -C /omarchy-source rev-parse HEAD 2>/dev/null || echo "unknown")
+    local_omarchy_rev="${OMARCHY_LOCAL_OMARCHY_COMMIT:-$(git -c safe.directory='*' -C /omarchy-source rev-parse HEAD 2>/dev/null || echo "unknown")}"
     printf 'local_omarchy_commit=%s\n' "$local_omarchy_rev"
   fi
   if [[ -d /omarchy-pkgs ]]; then
-    local_pkgs_rev=$(git -C /omarchy-pkgs rev-parse HEAD 2>/dev/null || echo "unknown")
+    local_pkgs_rev="${OMARCHY_LOCAL_PKGS_COMMIT:-$(git -c safe.directory='*' -C /omarchy-pkgs rev-parse HEAD 2>/dev/null || echo "unknown")}"
     printf 'local_pkgs_commit=%s\n' "$local_pkgs_rev"
   fi
   printf 'channel=%s\n' "$OMARCHY_MIRROR"

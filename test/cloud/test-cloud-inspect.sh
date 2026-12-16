@@ -426,24 +426,43 @@ else
   fail "static wildcard /etc/systemd/network/20-cloud-dhcp.network should not be installed"
 fi
 
-# Verify mandatory systemd units are enabled (in *.wants/ and not masked to /dev/null)
+# Verify mandatory systemd units are enabled via valid, non-dangling symlinks
+# in an appropriate target .wants/ directory (and not masked to /dev/null).
+resolve_in_mnt() {
+  local link_path="$1" target
+  target=$(readlink "$link_path") || return 1
+  [[ $target != "/dev/null" ]] || return 1
+  if [[ $target == /* ]]; then
+    [[ -f "$WORK/mnt$target" ]]
+  else
+    [[ -f "$(dirname -- "$link_path")/$target" ]]
+  fi
+}
+
 unit_is_enabled() {
   local unit=$1
+  shift
   local mask_path="$WORK/mnt/etc/systemd/system/$unit"
   if [[ -L $mask_path && $(readlink "$mask_path") == "/dev/null" ]]; then
     return 1
   fi
-  local found
-  found=$(find "$WORK/mnt/etc/systemd/system" -mindepth 2 -maxdepth 2 -type l -path "*/systemd/system/*.wants/$unit")
-  [[ -n $found ]]
+  local wants_dir link_path
+  for wants_dir in "$@"; do
+    link_path="$WORK/mnt/etc/systemd/system/${wants_dir}/${unit}"
+    if [[ -L $link_path ]] && resolve_in_mnt "$link_path"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 check_enabled() {
   local unit=$1
-  if unit_is_enabled "$unit"; then
+  shift
+  if unit_is_enabled "$unit" "$@"; then
     pass "systemd unit enabled: $unit"
   else
-    fail "mandatory systemd unit NOT enabled (or masked): $unit"
+    fail "mandatory systemd unit NOT enabled via valid symlink: $unit (checked: $*)"
   fi
 }
 
@@ -454,26 +473,28 @@ for unit in \
   sshd.service \
   omarchy-cloud-network-fallback.service \
   omarchy-cloud-tiny-setup.service \
-  omarchy-provision-hardware.service \
-  cloud-init-local.service \
-  cloud-config.service \
-  cloud-final.service; do
-  check_enabled "$unit"
+  omarchy-provision-hardware.service; do
+  check_enabled "$unit" multi-user.target.wants sysinit.target.wants
+done
+
+for unit in cloud-init-local.service cloud-config.service cloud-final.service; do
+  check_enabled "$unit" cloud-init.target.wants multi-user.target.wants
 done
 
 if [[ -f "$WORK/mnt/usr/lib/systemd/system/cloud-init-main.service" ]]; then
-  check_enabled cloud-init-main.service
-  check_enabled cloud-init-network.service
+  check_enabled cloud-init-main.service cloud-init.target.wants multi-user.target.wants
+  check_enabled cloud-init-network.service cloud-init.target.wants multi-user.target.wants
 elif [[ -f "$WORK/mnt/usr/lib/systemd/system/cloud-init.service" ]]; then
-  check_enabled cloud-init.service
+  check_enabled cloud-init.service cloud-init.target.wants multi-user.target.wants
 else
   fail "no cloud-init network/main stage unit found under /usr/lib/systemd/system"
 fi
 
-if [[ -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service" ]]; then
-  pass "user unit enabled: omarchy-tiny-headless.service"
+tiny_user_link="$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service"
+if [[ -L $tiny_user_link ]] && resolve_in_mnt "$tiny_user_link"; then
+  pass "user unit enabled with valid target: omarchy-tiny-headless.service"
 else
-  fail "missing enabled symlink for user unit omarchy-tiny-headless.service"
+  fail "missing or dangling symlink for user unit omarchy-tiny-headless.service"
 fi
 
 if [[ ! -e "$WORK/mnt/usr/lib/snapper/plugins/20-omarchy-boot" ]] &&

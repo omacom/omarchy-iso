@@ -70,6 +70,7 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   user_stamp="${INSTANCE_STAMP_DIR}/${username}"
   user_ok=1
 
+  user_groups_changed=0
   # 1. Ensure DRM/seat group memberships even if custom cloud-init user-data omitted them.
   if [[ -z $ROOT ]]; then
     for grp in seat video render input; do
@@ -79,6 +80,8 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
           if ! usermod -aG "$grp" "$username"; then
             echo "ERROR: failed to add $username to group $grp" >&2
             user_ok=0
+          else
+            user_groups_changed=1
           fi
         fi
         # Re-verify effective membership in /etc/group + passwd.
@@ -165,8 +168,33 @@ EOF
   fi
 
   # 7. Bring up the user manager immediately if systemd is active so gliff works right away.
+  # If an early SSH login already started user@<uid>.service before DRM/seat groups
+  # were added, verify the live manager's process Groups and restart it if stale.
   if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    if ! systemctl is-active --quiet "user@${uid}.service"; then
+    need_restart=0
+    if systemctl is-active --quiet "user@${uid}.service"; then
+      if (( user_groups_changed == 1 )); then
+        need_restart=1
+      else
+        mgr_pid=$(systemctl show -p MainPID --value "user@${uid}.service" 2>/dev/null || true)
+        if [[ $mgr_pid =~ ^[1-9][0-9]*$ && -r "/proc/${mgr_pid}/status" ]]; then
+          proc_groups=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
+          for grp in seat video render input; do
+            req_gid=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
+            if [[ -n $req_gid && $proc_groups != *" ${req_gid} "* ]]; then
+              need_restart=1
+              break
+            fi
+          done
+        fi
+      fi
+      if (( need_restart == 1 )); then
+        if ! systemctl restart "user@${uid}.service"; then
+          echo "ERROR: failed to restart user@${uid}.service with refreshed DRM/seat groups for $username" >&2
+          user_ok=0
+        fi
+      fi
+    else
       if ! systemctl start "user@${uid}.service"; then
         echo "ERROR: failed to start user@${uid}.service for $username" >&2
         user_ok=0

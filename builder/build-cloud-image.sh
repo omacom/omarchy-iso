@@ -190,18 +190,8 @@ if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
   effective_online_conf="$work/pacman-online-local.conf"
 fi
 
-# Sync pacman databases before package validation and record their exact digests.
+# Sync pacman databases for preflight package validation.
 pacman --config "$effective_online_conf" --noconfirm -Sy >/dev/null
-db_hashes_file="$work/repo-dbs.txt"
-: >"$db_hashes_file"
-shopt -s nullglob
-for dbfile in /var/lib/pacman/sync/*.db; do
-  printf 'db %s %s\n' "${dbfile##*/}" "$(sha256sum "$dbfile" | awk '{print $1}')" >>"$db_hashes_file"
-done
-shopt -u nullglob
-for fname in "${verified_bundle_names[@]}"; do
-  printf 'bundle %s %s\n' "$fname" "${verified_bundle_hashes[$fname]}" >>"$db_hashes_file"
-done
 
 # Deterministic UUIDs & 1 MiB-aligned GPT disk (512 MiB FAT32 ESP + root).
 det_uuid() { uuidgen --sha1 --namespace @dns --name "omarchy-tiny-cloud:${SOURCE_DATE_EPOCH}:${OMARCHY_ARCH}:${OMARCHY_CLOUD_VERSION}:${OMARCHY_CLOUD_FS}:$1"; }
@@ -299,6 +289,18 @@ build_start_epoch=$(( $(date -u +%s) - 1 ))
 pacstrap -C "$pacstrap_conf" -c -G -M "$mount_root" "${packages[@]}"
 stop_image_gpg_agents
 rm -rf "$mount_root/etc/pacman.d/gnupg"
+
+# Record digests of the exact sync databases downloaded and used by pacstrap.
+db_hashes_file="$work/repo-dbs.txt"
+: >"$db_hashes_file"
+shopt -s nullglob
+for dbfile in "$mount_root"/var/lib/pacman/sync/*.db; do
+  printf 'db %s %s\n' "${dbfile##*/}" "$(sha256sum "$dbfile" | awk '{print $1}')" >>"$db_hashes_file"
+done
+shopt -u nullglob
+for fname in "${verified_bundle_names[@]}"; do
+  printf 'bundle %s %s\n' "$fname" "${verified_bundle_hashes[$fname]}" >>"$db_hashes_file"
+done
 
 awk '/^\[(platform|local-cloud)\]$/ { skip = 1; next } /^\[/ { skip = 0 } !skip' "$channel_pacman_conf" |
   sed "/^\[options\]/a NoExtract = $cloud_noextract" >"$mount_root/etc/pacman.conf"

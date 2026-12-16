@@ -79,9 +79,9 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
 
   user_ok=1 groups_changed=0 monitors_updated=0 theme_initialized=0
 
-  # 1. Ensure DRM/seat group memberships.
+  # 1. Ensure DRM/seat group memberships (matches omarchy cloud.sh: seat video render).
   if [[ -z $ROOT ]]; then
-    for grp in seat video render input; do
+    for grp in seat video render; do
       getent group "$grp" >/dev/null 2>&1 || continue
       if [[ " $(id -nG "$username" 2>/dev/null || true) " != *" $grp "* ]]; then
         if usermod -aG "$grp" "$username"; then
@@ -202,7 +202,7 @@ MONITORS
         mgr_pid=$(systemctl show -p MainPID --value "user@${uid}.service" 2>/dev/null || true)
         if [[ $mgr_pid =~ ^[1-9][0-9]*$ && -r "/proc/${mgr_pid}/status" ]]; then
           pg=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
-          for grp in seat video render input; do
+          for grp in seat video render; do
             rg=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
             [[ -n $rg && $pg != *" ${rg} "* ]] && { need_restart=1; break; }
           done

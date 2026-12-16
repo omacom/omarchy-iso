@@ -82,10 +82,10 @@ gliff omarchy@<host>
 
 ## Sealing a Layer-2 golden image
 
-Before snapshotting a customized VM into a reusable image, clear all per-instance state and sensitive user credentials (prefer `--remove-user <build-user>` from an independent root context when baking via a temporary user):
+Before snapshotting a customized VM into a reusable image, clear all per-instance state and scrub known credential stores. Remove temporary build users with `--remove-user <build-user>` from an independent root context (or pass `--keep-users` to acknowledge sealing with retained users):
 
 ```bash
-sudo omarchy-cloud-seal
+sudo omarchy-cloud-seal --remove-user <build-user>   # or: sudo omarchy-cloud-seal --keep-users
 sudo poweroff
 ```
 

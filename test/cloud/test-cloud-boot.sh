@@ -198,7 +198,7 @@ cloud_user="$1" base_bytes="$2" grow_gib="$3" test_pkg="${4:-}"
 for _ in $(seq 1 30); do [[ ! -e /var/lib/omarchy/image/pacman-keyring ]] && break; sleep 1; done
 [[ -f /var/lib/omarchy/image/target.booted && ! -e /var/lib/omarchy/image/pacman-keyring ]]
 sudo pacman-key --list-keys 40DFB630FF42BCFFB047046CF0134EE680CAC571 >/dev/null
-for grp in seat video render input; do [[ " $(id -nG) " == *" $grp "* ]]; done
+for grp in seat video render; do [[ " $(id -nG) " == *" $grp "* ]]; done
 [[ -f "/var/lib/systemd/linger/$cloud_user" ]]
 sudo -n true
 if [[ -n $test_pkg ]]; then pacman -Qi "$test_pkg" >/dev/null; fi
@@ -252,13 +252,24 @@ pass "omarchy-tiny-headless active on Virtual-1 (1920x1080, no Unknown-1) & glif
 if (( DO_REBOOT == 1 )); then
   mid1=$(guest_ssh cat /etc/machine-id)
   boot1=$(guest_ssh cat /proc/sys/kernel/random/boot_id)
+  [[ -n $mid1 && -n $boot1 ]] || die "failed to read initial machine-id/boot_id"
   guest_ssh "sudo systemctl reboot" >/dev/null 2>&1 || true
-  sleep 5
-  wait_ssh
-  [[ $(guest_ssh cat /proc/sys/kernel/random/boot_id) != "$boot1" ]] || die "guest boot_id did not change across reboot"
-  [[ $(guest_ssh cat /etc/machine-id) == "$mid1" ]] || die "machine-id changed across reboot"
+  reboot_deadline=$(( SECONDS + BOOT_TIMEOUT ))
+  boot2=""
+  while true; do
+    sleep 3
+    kill -0 "$QEMU_PID" 2>/dev/null || die "QEMU exited unexpectedly during reboot (check $SERIAL_OUT)"
+    cand=$(guest_ssh cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    if [[ -n $cand && $cand != "$boot1" ]]; then
+      boot2="$cand"
+      break
+    fi
+    (( SECONDS < reboot_deadline )) || die "guest boot_id did not change after reboot"
+  done
+  mid2=$(guest_ssh cat /etc/machine-id)
+  [[ -n $mid2 && $mid2 == "$mid1" ]] || die "machine-id changed across reboot ($mid1 -> ${mid2:-<empty>})"
   verify_tiny
-  pass "reboot persistence verified (new boot_id, same machine-id & headless Tiny)"
+  pass "reboot persistence verified (boot_id $boot1 -> $boot2, same machine-id & headless Tiny)"
 fi
 
 # Clean ACPI poweroff via QMP system_powerdown

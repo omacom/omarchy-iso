@@ -252,15 +252,19 @@ POLL_INTERVAL="${OMARCHY_AWS_POLL_INTERVAL:-15}"
 wait_image_available() {
   local r="$1" ami="$2" deadline=$(( SECONDS + WAIT_TIMEOUT )) state="" err_count=0
   while true; do
-    if state=$(aws_cmd "$r" ec2 describe-images --image-ids "$ami" --query 'Images[0].State' --output text 2>&1); then
-      err_count=0
+    if state=$(aws_cmd "$r" ec2 describe-images --image-ids "$ami" --query 'Images[0].State' --output text 2>/dev/null); then
       case "$state" in
       available) return 0 ;;
       failed|invalid|deregistered|error|disabled) die "AMI $ami in $r entered terminal state: $state" ;;
+      pending|transient) err_count=0 ;;
+      *)
+        err_count=$((err_count + 1))
+        (( err_count < 5 )) || die "unexpected AMI state '${state:-<empty>}' for $ami in $r"
+        ;;
       esac
     else
       err_count=$((err_count + 1))
-      (( err_count < 5 )) || die "repeated errors polling AMI $ami in $r: $state"
+      (( err_count < 5 )) || die "repeated errors polling AMI $ami in $r"
     fi
     (( SECONDS < deadline )) || die "timed out waiting for AMI $ami in $r"
     sleep "$POLL_INTERVAL"
@@ -292,12 +296,12 @@ import_err_count=0
 while true; do
   if poll_out=$(aws_cmd "$REGION" ec2 describe-import-snapshot-tasks \
     --import-task-ids "$task_id" \
-    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' --output text 2>&1); then
-    import_err_count=0
+    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' --output text 2>/dev/null); then
     status="" progress="" snap_id=""
     read -r status progress snap_id <<<"$poll_out"
     case "$status" in
     completed)
+      import_err_count=0
       ACTIVE_IMPORT_TASK_ID=""
       [[ $snap_id == snap-* ]] || die "import task $task_id completed without valid SnapshotId"
       SNAPSHOT_ID="$snap_id"
@@ -308,6 +312,7 @@ while true; do
       die "import-snapshot task $task_id failed ($status)"
       ;;
     active|pending|converting|updating|booting|preparing)
+      import_err_count=0
       echo "  $task_id: $status (${progress:-0}%)" >&2
       ;;
     *)
@@ -317,7 +322,7 @@ while true; do
     esac
   else
     import_err_count=$((import_err_count + 1))
-    (( import_err_count < 5 )) || die "repeated errors polling import-snapshot task $task_id: $poll_out"
+    (( import_err_count < 5 )) || die "repeated errors polling import-snapshot task $task_id"
   fi
   (( SECONDS < deadline )) || die "timed out waiting for import-snapshot task $task_id"
   sleep "$POLL_INTERVAL"

@@ -7,20 +7,21 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: omarchy-cloud-seal [--remove-user USER]... [--keep-authorized-keys] [--root DIR] [--dry-run]
+Usage: omarchy-cloud-seal [--remove-user USER]... [--keep-users] [--keep-authorized-keys] [--root DIR] [--dry-run]
 
-Clears per-instance identity and sensitive user state (authorized_keys, SSH
-private keys, populated GNOME keyrings, git/AWS/gh tokens, browser profiles,
-histories, caches, Tailscale/waagent/cloud-init state, pacman keyring, machine-id).
-Prefer --remove-user <build-user> when sealing a Layer-2 golden image built via a
-temporary user so no leftover home files are baked into clones.
+Clears per-instance identity and scrubs known credential stores (SSH keys,
+populated GNOME keyrings, GPG, git/AWS/Docker/gh/gcloud/agent tokens, browser
+profiles, histories, caches, Tailscale/waagent/cloud-init state, pacman keyring,
+machine-id). Prefer --remove-user <build-user> from an independent root context;
+pass --keep-users to explicitly acknowledge sealing with retained human users.
 EOF
 }
 
-REMOVE_USERS=() KEEP_AUTH_KEYS=0 ROOT="" DRY_RUN=0
+REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --remove-user) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }; REMOVE_USERS+=("$2"); shift 2 ;;
+  --keep-users) KEEP_USERS=1; shift ;;
   --keep-authorized-keys) KEEP_AUTH_KEYS=1; shift ;;
   --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT="${2%/}"; shift 2 ;;
   --dry-run) DRY_RUN=1; shift ;;
@@ -30,10 +31,34 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $ROOT || $EUID -eq 0 || $DRY_RUN -eq 1 ]] || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
+if [[ -n $ROOT ]] && (( ${#REMOVE_USERS[@]} > 0 )); then
+  echo "Error: --remove-user cannot be combined with --root" >&2
+  exit 1
+fi
 if [[ -z $ROOT && -n ${SUDO_USER:-} ]]; then
   for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
     [[ $u != "$SUDO_USER" ]] || { echo "Error: cannot --remove-user '$u' from a sudo session owned by '$u'" >&2; exit 1; }
   done
+fi
+
+# Verify no human users remain unacknowledged before mutating the system.
+retained_users=()
+if [[ -r "${ROOT}/etc/passwd" ]]; then
+  while IFS=: read -r username _ uid _ _ homedir _; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    (( uid >= 1000 && uid < 65534 )) || continue
+    [[ -d "${ROOT}${homedir}" ]] || continue
+    skip=0
+    for ru in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
+      [[ $ru == "$username" ]] && { skip=1; break; }
+    done
+    (( skip == 0 )) && retained_users+=("$username")
+  done <"${ROOT}/etc/passwd"
+fi
+if (( ${#retained_users[@]} > 0 && KEEP_USERS == 0 )); then
+  echo "Error: human user(s) still exist: ${retained_users[*]}." >&2
+  echo "Pass --remove-user <user> to delete temporary build users, or --keep-users to acknowledge sealing with retained users (known credential stores will be scrubbed)." >&2
+  exit 1
 fi
 
 run_cmd() {
@@ -42,6 +67,38 @@ run_cmd() {
   else
     "$@"
   fi
+}
+
+scrub_home_credentials() {
+  local home="$1"
+  [[ -d $home ]] || return 0
+  if [[ -d "$home/.ssh" ]]; then
+    local ssh_entry
+    for ssh_entry in "$home/.ssh"/* "$home/.ssh"/.*; do
+      [[ -e $ssh_entry || -L $ssh_entry ]] || continue
+      case "${ssh_entry##*/}" in
+      .|..) continue ;;
+      authorized_keys) (( KEEP_AUTH_KEYS == 1 )) && continue ;;
+      esac
+      run_cmd rm -rf "$ssh_entry"
+    done
+  fi
+  local stores=(
+    "$home/.local/share/keyrings"/*
+    "$home/.gnupg"
+    "$home/.git-credentials" "$home/.netrc"
+    "$home/.aws/credentials" "$home/.aws/login" "$home/.aws/sso" "$home/.aws/cli"
+    "$home/.docker/config.json"
+    "$home/.pi/agent/auth.json"
+    "$home/.claude/.credentials.json"
+    "$home/.codex/auth.json"
+    "$home/.config/gh/hosts.yml"
+    "$home/.config/gcloud"
+    "$home/.config/google-chrome" "$home/.config/chromium"
+    "$home/.bash_history" "$home/.zsh_history"
+    "$home/.cache"/*
+  )
+  (( ${#stores[@]} > 0 )) && run_cmd rm -rf "${stores[@]}"
 }
 
 # 1. Stop services that would rewrite cleared state on shutdown.
@@ -53,7 +110,6 @@ fi
 
 # 2. Remove requested temporary build users.
 for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
-  [[ -z $ROOT ]] || continue
   if id "$u" >/dev/null 2>&1; then
     u_uid=$(id -u "$u")
     if [[ -d /run/systemd/system ]]; then
@@ -85,36 +141,14 @@ net_files=(
 )
 (( ${#net_files[@]} > 0 )) && run_cmd rm -f "${net_files[@]}"
 
-# 4. Clear sensitive user state (SSH keys, populated keyrings, CLI/git/browser
-#    credentials, histories, caches) for root and any retained human users.
-(( KEEP_AUTH_KEYS == 0 )) && run_cmd rm -f "${ROOT}/root/.ssh/authorized_keys"
-run_cmd rm -rf "${ROOT}/root/.ssh/id_"* "${ROOT}/root/.ssh/known_hosts" \
-  "${ROOT}/root/.git-credentials" "${ROOT}/root/.aws/credentials" "${ROOT}/root/.aws/login" \
-  "${ROOT}/root/.config/gh/hosts.yml" "${ROOT}/root/.bash_history" "${ROOT}/root/.zsh_history"
-retained_users=()
+# 4. Scrub known credential stores identically for /root and retained users.
+scrub_home_credentials "${ROOT}/root"
 if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r username _ uid _ _ homedir _; do
+  while IFS=: read -r _ _ uid _ _ homedir _; do
     [[ $uid =~ ^[0-9]+$ ]] || continue
     (( uid >= 1000 && uid < 65534 )) || continue
-    home="${ROOT}${homedir}"
-    [[ -d $home ]] || continue
-    retained_users+=("$username")
-    (( KEEP_AUTH_KEYS == 0 )) && run_cmd rm -f "$home/.ssh/authorized_keys"
-    user_secrets=(
-      "$home/.ssh/id_"* "$home/.ssh/known_hosts"
-      "$home/.local/share/keyrings"/*
-      "$home/.git-credentials" "$home/.netrc"
-      "$home/.aws/credentials" "$home/.aws/login"
-      "$home/.config/gh/hosts.yml"
-      "$home/.config/google-chrome" "$home/.config/chromium"
-      "$home/.bash_history" "$home/.zsh_history"
-      "$home/.cache"/*
-    )
-    (( ${#user_secrets[@]} > 0 )) && run_cmd rm -rf "${user_secrets[@]}"
+    scrub_home_credentials "${ROOT}${homedir}"
   done <"${ROOT}/etc/passwd"
-fi
-if (( ${#retained_users[@]} > 0 )); then
-  echo "Note: retained human user(s): ${retained_users[*]} (sensitive keys/keyrings/tokens scrubbed; pass --remove-user <user> for a clean golden image)." >&2
 fi
 
 # 5. Clear SSH host keys, Tailscale/waagent/linger state, stamps, random seeds, tmp.
@@ -150,5 +184,8 @@ else
   mkdir -p "${ROOT}/etc"
   : >"${ROOT}/etc/machine-id"
   chmod 0444 "${ROOT}/etc/machine-id"
+fi
+if (( ${#retained_users[@]} > 0 )); then
+  echo "Note: retained user(s) (${retained_users[*]}): known credential stores were scrubbed, but review any custom files before sharing the snapshot." >&2
 fi
 echo "Image sealed cleanly. Power off this VM before capturing the snapshot."

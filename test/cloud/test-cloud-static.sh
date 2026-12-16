@@ -207,26 +207,39 @@ else
   fail "concurrent theme init race detected"
 fi
 
-# 3c. omarchy-cloud-seal (clears machine-id, host keys, user secrets/keyrings, cloud-init, Tailscale, re-arms keyring)
+# 3c. omarchy-cloud-seal (requires --keep-users or --remove-user, rejects --root+--remove-user, scrubs known credential stores)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,boot/loader,root/.ssh,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws,home/omarchy/.config/gh}
+mkdir -p "$SEAL_ROOT"/{etc/ssh,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,var/lib/tailscale,var/lib/waagent,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config/gh}
 printf 'abcd\n' >"$SEAL_ROOT/etc/machine-id"
 touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" \
   "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" \
   "$SEAL_ROOT/var/lib/waagent/provisioned" "$SEAL_ROOT/var/lib/systemd/linger/omarchy" \
-  "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" \
-  "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519" "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" \
-  "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml"
+  "$SEAL_ROOT/var/lib/omarchy/image/target.booted" "$SEAL_ROOT/root/.ssh/custom_key" \
+  "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" "$SEAL_ROOT/root/.netrc" \
+  "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" \
+  "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" \
+  "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" \
+  "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
+  "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml"
 printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
-"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1 &&
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy >/dev/null 2>&1; then
+  pass "omarchy-cloud-seal refuses unacknowledged retained users and --root with --remove-user"
+else
+  fail "omarchy-cloud-seal did not enforce user-retention / --root guards"
+fi
+"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-ens5.network" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/systemd/network/10-cloud-init-bond0.netdev" && ! -e "$SEAL_ROOT/var/lib/waagent/provisioned" ]] &&
-   [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" && ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" ]] &&
-   [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/id_ed25519" && ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" ]] &&
+   [[ ! -e "$SEAL_ROOT/var/lib/tailscale/tailscaled.state" && ! -e "$SEAL_ROOT/root/.ssh/custom_key" ]] &&
+   [[ ! -e "$SEAL_ROOT/root/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/root/.netrc" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.ssh/authorized_keys" && ! -e "$SEAL_ROOT/home/omarchy/.ssh/custom_prod_key" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.docker/config.json" && ! -e "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]]; then
-  pass "omarchy-cloud-seal clears machine-id, host keys, user secrets/keyrings/tokens, cloud-init network/.netdev, waagent, Tailscale, and re-arms keyring"
+  pass "omarchy-cloud-seal scrubs root & user known credential stores (SSH, keyrings, Docker, Pi, AWS SSO, gh) and re-arms keyring"
 else
   fail "omarchy-cloud-seal left stale instance or credential state"
 fi
@@ -360,7 +373,10 @@ case "$*" in
 *"ec2 describe-images"*"--owners self"*) [[ ${MOCK_MODE:-ok} == dup ]] && echo "ami-existing" || echo "" ;;
 *"s3 cp"*) [[ ${MOCK_MODE:-ok} == s3fail ]] && exit 1 || exit 0 ;;
 *"ec2 import-snapshot"*) echo "import-snap-123" ;;
-*"ec2 describe-import-snapshot-tasks"*) [[ ${MOCK_MODE:-ok} == pollfail ]] && { echo "Throttling" >&2; exit 1; } || echo "completed 100 snap-123" ;;
+*"ec2 describe-import-snapshot-tasks"*)
+  if [[ ${MOCK_MODE:-ok} == pollfail ]]; then echo "Throttling" >&2; exit 1
+  elif [[ ${MOCK_MODE:-ok} == pollweird ]]; then echo "None"
+  else echo "completed 100 snap-123"; fi ;;
 *"ec2 register-image"*) [[ ${MOCK_MODE:-ok} == regfail ]] && exit 1 || echo "ami-123" ;;
 *"ec2 describe-images"*)
   if [[ ${MOCK_MODE:-ok} == transient && ! -f "$MOCK_AWS_LOG.seen" ]]; then
@@ -405,6 +421,15 @@ if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollfail OMAR
   pass "omarchy-cloud-publish-aws aborts after repeated import-snapshot poll errors and cancels task"
 else
   fail "aws persistent poll failure check"
+fi
+
+: >"$MOCK_AWS_LOG"
+if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollweird OMARCHY_AWS_POLL_INTERVAL=0 \
+     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
+   grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws aborts after repeated unexpected import-snapshot statuses and cancels task"
+else
+  fail "aws unexpected status poll check"
 fi
 
 # 4d. omarchy-cloud-publish-gcp (--dry-run & mocked generation-scoped cleanup)

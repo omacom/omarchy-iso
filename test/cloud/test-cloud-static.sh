@@ -295,6 +295,8 @@ if [[ -f $BUILD_SH && -f $MAKE_BIN && -f $PKG_LIST && -d $CLOUD_CFG ]]; then
   assert_grep "omarchy-cloud-tiny-setup seeds unlocked passwordless default keyring" 'Default_keyring\.keyring' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
   assert_grep "omarchy-cloud-tiny-setup invokes real headless omarchy-theme-set" 'OMARCHY_THEME_HEADLESS=1' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
   assert_grep "omarchy-cloud-tiny-exec invokes real headless omarchy-theme-set" 'OMARCHY_THEME_HEADLESS=1' "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec"
+  assert_grep "omarchy-cloud-tiny-setup serializes theme init with cloud-theme-init.lock" 'cloud-theme-init\.lock' "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  assert_grep "omarchy-cloud-tiny-exec serializes theme init with cloud-theme-init.lock" 'cloud-theme-init\.lock' "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec"
   assert_grep "omarchy-cloud-publish-aws runs EBS Direct Python helper unbuffered (-u)" 'python3 -u -' "$REPO_ROOT/bin/omarchy-cloud-publish-aws"
   assert_grep "builder NoExtract excludes omarchy-boot-systemd snapper backend marker" 'usr/lib/snapper/plugins/20-omarchy-boot' "$BUILD_SH"
   assert_not_grep "sysctl drop-in does not set ineffective vm.swappiness" '^vm\.swappiness' "$CLOUD_CFG/sysctl.d/90-omarchy-cloud.conf"
@@ -354,6 +356,18 @@ if (( uid_now >= 1000 && uid_now < 65534 )); then
     pass "omarchy-cloud-tiny-setup enrolls new users on cloned instance IDs"
   else
     fail "omarchy-cloud-tiny-setup failed to enroll new user on new instance ID"
+  fi
+  # Partial user .config/hypr fixture: existing custom hyprland.conf preserved while missing monitors.lua is seeded & repaired
+  mkdir -p "$TINY_ROOT/home/partialdev/.config/hypr"
+  printf '# custom user hyprland\n' >"$TINY_ROOT/home/partialdev/.config/hypr/hyprland.conf"
+  printf 'partialdev:x:%s:%s:Partial Dev:/home/partialdev:/bin/bash\n' "$uid_now" "$gid_now" >>"$TINY_ROOT/etc/passwd"
+  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
+  if grep -qx '# custom user hyprland' "$TINY_ROOT/home/partialdev/.config/hypr/hyprland.conf" &&
+     grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$TINY_ROOT/home/partialdev/.config/hypr/monitors.lua" &&
+     grep -q 'hl.env("GDK_SCALE", "1")' "$TINY_ROOT/home/partialdev/.config/hypr/monitors.lua"; then
+    pass "omarchy-cloud-tiny-setup recursively seeds missing monitors.lua into partial .config/hypr without overwriting user files"
+  else
+    fail "omarchy-cloud-tiny-setup failed partial .config/hypr recursive merge"
   fi
 else
   skip "omarchy-cloud-tiny-setup chown test skipped for non-human UID $uid_now"
@@ -992,6 +1006,66 @@ MOCK
     pass "omarchy-cloud-publish-aws Bash EXIT trap recovers orphaned EBS Direct snapshot ID into recovery manifest"
   else
     fail "omarchy-cloud-publish-aws failed to write EBS Direct recovery manifest with snapshot ID"
+  fi
+
+  # 6c) End-to-end Bash publisher under /dev/full stderr with pending snapshot & AMI polls must succeed cleanly
+  if [[ -w /dev/full ]]; then
+    MOCK_PENDING_BIN="$WORK_DIR/mock-pending-bin"
+    MOCK_PENDING_STATE="$WORK_DIR/mock-pending-state"
+    MOCK_PENDING_LOG="$WORK_DIR/mock-pending.log"
+    mkdir -p "$MOCK_PENDING_BIN" "$MOCK_PENDING_STATE"
+    cat >"$MOCK_PENDING_BIN/aws" <<'MOCK'
+#!/bin/bash
+echo "CALL: $*" >>"$MOCK_PENDING_LOG"
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  case "${args[$i]}" in
+  --profile|--region) i=$((i + 2)) ;;
+  --no-cli-pager) i=$((i + 1)) ;;
+  *) break ;;
+  esac
+done
+svc="${args[$i]:-}"
+act="${args[$((i + 1))]:-}"
+case "$svc:$act" in
+ec2:describe-images)
+  if [[ "$*" == *"--owners self"* ]]; then
+    echo ""
+  elif [[ ! -f "$MOCK_PENDING_STATE/ami-polled" ]]; then
+    touch "$MOCK_PENDING_STATE/ami-polled"
+    echo "pending"
+  else
+    echo "available"
+  fi
+  ;;
+ebs:start-snapshot) echo '{"SnapshotId":"snap-pending001"}' ;;
+ebs:put-snapshot-block) echo '{}' ;;
+ebs:complete-snapshot) echo '{}' ;;
+ec2:describe-snapshots)
+  if [[ ! -f "$MOCK_PENDING_STATE/snap-polled" ]]; then
+    touch "$MOCK_PENDING_STATE/snap-polled"
+    echo "pending 50%"
+  else
+    echo "completed 100%"
+  fi
+  ;;
+ec2:create-tags) echo '{}' ;;
+ec2:register-image) echo "ami-pending001" ;;
+esac
+MOCK
+    chmod +x "$MOCK_PENDING_BIN/aws"
+    : >"$MOCK_PENDING_LOG"
+    if OMARCHY_AWS_POLL_INTERVAL=0 PYTHONPATH="$WORK_DIR/no-boto3" PATH="$MOCK_PENDING_BIN:$PATH" \
+       MOCK_PENDING_STATE="$MOCK_PENDING_STATE" MOCK_PENDING_LOG="$MOCK_PENDING_LOG" \
+       "$AWS_BIN" --region us-east-2 --upload-method ebs-direct --output-json "$WORK_DIR/pending-devfull.json" "$RAW_X86" >/dev/null 2>/dev/full &&
+       grep -q '"status": "published"' "$WORK_DIR/pending-devfull.json" &&
+       grep -q '"us-east-2": "ami-pending001"' "$WORK_DIR/pending-devfull.json" &&
+       ! grep -q 'delete-snapshot' "$MOCK_PENDING_LOG"; then
+      pass "omarchy-cloud-publish-aws survives /dev/full stderr during pending snapshot/AMI polling without aborting"
+    else
+      fail "omarchy-cloud-publish-aws failed under /dev/full stderr during pending polling"
+    fi
   fi
 
   # Verify embedded Python syntax, sparse block iterator, ClientToken, and non-retryable error classification

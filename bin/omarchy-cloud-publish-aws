@@ -47,8 +47,12 @@ Options:
 EOF
 }
 
+log_err() {
+  echo "$*" >&2 || true
+}
+
 die() {
-  echo "Error: $*" >&2
+  log_err "Error: $*"
   exit 1
 }
 
@@ -1089,32 +1093,32 @@ cleanup_aws_resources() {
     had_activity=1
   fi
   if (( rc != 0 )) && [[ -n $ACTIVE_IMPORT_TASK_ID ]]; then
-    echo "Cancelling unresolved import-snapshot task $ACTIVE_IMPORT_TASK_ID in $REGION..." >&2
+    log_err "Cancelling unresolved import-snapshot task $ACTIVE_IMPORT_TASK_ID in $REGION..."
     aws_base_cmd "$REGION" ec2 cancel-import-task \
       --import-task-id "$ACTIVE_IMPORT_TASK_ID" \
       --cancel-reason "omarchy-cloud-publish-aws aborted or timed out" >/dev/null 2>&1 ||
-      echo "Warning: failed to cancel import-snapshot task $ACTIVE_IMPORT_TASK_ID in $REGION" >&2
+      log_err "Warning: failed to cancel import-snapshot task $ACTIVE_IMPORT_TASK_ID in $REGION"
   fi
   if [[ -n $STAGED_S3_URI && $KEEP_S3_OBJECT -eq 0 ]]; then
-    echo "Cleaning up staged S3 object $STAGED_S3_URI..." >&2
+    log_err "Cleaning up staged S3 object $STAGED_S3_URI..."
     aws_base_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 ||
-      echo "Warning: failed to remove staged S3 object $STAGED_S3_URI" >&2
+      log_err "Warning: failed to remove staged S3 object $STAGED_S3_URI"
     STAGED_S3_URI=""
   fi
   if (( rc != 0 )); then
     if [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
-      echo "Cleaning up unregistered snapshot $CREATED_SNAPSHOT_ID in $REGION..." >&2
+      log_err "Cleaning up unregistered snapshot $CREATED_SNAPSHOT_ID in $REGION..."
       if aws_base_cmd "$REGION" ec2 delete-snapshot --snapshot-id "$CREATED_SNAPSHOT_ID" >/dev/null 2>&1; then
         CREATED_SNAPSHOT_ID=""
       else
-        echo "Warning: failed to delete orphaned snapshot $CREATED_SNAPSHOT_ID in $REGION" >&2
+        log_err "Warning: failed to delete orphaned snapshot $CREATED_SNAPSHOT_ID in $REGION"
       fi
     fi
     if (( had_activity == 1 )) && [[ -n $OUTPUT_JSON ]]; then
       if write_manifest_json "failed"; then
-        echo "Wrote failure recovery manifest: $OUTPUT_JSON" >&2
+        log_err "Wrote failure recovery manifest: $OUTPUT_JSON"
       else
-        echo "Warning: failed to write failure recovery manifest: $OUTPUT_JSON" >&2
+        log_err "Warning: failed to write failure recovery manifest: $OUTPUT_JSON"
       fi
     fi
   fi
@@ -1159,7 +1163,7 @@ wait_snapshot_completed() {
         ;;
       pending)
         err_count=0
-        echo "  snapshot $snap_id ($region): $state (${progress:-0%})" >&2
+        log_err "  snapshot $snap_id ($region): $state (${progress:-0%})"
         ;;
       *)
         err_count=$((err_count + 1))
@@ -1173,12 +1177,12 @@ wait_snapshot_completed() {
       if (( err_count >= 5 )); then
         die "repeated errors polling snapshot $snap_id in $region: $poll_out"
       fi
-      echo "  warning: transient error polling snapshot $snap_id ($err_count/5): $poll_out" >&2
+      log_err "  warning: transient error polling snapshot $snap_id ($err_count/5): $poll_out"
     fi
     if (( SECONDS >= deadline )); then
       die "timed out after ${WAIT_TIMEOUT}s waiting for snapshot $snap_id in $region to complete"
     fi
-    sleep 15
+    sleep "${OMARCHY_AWS_POLL_INTERVAL:-15}"
   done
 }
 
@@ -1201,7 +1205,7 @@ wait_image_available() {
         ;;
       pending|transient)
         err_count=0
-        echo "  AMI $ami_id ($region): $state" >&2
+        log_err "  AMI $ami_id ($region): $state"
         ;;
       *)
         err_count=$((err_count + 1))
@@ -1215,18 +1219,18 @@ wait_image_available() {
       if (( err_count >= 5 )); then
         die "repeated errors polling AMI $ami_id in $region: $poll_out"
       fi
-      echo "  warning: transient error polling AMI $ami_id ($err_count/5): $poll_out" >&2
+      log_err "  warning: transient error polling AMI $ami_id ($err_count/5): $poll_out"
     fi
     if (( SECONDS >= deadline )); then
       die "timed out after ${WAIT_TIMEOUT}s waiting for AMI $ami_id in $region to become available"
     fi
-    sleep 15
+    sleep "${OMARCHY_AWS_POLL_INTERVAL:-15}"
   done
 }
 
 upload_via_s3_import() {
   local s3_uri="s3://${S3_BUCKET}/${S3_KEY}"
-  echo "Uploading $INPUT_RAW to $s3_uri" >&2
+  log_err "Uploading $INPUT_RAW to $s3_uri"
   if ! aws_base_cmd "$REGION" s3 cp "$INPUT_RAW" "$s3_uri" >&2; then
     die "failed to upload $INPUT_RAW to $s3_uri"
   fi
@@ -1255,7 +1259,7 @@ upload_via_s3_import() {
     die "unexpected import-snapshot task ID (expected import-snap-*): '${task_id:-<empty>}'"
   fi
   ACTIVE_IMPORT_TASK_ID="$task_id"
-  echo "Started EC2 snapshot import task: $task_id" >&2
+  log_err "Started EC2 snapshot import task: $task_id"
 
   local deadline=$(( SECONDS + IMPORT_TIMEOUT ))
   local poll_out status="" progress="" snap_id="" status_msg="" err_count=0
@@ -1274,7 +1278,7 @@ upload_via_s3_import() {
         if [[ $snap_id != snap-* ]]; then
           die "import-snapshot task $task_id reported completed without a valid SnapshotId (got '${snap_id:-<empty>}')"
         fi
-        echo "Import task $task_id completed -> $snap_id" >&2
+        log_err "Import task $task_id completed -> $snap_id"
         SNAPSHOT_ID="$snap_id"
         return 0
         ;;
@@ -1288,14 +1292,14 @@ upload_via_s3_import() {
         ;;
       active|pending|converting|updating|booting|preparing)
         err_count=0
-        echo "  import-snapshot $task_id: $status (${progress:-0}%)" >&2
+        log_err "  import-snapshot $task_id: $status (${progress:-0}%)"
         ;;
       *)
         err_count=$((err_count + 1))
         if (( err_count >= 5 )); then
           die "import-snapshot task $task_id returned unexpected/empty status '${status:-<empty>}' (raw: $poll_out)"
         fi
-        echo "  warning: unexpected status '${status:-<empty>}' for $task_id ($err_count/5)" >&2
+        log_err "  warning: unexpected status '${status:-<empty>}' for $task_id ($err_count/5)"
         ;;
       esac
     else
@@ -1303,13 +1307,13 @@ upload_via_s3_import() {
       if (( err_count >= 5 )); then
         die "repeated errors polling import-snapshot task $task_id: $poll_out"
       fi
-      echo "  warning: transient error polling $task_id ($err_count/5): $poll_out" >&2
+      log_err "  warning: transient error polling $task_id ($err_count/5): $poll_out"
     fi
 
     if (( SECONDS >= deadline )); then
       die "timed out after ${IMPORT_TIMEOUT}s waiting for import-snapshot task $task_id"
     fi
-    sleep 15
+    sleep "${OMARCHY_AWS_POLL_INTERVAL:-15}"
   done
 }
 

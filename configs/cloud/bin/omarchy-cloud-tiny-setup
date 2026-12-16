@@ -43,12 +43,27 @@ seed_skel_file() {
 
 seed_skel_dir_missing() {
   local src="$1" dst="$2" uid="$3" gid="$4"
-  [[ -d $src && ! -e $dst ]] || return 0
-  local parent
-  parent=$(dirname -- "$dst")
-  install -d -m 0755 -o "$uid" -g "$gid" "$parent"
-  cp -a "$src" "$dst"
-  chown -R "$uid:$gid" "$dst"
+  [[ -d $src ]] || return 0
+  if [[ ! -e $dst && ! -L $dst ]]; then
+    local parent
+    parent=$(dirname -- "$dst")
+    install -d -m 0755 -o "$uid" -g "$gid" "$parent"
+    cp -a "$src" "$dst"
+    chown -Rh "$uid:$gid" "$dst"
+    return 0
+  fi
+  [[ -d $dst && ! -L $dst ]] || return 0
+  local entry name target
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    target="$dst/$name"
+    if [[ -d $entry && ! -L $entry ]]; then
+      seed_skel_dir_missing "$entry" "$target" "$uid" "$gid"
+    elif [[ ! -e $target && ! -L $target ]]; then
+      cp -a "$entry" "$target"
+      chown -h "$uid:$gid" "$target"
+    fi
+  done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
 }
 
 INSTANCE_ID=$(resolve_instance_id)
@@ -136,9 +151,12 @@ MONITORS
 
   # 4. Initialize the real stock Omarchy theme (Tokyo Night by default) via
   # omarchy-theme-set so theme.name, hyprland.lua, foot.ini, btop.theme, borders,
-  # and wallpaper are generated identically to stock Omarchy Tiny. Use a private
-  # per-user XDG_RUNTIME_DIR so concurrent or multi-user runs never collide on
-  # /tmp/omarchy-theme-set.lock under fs.protected_regular=1.
+  # and wallpaper are generated identically to stock Omarchy Tiny.
+  # Serialize with omarchy-cloud-tiny-exec via a shared per-user lock under
+  # ~/.local/state/omarchy/cloud-theme-init.lock (rechecking theme.name under
+  # the lock) and reuse /run/user/<uid> as XDG_RUNTIME_DIR when present (so we
+  # also share omarchy-theme-set's own lock with any already-running user
+  # session), falling back to a private per-user temp runtime dir otherwise.
   if [[ -z $ROOT && ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]]; then
     default_theme=""
     if [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]]; then
@@ -146,9 +164,16 @@ MONITORS
     fi
     default_theme="${default_theme:-tokyo-night}"
     if command -v runuser >/dev/null 2>&1; then
-      theme_runtime_dir=$(mktemp -d)
-      chown "$uid:$gid" "$theme_runtime_dir"
-      chmod 0700 "$theme_runtime_dir"
+      theme_runtime_dir=""
+      theme_runtime_tmp=""
+      if [[ -d "/run/user/$uid" && $(stat -c '%u' "/run/user/$uid" 2>/dev/null || true) == "$uid" ]]; then
+        theme_runtime_dir="/run/user/$uid"
+      else
+        theme_runtime_tmp=$(mktemp -d)
+        chown "$uid:$gid" "$theme_runtime_tmp"
+        chmod 0700 "$theme_runtime_tmp"
+        theme_runtime_dir="$theme_runtime_tmp"
+      fi
       runuser -u "$username" -- env \
         HOME="$homedir" \
         USER="$username" \
@@ -160,8 +185,14 @@ MONITORS
         OMARCHY_PATH=/usr/share/omarchy \
         OMARCHY_THEME_HEADLESS=1 \
         PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
-        /usr/share/omarchy/bin/omarchy-theme-set "$default_theme" >/dev/null 2>&1 || true
-      rm -rf "$theme_runtime_dir"
+        bash -c '
+          mkdir -p "$HOME/.local/state/omarchy"
+          exec 9>"$HOME/.local/state/omarchy/cloud-theme-init.lock"
+          flock 9
+          [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
+          exec /usr/share/omarchy/bin/omarchy-theme-set "$1"
+        ' _ "$default_theme" >/dev/null 2>&1 || true
+      [[ -n $theme_runtime_tmp ]] && rm -rf "$theme_runtime_tmp"
       if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then
         theme_initialized=1
       fi

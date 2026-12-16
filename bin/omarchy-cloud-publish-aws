@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publish an Omarchy Tiny Cloud raw disk image as an AWS EC2 AMI with UEFI boot,
+# Publish an Omarchy Cloud raw disk image as an AWS EC2 AMI with UEFI boot,
 # ENA networking, and IMDSv2 required via S3 + ec2 import-snapshot.
 
 set -euo pipefail
@@ -9,7 +9,7 @@ usage() {
   cat <<'EOF'
 Usage: omarchy-cloud-publish-aws --s3-bucket <bucket> [OPTIONS] <image.raw>
 
-Publish an Omarchy Tiny cloud raw disk image as an AWS EC2 AMI (UEFI, ENA, IMDSv2).
+Publish an Omarchy Cloud raw disk image as an AWS EC2 AMI (UEFI, ENA, IMDSv2).
 
 Options:
   --s3-bucket BUCKET      S3 bucket for staging the raw disk image [required]
@@ -20,7 +20,7 @@ Options:
   --arch ARCH             Architecture: x86_64, aarch64, or arm64 (auto-detected)
   --version VERSION       Omarchy version tag (auto-detected from .buildinfo or filename)
   --channel CHANNEL       Release channel tag (default: .buildinfo or stable)
-  --name NAME             AMI name (default: omarchy-tiny-cloud-<ver>-<aws_arch>)
+  --name NAME             AMI name (default: omarchy-cloud-<ver>-<aws_arch>)
   --description TEXT      AMI description
   --volume-size GIB       Root EBS volume size in GiB (default: ceil(image size))
   --volume-type TYPE      Root EBS volume type (default: gp3)
@@ -120,8 +120,8 @@ if [[ -z $ARCH ]]; then
   *-aarch64|*-arm64) ARCH="aarch64" ;;
   esac
 fi
-if [[ -z $VERSION && $STEM =~ ^omarchy-tiny-cloud-(.+)-(x86_64|aarch64|arm64)$ ]]; then
-  VERSION="${BASH_REMATCH[1]}"
+if [[ -z $VERSION && $STEM =~ ^omarchy-(tiny-)?cloud-(.+)-(x86_64|aarch64|arm64)$ ]]; then
+  VERSION="${BASH_REMATCH[2]}"
 fi
 
 [[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
@@ -170,8 +170,8 @@ MIN_VOLUME_GIB=$(( (RAW_SIZE + GIB - 1) / GIB ))
 [[ -z $VOLUME_SIZE_GIB ]] && VOLUME_SIZE_GIB="$MIN_VOLUME_GIB"
 (( VOLUME_SIZE_GIB >= MIN_VOLUME_GIB )) || die "--volume-size ($VOLUME_SIZE_GIB GiB) is smaller than image size ($MIN_VOLUME_GIB GiB)"
 
-[[ -z $AMI_NAME ]] && AMI_NAME="omarchy-tiny-cloud-${VERSION}-${AWS_ARCH}"
-[[ -z $AMI_DESC ]] && AMI_DESC="Omarchy Tiny Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, ENA, IMDSv2)"
+[[ -z $AMI_NAME ]] && AMI_NAME="omarchy-cloud-${VERSION}-${AWS_ARCH}"
+[[ -z $AMI_DESC ]] && AMI_DESC="Omarchy Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, ENA, IMDSv2)"
 (( ${#AMI_NAME} >= 3 && ${#AMI_NAME} <= 128 )) || die "AMI name must be 3-128 characters: $AMI_NAME"
 
 S3_KEY="${S3_PREFIX}/${STEM}-$(date -u +%Y%m%dT%H%M%SZ)-$$.raw"
@@ -371,7 +371,7 @@ if (( PUBLIC == 1 )); then
   done
 fi
 
-echo "Published Omarchy Tiny Cloud AMI ($AMI_NAME, $AWS_ARCH):"
+echo "Published Omarchy Cloud AMI ($AMI_NAME, $AWS_ARCH):"
 for r in "$REGION" "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
   echo "  $r: ${REGION_AMIS[$r]}"
 done

@@ -17,7 +17,7 @@ Options:
   --version VERSION       Omarchy version (auto-detected from .buildinfo or filename)
   --channel CHANNEL       Release channel (default: .buildinfo or stable)
   --name NAME             Compute Engine image name (RFC 1035; auto-generated if omitted)
-  --family FAMILY         Image family (default: omarchy-tiny-x86-64 or omarchy-tiny-arm64)
+  --family FAMILY         Image family (default: omarchy-cloud-x86-64 or omarchy-cloud-arm64)
   --description TEXT      Compute Engine image description
   --storage-location LOC  Image storage location (e.g. us, eu, us-central1)
   --public                Grant roles/compute.imageUser to allAuthenticatedUsers
@@ -99,8 +99,8 @@ fi
 if [[ -z $ARCH ]]; then
   case "$RAW_STEM" in *-x86_64|*-x86-64) ARCH="x86_64" ;; *-aarch64|*-arm64) ARCH="aarch64" ;; esac
 fi
-if [[ -z $VERSION && $RAW_STEM =~ ^omarchy-tiny-cloud-(.+)-(x86_64|x86-64|aarch64|arm64)$ ]]; then
-  VERSION="${BASH_REMATCH[1]}"
+if [[ -z $VERSION && $RAW_STEM =~ ^omarchy-(tiny-)?cloud-(.+)-(x86_64|x86-64|aarch64|arm64)$ ]]; then
+  VERSION="${BASH_REMATCH[2]}"
 fi
 [[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
 [[ -n $VERSION_OVERRIDE ]] && VERSION="$VERSION_OVERRIDE"
@@ -122,9 +122,9 @@ if [[ -z $CHANNEL ]]; then
   case "$VERSION" in *-edge) CHANNEL="edge" ;; *-rc*) CHANNEL="rc" ;; *) CHANNEL="stable" ;; esac
 fi
 
-[[ -z $IMAGE_NAME ]] && IMAGE_NAME=$(sanitize_rfc1035 "omarchy-tiny-cloud-${VERSION}-${GCP_SLUG}")
-[[ -z $IMAGE_FAMILY ]] && IMAGE_FAMILY=$(sanitize_rfc1035 "omarchy-tiny-${GCP_SLUG}")
-[[ -z $IMAGE_DESC ]] && IMAGE_DESC="Omarchy Tiny Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, gVNIC)"
+[[ -z $IMAGE_NAME ]] && IMAGE_NAME=$(sanitize_rfc1035 "omarchy-cloud-${VERSION}-${GCP_SLUG}")
+[[ -z $IMAGE_FAMILY ]] && IMAGE_FAMILY=$(sanitize_rfc1035 "omarchy-cloud-${GCP_SLUG}")
+[[ -z $IMAGE_DESC ]] && IMAGE_DESC="Omarchy Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, gVNIC)"
 validate_rfc1035 "image name" "$IMAGE_NAME"
 validate_rfc1035 "image family" "$IMAGE_FAMILY"
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Read-only disk image hygiene and contract verification for a built Omarchy
-# Tiny Cloud .raw image (requires root / passwordless sudo for loop mount).
+# Cloud .raw image (requires root / passwordless sudo for loop mount).
 
 set -euo pipefail
 
@@ -100,7 +100,7 @@ if [[ -s $initrd_img ]] && command -v lsinitcpio >/dev/null 2>&1; then
   done
 fi
 
-# 3. Hygiene, accounts, keyring deferral, Tiny & services
+# 3. Hygiene, accounts, keyring deferral, Cloud & services
 check "/etc/machine-id is 0 bytes" test -f "$WORK/mnt/etc/machine-id" -a ! -s "$WORK/mnt/etc/machine-id"
 check "no baked SSH host keys" test -z "$(find "$WORK/mnt/etc/ssh" -maxdepth 1 -name 'ssh_host_*' -print -quit 2>/dev/null)"
 check "no baked pacman gnupg keyring" test ! -d "$WORK/mnt/etc/pacman.d/gnupg"
@@ -113,10 +113,10 @@ check "no pre-baked human users (UID 1000..65533)" awk -F: '$3 >= 1000 && $3 < 6
 check "sshdgenkeys.service masked" test "$(readlink "$WORK/mnt/etc/systemd/system/sshdgenkeys.service" 2>/dev/null || true)" = "/dev/null"
 check "/etc/skel foot.ini, keyring, and Virtual-1 monitors.lua seeded" \
   bash -c '[[ -s "$1/etc/skel/.local/state/omarchy/current/theme/foot.ini" && -s "$1/etc/skel/.local/share/keyrings/Default_keyring.keyring" ]] && grep -q "Virtual-1" "$1/etc/skel/.config/hypr/monitors.lua"' _ "$WORK/mnt"
-check "omarchy-tiny-headless.service enabled for default.target" test -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service"
+check "omarchy-cloud-headless.service enabled for default.target" test -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-cloud-headless.service"
 
 for unit in seatd.service systemd-networkd.service sshd.service tailscaled.service \
-  omarchy-cloud-network-fallback.service omarchy-cloud-tiny-setup.service omarchy-provision-hardware.service \
+  omarchy-cloud-network-fallback.service omarchy-cloud-setup.service omarchy-provision-hardware.service \
   cloud-init-local.service cloud-config.service cloud-final.service; do
   check "systemd unit enabled: $unit" test -n "$(find "$WORK/mnt/etc/systemd/system" -name "$unit" -type l -print -quit 2>/dev/null)"
 done

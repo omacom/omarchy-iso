@@ -1,6 +1,6 @@
-# Omarchy Tiny Cloud Image package list (generic Layer-1 image).
+# Omarchy Cloud Image package list (generic Layer-1 image).
 #
-# Ships the stock Omarchy Tiny CLI, Wayland/Tiny UX, and developer runtime
+# Ships the Omarchy Cloud CLI, Wayland/Cloud UX, and developer runtime
 # package set for headless UEFI cloud VMs (AWS EC2, GCP, Azure Gen 2, Hetzner
 # Cloud ARM64, OVH/OpenStack, Proxmox OVMF, QEMU/KVM) on x86_64 and aarch64.
 #
@@ -52,7 +52,7 @@ polkit
 dbus-broker
 dbus-broker-units
 
-# Omarchy Tiny headless compositor, portals, keyring, fonts, and gliff stack
+# Omarchy Cloud headless compositor, portals, keyring, fonts, and gliff stack
 omarchy-keyring
 omarchy-boot-systemd
 omarchy-tiny-background
@@ -96,7 +96,7 @@ lua51
 luarocks
 python
 
-# Stock Omarchy Tiny CLI & ergonomics
+# Stock Omarchy Cloud CLI & ergonomics
 bash-completion
 git
 jq

@@ -47,7 +47,7 @@ skel_monitors="${ROOT}/etc/skel/.config/hypr/monitors.lua"
 if [[ -f $skel_monitors ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$skel_monitors"; then
   cat >>"$skel_monitors" <<'MONITORS'
 
--- Omarchy Tiny Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
+-- Omarchy Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
 hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
 hl.env("GDK_SCALE", "1")
 MONITORS

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Seal / generalize an Omarchy Tiny Cloud VM before snapshotting into a Layer-2
+# Seal / generalize an Omarchy Cloud VM before snapshotting into a Layer-2
 # golden image so clones boot with fresh machine IDs, SSH keys, pacman keys,
 # Tailscale node identity, networkd configs, and random seeds.
 
@@ -17,25 +17,25 @@ pass --keep-users to explicitly acknowledge sealing with retained human users.
 EOF
 }
 
-REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" DRY_RUN=0
+REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" HAS_ROOT=0 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --remove-user) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }; REMOVE_USERS+=("$2"); shift 2 ;;
   --keep-users) KEEP_USERS=1; shift ;;
   --keep-authorized-keys) KEEP_AUTH_KEYS=1; shift ;;
-  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT="${2%/}"; shift 2 ;;
+  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT="${2%/}"; HAS_ROOT=1; shift 2 ;;
   --dry-run) DRY_RUN=1; shift ;;
   -h|--help) usage; exit 0 ;;
   *) echo "Error: unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
-[[ -n $ROOT || $EUID -eq 0 || $DRY_RUN -eq 1 ]] || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
-if [[ -n $ROOT ]] && (( ${#REMOVE_USERS[@]} > 0 )); then
+(( HAS_ROOT == 1 || EUID == 0 || DRY_RUN == 1 )) || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
+if (( HAS_ROOT == 1 && ${#REMOVE_USERS[@]} > 0 )); then
   echo "Error: --remove-user cannot be combined with --root" >&2
   exit 1
 fi
-if [[ -z $ROOT && -n ${SUDO_USER:-} ]]; then
+if (( HAS_ROOT == 0 )) && [[ -n ${SUDO_USER:-} ]]; then
   for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
     [[ $u != "$SUDO_USER" ]] || { echo "Error: cannot --remove-user '$u' from a sudo session owned by '$u'" >&2; exit 1; }
   done
@@ -44,10 +44,9 @@ fi
 # Verify no human users remain unacknowledged before mutating the system.
 retained_users=()
 if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r username _ uid _ _ homedir _; do
+  while IFS=: read -r username _ uid _ _ _; do
     [[ $uid =~ ^[0-9]+$ ]] || continue
     (( uid >= 1000 && uid < 65534 )) || continue
-    [[ -d "${ROOT}${homedir}" ]] || continue
     skip=0
     for ru in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
       [[ $ru == "$username" ]] && { skip=1; break; }
@@ -102,7 +101,7 @@ scrub_home_credentials() {
 }
 
 # 1. Stop services that would rewrite cleared state on shutdown.
-if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   for svc in tailscaled.service systemd-random-seed.service; do
     systemctl is-active --quiet "$svc" 2>/dev/null && run_cmd systemctl stop "$svc"
   done
@@ -125,7 +124,7 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
 done
 
 # 3. Clean cloud-init state, logs, seeds, and generated network configs.
-if [[ -z $ROOT ]] && command -v cloud-init >/dev/null 2>&1; then
+if (( HAS_ROOT == 0 )) && command -v cloud-init >/dev/null 2>&1; then
   run_cmd cloud-init clean --logs --seed --configs network
 else
   run_cmd rm -rf "${ROOT}/var/lib/cloud" "${ROOT}/run/cloud-init"
@@ -161,18 +160,17 @@ clear_globs=(
 )
 shopt -u nullglob
 (( ${#clear_globs[@]} > 0 )) && run_cmd rm -rf "${clear_globs[@]}"
-run_cmd rm -rf "${ROOT}/var/lib/omarchy/cloud-tiny-users" "${ROOT}/var/lib/omarchy/cloud-tiny-initialized" \
-  "${ROOT}/boot/loader/random-seed" "${ROOT}/var/lib/systemd/random-seed" "${ROOT}/var/lib/dbus/machine-id"
+run_cmd rm -rf "${ROOT}/boot/loader/random-seed" "${ROOT}/var/lib/systemd/random-seed" "${ROOT}/var/lib/dbus/machine-id"
 
 # 6. Reset pacman keyring and re-arm deferred per-instance keyring provisioning.
-[[ -z $ROOT && -d /etc/pacman.d/gnupg ]] && command -v gpgconf >/dev/null 2>&1 && { run_cmd gpgconf --homedir /etc/pacman.d/gnupg --kill all || true; }
+(( HAS_ROOT == 0 )) && [[ -d /etc/pacman.d/gnupg ]] && command -v gpgconf >/dev/null 2>&1 && { run_cmd gpgconf --homedir /etc/pacman.d/gnupg --kill all || true; }
 run_cmd rm -rf "${ROOT}/etc/pacman.d/gnupg"
 run_cmd mkdir -p "${ROOT}/var/lib/omarchy/image"
 if [[ -f "${ROOT}/var/lib/omarchy/image/target.booted" && ! -f "${ROOT}/var/lib/omarchy/image/target" ]]; then
   run_cmd mv -f "${ROOT}/var/lib/omarchy/image/target.booted" "${ROOT}/var/lib/omarchy/image/target"
 fi
 run_cmd install -m 0644 /dev/null "${ROOT}/var/lib/omarchy/image/pacman-keyring"
-if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 &&
+if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 &&
    [[ -f /etc/systemd/system/omarchy-provision-hardware.service || -f /usr/lib/systemd/system/omarchy-provision-hardware.service ]]; then
   run_cmd systemctl enable omarchy-provision-hardware.service
 fi
@@ -186,6 +184,6 @@ else
   chmod 0444 "${ROOT}/etc/machine-id"
 fi
 if (( ${#retained_users[@]} > 0 )); then
-  echo "Note: retained user(s) (${retained_users[*]}): known credential stores were scrubbed, but review any custom files before sharing the snapshot." >&2
+  echo "Note: retained user(s) (${retained_users[*]}): known credential stores were scrubbed; review any custom files before sharing." >&2
 fi
-echo "Image sealed cleanly. Power off this VM before capturing the snapshot."
+echo "Image sealed cleanly. Close other interactive shells, run 'unset HISTFILE', and power off before capturing the snapshot."

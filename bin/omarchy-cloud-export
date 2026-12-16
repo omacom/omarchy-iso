@@ -1,5 +1,5 @@
 #!/bin/bash
-# Export an Omarchy Tiny Cloud raw disk image into multi-cloud formats
+# Export an Omarchy Cloud raw disk image into multi-cloud formats
 # (qcow2, raw.zst, gcp, vhd) with .sha256 sidecars and optional GPG signing.
 
 set -euo pipefail

@@ -1,8 +1,8 @@
-# Fallback systemd user unit for headless Omarchy Tiny on vkms (/dev/dri/vkms).
+# Fallback systemd user unit for headless Omarchy Cloud on vkms (/dev/dri/vkms).
 # Installed by builder/build-cloud-image.sh only when the packaged Omarchy
-# runtime does not yet ship its own upstream omarchy-tiny-headless.service.
+# runtime does not yet ship its own upstream omarchy-cloud-headless.service.
 [Unit]
-Description=Omarchy Tiny Headless Hyprland Session (vkms)
+Description=Omarchy Cloud Headless Hyprland Session (vkms)
 ConditionUser=!@system
 After=graphical-session-pre.target dbus.socket
 Requires=dbus.socket
@@ -14,16 +14,16 @@ StartLimitBurst=5
 Type=simple
 Slice=session.slice
 Environment=OMARCHY_PATH=/usr/share/omarchy
-Environment=OMARCHY_TINY=1
-Environment=OMARCHY_TINY_HEADLESS=1
+Environment=OMARCHY_CLOUD=1
+Environment=OMARCHY_CLOUD_OUTPUT=Virtual-1
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 Environment=HYPRLAND_NO_RT=1
 Environment=GDK_SCALE=1
 Environment=AQ_DRM_DEVICES=/dev/dri/vkms
 Environment=PATH=%h/.local/state/omarchy/agent-accounts/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/share/omarchy/bin:%h/.local/bin
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/omarchy
-ExecStartPre=/usr/bin/touch %h/.local/state/omarchy/tiny
-ExecStart=/usr/local/bin/omarchy-cloud-tiny-exec /usr/bin/Hyprland
+ExecStartPre=/usr/bin/touch %h/.local/state/omarchy/cloud
+ExecStart=/usr/local/bin/omarchy-cloud-exec /usr/bin/Hyprland
 Restart=on-failure
 RestartSec=2
 

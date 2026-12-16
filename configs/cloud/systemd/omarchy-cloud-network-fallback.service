@@ -1,7 +1,7 @@
 # Generates a primary-NIC-only fallback DHCP profile in /run/systemd/network/
 # when cloud-init-local has not written 10-cloud-init-*.network files.
 [Unit]
-Description=Omarchy Tiny Cloud primary-NIC DHCP fallback
+Description=Omarchy Cloud primary-NIC DHCP fallback
 DefaultDependencies=no
 After=systemd-udevd.service cloud-init-local.service
 Before=network-pre.target systemd-networkd.service

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Entrypoint for the Omarchy Tiny Cloud Image verification suite.
+# Entrypoint for the Omarchy Cloud Image verification suite.
 
 set -euo pipefail
 

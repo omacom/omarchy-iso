@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a deterministic UEFI GPT Omarchy Tiny Cloud disk image (disk.raw)
+# Build a deterministic UEFI GPT Omarchy Cloud disk image (disk.raw)
 # inside the pinned Arch Linux (x86_64) or Arch Linux ARM (aarch64) container.
 
 set -euo pipefail
@@ -194,7 +194,7 @@ fi
 pacman --config "$effective_online_conf" --noconfirm -Sy >/dev/null
 
 # Deterministic UUIDs & 1 MiB-aligned GPT disk (512 MiB FAT32 ESP + root).
-det_uuid() { uuidgen --sha1 --namespace @dns --name "omarchy-tiny-cloud:${SOURCE_DATE_EPOCH}:${OMARCHY_ARCH}:${OMARCHY_CLOUD_VERSION}:${OMARCHY_CLOUD_FS}:$1"; }
+det_uuid() { uuidgen --sha1 --namespace @dns --name "omarchy-cloud:${SOURCE_DATE_EPOCH}:${OMARCHY_ARCH}:${OMARCHY_CLOUD_VERSION}:${OMARCHY_CLOUD_FS}:$1"; }
 disk_guid=$(det_uuid "gpt-disk")
 esp_partuuid=$(det_uuid "gpt-esp")
 root_partuuid=$(det_uuid "gpt-root")
@@ -249,7 +249,7 @@ sed "/^\[options\]/a CacheDir = /var/cache/omarchy-cloud-target-pkg/\nHookDir = 
   "$effective_online_conf" >"$pacstrap_conf"
 
 # Assemble and validate final package list before pacstrap.
-mapfile -t packages < <(grep -hv '^\s*#\|^\s*$' /builder/cloud-tiny.packages)
+mapfile -t packages < <(grep -hv '^\s*#\|^\s*$' /builder/cloud.packages)
 packages+=("$OMARCHY_CLOUD_KERNEL" "$OMARCHY_RUNTIME_PACKAGE" "$OMARCHY_SETTINGS_PACKAGE")
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   packages+=(chromium archlinuxarm-keyring)
@@ -335,17 +335,17 @@ install_cfg 0644 ssh/50-omarchy-cloud.conf                                      
 install_cfg 0644 systemd/sshd.service.d/10-omarchy-cloud.conf                      etc/systemd/system/sshd.service.d/10-omarchy-cloud.conf
 install_cfg 0644 profile.d/omarchy-cloud-path.sh                                   etc/profile.d/omarchy-cloud-path.sh
 install_cfg 0644 environment.d/50-omarchy-cloud.conf                               etc/environment.d/50-omarchy-cloud.conf
-install_cfg 0755 bin/omarchy-cloud-tiny-exec                                       usr/local/bin/omarchy-cloud-tiny-exec
-install_cfg 0755 bin/omarchy-cloud-tiny-setup                                      usr/local/bin/omarchy-cloud-tiny-setup
+install_cfg 0755 bin/omarchy-cloud-exec                                            usr/local/bin/omarchy-cloud-exec
+install_cfg 0755 bin/omarchy-cloud-setup                                           usr/local/bin/omarchy-cloud-setup
 install_cfg 0755 bin/omarchy-cloud-seal                                            usr/local/bin/omarchy-cloud-seal
 install_cfg 0755 bin/omarchy-cloud-network-fallback                                usr/local/bin/omarchy-cloud-network-fallback
 install_cfg 0755 bin/omarchy-cloud-boot-guard                                      usr/local/bin/omarchy-cloud-boot-guard
 install_cfg 0644 systemd/omarchy-cloud-network-fallback.service                    etc/systemd/system/omarchy-cloud-network-fallback.service
-install_cfg 0644 systemd/omarchy-cloud-tiny-setup.service                          etc/systemd/system/omarchy-cloud-tiny-setup.service
+install_cfg 0644 systemd/omarchy-cloud-setup.service                               etc/systemd/system/omarchy-cloud-setup.service
 install_cfg 0644 systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/cloud-config.service.d/10-omarchy-cloud.conf              etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/cloud-final.service.d/10-omarchy-cloud.conf               etc/systemd/system/cloud-final.service.d/10-omarchy-cloud.conf
-install_cfg 0644 systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf etc/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf
+install_cfg 0644 systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf etc/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf
 install_cfg 0644 pacman/hooks/95-omarchy-cloud-boot-guard.hook                     etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook
 install_cfg 0755 hooks/10-omarchy-cloud-boot-guard                                 etc/skel/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard
 install_cfg 0755 hooks/10-omarchy-cloud-boot-guard                                 root/.config/omarchy/hooks/pre-refresh-pacman.d/10-omarchy-cloud-boot-guard
@@ -387,17 +387,17 @@ printf '[keyring]\ndisplay-name=Default keyring\nctime=0\nmtime=0\nlock-on-idle=
 printf 'Default_keyring' >"$mount_root/etc/skel/.local/share/keyrings/default"
 chmod 0600 "$mount_root/etc/skel/.local/share/keyrings/Default_keyring.keyring" "$mount_root/etc/skel/.local/share/keyrings/default"
 
-# Wire headless Omarchy Tiny user service (preferring upstream unit when present).
-tiny_unit_target="/etc/systemd/user/omarchy-tiny-headless.service"
-if [[ -f "$mount_root/usr/lib/systemd/user/omarchy-tiny-headless.service" ]]; then
-  tiny_unit_target="/usr/lib/systemd/user/omarchy-tiny-headless.service"
-elif [[ -f "$mount_root/usr/share/omarchy/default/systemd/user/omarchy-tiny-headless.service" ]]; then
-  install -Dm0644 "$mount_root/usr/share/omarchy/default/systemd/user/omarchy-tiny-headless.service" "$mount_root$tiny_unit_target"
+# Wire headless Omarchy Cloud user service (preferring upstream unit when present).
+cloud_unit_target="/etc/systemd/user/omarchy-cloud-headless.service"
+if [[ -f "$mount_root/usr/lib/systemd/user/omarchy-cloud-headless.service" ]]; then
+  cloud_unit_target="/usr/lib/systemd/user/omarchy-cloud-headless.service"
+elif [[ -f "$mount_root/usr/share/omarchy/default/systemd/user/omarchy-cloud-headless.service" ]]; then
+  install -Dm0644 "$mount_root/usr/share/omarchy/default/systemd/user/omarchy-cloud-headless.service" "$mount_root$cloud_unit_target"
 else
-  install_cfg 0644 systemd/omarchy-tiny-headless.service etc/systemd/user/omarchy-tiny-headless.service
+  install_cfg 0644 systemd/omarchy-cloud-headless.service etc/systemd/user/omarchy-cloud-headless.service
 fi
 install -d -m 0755 "$mount_root/etc/systemd/user/default.target.wants"
-ln -sfn "$tiny_unit_target" "$mount_root/etc/systemd/user/default.target.wants/omarchy-tiny-headless.service"
+ln -sfn "$cloud_unit_target" "$mount_root/etc/systemd/user/default.target.wants/omarchy-cloud-headless.service"
 
 # Deferred per-instance pacman keyring initialization on first boot.
 install -m 0644 -o 0 -g 0 /dev/null "$mount_root/var/lib/omarchy/image/pacman-keyring"
@@ -413,7 +413,7 @@ enable_required() { unit_exists "$1" || die "mandatory systemd unit missing: $1"
 
 for unit in seatd.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
   sshd.service tailscaled.service qemu-guest-agent.service docker.socket systemd-oomd.service \
-  omarchy-cloud-network-fallback.service omarchy-cloud-tiny-setup.service omarchy-provision-hardware.service \
+  omarchy-cloud-network-fallback.service omarchy-cloud-setup.service omarchy-provision-hardware.service \
   cloud-init-local.service cloud-config.service cloud-final.service; do
   enable_required "$unit"
 done
@@ -482,11 +482,11 @@ efi_fallback_path="$mount_root/boot/EFI/BOOT/$efi_fallback_name"
 [[ -s $efi_fallback_path && $(pe_coff_machine "$efi_fallback_path" || true) == "$expected_pe_machine" ]] ||
   die "invalid or missing UEFI fallback /boot/EFI/BOOT/$efi_fallback_name"
 
-kernel_cmdline="root=PARTUUID=${root_partuuid} rw rootfstype=${OMARCHY_CLOUD_FS} console=tty0 ${serial_consoles} omarchy.tiny"
+kernel_cmdline="root=PARTUUID=${root_partuuid} rw rootfstype=${OMARCHY_CLOUD_FS} console=tty0 ${serial_consoles} omarchy.cloud"
 mkdir -p "$mount_root/etc/kernel" "$mount_root/boot/loader/entries"
 printf '%s\n' "$kernel_cmdline" >"$mount_root/etc/kernel/cmdline"
 printf 'default omarchy-cloud.conf\ntimeout 1\nconsole-mode max\neditor no\n' >"$mount_root/boot/loader/loader.conf"
-printf 'title   Omarchy Tiny Cloud\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
+printf 'title   Omarchy Cloud\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
   "$image_pkgbase" "$image_pkgbase" "$kernel_cmdline" >"$mount_root/boot/loader/entries/omarchy-cloud.conf"
 
 # Pre-build ld.so.cache and scrub all per-instance state/secrets.
@@ -544,7 +544,7 @@ losetup -d "$esp_loop"; esp_loop=""
 losetup -d "$root_loop"; root_loop=""
 sfdisk --verify "$raw_disk" >/dev/null
 
-image_filename="omarchy-tiny-cloud-${OMARCHY_CLOUD_VERSION}-${OMARCHY_ARCH}.raw"
+image_filename="omarchy-cloud-${OMARCHY_CLOUD_VERSION}-${OMARCHY_ARCH}.raw"
 out_image="/out/$image_filename"
 mv -f "$raw_disk" "$out_image"
 image_sha=$(sha256sum "$out_image" | awk '{print $1}')

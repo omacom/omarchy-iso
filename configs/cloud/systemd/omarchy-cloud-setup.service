@@ -1,17 +1,16 @@
 # Runs after cloud-init creates cloud user(s) to idempotently enroll every
 # human user (default 'omarchy' or any custom username) into seat/DRM groups,
-# Omarchy Tiny config, unlocked keyring, systemd user lingering, and
-# user@<uid>.service. No ConditionPathExists gate so retries, cloned Layer-2
-# instances, and late-created users on subsequent boots always converge.
+# Omarchy Cloud config, unlocked keyring, systemd user lingering, and
+# user@<uid>.service.
 [Unit]
-Description=Omarchy Tiny Cloud user & headless session setup
+Description=Omarchy Cloud user & headless session setup
 After=cloud-config.service systemd-user-sessions.service systemd-modules-load.service seatd.service
 Wants=seatd.service
 Before=cloud-final.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/omarchy-cloud-tiny-setup
+ExecStart=/usr/local/bin/omarchy-cloud-setup
 RemainAfterExit=yes
 StandardOutput=journal
 StandardError=journal

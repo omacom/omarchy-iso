@@ -1,5 +1,5 @@
 #!/bin/bash
-# QEMU UEFI NoCloud end-to-end boot verification for Omarchy Tiny Cloud Images.
+# QEMU UEFI NoCloud end-to-end boot verification for Omarchy Cloud Images.
 # Boots a non-destructive overlay disk with a generated NoCloud seed ISO and
 # verifies cloud-init, hygiene, growpart, vkms, headless Hyprland + gliff-probe,
 # reboot persistence, and ACPI poweroff over SSH.
@@ -214,11 +214,11 @@ command -v gliff-server >/dev/null
 REMOTE
 pass "hygiene, keyring, groups, linger, growpart, vkms, PATH, foot.ini, and keyring verified"
 
-verify_tiny() {
+verify_cloud() {
   guest_ssh bash -s <<'REMOTE'
 set -euo pipefail
 for _ in $(seq 1 30); do
-  if systemctl --user is-active --quiet omarchy-tiny-headless.service; then
+  if systemctl --user is-active --quiet omarchy-cloud-headless.service; then
     for d in "$XDG_RUNTIME_DIR"/hypr/*/; do
       [[ -S ${d}.socket.sock ]] || continue
       sig=$(basename "$d")
@@ -246,8 +246,8 @@ done
 exit 1
 REMOTE
 }
-verify_tiny
-pass "omarchy-tiny-headless active on Virtual-1 (1920x1080, no Unknown-1) & gliff-probe 10/10 PASS"
+verify_cloud
+pass "omarchy-cloud-headless active on Virtual-1 (1920x1080, no Unknown-1) & gliff-probe 10/10 PASS"
 
 if (( DO_REBOOT == 1 )); then
   mid1=$(guest_ssh cat /etc/machine-id)
@@ -268,8 +268,8 @@ if (( DO_REBOOT == 1 )); then
   done
   mid2=$(guest_ssh cat /etc/machine-id)
   [[ -n $mid2 && $mid2 == "$mid1" ]] || die "machine-id changed across reboot ($mid1 -> ${mid2:-<empty>})"
-  verify_tiny
-  pass "reboot persistence verified (boot_id $boot1 -> $boot2, same machine-id & headless Tiny)"
+  verify_cloud
+  pass "reboot persistence verified (boot_id $boot1 -> $boot2, same machine-id & headless Cloud)"
 fi
 
 # Clean ACPI poweroff via QMP system_powerdown

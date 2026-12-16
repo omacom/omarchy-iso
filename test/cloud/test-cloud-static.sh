@@ -1,6 +1,6 @@
 #!/bin/bash
 # Static, lint, hygiene, functional helper, and mocked publisher verification
-# for Omarchy Tiny Cloud Images (runs without root, Docker, or KVM).
+# for Omarchy Cloud Images (runs without root, Docker, or KVM).
 
 set -euo pipefail
 
@@ -40,8 +40,8 @@ CLOUD_SCRIPTS=(
   "$REPO_ROOT/bin/omarchy-cloud-publish-aws"
   "$REPO_ROOT/bin/omarchy-cloud-publish-gcp"
   "$REPO_ROOT/builder/build-cloud-image.sh"
-  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-tiny-setup"
-  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-tiny-exec"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-setup"
+  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-exec"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-seal"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-network-fallback"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-boot-guard"
@@ -81,12 +81,12 @@ fi
 echo "=== 2. Generic hygiene, builder & package contracts ==="
 DENY_RE='(37signals|37s\.dev|basecamp\.com|tskey-auth-|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|BEGIN (OPENSSH|RSA|EC) PRIVATE KEY)'
 assert_not_grep "zero company/user names or embedded secrets in cloud files" "$DENY_RE" \
-  "$REPO_ROOT"/bin/omarchy-cloud-* "$REPO_ROOT/builder/build-cloud-image.sh" "$REPO_ROOT/builder/cloud-tiny.packages" \
+  "$REPO_ROOT"/bin/omarchy-cloud-* "$REPO_ROOT/builder/build-cloud-image.sh" "$REPO_ROOT/builder/cloud.packages" \
   "$REPO_ROOT/docs/cloud-images.md" "$REPO_ROOT"/configs/cloud/bin/* "$REPO_ROOT"/configs/cloud/cloud.cfg.d/*
 
 BUILD_SH="$REPO_ROOT/builder/build-cloud-image.sh"
 MAKE_BIN="$REPO_ROOT/bin/omarchy-cloud-make"
-PKG_LIST="$REPO_ROOT/builder/cloud-tiny.packages"
+PKG_LIST="$REPO_ROOT/builder/cloud.packages"
 CLOUD_CFG="$REPO_ROOT/configs/cloud"
 
 assert_grep "builder truncates /etc/machine-id to 0 bytes" ': >"[$]mount_root/etc/machine-id"' "$BUILD_SH"
@@ -105,7 +105,7 @@ assert_grep "cloud-init uses single-line datasource_list (no BIOS-only DigitalOc
 assert_not_grep "BIOS-only DigitalOcean removed from datasource_list" 'DigitalOcean' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
 assert_grep "logind enables ACPI HandlePowerKey=poweroff" '^HandlePowerKey=poweroff$' "$CLOUD_CFG/logind.conf.d/90-omarchy-cloud.conf"
 assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{DEVTYPE\}=="drm_minor".*SYMLINK\+="dri/vkms"' "$CLOUD_CFG/udev/70-omarchy-vkms.rules"
-assert_grep "tiny-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-tiny-headless.service.d/10-omarchy-cloud.conf"
+assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 
 if command -v udevadm >/dev/null 2>&1; then
   if udevadm verify "$CLOUD_CFG/udev/70-omarchy-vkms.rules" "$CLOUD_CFG/udev/75-omarchy-cloud-network-fallback.rules" >/dev/null 2>&1; then
@@ -124,37 +124,37 @@ for pkg in \
   fastfetch inxi tldr plocate tobi-try usage tree-sitter-cli omarchy-nvim \
   imagemagick inotify-tools socat yay herdr ufw ufw-docker qrencode zbar yt-dlp disktree-bin \
   cmake nodejs ruby uv libyaml libvips mariadb-libs postgresql-libs playwright-cli pi-coding-agent; do
-  assert_grep "cloud-tiny.packages includes $pkg" "^[[:space:]]*${pkg}([[:space:]]|$)" "$PKG_LIST"
+  assert_grep "cloud.packages includes $pkg" "^[[:space:]]*${pkg}([[:space:]]|$)" "$PKG_LIST"
 done
 dup_pkgs=$(grep -hv '^[[:space:]]*#\|^[[:space:]]*$' "$PKG_LIST" | sort | uniq -d || true)
-if [[ -z $dup_pkgs ]]; then pass "cloud-tiny.packages has no duplicate entries"; else fail "duplicate packages: $dup_pkgs"; fi
-assert_not_grep "cloud-tiny.packages excludes hardware & heavy desktop bloat" \
+if [[ -z $dup_pkgs ]]; then pass "cloud.packages has no duplicate entries"; else fail "duplicate packages: $dup_pkgs"; fi
+assert_not_grep "cloud.packages excludes hardware & heavy desktop bloat" \
   '^[[:space:]]*(linux-firmware|libreoffice|cups|bluez|brightnessctl|ddcutil|networkmanager|plymouth|greetd|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|quickshell|sway|gvfs-|udisks2|omarchy-local-ai)' \
   "$PKG_LIST"
 
 echo "=== 3. Runtime helper functional tests ==="
 uid_now=$(id -u); gid_now=$(id -g)
 
-# 3a. omarchy-cloud-tiny-setup (default + custom + partial .config/hypr + symlink & keyring preservation)
+# 3a. omarchy-cloud-setup (default + custom + partial .config/hypr + symlink & keyring preservation)
 if (( uid_now >= 1000 && uid_now < 65534 )); then
-  TINY_ROOT="$WORK_DIR/tiny-root"
-  mkdir -p "$TINY_ROOT/etc/skel/.config/hypr" "$TINY_ROOT/etc/skel/.local/state/omarchy/current/theme" \
-    "$TINY_ROOT/usr/share/omarchy/themes/tokyo-night" "$TINY_ROOT/var/lib/cloud/data" \
-    "$TINY_ROOT/home/omarchy" "$TINY_ROOT/home/customdev" "$TINY_ROOT/home/partialdev/.config/hypr" \
-    "$TINY_ROOT/home/symdev/.config/hypr" "$TINY_ROOT/home/symdev/.local/share/keyrings" \
-    "$TINY_ROOT/home/symancestordev" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local"
-  cp "$CLOUD_CFG/skel/foot.ini" "$TINY_ROOT/etc/skel/.local/state/omarchy/current/theme/foot.ini"
-  printf '# bashrc\n' >"$TINY_ROOT/etc/skel/.bashrc"
-  printf '# hypr\n' >"$TINY_ROOT/etc/skel/.config/hypr/hyprland.conf"
-  printf '%s\n' '-- comment mentioning Virtual-1 only' >"$TINY_ROOT/etc/skel/.config/hypr/monitors.lua"
-  printf '# custom user hypr\n' >"$TINY_ROOT/home/partialdev/.config/hypr/hyprland.conf"
+  CLOUD_ROOT="$WORK_DIR/cloud-root"
+  mkdir -p "$CLOUD_ROOT/etc/skel/.config/hypr" "$CLOUD_ROOT/etc/skel/.local/state/omarchy/current/theme" \
+    "$CLOUD_ROOT/usr/share/omarchy/themes/tokyo-night" "$CLOUD_ROOT/var/lib/cloud/data" \
+    "$CLOUD_ROOT/home/omarchy" "$CLOUD_ROOT/home/customdev" "$CLOUD_ROOT/home/partialdev/.config/hypr" \
+    "$CLOUD_ROOT/home/symdev/.config/hypr" "$CLOUD_ROOT/home/symdev/.local/share/keyrings" \
+    "$CLOUD_ROOT/home/symancestordev" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local"
+  cp "$CLOUD_CFG/skel/foot.ini" "$CLOUD_ROOT/etc/skel/.local/state/omarchy/current/theme/foot.ini"
+  printf '# bashrc\n' >"$CLOUD_ROOT/etc/skel/.bashrc"
+  printf '# hypr\n' >"$CLOUD_ROOT/etc/skel/.config/hypr/hyprland.conf"
+  printf '%s\n' '-- comment mentioning Virtual-1 only' >"$CLOUD_ROOT/etc/skel/.config/hypr/monitors.lua"
+  printf '# custom user hypr\n' >"$CLOUD_ROOT/home/partialdev/.config/hypr/hyprland.conf"
   printf '%s\n' '-- external target' >"$WORK_DIR/ext-mon.lua"
-  ln -sfn "$WORK_DIR/ext-mon.lua" "$TINY_ROOT/home/symdev/.config/hypr/monitors.lua"
-  printf '[keyring]\nsecret=keep-me\n' >"$TINY_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring"
-  ln -sfn "$WORK_DIR/ext-config" "$TINY_ROOT/home/symancestordev/.config"
-  ln -sfn "$WORK_DIR/ext-local" "$TINY_ROOT/home/symancestordev/.local"
-  printf 'iid-001\n' >"$TINY_ROOT/var/lib/cloud/data/instance-id"
-  cat >"$TINY_ROOT/etc/passwd" <<EOF
+  ln -sfn "$WORK_DIR/ext-mon.lua" "$CLOUD_ROOT/home/symdev/.config/hypr/monitors.lua"
+  printf '[keyring]\nsecret=keep-me\n' >"$CLOUD_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring"
+  ln -sfn "$WORK_DIR/ext-config" "$CLOUD_ROOT/home/symancestordev/.config"
+  ln -sfn "$WORK_DIR/ext-local" "$CLOUD_ROOT/home/symancestordev/.local"
+  printf 'iid-001\n' >"$CLOUD_ROOT/var/lib/cloud/data/instance-id"
+  cat >"$CLOUD_ROOT/etc/passwd" <<EOF
 root:x:0:0:root:/root:/bin/bash
 omarchy:x:${uid_now}:${gid_now}::/home/omarchy:/bin/bash
 customdev:x:${uid_now}:${gid_now}::/home/customdev:/bin/bash
@@ -162,27 +162,28 @@ partialdev:x:${uid_now}:${gid_now}::/home/partialdev:/bin/bash
 symdev:x:${uid_now}:${gid_now}::/home/symdev:/bin/bash
 symancestordev:x:${uid_now}:${gid_now}::/home/symancestordev:/bin/bash
 EOF
-  OMARCHY_CLOUD_ROOT="$TINY_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-tiny-setup"
-  if [[ -s "$TINY_ROOT/home/customdev/.bashrc" ]] &&
-     [[ -s "$TINY_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
-     [[ -s "$TINY_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
-     grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$TINY_ROOT/home/customdev/.config/hypr/monitors.lua" &&
-     [[ -f "$TINY_ROOT/var/lib/systemd/linger/customdev" ]] &&
-     grep -qx '# custom user hypr' "$TINY_ROOT/home/partialdev/.config/hypr/hyprland.conf" &&
-     grep -q 'output = "Virtual-1"' "$TINY_ROOT/home/partialdev/.config/hypr/monitors.lua" &&
+  OMARCHY_CLOUD_ROOT="$CLOUD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-setup"
+  if [[ -s "$CLOUD_ROOT/home/customdev/.bashrc" ]] &&
+     [[ -f "$CLOUD_ROOT/home/customdev/.local/state/omarchy/cloud" ]] &&
+     [[ -s "$CLOUD_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
+     [[ -s "$CLOUD_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
+     grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$CLOUD_ROOT/home/customdev/.config/hypr/monitors.lua" &&
+     [[ -f "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
+     grep -qx '# custom user hypr' "$CLOUD_ROOT/home/partialdev/.config/hypr/hyprland.conf" &&
+     grep -q 'output = "Virtual-1"' "$CLOUD_ROOT/home/partialdev/.config/hypr/monitors.lua" &&
      ! grep -q 'Virtual-1' "$WORK_DIR/ext-mon.lua" &&
-     grep -qx 'secret=keep-me' "$TINY_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring" &&
-     [[ $(<"$TINY_ROOT/home/symdev/.local/share/keyrings/default") == "Default_keyring" ]] &&
+     grep -qx 'secret=keep-me' "$CLOUD_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring" &&
+     [[ $(<"$CLOUD_ROOT/home/symdev/.local/share/keyrings/default") == "Default_keyring" ]] &&
      [[ -z $(find "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
-    pass "omarchy-cloud-tiny-setup provisions custom/partial users safely without clobbering user files, keyrings, or symlinks"
+    pass "omarchy-cloud-setup provisions custom/partial users safely without clobbering user files, keyrings, or symlinks"
   else
-    fail "omarchy-cloud-tiny-setup fake-root verification failed"
+    fail "omarchy-cloud-setup fake-root verification failed"
   fi
 else
-  skip "omarchy-cloud-tiny-setup fake-root test skipped for non-human UID $uid_now"
+  skip "omarchy-cloud-setup fake-root test skipped for non-human UID $uid_now"
 fi
 
-# 3b. Concurrent theme init serialization in omarchy-cloud-tiny-exec (even if theme-set reopens FD 9)
+# 3b. Concurrent theme init serialization & runtime markers in omarchy-cloud-exec (even if theme-set reopens FD 9)
 RACE_HOME="$WORK_DIR/race-home" RACE_RT="$WORK_DIR/race-rt" RACE_OM="$WORK_DIR/race-om" RACE_LOG="$WORK_DIR/race.log"
 mkdir -p "$RACE_HOME" "$RACE_RT" "$RACE_OM/bin"
 printf '#!/bin/bash\necho tokyo-night\n' >"$RACE_OM/bin/omarchy-theme-default"
@@ -196,15 +197,16 @@ printf '%s\n' "$1" >"$HOME/.local/state/omarchy/current/theme.name"
 MOCK
 chmod +x "$RACE_OM/bin/omarchy-theme-default" "$RACE_OM/bin/omarchy-theme-set"
 : >"$RACE_LOG"
-HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" RACE_LOG="$RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec" true &
+HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" RACE_LOG="$RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-exec" true &
 p1=$!
-HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" RACE_LOG="$RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-tiny-exec" true &
+HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" RACE_LOG="$RACE_LOG" "$CLOUD_CFG/bin/omarchy-cloud-exec" true &
 p2=$!
 wait "$p1" && wait "$p2"
-if [[ $(wc -l <"$RACE_LOG" | tr -d ' ') == "1" && $(<"$RACE_HOME/.local/state/omarchy/current/theme.name") == "tokyo-night" ]]; then
-  pass "omarchy-cloud-tiny-exec serializes concurrent theme init via FD 7 even when omarchy-theme-set reopens FD 9"
+if [[ $(wc -l <"$RACE_LOG" | tr -d ' ') == "1" && $(<"$RACE_HOME/.local/state/omarchy/current/theme.name") == "tokyo-night" &&
+      -f "$RACE_RT/omarchy-cloud" && -f "$RACE_RT/omarchy-cloud-headless" ]]; then
+  pass "omarchy-cloud-exec serializes concurrent theme init via FD 7 and creates cloud runtime markers"
 else
-  fail "concurrent theme init race detected"
+  fail "concurrent theme init race or missing cloud runtime markers detected"
 fi
 
 # 3c. omarchy-cloud-seal (requires --keep-users or --remove-user, rejects --root+--remove-user, scrubs known credential stores)
@@ -221,12 +223,21 @@ touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/systemd/network/
   "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" \
   "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
   "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/.config/gh/hosts.yml"
-printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
+printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\nnohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
 if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy >/dev/null 2>&1; then
-  pass "omarchy-cloud-seal refuses unacknowledged retained users and --root with --remove-user"
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy >/dev/null 2>&1 &&
+   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --remove-user omarchy --dry-run >/dev/null 2>&1; then
+  pass "omarchy-cloud-seal refuses unacknowledged retained users and --root (including /) with --remove-user"
 else
   fail "omarchy-cloud-seal did not enforce user-retention / --root guards"
+fi
+SEAL_NOHOME="$WORK_DIR/seal-nohome"
+mkdir -p "$SEAL_NOHOME/etc"
+printf 'nohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_NOHOME/etc/passwd"
+if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOHOME" --dry-run >/dev/null 2>&1; then
+  pass "omarchy-cloud-seal refuses retained human user even without a home directory"
+else
+  fail "omarchy-cloud-seal missed retained human user without home directory"
 fi
 "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" ]] &&
@@ -284,8 +295,8 @@ else
 fi
 
 echo "=== 4. Make, export, publisher & boot --dry-run tests ==="
-RAW_X86="$WORK_DIR/omarchy-tiny-cloud-2026.12.16-x86_64.raw"
-RAW_ARM="$WORK_DIR/omarchy-tiny-cloud-2026.12.16-aarch64.raw"
+RAW_X86="$WORK_DIR/omarchy-cloud-2026.12.16-x86_64.raw"
+RAW_ARM="$WORK_DIR/omarchy-cloud-2026.12.16-aarch64.raw"
 truncate -s $((2 * 1024 * 1024)) "$RAW_X86" "$RAW_ARM"
 if command -v sfdisk >/dev/null 2>&1; then
   printf 'label: gpt\nstart=2048, size=1024, type=U\n' | sfdisk --quiet "$RAW_X86" >/dev/null
@@ -298,13 +309,13 @@ printf 'arch=aarch64\nversion=2026.12.16-edge\nchannel=edge\ncommit=deadbeef\nsh
 # 4a. omarchy-cloud-make --dry-run (without creating output dir, leading-zero --disk-size 08G) & strict --package-dir check
 DRY_OUT="$WORK_DIR/should-not-exist"
 make_x86=$("$MAKE_BIN" --dry-run --arch x86_64 --version 2026.12.16 --disk-size 08G --output-dir "$DRY_OUT" )
-if grep -q "omarchy-tiny-cloud-2026.12.16-x86_64.raw" <<<"$make_x86" && [[ ! -e $DRY_OUT ]]; then
+if grep -q "omarchy-cloud-2026.12.16-x86_64.raw" <<<"$make_x86" && [[ ! -e $DRY_OUT ]]; then
   pass "omarchy-cloud-make --dry-run (x86_64, 08G octal-safe, does not create --output-dir)"
 else
   fail "omarchy-cloud-make --dry-run (x86_64)"
 fi
 make_arm=$("$MAKE_BIN" --dry-run --arch aarch64 --edge --version 2026.12.16-edge)
-if grep -q "omarchy-tiny-cloud-2026.12.16-edge-aarch64.raw" <<<"$make_arm"; then
+if grep -q "omarchy-cloud-2026.12.16-edge-aarch64.raw" <<<"$make_arm"; then
   pass "omarchy-cloud-make --dry-run (aarch64)"
 else
   fail "omarchy-cloud-make --dry-run (aarch64)"
@@ -325,8 +336,8 @@ fi
 EXPORT_BIN="$REPO_ROOT/bin/omarchy-cloud-export"
 OUT_DIR="$WORK_DIR/exports"
 "$EXPORT_BIN" --formats gcp,raw.zst --fast --output-dir "$OUT_DIR" "$RAW_X86" >/dev/null
-GCP_TAR="$OUT_DIR/omarchy-tiny-cloud-2026.12.16-x86_64-gcp.tar.gz"
-ZST_IMG="$OUT_DIR/omarchy-tiny-cloud-2026.12.16-x86_64.raw.zst"
+GCP_TAR="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64-gcp.tar.gz"
+ZST_IMG="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64.raw.zst"
 if (cd "$OUT_DIR" && sha256sum -c "$(basename "$GCP_TAR").sha256" "$(basename "$ZST_IMG").sha256" >/dev/null); then
   pass "omarchy-cloud-export gcp + raw.zst checksums verified"
 else

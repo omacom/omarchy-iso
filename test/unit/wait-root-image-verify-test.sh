@@ -274,5 +274,61 @@ check "a corrupt mirror fails before the image is waited for" 1 "$RC" "sha256 mi
 MIRROR_SEQ=active run_helper loaded "failed" 0
 check "a verified mirror and a corrupt image is a corrupt image" 1 "$RC" "sha256 mismatch on the root image" "$OUT"
 
+# --- Try Omarchy direct verification (verify units absent, live usr present) ---
+run_try_direct() { # mode: ok | malformed | corrupt | timeout
+  local mode=$1 box; box=$(mktemp -d)
+  mkdir -p "$box/bin" "$box/medium/arch/x86_64" "$box/mirror" "$box/live-usr"
+  printf 'root-image-bytes\n' >"$box/medium/arch/x86_64/omarchy-root.sfs"
+  (cd "$box/medium/arch/x86_64" && sha256sum omarchy-root.sfs >omarchy-root.sfs.sha256)
+  printf 'pkg-a\n' >"$box/mirror/a.pkg.tar.zst"
+  (cd "$box/mirror" && sha256sum a.pkg.tar.zst >"$box/sums")
+  case "$mode" in
+    malformed) printf 'not-a-valid-checksum-line\n' >>"$box/sums" ;;
+    corrupt)   printf 'tampered\n' >"$box/mirror/a.pkg.tar.zst" ;;
+    timeout)
+      cat >"$box/bin/sha256sum" <<'EOF'
+#!/bin/bash
+sleep 10
+EOF
+      chmod +x "$box/bin/sha256sum"
+      ;;
+  esac
+  cat >"$box/bin/systemctl" <<'EOF'
+#!/bin/bash
+[[ $1 == show && $3 == -p && $4 == LoadState ]] && { echo not-found; exit 0; }
+exit 1
+EOF
+  cat >"$box/bin/findmnt" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+  chmod +x "$box/bin/systemctl" "$box/bin/findmnt"
+  sed -e "s|/run/archiso/bootmnt|$box/medium|g" \
+      -e "s|/usr/share/omarchy-iso/offline-mirror.sha256|$box/sums|g" \
+      -e "s|/var/cache/omarchy/mirror/offline|$box/mirror|g" \
+      "$HELPER" >"$box/helper"
+  chmod +x "$box/helper"
+  set +e
+  OUT=$(PATH="$box/bin:$PATH" OMARCHY_LIVE_USR="$box/live-usr" \
+    OMARCHY_GREETER_READY_FILE="$box/greeter-ready" \
+    OMARCHY_VERIFY_TIMEOUT_SECONDS="${TRY_TIMEOUT:-10}" \
+    "$box/helper" 2>&1)
+  RC=$?
+  set -e
+  rm -rf "$box"
+}
+
+run_try_direct ok
+check "Try direct verify passes valid mirror and root image" 0 "$RC" "" "$OUT"
+
+run_try_direct malformed
+check "Try direct verify rejects damaged checksum line (--strict)" 1 "$RC" "sha256 mismatch on the package mirror" "$OUT"
+
+run_try_direct corrupt
+check "Try direct verify rejects corrupt package hash" 1 "$RC" "sha256 mismatch on the package mirror" "$OUT"
+
+TRY_TIMEOUT=1 run_try_direct timeout
+check "Try direct verify enforces bounded timeout" 1 "$RC" "did not finish within its size-based timeout" "$OUT"
+
 [[ $fails -eq 0 ]] && echo "ok: omarchy-wait-root-image-verify gate behaves"
 exit "$fails"

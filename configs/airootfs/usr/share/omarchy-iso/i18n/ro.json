@@ -114,5 +114,9 @@
   "failure.pressEnter": "Apasă Enter ca să continui…",
   "failure.noUploader": "În acest mediu nu există un program de încărcare a jurnalului.",
   "failure.installLog": "Jurnal de instalare: %1",
-  "failure.targetLog": "Jurnalul sistemului țintă: %1"
+  "failure.targetLog": "Jurnalul sistemului țintă: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

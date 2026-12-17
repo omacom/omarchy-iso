@@ -114,5 +114,9 @@
   "failure.pressEnter": "Jätkamiseks vajuta Enter…",
   "failure.noUploader": "Logi üleslaadijat siin keskkonnas pole.",
   "failure.installLog": "Paigalduslogi: %1",
-  "failure.targetLog": "Sihtsüsteemi logi: %1"
+  "failure.targetLog": "Sihtsüsteemi logi: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

@@ -114,5 +114,9 @@
   "failure.pressEnter": "Nyomj Entert a folytatáshoz…",
   "failure.noUploader": "Ebben a környezetben nincs naplófeltöltő.",
   "failure.installLog": "Telepítési napló: %1",
-  "failure.targetLog": "Célrendszer naplója: %1"
+  "failure.targetLog": "Célrendszer naplója: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

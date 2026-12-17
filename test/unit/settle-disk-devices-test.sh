@@ -168,6 +168,44 @@ assert cfg["disk_config"] == {"config_type": "pre_mounted_config", "mountpoint":
 EOF
 check "write_free_space_config emitted valid free_space_plan JSON schema" "0" "$?"
 
+# 7. write_multi_disk_config emits the multi_disk_plan JSON schema (normal and
+#    dry-run modes, without touching any disk).
+(
+  cd "$WORK" || exit 1
+  eval "$fn_def"
+  say() { printf '%s\n' "$*"; }
+  detect_kernel() { echo linux-cachyos; }
+  # shellcheck disable=SC2034 # consumed by eval'd write_multi_disk_config
+  keyboard_input_method=none keyboard_xkb_layout="" language=en \
+    limine_efi_binary=BOOTX64.EFI \
+    disk=/dev/nvme0n1 multi_disk_disks=(/dev/nvme1n1 /dev/sda) \
+    hostname=omarchy timezone=UTC keyboard=us \
+    archinstall_custom_servers='            {"url": "file:///var/cache/omarchy/mirror/os/$arch"}' \
+    OMARCHY_SETTINGS_PACKAGE=omarchy-settings OMARCHY_RUNTIME_PACKAGE=omarchy-runtime
+  dry_out=$(write_multi_disk_config dry)
+  grep -Fq '[dry] would wipe and partition: /dev/nvme0n1 /dev/nvme1n1 /dev/sda' <<<"$dry_out" || exit 2
+)
+check "write_multi_disk_config dry-run succeeded" "0" "$?"
+python3 - "$WORK/user_configuration.json" <<'EOF'
+import json, sys
+cfg = json.loads(open(sys.argv[1]).read())
+oi = cfg["omarchy_install"]
+assert oi["mode"] == "protected"
+assert oi["boot"]["loader"] == "systemd-boot"
+assert oi["boot"]["enable_fallback"] is True
+assert oi["multi_disk_plan"] == {
+    "disks": ["/dev/nvme0n1", "/dev/nvme1n1", "/dev/sda"],
+    "raid_profile": "raid0",
+    "esp_size_b": 2 * 1024 * 1024 * 1024,
+    "encrypt": True,
+    "esp_mirror": True,
+}
+assert "free_space_plan" not in oi
+assert cfg["disk_config"] == {"config_type": "pre_mounted_config", "mountpoint": "/mnt"}
+assert cfg["kernels"] == ["linux-cachyos"]
+EOF
+check "write_multi_disk_config emitted valid multi_disk_plan JSON schema" "0" "$?"
+
 if (( failures > 0 )); then
   printf "\n%d check(s) failed\n" "$failures"
   exit 1

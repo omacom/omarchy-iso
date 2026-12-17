@@ -114,5 +114,9 @@
   "failure.pressEnter": "Πάτα Enter για συνέχεια…",
   "failure.noUploader": "Δεν υπάρχει εργαλείο αποστολής καταγραφής εδώ.",
   "failure.installLog": "Καταγραφή εγκατάστασης: %1",
-  "failure.targetLog": "Καταγραφή νέου συστήματος: %1"
+  "failure.targetLog": "Καταγραφή νέου συστήματος: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

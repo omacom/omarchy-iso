@@ -114,5 +114,9 @@
   "failure.pressEnter": "Pindutin ang Enter para magpatuloy…",
   "failure.noUploader": "Walang log uploader sa environment na ito.",
   "failure.installLog": "Install log: %1",
-  "failure.targetLog": "Log ng bagong system: %1"
+  "failure.targetLog": "Log ng bagong system: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

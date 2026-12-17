@@ -114,5 +114,9 @@
   "failure.pressEnter": "按 Enter 繼續……",
   "failure.noUploader": "目前環境沒有可用的記錄檔上傳工具。",
   "failure.installLog": "安裝記錄檔：%1",
-  "failure.targetLog": "目標系統記錄檔：%1"
+  "failure.targetLog": "目標系統記錄檔：%1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

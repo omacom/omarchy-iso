@@ -100,6 +100,7 @@ set -euo pipefail
 source "{ROOT}/configs/airootfs/usr/share/omarchy-iso/i18n.sh"
 i18n_load en
 eval "$(awk '/^confirm_install\\(\\) \\{{/ , /^\\}}/' "{CONFIGURATOR}")"
+eval "$(awk '/^shared_esp_warning\\(\\) \\{{/ , /^\\}}/' "{CONFIGURATOR}")"
 eval "$(awk '/^confirm_disk_overwrite\\(\\) \\{{/ , /^\\}}/' "{CONFIGURATOR}")"
 clear_logo() {{ :; }}
 render_firmware_notice() {{ :; }}

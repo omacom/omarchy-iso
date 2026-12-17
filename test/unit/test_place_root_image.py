@@ -115,6 +115,23 @@ class InstallRootImageDdTest(unittest.TestCase):
                 return i
         self.fail(f"{prefix} never ran: {self.calls}")
 
+    def test_multi_disk_devices_join_and_balance_before_the_top_unmounts(self):
+        self.ctx.state = {
+            "root_image_extra_devices": ["/dev/mapper/omarchy_root1", "/dev/mapper/omarchy_root2"],
+            "root_image_raid_profile": "raid0",
+        }
+        self.install()
+        top = self.index(["mount", "-o", "subvolid=5", DEVICE])
+        first_add = self.index(["btrfs", "device", "add", "-f", "/dev/mapper/omarchy_root1"])
+        second_add = self.index(["btrfs", "device", "add", "-f", "/dev/mapper/omarchy_root2"])
+        balance = self.index(["btrfs", "balance", "start", "-f", "-dconvert=raid0", "-mconvert=raid0"])
+        top_unmount = max(i for i, call in enumerate(self.calls) if call[:1] == ["umount"])
+        self.assertLess(top, first_add)
+        self.assertLess(first_add, second_add)
+        self.assertLess(second_add, balance)
+        self.assertLess(balance, top_unmount)
+        self.assertEqual(self.ctx.state, {})
+
     def test_order_the_tools_see(self):
         self.install()
         steps = [["umount-tree"], ["frames"],

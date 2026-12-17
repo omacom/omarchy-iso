@@ -114,5 +114,9 @@
   "failure.pressEnter": "Натисніть Enter, щоб продовжити…",
   "failure.noUploader": "Надсилання журналу тут недоступне.",
   "failure.installLog": "Журнал встановлення: %1",
-  "failure.targetLog": "Журнал нової системи: %1"
+  "failure.targetLog": "Журнал нової системи: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

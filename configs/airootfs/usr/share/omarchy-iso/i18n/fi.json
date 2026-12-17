@@ -114,5 +114,9 @@
   "failure.pressEnter": "Jatka painamalla Enter…",
   "failure.noUploader": "Lokin lähetystyökalua ei ole saatavilla.",
   "failure.installLog": "Asennusloki: %1",
-  "failure.targetLog": "Kohteen loki: %1"
+  "failure.targetLog": "Kohteen loki: %1",
+  "multi.header": "Select the other disks to add. Press x to toggle a disk, Enter to confirm.",
+  "multi.confirmTitle": "These disks will be wiped: %1",
+  "multi.confirmPrompt": "Install across all of them?",
+  "mode.multiDisk": "Install across multiple disks"
 }

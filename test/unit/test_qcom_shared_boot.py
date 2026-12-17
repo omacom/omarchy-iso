@@ -419,7 +419,14 @@ else:
         script=self.root/'install'; script.write_text(hook)
         manifest=self.root/'dtbs'; manifest.write_text('test.dtb\n')
         harness='''
-add_module() { echo "module $1"; [ "$1" != "$FAIL_MODULE" ]; }
+declare -A _addedmodules=()
+if [[ $MUX == existing ]]; then _addedmodules[msm]=1; fi
+add_module() {
+    echo "module $1"
+    if [[ $1 == 'thunderbolt_qcom?' && $MUX == split ]]; then _addedmodules[msm]=1; fi
+    [ "$1" != "$FAIL_MODULE" ]
+}
+add_file() { echo "file $* $(cat)"; [ "$MUX" != split ] || [ "$FAIL_FILE" != yes ]; }
 add_binary() { echo "binary $1"; [ "$1" != "$FAIL_BINARY" ]; }
 add_firmware() { echo "firmware $1"; }
 add_runscript() { echo RUNSCRIPT; }
@@ -428,11 +435,21 @@ error() { echo "error $*"; }
 source "$SCRIPT"
 build
 '''
-        env=self.env | {'SCRIPT':str(script),'OMARCHY_QCOM_DTBS_FILE':str(manifest),'FAIL_MODULE':'','FAIL_BINARY':''}
+        env=self.env | {'SCRIPT':str(script),'OMARCHY_QCOM_DTBS_FILE':str(manifest),'FAIL_MODULE':'','FAIL_BINARY':'','MUX':'split','FAIL_FILE':''}
         result=subprocess.run(['bash','-c',harness],env=env,capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         for module in ('qrtr','qrtr_smd','qcom_pd_mapper','qcom_q6v5_pas','pmic_glink','pmic_glink_altmode','ucsi_glink'):
             self.assertIn('module '+module+'\n',result.stdout)
+        self.assertIn('module thunderbolt_qcom?\n',result.stdout)
+        self.assertIn('file - /etc/modprobe.d/omarchy-qcom-mux.conf 644 blacklist msm\n',result.stdout)
+        # Don't interfere with a pre-existing KMS setup or a kernel without the split driver.
+        for mode in ('existing','absent'):
+            other=subprocess.run(['bash','-c',harness],env=env | {'MUX':mode},capture_output=True,text=True)
+            self.assertEqual(other.returncode,0,other.stderr)
+            self.assertNotIn('blacklist msm',other.stdout)
+        failed=subprocess.run(['bash','-c',harness],env=env | {'FAIL_FILE':'yes'},capture_output=True,text=True)
+        self.assertNotEqual(failed.returncode,0)
+        self.assertNotIn('RUNSCRIPT',failed.stdout)
         self.assertIn('firmware qcom/test/adsp.mbn',result.stdout)
         for gpu_fw in ('qcom/gen70500_sqe.fw','qcom/gen70500_gmu.bin',
                        'qcom/gen71500_sqe.fw','qcom/gen71500_gmu.bin',

@@ -19,8 +19,8 @@ configure_archiso_aarch64_mkinitcpio() {
   # DSP driver stays out (see grub.cfg).
   local -a snapdragon_platform_modules=(
     gcc-x1e80100? tcsrcc-x1e80100? dispcc-x1e80100? gpucc-x1e80100?
-    # The X2 (Glymur) chips. The Surface Laptop 8's panel also waits for the
-    # USB-C mux that thunderbolt registers.
+    # The Qualcomm live hook separately bundles the split X2 USB-C mux
+    # driver. Keep it out of this unconditional preload list.
     gcc-glymur? tcsrcc-glymur? dispcc-glymur? gpucc-glymur?
     pinctrl-glymur? qnoc-glymur? thunderbolt?
     pinctrl-x1e80100? qnoc-x1e80100? qcom-rpmh-regulator? fixed? spmi-pmic-arb?

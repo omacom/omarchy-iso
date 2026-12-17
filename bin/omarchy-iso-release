@@ -110,7 +110,9 @@ fi
 # Make ISOs
 if [[ ! " ${MAKE_ARGS[*]} " =~ " --no-make " ]]; then
   echo -e "\e[32mMaking $ISO_REF ISO\e[0m"
-  omarchy-iso-make "${MAKE_PLATFORM[@]}" --no-cache --no-boot-offer "${MAKE_ARGS[@]}"
+  # A release downloads from the upstream servers only, whatever pacman proxy
+  # the environment names.
+  env -u OMARCHY_PACMAN_PROXY omarchy-iso-make "${MAKE_PLATFORM[@]}" --no-cache --no-boot-offer "${MAKE_ARGS[@]}"
 else
   echo -e "\e[31mSkipping remaking ISOs\e[0m"
 fi

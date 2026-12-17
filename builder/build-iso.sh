@@ -166,7 +166,12 @@ for local_package_name in "${local_packages[@]}"; do
   case $local_package_name in
     "$OMARCHY_RUNTIME_PACKAGE" | "$OMARCHY_SETTINGS_PACKAGE" | "$OMARCHY_NVIM_PACKAGE") ;;
     omarchy-boot | omarchy-boot-systemd) [[ " $boot_stack_packages " == *" $local_package_name "* ]] || { echo "ERROR: this $OMARCHY_ARCH build can't build $local_package_name" >&2; exit 1; } ;;
-    *) echo "ERROR: OMARCHY_LOCAL_PACKAGES names $local_package_name, which this build does not install" >&2; exit 1 ;;
+    *)
+      [[ -d /omarchy-pkgs/pkgbuilds/$local_package_name ]] || {
+        echo "ERROR: local package recipe not found: $local_package_name" >&2
+        exit 1
+      }
+      ;;
   esac
 done
 

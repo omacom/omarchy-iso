@@ -64,6 +64,15 @@ for pkg in "${packages[@]}"; do
   cp -a "/omarchy-pkgs/pkgbuilds/$pkg" "$pkg_work"
   chown -R builder:builder "$pkg_work"
 
+  mapfile -t package_build_dependencies < <(
+    su builder -c "cd '$pkg_work' && makepkg --printsrcinfo" |
+      sed -n -E '/^[[:space:]]*(depends|makedepends|checkdepends) = /s/^[[:space:]]*(depends|makedepends|checkdepends) = ([^<>=]+).*$/\2/p' |
+      sort -u
+  )
+  if (( ${#package_build_dependencies[@]} > 0 )); then
+    pacman -S --needed --noconfirm "${package_build_dependencies[@]}"
+  fi
+
   # The container's makepkg.conf compresses single-threaded and makes with one
   # job; use every core of the build host for both. su resets the environment,
   # so the source path is passed explicitly.

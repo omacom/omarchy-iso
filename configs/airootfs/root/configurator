@@ -745,24 +745,36 @@ get_disk_info() {
 
 get_root_disk() {
   local device="$1"
-  local parent
+  local info type parent backing
+  local -A seen=()
 
-  [[ -n $device ]] || return 1
+  while [[ -n $device ]]; do
+    device=$(readlink -f -- "$device") || return 1
+    [[ $device == /dev/* && ! ${seen[$device]+set} ]] || return 1
+    seen[$device]=1
 
-  # /run/archiso/bootmnt usually resolves to the boot partition, but the
-  # installer picker works with whole disks. Walk back to the parent disk so
-  # the install media itself never shows up as a wipe target.
-  device=$(readlink -f "$device" 2>/dev/null || printf "%s\n" "$device")
-
-  while true; do
-    parent=$(lsblk -dno PKNAME "$device" 2>/dev/null | tail -n1)
-    [[ -n $parent ]] || break
-    device="/dev/$parent"
+    info=$(lsblk -dnro TYPE,PKNAME -- "$device" 2>/dev/null) || return 1
+    [[ $info != *$'\n'* ]] || return 1
+    read -r type parent <<<"$info"
+    case "$type" in
+      disk | rom)
+        printf "%s\n" "$device"
+        return 0
+        ;;
+      loop)
+        # lsblk has no parent for a file-backed loop. Follow the device
+        # ID of its open backing file, which survives renames and escaping.
+        backing=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN -- "$device" 2>/dev/null) || return 1
+        [[ $backing =~ ^[0-9]+:[0-9]+$ ]] || return 1
+        device="/dev/block/$backing"
+        ;;
+      *)
+        [[ $parent =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
+        device="/dev/$parent"
+        ;;
+    esac
   done
-
-  if [[ $(lsblk -dno TYPE "$device" 2>/dev/null) == "disk" ]]; then
-    printf "%s\n" "$device"
-  fi
+  return 1
 }
 
 # BitLocker writes the "-FVE-FS-" signature at offset 3 of the partition.
@@ -1270,9 +1282,11 @@ _EOF_
 disk_form() {
   # Don't offer the install media as an option (Arch ISO mounts it here)
   local boot_source
-  local exclude_disk
-  boot_source=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
-  exclude_disk=$(get_root_disk "$boot_source")
+  local exclude_disk=""
+  boot_source=$(findmnt -nro SOURCE --nofsroot --mountpoint /run/archiso/bootmnt 2>/dev/null || true)
+  if [[ -n $boot_source ]]; then
+    exclude_disk=$(get_root_disk "$boot_source") || abort "$(t disk.none)"
+  fi
 
   # Installable disks, internal ones first, without the boot device
   local available_disks

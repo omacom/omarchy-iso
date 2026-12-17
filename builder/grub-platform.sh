@@ -57,7 +57,17 @@ configure_grub_platform() {
       ;;
   esac
 
-  if grep -Eq '^%(AARCH64|CIX|N1X|X86)_ONLY_(BEGIN|END)%$|%LIVE_(KERNEL|INITRD)%' "$config"; then
+  # Jetson AGX Thor: the Thor entry (and its SMBIOS default) exists only on a
+  # --thor image. Show the menu for a few seconds there so a board whose SMBIOS
+  # was not recognised can still pick its entry; other images keep it hidden.
+  if [[ -n ${OMARCHY_THOR:-} ]]; then
+    sed -i -e '/^%THOR_ONLY_BEGIN%$/d' -e '/^%THOR_ONLY_END%$/d' \
+      -e 's/^timeout=0$/timeout=5/' -e 's/^timeout_style=hidden$/timeout_style=menu/' "$config"
+  else
+    sed -i '/^%THOR_ONLY_BEGIN%$/,/^%THOR_ONLY_END%$/d' "$config"
+  fi
+
+  if grep -Eq '^%(AARCH64|CIX|N1X|X86|THOR)_ONLY_(BEGIN|END)%$|%LIVE_(KERNEL|INITRD)%' "$config"; then
     echo "ERROR: GRUB template markers remain in $config" >&2
     return 1
   fi

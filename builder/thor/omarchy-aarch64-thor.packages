@@ -1,0 +1,9 @@
+# raytone Jetson AGX Thor (T5000): the port's L4T kernel and NVIDIA stack,
+# taken from the --package-dir bundle (the [platform] repo, first precedence).
+raytone-thor-linux
+raytone-thor-firmware
+raytone-thor-core
+raytone-thor-graphics
+raytone-thor-leetop-nic
+raytone-thor-nft-modules
+raytone-thor-omarchy

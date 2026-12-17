@@ -79,6 +79,8 @@ from .ui import info
 # how a new release gets tried.
 # Releases whose internals this module was checked against (major.minor).
 TESTED_ARCHINSTALL = ("4.4", "4.5")
+# Set by a --thor image build: linux-firmware splits that stand in for the meta.
+FIRMWARE_SPLITS_FILE = Path("/usr/share/omarchy-iso/linux-firmware-splits")
 
 
 def check_archinstall_version(version: str | None = None) -> None:
@@ -739,7 +741,28 @@ def install_base_delta(
             installer.set_vconsole(locale_config)
 
     with _time_step("DELTA.package_delta"):
-        delta = target_missing_packages(installer.target, installer._base_packages)
+        # A --thor image ships linux-firmware's splits without linux-firmware-nvidia
+        # (raytone-thor-firmware owns tegra264/vic.bin) and no linux-firmware meta
+        # package, while archinstall's base list still names the meta. Its build
+        # declares the split list at this path; only then stand the splits in for
+        # the meta and install any missing ones by name. Plain images keep the
+        # upstream behaviour.
+        base_packages = list(installer._base_packages)
+        if (
+            "linux-firmware" in base_packages
+            and target_missing_packages(installer.target, ["linux-firmware"])
+            and FIRMWARE_SPLITS_FILE.is_file()
+        ):
+            firmware_splits = []
+            for line in FIRMWARE_SPLITS_FILE.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    firmware_splits.append(line)
+            missing_firmware = target_missing_packages(installer.target, firmware_splits)
+            base_packages = [
+                pkg for pkg in base_packages if pkg != "linux-firmware"
+            ] + missing_firmware
+        delta = target_missing_packages(installer.target, base_packages)
         if delta:
             installer.pacman.strap(delta)
         installer._helper_flags["base-strapped"] = True

@@ -520,6 +520,12 @@ _n1x_install_stage() {
     -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off" "$overlay/merged" || exit 1
   mapfile -t n1x_packages < <(grep -hv '^\s*#\|^\s*$' "$overlay/merged/usr/share/omarchy/install/omarchy-aarch64-n1x.packages")
   ((${#n1x_packages[@]})) || exit 1
+  # Jetson AGX Thor unified image: the shared root takes the linux-firmware splits
+  # without the nvidia one (raytone-thor-firmware owns tegra264/vic.bin), so the
+  # RTX Spark layer adds the NVIDIA GPU firmware the same way the gb10 list does.
+  if [[ -n ${OMARCHY_THOR:-} ]] && ! printf '%s\n' "${n1x_packages[@]}" | grep -qx linux-firmware-nvidia; then
+    n1x_packages+=(linux-firmware-nvidia)
+  fi
   # shellcheck disable=SC2034 # read by install_layer_packages
   layer_upper="$overlay/rw/upper"
   install_layer_packages "$overlay/merged" "${n1x_packages[@]}"
@@ -1211,6 +1217,14 @@ echo "Building root image with ${#packages[@]} packages"
 #     packages' scriptlets did when the target was pacstrapped directly.
 # -M: the builder's mirrorlist means nothing to an installed system; the
 #     installer writes the target's own.
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  # Jetson AGX Thor: make mkinitcpio hooks for modules the L4T kernel lacks
+  # optional before pacstrap installs mkinitcpio and its hook scripts.
+  install -Dm0755 "$BUILDER_DIR/thor/fix-initcpio-l4t-modules.sh" \
+    "$root/usr/share/raytone-thor/fix-initcpio-l4t-modules.sh"
+  install -Dm0644 "$BUILDER_DIR/thor/89-raytone-thor-initcpio-modules.hook" \
+    "$root/usr/share/libalpm/hooks/89-raytone-thor-initcpio-modules.hook"
+fi
 build_start_epoch=$(( $(date +%s) - 1 ))
 pacstrap -C "$effective_pacman_conf" -c -G -M "$root" "${packages[@]}"
 stop_image_gpg_agents
@@ -1850,9 +1864,24 @@ if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   touch -h -m -d "@$SOURCE_DATE_EPOCH" "$backing" "$work/sfs"
 fi
 sfs_block_bytes=262144
-mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b "$sfs_block_bytes" -no-fragments -noappend -no-xattrs -quiet
-python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" "$sfs_block_bytes" "$work/skip.map"
-omarchy-image-write seal "$output" --skip-map "$work/skip.map"
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  # The Thor L4T kernel mounts xz squashfs, not zstd: the live installer
+  # mounts this image with that kernel.
+  mksquashfs "$work/sfs" "$output" -comp xz -b "$sfs_block_bytes" -no-fragments -noappend -no-xattrs -quiet
+else
+  mksquashfs "$work/sfs" "$output" -comp zstd -Xcompression-level "$sfs_zstd_level" -b "$sfs_block_bytes" -no-fragments -noappend -no-xattrs -quiet
+fi
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  # Thor packs the root image as xz squashfs (the L4T kernel has no
+  # SQUASHFS_ZSTD). omarchy-image-write only seals/writes zstd squashfs:
+  # seal would die ("compressed with 4, not zstd"), and at install time
+  # image-write refuses it (exit 2) so the installer mounts the sfs and
+  # dd's the image instead. No seal trailer and no skip map on --thor.
+  :
+else
+  python3 "$BUILDER_DIR/btrfs-skip-map.py" "$backing" "$sfs_block_bytes" "$work/skip.map"
+  omarchy-image-write seal "$output" --skip-map "$work/skip.map"
+fi
 backing_mb=$(( $(stat -c %s "$backing") / 1048576 ))
 rm -f "$work/sfs/omarchy-root.img" "$work/skip.map"
 echo "Root image: $(du -h "$output" | cut -f1) at $output (from ${backing_mb}M apparent input)"

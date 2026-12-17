@@ -20,8 +20,12 @@ filter_aarch64_packages() {
         printf '%s\n' "$kernel"
         ;;
       linux-headers|linux-omarchy-headers|linux-t2-headers)
-        [[ $package == "$kernel-headers" ]] || echo "aarch64: replacing $package with $kernel-headers" >&2
-        printf '%s\n' "$kernel-headers"
+        if [[ $kernel == raytone-thor-linux ]]; then
+          echo "aarch64: excluding $package, which raytone-thor-linux has no headers package for" >&2
+        else
+          [[ $package == "$kernel-headers" ]] || echo "aarch64: replacing $package with $kernel-headers" >&2
+          printf '%s\n' "$kernel-headers"
+        fi
         ;;
       linux-omarchy-nvidia-open|linux-omarchy-v4l2loopback|linux-omarchy-xpadneo|microsoft-surface-laptop-8-support)
         if [[ $kernel == linux-omarchy ]]; then
@@ -29,6 +33,24 @@ filter_aarch64_packages() {
         else
           echo "aarch64: excluding $package, which requires linux-omarchy (building $kernel)" >&2
         fi
+        ;;
+      linux-firmware)
+        if [[ $kernel == raytone-thor-linux || -n ${OMARCHY_THOR:-} ]]; then
+          # raytone-thor-firmware ships usr/lib/firmware/nvidia/tegra264/vic.bin,
+          # which linux-firmware-nvidia (20261124+) carries too; the Thor image
+          # takes the other linux-firmware splits and not the nvidia one. The
+          # list is also installed into the image for the installer's base delta.
+          echo "aarch64: replacing linux-firmware with its splits without linux-firmware-nvidia" >&2
+          grep -Ev '^[[:space:]]*(#|$)' "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/thor/linux-firmware-splits"
+        else
+          printf '%s\n' "$package"
+        fi
+        ;;
+      linux-firmware-nvidia)
+        # Jetson AGX Thor: the shared root/live lists swap linux-firmware for the
+        # splits without this one; the n1x and gb10 platform lists name it
+        # explicitly so the NVIDIA boards still get their GPU firmware.
+        printf '%s\n' "$package"
         ;;
       nvim)
         # Arch Linux ARM still ships Neovim under its previous name.

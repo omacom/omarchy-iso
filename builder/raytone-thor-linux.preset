@@ -1,0 +1,8 @@
+# mkinitcpio preset for the live raytone-thor-linux kernel (Jetson AGX Thor).
+
+PRESETS=('archiso')
+
+ALL_kver='/boot/vmlinuz-raytone-thor-linux'
+archiso_config='/etc/mkinitcpio.conf.d/archiso-thor.conf'
+
+archiso_image='/boot/initramfs-raytone-thor-linux.img'

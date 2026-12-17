@@ -116,6 +116,11 @@ elif [[ ${OMARCHY_KMSCON:-} != 1 || -n ${OMARCHY_KMSCON_SHELL:-} ]] && /usr/loca
   [[ ${OMARCHY_KMSCON:-} == 1 ]] || set_tokyo_night_colors
   echo "Autoinstall configuration found on cidata drive; skipping the configurator."
   export OMARCHY_UI_INTERACTIVE=no
+elif grep -qw 'omarchy.nokmscon=1' /proc/cmdline; then
+  # Jetson AGX Thor: troubleshooting entry; run the wizard on the kernel console
+  # when kmscon cannot be used (e.g. its screen stops repainting).
+  ./configurator && status=0 || status=$?
+  ((status == 0)) || exit "$status"
 elif [[ ${OMARCHY_KMSCON:-} == 1 ]]; then
   ./configurator && status=0 || status=$?
   ((status == 0)) || exit "$status"

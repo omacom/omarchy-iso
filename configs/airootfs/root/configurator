@@ -988,6 +988,13 @@ fi
 iso_kernel=$(cat /root/omarchy_kernel 2>/dev/null || true)
 detect_kernel() {
   if [[ $iso_arch == aarch64 ]]; then
+    # Jetson AGX Thor: the unified image installs the Thor port's L4T kernel on
+    # a Jetson AGX Thor and keeps the image kernel (linux-omarchy) elsewhere.
+    if [[ -f /usr/share/omarchy-iso/omarchy-hw-platform ]] &&
+      [[ $(/bin/bash -p /usr/share/omarchy-iso/omarchy-hw-platform 2>/dev/null) == aarch64-thor ]]; then
+      echo "raytone-thor-linux"
+      return
+    fi
     echo "$iso_kernel"
   elif lspci -nn 2>/dev/null | grep -q "106b:180[12]"; then
     echo "linux-t2"

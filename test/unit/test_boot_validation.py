@@ -74,6 +74,15 @@ class BootValidationTest(unittest.TestCase):
         self.disable_uki()
         phases.validate_boot(self.ctx)
 
+    def test_unencrypted_install_boots_without_cryptdevice(self):
+        self.disable_uki()
+        self.write("boot/limine.conf", LINUX_ENTRY.replace("cryptdevice=UUID=test:root ", ""))
+        self.write("etc/kernel/cmdline", "root=UUID=test rw\n")
+        with self.assertRaisesRegex(RuntimeError, "cryptdevice="):
+            phases.validate_boot(self.ctx)
+        self.ctx.encrypt = False
+        phases.validate_boot(self.ctx)
+
     def test_default_uki_requires_nonempty_uki(self):
         uki = self.write("boot/EFI/Linux/omarchy_linux-aarch64.efi", "UKI")
         phases.validate_boot(self.ctx)

@@ -365,11 +365,17 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
   mapfile -t modes < <(install_mode_choices true false)
   FREE_SPACE=true PROVISION=false
   KEYBOARD_LABEL="English (US)" GUEST_USER=omarchy GUEST_PASSWORD=omarchy
-  picking=false selected=0 choice=""
+  picking=false selected=0 choice="" on_encryption=false encryption_answered=false
   type_text() { :; }
   capture_console() { :; }
-  wait_for_screen_any() { SCREEN_MATCHED="Language"; }
+  wait_for_screen_any() {
+    case $1 in
+      "Encrypt the disk") SCREEN_MATCHED=$1 on_encryption=true ;;
+      *) SCREEN_MATCHED="Language" ;;
+    esac
+  }
   wait_for_screen() {
+    $on_encryption && fail "the driver went on without answering the disk encryption step"
     case $1 in
       "installation mode") picking=true ;;
       "of free space")
@@ -378,6 +384,11 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
     esac
   }
   press() {
+    if $on_encryption; then
+      [[ $1 == ret ]] || fail "the disk encryption step was answered with $1, not Return for the encrypted default"
+      on_encryption=false encryption_answered=true
+      return 0
+    fi
     $picking || return 0
     case $1 in
       home) selected=0 ;;
@@ -386,6 +397,7 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
     esac
   }
   drive_configurator
+  $encryption_answered || fail "the driver never answered the disk encryption step"
 )
 echo "ok - the free-space wizard harness preserves the fixture's existing partitions"
 

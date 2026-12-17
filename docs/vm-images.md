@@ -4,7 +4,7 @@ VM images are for testing. Users download the release ISO from iso.omarchy.org.
 
 A VM image is Omarchy already installed, as one `.qcow2` file. There is an image of the edge channel, rebuilt every night, and an image of the latest release. Its first boot makes it a new machine, with a new machine ID and new SSH host keys. `vm-boot` and `snapshot=on` make every boot a first boot.
 
-The user is `omarchy` and the password is `omarchy`. SSH takes keys only. The disk is encrypted, as every Omarchy install is, with `omarchy` as its passphrase, and Passwordless Login is on, so it boots without asking. Every download has the same passphrase and key, so this encryption protects nothing: install from the ISO for a disk of your own.
+The user is `omarchy` and the password is `omarchy`. SSH takes keys only. The disk is encrypted, the installer's default, with `omarchy` as its passphrase, and Passwordless Login is on, so it boots without asking. Every download has the same passphrase and key, so this encryption protects nothing: install from the ISO for a disk of your own.
 
 ## Boot the image by itself
 

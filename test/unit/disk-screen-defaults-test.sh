@@ -107,7 +107,7 @@ step() { shown=true; }
 gum() { shown=true; printf '%s\n' "$CHOSEN"; }
 t() { printf '%s' "$1"; }
 get_disk_info() { printf '%s 1TB\n' "$1"; }
-findmnt() { echo "${BOOT_DISK:-}"; }
+findmnt() { [[ -n ${BOOT_DISK:-} ]] && echo "iso9660 $BOOT_DISK"; }
 get_root_disk() { printf '%s' "${BOOT_DISK:-}"; }
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
@@ -131,9 +131,9 @@ check "no disk but the boot medium ends the install, saying why" "3 disk.none" \
 # With img_loop, lsblk can't see the filesystem behind the live ISO.
 # Exercise the real parent walk before the one-disk shortcut runs.
 media_choice() (
-  local boot=$1 loop_id=$2
+  local boot=$1 loop_id=$2 fstype=${3:-iso9660}
   eval "$(awk '/^get_root_disk\(\) \{/,/^\}/' "$CONFIGURATOR")"
-  findmnt() { echo "$boot"; }
+  findmnt() { echo "$fstype $boot"; }
   readlink() {
     case "${!#}" in
       /dev/block/8:2) echo /dev/sda2 ;;
@@ -167,6 +167,15 @@ LSBLK_DISKS+=$'\n/dev/nvme0n1 disk 1000204886016 0 nvme'
 check "the other disk is the only target" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 8:2)"
 check "an unresolved loop stops selection" "disk.none" "$(media_choice /dev/loop0 '')"
 check "direct boot still excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/sda2 '')"
+
+LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
+for fs in nfs nfs4; do
+  check "$fs boot has no local disk to exclude" "/dev/nvme0n1 true" \
+    "$(media_choice server:/run/archiso/bootmnt '' "$fs")"
+done
+check "an unknown local source still stops selection" "disk.none" "$(media_choice /dev/missing '')"
+check "multiple mounts cannot hide a local source" "disk.none" \
+  "$(media_choice $'server:/export\niso9660 /dev/sda2' '' nfs)"
 
 echo "==> the configurator calls them"
 check "disk list from install_disk_candidates" "1" \

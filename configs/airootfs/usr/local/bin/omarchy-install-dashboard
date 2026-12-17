@@ -395,7 +395,8 @@ install_progress() {
     "Configuring Tailscale")      lo=990 hi=992  tau=2   ;;
     "Configuring DNS resolver")   lo=992 hi=994  tau=2   ;;
     "Running OEM setup")          lo=994 hi=996  tau=60  ;;
-    "Validating boot setup")      lo=996 hi=998  tau=5   ;;
+    "Running custom commands")    lo=996 hi=997  tau=30  ;;
+    "Validating boot setup")      lo=997 hi=998  tau=5   ;;
     "Creating factory snapshot")  lo=998 hi=1000 tau=5   ;;
     *)
       # Unknown names used to inherit a 1->99 sweep. Derive an even band from

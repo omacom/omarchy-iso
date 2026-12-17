@@ -85,6 +85,9 @@ report "a small disk reports its -24g folder" small-disk "" "OMARCHY_INTEGRATION
 report "the UKI variant reports its -uki folder" uki "" "OMARCHY_INTEGRATION_UKI=true" "-uki-luks-uki"
 report "a Limine install reports its -limine folder" uki-limine "" \
   "OMARCHY_INTEGRATION_UKI=true OMARCHY_INTEGRATION_BOOT_LOADER=limine" "-uki-limine-luks-uki-limine" "-uki-limine-luks-uki"
+report "the Dell XPS 16 variant reports its fake-hardware folder" dell-xps-16 "" \
+  "OMARCHY_INTEGRATION_FAKE_PCI=8086:b0ff:038000,8086:fffe:040380 OMARCHY_INTEGRATION_CPU_MODEL=qemu64 OMARCHY_INTEGRATION_CPU_FLAGS=+aes,+ssse3,+sse4.1,+sse4.2,+popcnt,vendor=GenuineIntel,family=6,model=204 OMARCHY_INTEGRATION_BATTERY=true OMARCHY_INTEGRATION_ACPI_HIDS=OVTI08F4 OMARCHY_INTEGRATION_SMBIOS='manufacturer=Dell Inc.,sku=0DBA'" \
+  "-dell-xps-16-luks-cpuaesssse3sse41sse42popcntvendorGenuineIntelfamily6model204"
 
 # A variant that runs no everyday boot (usb2-4g runs only noop) leaves no
 # -boot folder; the step still succeeds and reports the install.

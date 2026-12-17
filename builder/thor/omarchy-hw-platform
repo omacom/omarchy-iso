@@ -1,0 +1,11 @@
+#!/bin/bash
+# Jetson AGX Thor (T5000, Tegra264) ahead of the upstream detector.
+# Everything else delegates to the unmodified copy shipped next to this one.
+for source in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible; do
+  [[ -r $source ]] || continue
+  if tr '\0' '\n' <"$source" | grep -qx 'nvidia,tegra264'; then
+    echo aarch64-thor
+    exit 0
+  fi
+done
+exec /bin/bash -p /usr/share/omarchy-iso/omarchy-hw-platform-core "$@"

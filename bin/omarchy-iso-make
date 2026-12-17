@@ -8,6 +8,7 @@ LOCAL_PKGS_PATH=""
 OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
 SNAPDRAGON=""
 CIX=""
+THOR=""
 N1X_DEV_SSH_KEY=""
 PACKAGE_DIR=""
 OEM_CONFIG=""
@@ -41,6 +42,14 @@ while [[ $# -gt 0 ]]; do
     # linux-omarchy-cix with Orion early display handoff, CMA/clock boot
     # flags, and Mali firmware kept off the plain aarch64 image.
     CIX=1
+    OMARCHY_ARCH=aarch64
+    shift
+    ;;
+  --thor)
+    # Jetson AGX Thor: the aarch64 image for the T5000 (Tegra264). The port's
+    # L4T kernel and NVIDIA stack come from --package-dir's bundle as the
+    # [platform] repo, and the installer gets a thor platform package list.
+    THOR=1
     OMARCHY_ARCH=aarch64
     shift
     ;;
@@ -185,6 +194,18 @@ if [[ -n $SNAPDRAGON && -n $CIX ]]; then
   echo "Error: --snapdragon and --cix cannot be combined" >&2
   exit 1
 fi
+if [[ -n $THOR && $OMARCHY_ARCH != aarch64 ]]; then
+  echo "Error: --thor builds an aarch64 image" >&2
+  exit 1
+fi
+if [[ -n $THOR && ( -n $SNAPDRAGON || -n $CIX ) ]]; then
+  echo "Error: --thor cannot be combined with --snapdragon or --cix" >&2
+  exit 1
+fi
+if [[ -n $THOR && -n $LOCAL_OMARCHY_PATH ]]; then
+  echo "Error: --thor builds against the packaged Omarchy runtime; --local-source is not supported" >&2
+  exit 1
+fi
 
 if [[ -n $REHEARSAL ]]; then
   [[ -n $LOCAL_OMARCHY_PATH ]] || { echo "Error: --rehearsal builds from --local-source, which is missing" >&2; exit 1; }
@@ -262,6 +283,9 @@ OMARCHY_KERNEL=linux-omarchy
 if [[ -n $CIX ]]; then
   OMARCHY_KERNEL=linux-omarchy-cix
 fi
+# Jetson AGX Thor: it is one platform of a unified aarch64
+# image; the base kernel stays linux-omarchy and Thor's L4T kernel is a
+# second live entry and a per-platform target kernel (see build-iso.sh).
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   if [[ -n $PACKAGE_DIR ]]; then
     [[ -d $PACKAGE_DIR ]] || { echo "Error: package directory not found at $PACKAGE_DIR" >&2; exit 1; }
@@ -351,6 +375,7 @@ DOCKER_ARGS=(
   -e "OMARCHY_ARCH=$OMARCHY_ARCH"
   -e "OMARCHY_SNAPDRAGON=$SNAPDRAGON"
   -e "OMARCHY_CIX=$CIX"
+  -e "OMARCHY_THOR=$THOR"
   -e "OMARCHY_KERNEL=$OMARCHY_KERNEL"
   -e "OMARCHY_N1X_DEV_SSH=${N1X_DEV_SSH_KEY:+1}"
   # Optional overrides of the Omarchy package pair build-iso.sh installs, e.g.
@@ -434,7 +459,7 @@ iso_name=omarchy
 [[ ${OMARCHY_OEM_INSTALL:-} == "1" ]] && iso_name=omarchy-oem
 [[ -n $PRESET ]] && iso_name=$iso_name-$PRESET
 latest_iso=$(\ls -t "$BUILD_RELEASE_PATH"/"$iso_name"-*.iso | head -n1)
-iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${CIX:+-cix}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
+iso_ref="${latest_iso%.*}${SNAPDRAGON:+-snapdragon}${CIX:+-cix}${THOR:+-thor}${N1X_DEV_SSH_KEY:+-devssh}${OMARCHY_FAST_COMPRESSION:+-fast}-$OMARCHY_ISO_REF.iso"
 mv -f "$latest_iso" "$iso_ref"
 rm -f "$iso_ref.sha256" "$iso_ref.buildinfo"
 

@@ -3,6 +3,7 @@
 configure_archiso_aarch64_mkinitcpio() {
   local config=$1
   local cix=${2:-}
+  local thor=${3:-}
   local hook hook_body hook_line modules_line replacement
   local -a filtered_hooks=() hook_lines=() hooks=() module_lines=() modules=()
   local -a early_input_modules=(
@@ -52,6 +53,14 @@ configure_archiso_aarch64_mkinitcpio() {
   # The SD card's controller is the SoC's own.
   local -a raspberry_pi_5_platform_modules=(
     rp1_pci? clk-rp1? pinctrl-rp1? sdhci-brcmstb?
+  )
+  # Jetson AGX Thor: its L4T kernel builds USB storage,
+  # xHCI, ext4 and squashfs in; these are the optional drivers the live
+  # initramfs may need to find the stick and read the medium. The ? suffix
+  # lets a kernel without one build.
+  local -a thor_platform_modules=(
+    uas? nvme? pcie_tegra264? phy_tegra194_p2u? xhci_tegra? tegra-ehci?
+    i2c_tegra? i2c_hid? i2c_hid_acpi? hid_generic? hid_multitouch?
   )
   local -i memdisk_count=0 microcode_count=0 plymouth_count=0
 
@@ -111,7 +120,9 @@ configure_archiso_aarch64_mkinitcpio() {
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.
-  if [[ -n $cix ]]; then
+  if [[ -n $thor ]]; then
+    modules+=("${thor_platform_modules[@]}")
+  elif [[ -n $cix ]]; then
     modules+=("${early_input_modules[@]}")
   else
     modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}" "${raspberry_pi_5_platform_modules[@]}")

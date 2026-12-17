@@ -1,0 +1,216 @@
+#!/bin/bash
+# Export an Omarchy Cloud raw disk image into multi-cloud formats
+# (qcow2, raw.zst, gcp, vhd) with .sha256 sidecars and optional GPG signing.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-cloud-export [OPTIONS] <image.raw>
+
+Supported formats (UEFI GPT cloud images):
+  qcow2    Compressed QCOW2 (OpenStack, OVH, Proxmox OVMF, Hetzner ARM64)
+  raw.zst  Zstandard-compressed raw image (Hetzner ARM64, archive/custom upload)
+  gcp      GNU oldgnu sparse tar.gz with 1 GiB-aligned disk.raw (GCP)
+  vhd      Fixed-size 1 MiB-aligned VHD (Microsoft Azure Gen 2)
+
+Options:
+  --formats LIST          Comma-separated formats (default: qcow2,raw.zst,gcp,vhd; or "all")
+  --output-dir, -o DIR    Output directory (default: directory of <image.raw>)
+  --sign                  Sign emitted artifacts with bin/omarchy-iso-sign (.sig)
+  --compression-level N   Zstd compression level 1-19 for raw.zst (default: 15)
+  --fast                  Fast zstd compression (level 3)
+  --skip-verify           Skip .buildinfo/.sha256 checksum verification of input raw image
+  --dry-run               Print planned export commands without writing files
+  -h, --help              Show this help message
+EOF
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+read_buildinfo_key() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"; }
+
+relocate_backup_gpt() {
+  local img="$1" magic
+  magic=$(dd if="$img" bs=1 skip=512 count=8 2>/dev/null | tr -d '\0' || true)
+  [[ $magic == "EFI PART" ]] || return 0
+  if command -v sgdisk >/dev/null 2>&1; then
+    sgdisk -e "$img" >/dev/null || die "sgdisk failed to relocate backup GPT on $img"
+    sgdisk -v "$img" >/dev/null || die "sgdisk failed to verify backup GPT on $img"
+  elif command -v sfdisk >/dev/null 2>&1; then
+    sfdisk --relocate gpt-bak-std "$img" >/dev/null || die "sfdisk failed to relocate backup GPT on $img"
+    sfdisk --verify "$img" >/dev/null || die "sfdisk failed to verify backup GPT on $img"
+  else
+    die "neither sgdisk nor sfdisk is available; cannot relocate backup GPT header on $img"
+  fi
+}
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SIGN_SCRIPT="$SCRIPT_DIR/omarchy-iso-sign"
+
+FORMATS_ARG="qcow2,raw.zst,gcp,vhd"
+OUTPUT_DIR=""
+SIGN=0
+ZSTD_LEVEL=15
+SKIP_VERIFY=0
+DRY_RUN=0
+INPUT_RAW=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --formats) [[ $# -ge 2 && -n ${2:-} ]] || die "--formats requires a list"; FORMATS_ARG="$2"; shift 2 ;;
+  --output-dir|-o) [[ $# -ge 2 && -n ${2:-} ]] || die "$1 requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
+  --sign) SIGN=1; shift ;;
+  --compression-level) [[ $# -ge 2 && ${2:-} =~ ^[0-9]+$ ]] || die "--compression-level requires 1-19"; ZSTD_LEVEL="$2"; shift 2 ;;
+  --fast) ZSTD_LEVEL=3; shift ;;
+  --skip-verify) SKIP_VERIFY=1; shift ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "unknown option: $1 (use --help for usage)" ;;
+  *) [[ -z $INPUT_RAW ]] || die "unexpected extra argument: $1"; INPUT_RAW="$1"; shift ;;
+  esac
+done
+
+[[ -n $INPUT_RAW ]] || { usage >&2; exit 1; }
+[[ -f $INPUT_RAW ]] || die "input raw image not found: $INPUT_RAW"
+ZSTD_LEVEL=$((10#$ZSTD_LEVEL))
+(( ZSTD_LEVEL >= 1 && ZSTD_LEVEL <= 19 )) || die "--compression-level must be 1-19"
+
+INPUT_RAW=$(realpath "$INPUT_RAW")
+INPUT_DIR=$(dirname -- "$INPUT_RAW")
+INPUT_BASE=$(basename -- "$INPUT_RAW")
+STEM="${INPUT_BASE%.raw}"
+[[ -z $OUTPUT_DIR ]] && OUTPUT_DIR="$INPUT_DIR"
+
+[[ $FORMATS_ARG == "all" ]] && FORMATS_ARG="qcow2,raw.zst,gcp,vhd"
+IFS=',' read -r -a raw_formats <<<"$FORMATS_ARG"
+FORMATS=()
+for fmt in "${raw_formats[@]}"; do
+  fmt="${fmt// /}"
+  [[ -n $fmt ]] || continue
+  case "$fmt" in qcow2|raw.zst|gcp|vhd) ;; *) die "unsupported format: $fmt" ;; esac
+  [[ " ${FORMATS[*]} " == *" $fmt "* ]] || FORMATS+=("$fmt")
+done
+(( ${#FORMATS[@]} > 0 )) || die "no export formats specified"
+
+RAW_SIZE=$(stat -c '%s' "$INPUT_RAW")
+MIB=$((1024 * 1024))
+GIB=$((1024 * 1024 * 1024))
+VHD_ALIGNED=$(( ((RAW_SIZE + MIB - 1) / MIB) * MIB )); (( VHD_ALIGNED == 0 )) && VHD_ALIGNED=$MIB
+GCP_ALIGNED=$(( ((RAW_SIZE + GIB - 1) / GIB) * GIB )); (( GCP_ALIGNED == 0 )) && GCP_ALIGNED=$GIB
+
+out_path_for() {
+  case "$1" in
+  qcow2)   echo "$OUTPUT_DIR/$STEM.qcow2" ;;
+  raw.zst) echo "$OUTPUT_DIR/$STEM.raw.zst" ;;
+  gcp)     echo "$OUTPUT_DIR/$STEM-gcp.tar.gz" ;;
+  vhd)     echo "$OUTPUT_DIR/$STEM.vhd" ;;
+  esac
+}
+
+if (( DRY_RUN == 1 )); then
+  echo "[dry-run] Exporting $INPUT_RAW ($RAW_SIZE bytes) -> $OUTPUT_DIR (${FORMATS[*]})"
+  for fmt in "${FORMATS[@]}"; do
+    out=$(out_path_for "$fmt")
+    case "$fmt" in
+    qcow2)   echo "  qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 $INPUT_RAW $out" ;;
+    raw.zst) echo "  zstd -T0 -f -$ZSTD_LEVEL -o $out $INPUT_RAW" ;;
+    gcp)     echo "  tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf $out -C <stage> disk.raw" ;;
+    vhd)     echo "  qemu-img convert -f raw -O vpc -o subformat=fixed,force_size <aligned_raw> $out" ;;
+    esac
+  done
+  (( SIGN == 1 )) && echo "  $SIGN_SCRIPT <artifacts...>"
+  exit 0
+fi
+
+require_cmd sha256sum
+for fmt in "${FORMATS[@]}"; do
+  case "$fmt" in
+  qcow2|vhd) require_cmd qemu-img ;;
+  raw.zst)   require_cmd zstd ;;
+  gcp)       require_cmd tar ;;
+  esac
+done
+(( SIGN == 1 )) && { [[ -x $SIGN_SCRIPT ]] || die "signing helper not found: $SIGN_SCRIPT"; }
+
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR=$(realpath "$OUTPUT_DIR")
+
+# Verify source image SHA-256 against .buildinfo / .sha256 sidecars.
+if (( SKIP_VERIFY == 0 )); then
+  bi_sha="" sc_sha=""
+  [[ -f "$INPUT_RAW.buildinfo" ]] && bi_sha=$(read_buildinfo_key "$INPUT_RAW.buildinfo" sha256)
+  [[ -f "$INPUT_RAW.sha256" ]] && sc_sha=$(awk '{print $1; exit}' "$INPUT_RAW.sha256")
+  if [[ -n $bi_sha && -n $sc_sha && ${bi_sha,,} != "${sc_sha,,}" ]]; then
+    die "conflicting checksums in $INPUT_RAW.buildinfo and $INPUT_RAW.sha256"
+  fi
+  expected="${bi_sha:-$sc_sha}"
+  [[ -n $expected ]] || die "no SHA-256 sidecar found alongside $INPUT_RAW (or pass --skip-verify)"
+  actual=$(sha256sum "$INPUT_RAW"); actual=${actual%% *}
+  [[ ${expected,,} == "${actual,,}" ]] || die "checksum mismatch for $INPUT_RAW: expected $expected, got $actual"
+fi
+
+if [[ -f "$INPUT_RAW.buildinfo" && $OUTPUT_DIR != "$INPUT_DIR" ]]; then
+  cp -f "$INPUT_RAW.buildinfo" "$OUTPUT_DIR/$INPUT_BASE.buildinfo"
+fi
+
+WORK_DIR=$(mktemp -d "$OUTPUT_DIR/.omarchy-cloud-export.XXXXXX")
+CURRENT_TMP=""
+trap '[[ -n $CURRENT_TMP ]] && rm -f "$CURRENT_TMP"; rm -rf "$WORK_DIR"' EXIT
+
+ARTIFACTS=()
+for fmt in "${FORMATS[@]}"; do
+  out=$(out_path_for "$fmt")
+  tmp="$out.tmp.$$"
+  CURRENT_TMP="$tmp"
+  rm -f "$tmp"
+
+  case "$fmt" in
+  qcow2)
+    echo "Exporting qcow2: $out"
+    qemu-img convert -f raw -O qcow2 -c -o compat=1.1,cluster_size=65536 "$INPUT_RAW" "$tmp"
+    ;;
+  raw.zst)
+    echo "Exporting raw.zst (level $ZSTD_LEVEL): $out"
+    zstd -T0 -f "-$ZSTD_LEVEL" -o "$tmp" "$INPUT_RAW"
+    ;;
+  gcp)
+    echo "Exporting gcp (oldgnu sparse disk.raw): $out"
+    stage="$WORK_DIR/gcp"
+    rm -rf "$stage" && mkdir -p "$stage"
+    if (( RAW_SIZE == GCP_ALIGNED )); then
+      ln "$INPUT_RAW" "$stage/disk.raw" 2>/dev/null || cp --reflink=auto --sparse=always "$INPUT_RAW" "$stage/disk.raw"
+    else
+      cp --reflink=auto --sparse=always "$INPUT_RAW" "$stage/disk.raw"
+      truncate -s "$GCP_ALIGNED" "$stage/disk.raw"
+      relocate_backup_gpt "$stage/disk.raw"
+    fi
+    tar --format=oldgnu --owner=0 --group=0 --numeric-owner -Sczf "$tmp" -C "$stage" disk.raw
+    rm -rf "$stage"
+    ;;
+  vhd)
+    echo "Exporting vhd (Azure fixed 1 MiB-aligned): $out"
+    vhd_src="$INPUT_RAW"
+    if (( RAW_SIZE != VHD_ALIGNED )); then
+      vhd_src="$WORK_DIR/vhd-aligned.raw"
+      cp --reflink=auto --sparse=always "$INPUT_RAW" "$vhd_src"
+      truncate -s "$VHD_ALIGNED" "$vhd_src"
+      relocate_backup_gpt "$vhd_src"
+    fi
+    qemu-img convert -f raw -O vpc -o subformat=fixed,force_size "$vhd_src" "$tmp"
+    [[ $vhd_src != "$INPUT_RAW" ]] && rm -f "$vhd_src"
+    vhd_bytes=$(stat -c '%s' "$tmp")
+    (( vhd_bytes >= MIB + 512 && (vhd_bytes - 512) % MIB == 0 )) || die "generated VHD is not 1 MiB aligned + 512-byte footer"
+    ;;
+  esac
+
+  mv -f "$tmp" "$out"
+  CURRENT_TMP=""
+  sum=$(sha256sum "$out"); sum=${sum%% *}
+  printf '%s  %s\n' "$sum" "${out##*/}" >"$out.sha256"
+  ARTIFACTS+=("$out")
+done
+
+if (( SIGN == 1 )); then
+  "$SIGN_SCRIPT" "${ARTIFACTS[@]}"
+fi

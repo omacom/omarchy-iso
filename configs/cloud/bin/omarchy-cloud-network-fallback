@@ -1,0 +1,95 @@
+#!/bin/bash
+# Generate a runtime primary-NIC-only DHCP fallback for systemd-networkd ONLY
+# when cloud-init-local has not rendered any 10-cloud-init-*.network file.
+
+set -euo pipefail
+
+ROOT="${OMARCHY_CLOUD_ROOT:-}"
+RUNTIME_DIR="${ROOT}/run/systemd/network"
+FALLBACK_FILE="${RUNTIME_DIR}/20-cloud-dhcp.network"
+LOCK_FILE="${RUNTIME_DIR}/.20-cloud-dhcp.lock"
+SYS_NET="${OMARCHY_CLOUD_SYS_NET:-/sys/class/net}"
+NIC_WAIT_SEC="${OMARCHY_CLOUD_NIC_WAIT_SEC:-10}"
+HOTPLUG_IFACE=""
+
+[[ ${1:-} == "--hotplug-interface" ]] && { HOTPLUG_IFACE="${2:-}"; [[ -n $HOTPLUG_IFACE ]] || exit 0; }
+
+has_ci_network() {
+  local files=()
+  shopt -s nullglob
+  files=("${ROOT}/etc/systemd/network/10-cloud-init-"*.network "${ROOT}/run/systemd/network/10-cloud-init-"*.network)
+  shopt -u nullglob
+  (( ${#files[@]} > 0 ))
+}
+
+is_eligible() {
+  local iface="$1" dev="${SYS_NET}/$1"
+  case "$iface" in lo|docker*|br-*|veth*|virbr*|tailscale*|wg*|tun*|tap*) return 1 ;; esac
+  [[ -d $dev && -e "$dev/device" && -r "$dev/type" && $(<"$dev/type") == "1" ]]
+}
+
+find_primary() {
+  local dev iface idx best_idx=2147483647 best=""
+  [[ -d $SYS_NET ]] || return 1
+  for dev in "$SYS_NET"/*; do
+    [[ -d $dev ]] || continue
+    iface="${dev##*/}"
+    is_eligible "$iface" && [[ -r "$dev/ifindex" ]] || continue
+    idx=$(<"$dev/ifindex")
+    [[ $idx =~ ^[0-9]+$ ]] && (( idx < best_idx )) && { best_idx=$idx; best="$iface"; }
+  done
+  [[ -n $best ]] && printf '%s\n' "$best"
+}
+
+write_fallback() {
+  local iface="$1" tmp="${FALLBACK_FILE}.tmp.$$"
+  mkdir -p "$RUNTIME_DIR"
+  cat >"$tmp" <<EOF
+[Match]
+Type=ether
+Name=${iface}
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=yes
+UseDomains=yes
+UseMTU=yes
+RouteMetric=1024
+
+[IPv6AcceptRA]
+UseDNS=yes
+EOF
+  chmod 0644 "$tmp" && mv -f "$tmp" "$FALLBACK_FILE"
+}
+
+mkdir -p "$RUNTIME_DIR"
+
+if [[ -n $HOTPLUG_IFACE ]]; then
+  exec 9>"$LOCK_FILE"; flock 9
+  has_ci_network && { rm -f "$FALLBACK_FILE"; exit 0; }
+  [[ -f $FALLBACK_FILE ]] && exit 0
+  if is_eligible "$HOTPLUG_IFACE"; then
+    chosen=$(find_primary || printf '%s\n' "$HOTPLUG_IFACE")
+    write_fallback "$chosen"
+    [[ -z $ROOT && -d /run/systemd/system ]] && command -v networkctl >/dev/null 2>&1 && { networkctl reload >/dev/null 2>&1 || true; }
+  fi
+  exit 0
+fi
+
+[[ -z $ROOT && -d /run/udev ]] && command -v udevadm >/dev/null 2>&1 && { udevadm settle --timeout=5 2>/dev/null || true; }
+deadline=$(( SECONDS + NIC_WAIT_SEC ))
+while ! has_ci_network && ! find_primary >/dev/null; do
+  (( SECONDS >= deadline )) && break
+  sleep 0.25
+done
+
+exec 9>"$LOCK_FILE"; flock 9
+has_ci_network && { rm -f "$FALLBACK_FILE"; exit 0; }
+if primary=$(find_primary); then
+  write_fallback "$primary"
+else
+  echo "Warning: no eligible Ethernet NIC within ${NIC_WAIT_SEC}s; deferring to udev hotplug" >&2
+fi

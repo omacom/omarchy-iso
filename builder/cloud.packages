@@ -1,0 +1,150 @@
+# Omarchy Cloud Image package list (generic Layer-1 image).
+#
+# Ships the Omarchy Cloud CLI, Wayland/Cloud UX, and developer runtime
+# package set for headless UEFI cloud VMs (AWS EC2, GCP, Azure Gen 2, Hetzner
+# Cloud ARM64, OVH/OpenStack, Proxmox OVMF, QEMU/KVM) on x86_64 and aarch64.
+#
+# Physical-hardware and heavy desktop/office packages (linux-firmware, bluez*,
+# cups*, libreoffice-fresh, obsidian, fcitx5*, localsend, superwhisper-bin,
+# omarchy-local-ai, standalone Omarchy GUI apps, etc.) are intentionally omitted
+# from this manifest; desktop-only services (greetd, NetworkManager, bluetooth,
+# cups, avahi-daemon, ufw) are also disabled at build time even if any package
+# is pulled transitively by the upstream omarchy runtime package.
+#   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), browser
+#     (google-chrome on x86_64, chromium on aarch64), Omarchy runtime
+#     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or
+#     omarchy-settings-dev) are added by builder/build-cloud-image.sh.
+
+# Core OS, filesystems, partition growth, and UEFI tooling
+base
+base-devel
+sudo
+mkinitcpio
+efibootmgr
+dosfstools
+e2fsprogs
+btrfs-progs
+gptfdisk
+parted
+zram-generator
+
+# Cloud provisioning, networking, SSH, firewall, and Tailscale
+cloud-init
+cloud-guest-utils
+# Explicit DHCP client for cloud-init early datasources (Azure, Hetzner)
+dhcpcd
+openssh
+tailscale
+ufw
+ufw-docker
+ca-certificates
+curl
+wget
+rsync
+socat
+iproute2
+iputils
+bind
+inetutils
+whois
+qemu-guest-agent
+polkit
+dbus-broker
+dbus-broker-units
+
+# Omarchy Cloud headless compositor, portals, keyring, fonts, and gliff stack
+omarchy-keyring
+omarchy-boot-systemd
+omarchy-tiny-background
+omarchy-tiny-launcher
+omarchy-tiny-status
+omarchy-hyprland-titlebars
+gliff
+hyprland
+hyprland-guiutils
+hyprland-preview-share-picker
+hyprpicker
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+qt6-wayland
+qt6-imageformats
+gnome-keyring
+libsecret
+gnome-themes-extra
+mesa
+seatd
+vulkan-swrast
+ffmpeg
+imagemagick
+foot
+wl-clipboard
+grim
+slurp
+wtype
+adwaita-cursors
+fontconfig
+noto-fonts
+noto-fonts-cjk-vf
+noto-fonts-emoji
+maplemono-nf-cn-basic
+terminus-font
+ttf-jetbrains-mono-nerd-basic
+woff2-font-awesome
+xdg-terminal-exec
+xdg-user-dirs
+lua51
+luarocks
+python
+
+# Stock Omarchy Cloud CLI & ergonomics
+bash-completion
+git
+jq
+gum
+less
+man-db
+neovim
+omarchy-nvim
+tree-sitter-cli
+ripgrep
+fd
+fzf
+bat
+eza
+btop
+fastfetch
+inxi
+tldr
+plocate
+tobi-try
+usage
+tmux
+lazygit
+starship
+zoxide
+unzip
+inotify-tools
+pacman-contrib
+expac
+yay
+herdr
+qrencode
+zbar
+yt-dlp
+disktree-bin
+mise-bin
+
+# Developer runtimes, libraries, containers, and coding agents
+cmake
+nodejs
+ruby
+uv
+libyaml
+libvips
+mariadb-libs
+postgresql-libs
+playwright-cli
+pi-coding-agent
+docker
+docker-buildx
+docker-compose

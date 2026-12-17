@@ -1,0 +1,411 @@
+#!/bin/bash
+# Publish an Omarchy Cloud raw disk image as an AWS EC2 AMI with UEFI boot,
+# ENA networking, and IMDSv2 required via S3 + ec2 import-snapshot.
+
+set -euo pipefail
+shopt -s inherit_errexit
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-cloud-publish-aws --s3-bucket <bucket> [OPTIONS] <image.raw>
+
+Publish an Omarchy Cloud raw disk image as an AWS EC2 AMI (UEFI, ENA, IMDSv2).
+
+Options:
+  --s3-bucket BUCKET      S3 bucket for staging the raw disk image [required]
+  --s3-prefix PREFIX      S3 key prefix (default: omarchy-cloud-imports)
+  --keep-s3-object        Keep staged S3 object after import completes
+  --region REGION         Primary AWS Region (default: AWS_REGION or profile config)
+  --profile PROFILE       AWS CLI profile name (default: AWS_PROFILE)
+  --arch ARCH             Architecture: x86_64, aarch64, or arm64 (auto-detected)
+  --version VERSION       Omarchy version tag (auto-detected from .buildinfo or filename)
+  --channel CHANNEL       Release channel tag (default: .buildinfo or stable)
+  --name NAME             AMI name (default: omarchy-cloud-<ver>-<aws_arch>)
+  --description TEXT      AMI description
+  --volume-size GIB       Root EBS volume size in GiB (default: ceil(image size))
+  --volume-type TYPE      Root EBS volume type (default: gp3)
+  --encrypted             Encrypt the EBS snapshot (incompatible with --public)
+  --kms-key-arn ARN       Customer-managed KMS key ARN (requires --encrypted; no --copy-regions)
+  --copy-regions LIST     Comma-separated target Regions for ec2 copy-image
+  --no-wait-copies        Do not wait for copied AMIs (incompatible with --public)
+  --public                Grant public launch permission after all copies are available
+  --import-timeout SEC    Max seconds to wait for import-snapshot (default: 3600)
+  --wait-timeout SEC      Max seconds to wait for AMI availability (default: 3600)
+  --skip-verify           Skip .buildinfo/.sha256 checksum & arch verification
+  --dry-run               Validate and print planned AWS CLI commands without executing
+  -h, --help              Show this help message
+EOF
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+read_buildinfo_key() { awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$1"; }
+
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+PROFILE="${AWS_PROFILE:-}"
+S3_BUCKET=""
+S3_PREFIX="omarchy-cloud-imports"
+KEEP_S3_OBJECT=0
+ARCH_OVERRIDE=""
+VERSION_OVERRIDE=""
+CHANNEL_OVERRIDE=""
+AMI_NAME=""
+AMI_DESC=""
+VOLUME_SIZE_GIB=""
+VOLUME_TYPE="gp3"
+ENCRYPTED=0
+KMS_KEY_ARN=""
+COPY_REGIONS_ARG=""
+WAIT_COPIES=1
+PUBLIC=0
+IMPORT_TIMEOUT=3600
+WAIT_TIMEOUT=3600
+SKIP_VERIFY=0
+DRY_RUN=0
+INPUT_RAW=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --s3-bucket) [[ $# -ge 2 && -n ${2:-} ]] || die "--s3-bucket requires a bucket"; S3_BUCKET="${2#s3://}"; S3_BUCKET="${S3_BUCKET%/}"; shift 2 ;;
+  --s3-prefix) [[ $# -ge 2 && -n ${2:-} ]] || die "--s3-prefix requires a prefix"; S3_PREFIX="${2#/}"; S3_PREFIX="${S3_PREFIX%/}"; shift 2 ;;
+  --keep-s3-object) KEEP_S3_OBJECT=1; shift ;;
+  --region) [[ $# -ge 2 && -n ${2:-} ]] || die "--region requires a value"; REGION="$2"; shift 2 ;;
+  --profile) [[ $# -ge 2 && -n ${2:-} ]] || die "--profile requires a value"; PROFILE="$2"; shift 2 ;;
+  --arch) [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires a value"; ARCH_OVERRIDE="$2"; shift 2 ;;
+  --version) [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"; VERSION_OVERRIDE="$2"; shift 2 ;;
+  --channel) [[ $# -ge 2 && -n ${2:-} ]] || die "--channel requires a value"; CHANNEL_OVERRIDE="$2"; shift 2 ;;
+  --name) [[ $# -ge 2 && -n ${2:-} ]] || die "--name requires a value"; AMI_NAME="$2"; shift 2 ;;
+  --description) [[ $# -ge 2 && -n ${2:-} ]] || die "--description requires a value"; AMI_DESC="$2"; shift 2 ;;
+  --volume-size) [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--volume-size requires a positive integer"; VOLUME_SIZE_GIB="$2"; shift 2 ;;
+  --volume-type) [[ $# -ge 2 && -n ${2:-} ]] || die "--volume-type requires a value"; VOLUME_TYPE="$2"; shift 2 ;;
+  --encrypted) ENCRYPTED=1; shift ;;
+  --kms-key-arn) [[ $# -ge 2 && -n ${2:-} ]] || die "--kms-key-arn requires a value"; KMS_KEY_ARN="$2"; shift 2 ;;
+  --copy-regions) [[ $# -ge 2 && -n ${2:-} ]] || die "--copy-regions requires a comma-separated list"; COPY_REGIONS_ARG="$2"; shift 2 ;;
+  --no-wait-copies) WAIT_COPIES=0; shift ;;
+  --public) PUBLIC=1; shift ;;
+  --import-timeout) [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--import-timeout requires positive seconds"; IMPORT_TIMEOUT="$2"; shift 2 ;;
+  --wait-timeout) [[ $# -ge 2 && ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--wait-timeout requires positive seconds"; WAIT_TIMEOUT="$2"; shift 2 ;;
+  --skip-verify) SKIP_VERIFY=1; shift ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  -*) die "unknown option: $1 (use --help for usage)" ;;
+  *) [[ -z $INPUT_RAW ]] || die "unexpected extra argument: $1"; INPUT_RAW="$1"; shift ;;
+  esac
+done
+
+[[ -n $INPUT_RAW ]] || { usage >&2; exit 1; }
+[[ -f $INPUT_RAW ]] || die "input raw image not found: $INPUT_RAW"
+[[ -n $S3_BUCKET && $S3_BUCKET != */* ]] || die "--s3-bucket is required (pass bucket name only; use --s3-prefix for key prefix)"
+(( PUBLIC == 1 && ENCRYPTED == 1 )) && die "--public cannot be combined with --encrypted (AWS forbids public AMIs backed by encrypted snapshots)"
+[[ -n $KMS_KEY_ARN ]] && (( ENCRYPTED == 0 )) && die "--kms-key-arn requires --encrypted"
+
+INPUT_RAW=$(realpath "$INPUT_RAW")
+INPUT_BASE=$(basename -- "$INPUT_RAW")
+STEM="${INPUT_BASE%.raw}"
+
+BUILDINFO_FILE="$INPUT_RAW.buildinfo"
+VERSION="" ARCH="" BUILDINFO_ARCH="" CHANNEL="" COMMIT="" BUILDINFO_SHA256=""
+if [[ -f $BUILDINFO_FILE ]]; then
+  VERSION=$(read_buildinfo_key "$BUILDINFO_FILE" version)
+  BUILDINFO_ARCH=$(read_buildinfo_key "$BUILDINFO_FILE" arch)
+  ARCH="$BUILDINFO_ARCH"
+  CHANNEL=$(read_buildinfo_key "$BUILDINFO_FILE" channel)
+  COMMIT=$(read_buildinfo_key "$BUILDINFO_FILE" commit)
+  BUILDINFO_SHA256=$(read_buildinfo_key "$BUILDINFO_FILE" sha256)
+fi
+
+if [[ -z $ARCH ]]; then
+  case "$STEM" in
+  *-x86_64) ARCH="x86_64" ;;
+  *-aarch64|*-arm64) ARCH="aarch64" ;;
+  esac
+fi
+if [[ -z $VERSION && $STEM =~ ^omarchy-cloud-(.+)-(x86_64|aarch64|arm64)$ ]]; then
+  VERSION="${BASH_REMATCH[1]}"
+fi
+
+[[ -n $ARCH_OVERRIDE ]] && ARCH="$ARCH_OVERRIDE"
+[[ -n $VERSION_OVERRIDE ]] && VERSION="$VERSION_OVERRIDE"
+[[ -n $CHANNEL_OVERRIDE ]] && CHANNEL="$CHANNEL_OVERRIDE"
+
+case "$ARCH" in
+x86_64)        CANONICAL_ARCH="x86_64";  AWS_ARCH="x86_64" ;;
+aarch64|arm64) CANONICAL_ARCH="aarch64"; AWS_ARCH="arm64" ;;
+*) die "could not determine architecture; pass --arch x86_64 or --arch aarch64" ;;
+esac
+
+if (( SKIP_VERIFY == 0 )) && [[ -n $BUILDINFO_ARCH ]]; then
+  bi_canon="$BUILDINFO_ARCH"; [[ $bi_canon == arm64 ]] && bi_canon="aarch64"
+  [[ $bi_canon == "$CANONICAL_ARCH" ]] || die "--arch '$CANONICAL_ARCH' conflicts with $BUILDINFO_FILE (arch=$BUILDINFO_ARCH); pass --skip-verify to override"
+fi
+
+[[ -n $VERSION ]] || VERSION=$(date -u +%Y.%m.%d)
+if [[ -z $CHANNEL ]]; then
+  case "$VERSION" in *-edge) CHANNEL="edge" ;; *-rc*) CHANNEL="rc" ;; *) CHANNEL="stable" ;; esac
+fi
+
+if [[ -z $REGION ]] && command -v aws >/dev/null 2>&1; then
+  cfg_args=(configure get region)
+  [[ -n $PROFILE ]] && cfg_args=(--profile "$PROFILE" "${cfg_args[@]}")
+  REGION=$(aws "${cfg_args[@]}" 2>/dev/null || true)
+fi
+[[ -n $REGION ]] || die "AWS Region is required; pass --region or set AWS_REGION"
+
+COPY_REGIONS=()
+if [[ -n $COPY_REGIONS_ARG ]]; then
+  IFS=',' read -r -a raw_regions <<<"$COPY_REGIONS_ARG"
+  for r in "${raw_regions[@]}"; do
+    r="${r// /}"
+    [[ -n $r && $r != "$REGION" ]] || continue
+    [[ " ${COPY_REGIONS[*]} " == *" $r "* ]] || COPY_REGIONS+=("$r")
+  done
+fi
+[[ -n $KMS_KEY_ARN ]] && (( ${#COPY_REGIONS[@]} > 0 )) && die "--kms-key-arn cannot be combined with --copy-regions (KMS keys are Region-scoped)"
+(( PUBLIC == 1 && WAIT_COPIES == 0 && ${#COPY_REGIONS[@]} > 0 )) && die "--public cannot be combined with --no-wait-copies"
+
+RAW_SIZE=$(stat -c '%s' "$INPUT_RAW")
+GIB=$((1024 * 1024 * 1024))
+MIN_VOLUME_GIB=$(( (RAW_SIZE + GIB - 1) / GIB ))
+(( MIN_VOLUME_GIB < 1 )) && MIN_VOLUME_GIB=1
+[[ -z $VOLUME_SIZE_GIB ]] && VOLUME_SIZE_GIB="$MIN_VOLUME_GIB"
+(( VOLUME_SIZE_GIB >= MIN_VOLUME_GIB )) || die "--volume-size ($VOLUME_SIZE_GIB GiB) is smaller than image size ($MIN_VOLUME_GIB GiB)"
+
+[[ -z $AMI_NAME ]] && AMI_NAME="omarchy-cloud-${VERSION}-${AWS_ARCH}"
+[[ -z $AMI_DESC ]] && AMI_DESC="Omarchy Cloud ${VERSION} (${CANONICAL_ARCH}, ${CHANNEL}, UEFI, ENA, IMDSv2)"
+(( ${#AMI_NAME} >= 3 && ${#AMI_NAME} <= 128 )) || die "AMI name must be 3-128 characters: $AMI_NAME"
+
+RUN_ID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || printf '%s-%s' "$$" "$RANDOM")
+S3_KEY="${S3_PREFIX}/${STEM}-$(date -u +%Y%m%dT%H%M%SZ)-${RUN_ID}.raw"
+
+aws_cmd() {
+  local r="$1"; shift
+  local cmd=(aws --no-cli-pager --region "$r")
+  [[ -n $PROFILE ]] && cmd+=(--profile "$PROFILE")
+  "${cmd[@]}" "$@"
+}
+
+if (( DRY_RUN == 1 )); then
+  cat <<EOF
+[dry-run] AWS AMI publish plan:
+  Image:        $INPUT_RAW (${RAW_SIZE} bytes -> ${VOLUME_SIZE_GIB} GiB ${VOLUME_TYPE})
+  Region:       $REGION (copies: ${COPY_REGIONS[*]:-none})
+  AMI Name:     $AMI_NAME ($AWS_ARCH, boot=uefi, ena=true, imds=v2.0)
+  S3 Staging:   s3://${S3_BUCKET}/${S3_KEY} (keep=$KEEP_S3_OBJECT)
+  Encrypted:    $ENCRYPTED${KMS_KEY_ARN:+ (KMS: $KMS_KEY_ARN)}
+  Public:       $PUBLIC
+EOF
+  exit 0
+fi
+
+require_cmd aws
+require_cmd jq
+require_cmd sha256sum
+
+# Verify raw image SHA-256 against .buildinfo / .sha256 sidecars before uploading.
+if (( SKIP_VERIFY == 0 )); then
+  sidecar_sha=""
+  if [[ -f "$INPUT_RAW.sha256" ]]; then
+    sidecar_sha=$(awk '{print $1; exit}' "$INPUT_RAW.sha256")
+    [[ $sidecar_sha =~ ^[0-9a-fA-F]{64}$ ]] || die "malformed SHA-256 in $INPUT_RAW.sha256"
+  fi
+  if [[ -n $BUILDINFO_SHA256 && -n $sidecar_sha && ${BUILDINFO_SHA256,,} != "${sidecar_sha,,}" ]]; then
+    die "conflicting checksums in $BUILDINFO_FILE and $INPUT_RAW.sha256"
+  fi
+  expected_sha="${BUILDINFO_SHA256:-$sidecar_sha}"
+  [[ -n $expected_sha ]] || die "no SHA-256 sidecar found; keep .buildinfo/.sha256 alongside $INPUT_RAW or pass --skip-verify"
+  actual_sha=$(sha256sum "$INPUT_RAW"); actual_sha=${actual_sha%% *}
+  [[ ${expected_sha,,} == "${actual_sha,,}" ]] || die "checksum mismatch for $INPUT_RAW: expected $expected_sha, got $actual_sha"
+fi
+
+# Preflight duplicate AMI name check in primary and target Regions before uploading.
+for check_region in "$REGION" "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  existing=$(aws_cmd "$check_region" ec2 describe-images --owners self \
+    --filters "Name=name,Values=${AMI_NAME}" --query 'Images[].ImageId' --output text)
+  [[ -z $existing || $existing == "None" ]] || die "AMI '$AMI_NAME' already exists in $check_region ($existing)"
+done
+
+STAGED_S3_URI=""
+STAGED_S3_VERSION_ID=""
+S3_VERSION_KNOWN=0
+ACTIVE_IMPORT_TASK_ID=""
+CREATED_SNAPSHOT_ID=""
+REGISTERED_AMI_ID=""
+declare -A REGION_AMIS=()
+
+query_s3_version() {
+  local ver
+  if ver=$(aws_cmd "$REGION" s3api head-object --bucket "$S3_BUCKET" --key "$S3_KEY" --query VersionId --output text 2>/dev/null); then
+    S3_VERSION_KNOWN=1
+    [[ -n $ver && $ver != "None" && $ver != "null" ]] && STAGED_S3_VERSION_ID="$ver"
+    return 0
+  fi
+  return 1
+}
+
+cleanup() {
+  local rc=$?
+  local publish_rc=$rc
+  set +e
+  if (( publish_rc != 0 )) && [[ -n $ACTIVE_IMPORT_TASK_ID ]]; then
+    aws_cmd "$REGION" ec2 cancel-import-task --import-task-id "$ACTIVE_IMPORT_TASK_ID" \
+      --cancel-reason "omarchy-cloud-publish-aws aborted" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $STAGED_S3_URI ]] && (( KEEP_S3_OBJECT == 0 )); then
+    (( S3_VERSION_KNOWN == 0 )) && query_s3_version
+    if [[ -n $STAGED_S3_VERSION_ID ]]; then
+      aws_cmd "$REGION" s3api delete-object --bucket "$S3_BUCKET" --key "$S3_KEY" \
+        --version-id "$STAGED_S3_VERSION_ID" >/dev/null 2>&1 ||
+        echo "Warning: failed to delete $STAGED_S3_URI (version $STAGED_S3_VERSION_ID)" >&2
+    elif (( S3_VERSION_KNOWN == 1 )); then
+      aws_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 || echo "Warning: failed to delete $STAGED_S3_URI" >&2
+    else
+      aws_cmd "$REGION" s3 rm "$STAGED_S3_URI" >/dev/null 2>&1 || true
+      echo "Error: could not query S3 VersionId for $STAGED_S3_URI; if $S3_BUCKET has versioning enabled, delete the noncurrent object version manually." >&2
+      (( rc == 0 )) && rc=1
+    fi
+  fi
+  if (( publish_rc != 0 )) && [[ -n $CREATED_SNAPSHOT_ID && -z $REGISTERED_AMI_ID ]]; then
+    aws_cmd "$REGION" ec2 delete-snapshot --snapshot-id "$CREATED_SNAPSHOT_ID" >/dev/null 2>&1 ||
+      echo "Warning: failed to delete orphaned snapshot $CREATED_SNAPSHOT_ID" >&2
+  fi
+  if (( publish_rc != 0 && ${#REGION_AMIS[@]} > 0 )); then
+    echo "Partial publish failed; already-created AMIs (manual cleanup may be required):" >&2
+    local r
+    for r in "${!REGION_AMIS[@]}"; do
+      echo "  $r: ${REGION_AMIS[$r]}" >&2
+    done
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+
+POLL_INTERVAL="${OMARCHY_AWS_POLL_INTERVAL:-15}"
+
+wait_image_available() {
+  local r="$1" ami="$2" deadline=$(( SECONDS + WAIT_TIMEOUT )) state="" err_count=0
+  while true; do
+    if state=$(aws_cmd "$r" ec2 describe-images --image-ids "$ami" --query 'Images[0].State' --output text 2>/dev/null); then
+      case "$state" in
+      available) return 0 ;;
+      failed|invalid|deregistered|error|disabled) die "AMI $ami in $r entered terminal state: $state" ;;
+      pending|transient) err_count=0 ;;
+      *)
+        err_count=$((err_count + 1))
+        (( err_count < 5 )) || die "unexpected AMI state '${state:-<empty>}' for $ami in $r"
+        ;;
+      esac
+    else
+      err_count=$((err_count + 1))
+      (( err_count < 5 )) || die "repeated errors polling AMI $ami in $r"
+    fi
+    (( SECONDS < deadline )) || die "timed out waiting for AMI $ami in $r"
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+# 1. Stage raw disk in S3 and run ec2 import-snapshot.
+s3_uri="s3://${S3_BUCKET}/${S3_KEY}"
+echo "Uploading $INPUT_RAW -> $s3_uri" >&2
+aws_cmd "$REGION" s3 cp "$INPUT_RAW" "$s3_uri" >&2
+STAGED_S3_URI="$s3_uri"
+query_s3_version || echo "Warning: failed to query S3 VersionId for $s3_uri; will retry during cleanup" >&2
+
+disk_container=$(jq -nc --arg desc "$AMI_DESC" --arg b "$S3_BUCKET" --arg k "$S3_KEY" \
+  '{Description:$desc, Format:"raw", UserBucket:{S3Bucket:$b, S3Key:$k}}')
+import_args=(ec2 import-snapshot --description "$AMI_DESC" --disk-container "$disk_container" --query ImportTaskId --output text)
+if (( ENCRYPTED == 1 )); then
+  import_args+=(--encrypted)
+  [[ -n $KMS_KEY_ARN ]] && import_args+=(--kms-key-id "$KMS_KEY_ARN")
+fi
+
+task_id=$(aws_cmd "$REGION" "${import_args[@]}")
+[[ $task_id == import-snap-* ]] || die "unexpected import task ID: ${task_id:-<empty>}"
+ACTIVE_IMPORT_TASK_ID="$task_id"
+echo "Waiting for import-snapshot task $task_id..." >&2
+
+deadline=$(( SECONDS + IMPORT_TIMEOUT ))
+SNAPSHOT_ID=""
+import_err_count=0
+while true; do
+  if poll_out=$(aws_cmd "$REGION" ec2 describe-import-snapshot-tasks \
+    --import-task-ids "$task_id" \
+    --query 'ImportSnapshotTasks[0].SnapshotTaskDetail.[Status,Progress,SnapshotId]' --output text 2>/dev/null); then
+    status="" progress="" snap_id=""
+    read -r status progress snap_id <<<"$poll_out"
+    case "$status" in
+    completed)
+      import_err_count=0
+      ACTIVE_IMPORT_TASK_ID=""
+      [[ $snap_id == snap-* ]] || die "import task $task_id completed without valid SnapshotId"
+      SNAPSHOT_ID="$snap_id"
+      break
+      ;;
+    deleted|deleting|failed|cancelled|canceled)
+      ACTIVE_IMPORT_TASK_ID=""
+      die "import-snapshot task $task_id failed ($status)"
+      ;;
+    active|pending|converting|updating|booting|preparing)
+      import_err_count=0
+      echo "  $task_id: $status (${progress:-0}%)" >&2
+      ;;
+    *)
+      import_err_count=$((import_err_count + 1))
+      (( import_err_count < 5 )) || die "unexpected import-snapshot status '${status:-<empty>}' for $task_id"
+      ;;
+    esac
+  else
+    import_err_count=$((import_err_count + 1))
+    (( import_err_count < 5 )) || die "repeated errors polling import-snapshot task $task_id"
+  fi
+  (( SECONDS < deadline )) || die "timed out waiting for import-snapshot task $task_id"
+  sleep "$POLL_INTERVAL"
+done
+CREATED_SNAPSHOT_ID="$SNAPSHOT_ID"
+
+# 2. Tag snapshot and register UEFI/ENA/IMDSv2 AMI.
+tags_json=$(jq -nc --arg n "$AMI_NAME" --arg v "$VERSION" --arg c "$CHANNEL" --arg a "$CANONICAL_ARCH" --arg rev "${COMMIT:-unknown}" \
+  '[{Key:"Name",Value:$n},{Key:"OmarchyVersion",Value:$v},{Key:"OmarchyChannel",Value:$c},{Key:"OmarchyArch",Value:$a},{Key:"OmarchyIsoCommit",Value:$rev}]')
+aws_cmd "$REGION" ec2 create-tags --resources "$SNAPSHOT_ID" --tags "$tags_json"
+
+bdm_json=$(jq -nc --arg snap "$SNAPSHOT_ID" --argjson sz "$VOLUME_SIZE_GIB" --arg vt "$VOLUME_TYPE" \
+  '[{DeviceName:"/dev/sda1",Ebs:{SnapshotId:$snap,VolumeSize:$sz,VolumeType:$vt,DeleteOnTermination:true}}]')
+tag_specs=$(jq -nc --argjson tags "$tags_json" '[{ResourceType:"image",Tags:$tags}]')
+
+AMI_ID=$(aws_cmd "$REGION" ec2 register-image \
+  --name "$AMI_NAME" --description "$AMI_DESC" --architecture "$AWS_ARCH" \
+  --virtualization-type hvm --boot-mode uefi --ena-support --imds-support v2.0 \
+  --root-device-name /dev/sda1 --block-device-mappings "$bdm_json" \
+  --tag-specifications "$tag_specs" --query ImageId --output text)
+[[ $AMI_ID == ami-* ]] || die "unexpected AMI ID: $AMI_ID"
+REGISTERED_AMI_ID="$AMI_ID"
+REGION_AMIS["$REGION"]="$AMI_ID"
+wait_image_available "$REGION" "$AMI_ID"
+
+# 3. Copy to additional Regions and optionally promote to public.
+for r in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  copy_args=(ec2 copy-image --source-region "$REGION" --source-image-id "$AMI_ID"
+    --name "$AMI_NAME" --description "$AMI_DESC" --copy-image-tags --query ImageId --output text)
+  (( ENCRYPTED == 1 )) && copy_args+=(--encrypted)
+  copied=$(aws_cmd "$r" "${copy_args[@]}")
+  [[ $copied == ami-* ]] || die "unexpected copied AMI ID in $r: $copied"
+  REGION_AMIS["$r"]="$copied"
+done
+
+if (( WAIT_COPIES == 1 || PUBLIC == 1 )); then
+  for r in "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    wait_image_available "$r" "${REGION_AMIS[$r]}"
+  done
+fi
+
+if (( PUBLIC == 1 )); then
+  for r in "$REGION" "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+    aws_cmd "$r" ec2 modify-image-attribute --image-id "${REGION_AMIS[$r]}" \
+      --launch-permission '{"Add":[{"Group":"all"}]}'
+  done
+fi
+
+echo "Published Omarchy Cloud AMI ($AMI_NAME, $AWS_ARCH):"
+for r in "$REGION" "${COPY_REGIONS[@]+"${COPY_REGIONS[@]}"}"; do
+  echo "  $r: ${REGION_AMIS[$r]}"
+done

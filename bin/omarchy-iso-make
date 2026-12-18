@@ -429,7 +429,7 @@ fi
 if [[ -z "$NO_CACHE" ]]; then
   # The Snapdragon image's mirror holds 1 GiB the plain aarch64 one prunes, so
   # each keeps its own rather than downloading it again after the other.
-  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}/airootfs/var/cache/omarchy"
+  OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}${THOR:+_thor}/airootfs/var/cache/omarchy"
   if [[ $OMARCHY_ARCH == x86_64 ]]; then
     # Keep the historical cache path for x86_64 builds.
     OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}/airootfs/var/cache/omarchy"

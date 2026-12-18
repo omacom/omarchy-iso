@@ -22,7 +22,9 @@ missing_required_packages() {
   local arch=$1 kernel=${2:-} offered p
   local -a required=()
   if [[ -n $kernel ]]; then
-    required+=("$kernel" "$kernel-headers")
+    required+=("$kernel")
+    # raytone-thor-linux (Jetson AGX Thor) ships no headers package.
+    [[ $kernel == raytone-thor-linux ]] || required+=("$kernel-headers")
   fi
   if [[ $arch == x86_64 ]]; then
     required+=("${x86_64_required_packages[@]}")

@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/initcpio/install/archiso
+Target = usr/lib/initcpio/install/encrypt
+Target = usr/lib/initcpio/install/sd-encrypt
+
+[Action]
+Description = RaytoneOS Thor: optionalize initcpio modules absent from the L4T kernel
+When = PostTransaction
+Exec = /usr/bin/bash /usr/share/raytone-thor/fix-initcpio-l4t-modules.sh

@@ -1,0 +1,16 @@
+# The linux-firmware splits a --thor image ships instead of the meta package.
+# raytone-thor-firmware owns usr/lib/firmware/nvidia/tegra264/vic.bin, which
+# linux-firmware-nvidia carries too; the NVIDIA platform lists request that
+# package explicitly.
+linux-firmware-amd
+linux-firmware-amdgpu
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-cirrus
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-other
+linux-firmware-radeon
+linux-firmware-realtek
+linux-firmware-ti
+linux-firmware-whence

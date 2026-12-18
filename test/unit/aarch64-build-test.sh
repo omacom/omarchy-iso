@@ -54,6 +54,7 @@ grep -Fq 'sha256sum --check --strict --quiet SHA256SUMS' "$ROOT/bin/omarchy-iso-
 grep -Fq -- '-v "$PACKAGE_DIR:/packages:ro"' "$ROOT/bin/omarchy-iso-make" || fail "bundle is not mounted read-only at /packages"
 grep -Fq '/var/cache/pacman/pkg:/var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" && fail "host pacman cache would leak into builds"
 grep -Fq 'builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}' "$ROOT/bin/omarchy-iso-make" || fail "builder package cache is not isolated by channel and arch"
+grep -Fq 'OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}${THOR:+_thor}/airootfs/var/cache/omarchy"' "$ROOT/bin/omarchy-iso-make" || fail "the Thor build shares its offline cache with the other aarch64 builds"
 grep -Fq 'aarch64 builds use the stable, rc or edge channel' "$ROOT/builder/build-iso.sh" || fail "an aarch64 build accepts a channel it has no config for"
 grep -Fq 'OMARCHY_KERNEL=linux-omarchy' "$ROOT/bin/omarchy-iso-make" || fail "an aarch64 image does not boot linux-omarchy"
 grep -Fq -- '--kernel' "$ROOT/bin/omarchy-iso-make" && fail "an aarch64 build still offers a choice of kernel"

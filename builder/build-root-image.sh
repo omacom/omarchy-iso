@@ -752,30 +752,8 @@ QUALCOMM_ADRENO_FIRMWARE=(
 # audio topologies) are excluded so the shared UKI stays small and board-neutral.
 qualcomm_adreno_firmware() {
   local root=$1
-  python3 - "$root" "${QUALCOMM_ADRENO_FIRMWARE[@]+"${QUALCOMM_ADRENO_FIRMWARE[@]}"}" <<'PY'
-import pathlib, re, sys
-
-root = pathlib.Path(sys.argv[1])
-firmware = set(sys.argv[2:])
-adreno_re = re.compile(r"^qcom/(?:a|gen)[0-9]+_[a-z0-9_]+\.(?:fw|bin)$")
-
-hw_dir = root / "usr" / "share" / "omarchy" / "install" / "hardware"
-if hw_dir.is_dir():
-    for script in sorted(hw_dir.rglob("*.sh")):
-        text = script.read_text(errors="ignore")
-        if "omarchy-hw-aarch64-qualcomm" not in text or "mkinitcpio" not in text:
-            continue
-        uncommented = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
-        joined = re.sub(r"\\\n", " ", uncommented)
-        for m in re.finditer(r"\bfor\s+firmware\s+in\s+([^;\n]+)(?:;|\s*\n\s*do\b)", joined):
-            for tok in m.group(1).split():
-                tok = tok.strip("'\"")
-                if adreno_re.fullmatch(tok):
-                    firmware.add(tok)
-
-for fw in sorted(firmware):
-    print(fw)
-PY
+  python3 "$BUILDER_DIR/qualcomm/adreno-firmware.py" "$root" \
+    "${QUALCOMM_ADRENO_FIRMWARE[@]+"${QUALCOMM_ADRENO_FIRMWARE[@]}"}"
 }
 
 # Build /var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi in a throwaway overlay

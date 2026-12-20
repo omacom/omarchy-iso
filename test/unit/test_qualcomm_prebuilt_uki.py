@@ -435,15 +435,25 @@ class QualcommPrebuiltUkiTests(unittest.TestCase):
         )
         self.assertEqual(py_inputs, sh_inputs)
 
-        # qualcomm_adreno_firmware merges QUALCOMM_ADRENO_FIRMWARE with any shared
-        # Adreno GPU microcode referenced by Qualcomm hardware scripts (including
+        # builder/qualcomm/adreno-firmware.py merges default Adreno firmware with any
+        # shared Adreno GPU microcode referenced by Qualcomm hardware scripts (including
         # backslash-continued loops and inline comments), while excluding board-specific
-        # DSP/Wi-Fi/audio blobs.
+        # DSP/Wi-Fi/audio blobs and non-Qualcomm scripts.
+        import importlib.util
+
         fw_array = re.search(r"^QUALCOMM_ADRENO_FIRMWARE=\(\n.*?\n\)\n", code, re.S | re.M).group(0)
         fw_fn = re.search(r"^qualcomm_adreno_firmware\(\) \{\n.*?^\}\n", code, re.S | re.M).group(0)
         self.assertIn("qcom/gen80100_aqe.fw", fw_array)
         self.assertIn("qcom/a660_sqe.fw", fw_array)
         self.assertIn("qcom/a660_gmu.bin", fw_array)
+        self.assertIn("qualcomm/adreno-firmware.py", fw_fn)
+
+        helper_path = ROOT / "builder/qualcomm/adreno-firmware.py"
+        spec = importlib.util.spec_from_file_location("adreno_firmware", helper_path)
+        self.assertIsNotNone(spec)
+        adreno_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adreno_mod)
+
         qcom_hw = root / "usr/share/omarchy/install/hardware/qualcomm"
         qcom_hw.mkdir(parents=True, exist_ok=True)
         (qcom_hw / "future-display.sh").write_text(
@@ -459,19 +469,28 @@ class QualcommPrebuiltUkiTests(unittest.TestCase):
             "done\n"
             "CONF\nfi\n"
         )
-        fw_res = subprocess.run(
-            ["bash", "-c", f'set -euo pipefail\n{fw_array}\n{fw_fn}\nqualcomm_adreno_firmware "{root}"'],
-            capture_output=True, text=True, check=True,
+        (qcom_hw / "non-qualcomm.sh").write_text(
+            "for firmware in qcom/gen99999_sqe.fw; do\n"
+            '  FILES+=("$directory/$firmware$suffix")\n'
+            "done\n"
         )
-        fw_list = fw_res.stdout.splitlines()
+        defaults = ("qcom/a660_sqe.fw", "qcom/a660_gmu.bin", "qcom/gen80100_aqe.fw")
+        fw_list = adreno_mod.collect_adreno_firmware(root, defaults)
         self.assertIn("qcom/gen80100_aqe.fw", fw_list)
         self.assertIn("qcom/a660_sqe.fw", fw_list)
         self.assertIn("qcom/a660_gmu.bin", fw_list)
         self.assertIn("qcom/gen80200_sqe.fw", fw_list)
         self.assertIn("qcom/gen80200_aqe.fw", fw_list)
+        self.assertNotIn("qcom/gen99999_sqe.fw", fw_list)
         self.assertNotIn("qcom/glymur/microsoft/mahua/qcadsp8480.mbn", fw_list)
         self.assertNotIn("ath12k/WCN7850/hw2.0/board.bin", fw_list)
         self.assertNotIn("qcom/x1e80100/X1E80100-Board-tplg.bin", fw_list)
+
+        cli_res = subprocess.run(
+            [sys.executable, str(helper_path), str(root), *defaults],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(cli_res.stdout.splitlines(), fw_list)
 
         # build_qualcomm_uki_in static invariants: excludes -el2 DTBs, passes HWIDs=,
         # checks mkinitcpio exit status, verifies .hwids/.dtbauto with ukify inspect,

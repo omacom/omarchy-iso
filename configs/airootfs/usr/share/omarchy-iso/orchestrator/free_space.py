@@ -96,13 +96,36 @@ def _boot_medium_disk() -> Path | None:
     source = res.stdout.strip() if res.returncode == 0 else ""
     if not source.startswith("/dev/"):
         return None
-    pk = capture(["lsblk", "-no", "PKNAME", source])
-    pkname = pk.stdout.strip().splitlines()[0].strip() if pk.returncode == 0 and pk.stdout.strip() else ""
-    candidate = Path("/dev") / pkname if pkname else Path(source)
-    try:
-        return candidate.resolve(strict=True)
-    except OSError:
-        return None
+    device = Path(source)
+    seen = set()
+    while True:
+        try:
+            device = device.resolve(strict=True)
+        except OSError as exc:
+            raise RuntimeError(f"could not resolve boot medium {device}") from exc
+        if device.parent != Path("/dev") or device in seen:
+            break
+        seen.add(device)
+        info = capture(["lsblk", "-dnro", "TYPE,PKNAME", "--", str(device)])
+        if info.returncode or len(info.stdout.splitlines()) != 1:
+            break
+        fields = info.stdout.split()
+        if fields in (["disk"], ["rom"]):
+            return device
+        if fields == ["loop"]:
+            # Match the configurator: a file-backed loop has no PKNAME.
+            # Follow the open file's device ID, independent of its pathname.
+            backing = capture(["losetup", "--list", "--noheadings", "--raw", "--output",
+                               "BACK-MAJ:MIN", "--", str(device)])
+            number = backing.stdout.strip()
+            if backing.returncode or not re.fullmatch(r"[0-9]+:[0-9]+", number):
+                break
+            device = Path("/dev/block") / number
+        elif len(fields) == 2 and re.fullmatch(r"[a-zA-Z0-9._-]+", fields[1]):
+            device = Path("/dev") / fields[1]
+        else:
+            break
+    raise RuntimeError(f"could not identify the boot medium disk for {source}")
 
 
 def _parse_sfdisk_dump(disk: str, output: str) -> tuple[str, list[tuple[int, int, int]]]:

@@ -71,6 +71,43 @@ sector-size: 512
 """
 
 
+class BootMediumTests(unittest.TestCase):
+    def medium(self, source, devices, backing="", aliases=None):
+        def capture(cmd):
+            if cmd == ["findmnt", "-no", "SOURCE", str(fs.BOOT_MEDIUM_MOUNT)]:
+                value = source
+            elif cmd[:4] == ["lsblk", "-dnro", "TYPE,PKNAME", "--"]:
+                value = devices[cmd[4]]
+            elif cmd == ["losetup", "--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN", "--", "/dev/loop0"]:
+                value = backing
+            else:
+                self.fail(f"unexpected command {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, stdout=value + "\n")
+
+        def resolve(path, *, strict):
+            self.assertTrue(strict)
+            return Path((aliases or {}).get(str(path), path))
+
+        with mock.patch.object(fs, "capture", capture), mock.patch.object(Path, "resolve", resolve):
+            return fs._boot_medium_disk()
+
+    def test_boot_iso_on_usb_partition(self):
+        disk = self.medium("/dev/loop0", {"/dev/loop0": "loop", "/dev/sda1": "part sda", "/dev/sda": "disk"},
+                           "8:1", {"/dev/block/8:1": "/dev/sda1"})
+        self.assertEqual(disk, Path("/dev/sda"))
+
+    def test_direct_partition_optical_and_network(self):
+        self.assertEqual(self.medium("/dev/sda1", {"/dev/sda1": "part sda", "/dev/sda": "disk"}), Path("/dev/sda"))
+        self.assertEqual(self.medium("/dev/sr0", {"/dev/sr0": "rom"}), Path("/dev/sr0"))
+        self.assertIsNone(self.medium("server:/image", {}))
+
+    def test_unresolved_block_ancestry_stops_validation(self):
+        for device, backing in (("loop", ""), ("loop", "8:1\n8:2"), ("loop", "7:0"),
+                                ("part sda\npart sdb", ""), ("part", "")):
+            with self.subTest(device=device, backing=backing), self.assertRaisesRegex(RuntimeError, "boot medium"):
+                self.medium("/dev/loop0", {"/dev/loop0": device}, backing, {"/dev/block/7:0": "/dev/loop0"})
+
+
 class FreeSpaceValidationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))

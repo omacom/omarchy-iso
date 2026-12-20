@@ -174,9 +174,13 @@ printf 'INTERRUPTED BATCH AND SOURCE RESTART SAFEGUARDS VERIFIED\n'
 sudo -u "$USER" -H env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS \
   OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" CONTAINER_HOST=unix:///tmp/do-not-contact-podman.sock \
   bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh"
-[[ $(pacman -Qq docker) == "podman-docker" ]]
-pacman -Q omarchy-test-docker-client
-[[ -z $(pacman -T docker) ]]
+pacman -Q podman-docker omarchy-test-docker-client
+installed=$(pacman -Qq)
+if grep -Fxq docker <<<"$installed"; then
+  echo 'The Docker engine is still installed after migration' >&2
+  exit 1
+fi
+pacman -T docker
 sudo python3 - <<'PY'
 import json
 from pathlib import Path

@@ -30,30 +30,27 @@ cat >"$work/stubs/git" <<'STUB'
 #!/bin/bash
 exit 0
 STUB
-cat >"$work/stubs/docker" <<'STUB'
+cat >"$work/stubs/sudo" <<'STUB'
 #!/bin/bash
-if [[ $1 == "version" ]]; then
-  exit 0
-elif [[ $1 == "run" ]]; then
-  printf '%s\n' "$@" >"$TEST_DOCKER_LOG"
-  printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
-fi
+[[ $1 == podman && $2 == run ]] || exit 1
+printf '%s\n' "$@" >"$TEST_PODMAN_LOG"
+printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
 STUB
 chmod +x "$work/stubs"/*
 
-export TEST_DOCKER_LOG="$work/docker.log" TEST_RELEASE="$work/repo/release"
+export TEST_PODMAN_LOG="$work/podman.log" TEST_RELEASE="$work/repo/release"
 (cd "$work/repo" && env -u SOURCE_DATE_EPOCH PATH="$work/stubs:$PATH" HOME="$work/home" \
   "$work/repo/bin/omarchy-iso-make" --keep-pkg-cache --no-boot-offer) >/dev/null
-grep -qxF 'TZ=UTC' "$TEST_DOCKER_LOG" || fail "omarchy-iso-make did not pass TZ=UTC"
-grep -qxF 'LC_ALL=C.UTF-8' "$TEST_DOCKER_LOG" || fail "omarchy-iso-make did not pass LC_ALL=C.UTF-8"
-if grep -q '^SOURCE_DATE_EPOCH=' "$TEST_DOCKER_LOG"; then
+grep -qxF 'TZ=UTC' "$TEST_PODMAN_LOG" || fail "omarchy-iso-make did not pass TZ=UTC"
+grep -qxF 'LC_ALL=C.UTF-8' "$TEST_PODMAN_LOG" || fail "omarchy-iso-make did not pass LC_ALL=C.UTF-8"
+if grep -q '^SOURCE_DATE_EPOCH=' "$TEST_PODMAN_LOG"; then
   fail "omarchy-iso-make passed SOURCE_DATE_EPOCH when unset"
 fi
 
 rm -f "$TEST_RELEASE"/*.iso
 (cd "$work/repo" && SOURCE_DATE_EPOCH="$EPOCH" PATH="$work/stubs:$PATH" HOME="$work/home" \
   "$work/repo/bin/omarchy-iso-make" --keep-pkg-cache --no-boot-offer) >/dev/null
-grep -qxF "SOURCE_DATE_EPOCH=$EPOCH" "$TEST_DOCKER_LOG" ||
+grep -qxF "SOURCE_DATE_EPOCH=$EPOCH" "$TEST_PODMAN_LOG" ||
   fail "omarchy-iso-make did not forward SOURCE_DATE_EPOCH=$EPOCH"
 echo "ok - omarchy-iso-make forwards TZ, LC_ALL, and SOURCE_DATE_EPOCH"
 

@@ -24,18 +24,15 @@ cat >"$work/stubs/omarchy-iso-upload" <<'STUB'
 exit 0
 STUB
 
-cat >"$work/stubs/docker" <<'STUB'
+cat >"$work/stubs/sudo" <<'STUB'
 #!/bin/bash
-if [[ $1 == "version" ]]; then
-  exit 0
-elif [[ $1 == "run" ]]; then
-  printf '%s\n' "$@" >>"$TEST_DOCKER_LOG"
-  printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
-fi
+[[ $1 == podman && $2 == run ]] || exit 1
+printf '%s\n' "$@" >>"$TEST_PODMAN_LOG"
+printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
 STUB
 
 chmod +x "$work/stubs"/*
-export TEST_DOCKER_LOG="$work/docker.log" TEST_RELEASE="$work/repo/release"
+export TEST_PODMAN_LOG="$work/podman.log" TEST_RELEASE="$work/repo/release"
 
 fail() {
   printf 'not ok - %s\n' "$1" >&2
@@ -43,7 +40,7 @@ fail() {
 }
 
 run_make() {
-  : >"$TEST_DOCKER_LOG"
+  : >"$TEST_PODMAN_LOG"
   rm -f "$TEST_RELEASE"/*.iso
   (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" \
     "$work/repo/bin/omarchy-iso-make" --no-boot-offer "$@") >"$work/output" 2>&1
@@ -51,14 +48,14 @@ run_make() {
 
 # Default build keeps full compression and normal filename.
 run_make || fail "default make failed"
-grep -qxF -- 'OMARCHY_FAST_COMPRESSION=' "$TEST_DOCKER_LOG" || fail "default build did not leave OMARCHY_FAST_COMPRESSION empty"
+grep -qxF -- 'OMARCHY_FAST_COMPRESSION=' "$TEST_PODMAN_LOG" || fail "default build did not leave OMARCHY_FAST_COMPRESSION empty"
 [[ -f $TEST_RELEASE/omarchy-test-x86_64-quattro.iso ]] || fail "default build did not write normal ISO name"
 echo "ok - default build leaves OMARCHY_FAST_COMPRESSION unset and uses normal ISO name"
 
 # --fast enables fast compression and tags the filename with -fast before the ref
 # so release tooling ignores it while detect_packages still recognizes the ref.
 run_make --edge --fast || fail "--fast make failed"
-grep -qxF -- 'OMARCHY_FAST_COMPRESSION=1' "$TEST_DOCKER_LOG" || fail "--fast did not pass OMARCHY_FAST_COMPRESSION=1"
+grep -qxF -- 'OMARCHY_FAST_COMPRESSION=1' "$TEST_PODMAN_LOG" || fail "--fast did not pass OMARCHY_FAST_COMPRESSION=1"
 [[ -f $TEST_RELEASE/omarchy-test-x86_64-fast-edge.iso ]] || fail "--fast did not tag ISO name with -fast-<ref>"
 echo "ok - --fast passes OMARCHY_FAST_COMPRESSION=1 and names output -fast-<ref>.iso"
 

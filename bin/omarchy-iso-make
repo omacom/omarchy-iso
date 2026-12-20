@@ -395,7 +395,7 @@ if [[ -n $PRESET_FILE ]]; then
 fi
 
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
-  DOCKER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
+  PODMAN_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
 fi
 
 # Mount the build cache directories where packages are downloaded. Channels and

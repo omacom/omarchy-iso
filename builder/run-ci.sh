@@ -9,7 +9,7 @@ status=0
 if docker run --rm --privileged --cgroupns=host \
   -v "$root:$root" -w "$root" \
   -e NO_BOOT_OFFER -e OMARCHY_ISO_REF -e OMARCHY_MIRROR \
-  -e OMARCHY_ARCH -e OMARCHY_INSTALL_DEBUG \
+  -e OMARCHY_ARCH -e OMARCHY_INSTALL_DEBUG -e SOURCE_DATE_EPOCH -e OMARCHY_ISO_BOOT_LOADER \
   -e OMARCHY_RUNTIME_PACKAGE -e OMARCHY_SETTINGS_PACKAGE -e OMARCHY_LOCAL_PACKAGES \
   docker.io/library/ubuntu:26.04 bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive

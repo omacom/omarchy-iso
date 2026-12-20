@@ -14,7 +14,7 @@ if docker run --rm --privileged --cgroupns=host \
   docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq --no-install-recommends podman crun sudo git ca-certificates python3
+    apt-get install -y -qq --no-install-recommends podman crun sudo git ca-certificates python3 jq
     git config --global --add safe.directory "$PWD"
     git config --global --add safe.directory "$PWD/archiso"
     install -d /etc/containers/containers.conf.d

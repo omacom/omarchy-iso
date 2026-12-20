@@ -729,17 +729,32 @@ qualcomm_initramfs_inputs() {
     \( -type f -o -type l \) -print0 2>/dev/null | LC_ALL=C sort -z)
 }
 
-# Adreno X1 / X2 GPU microcode shared by the Snapdragon display initramfs
-# drop-ins (glymur-display.sh, hamoa-display.sh and board boot scripts), under
-# 600 KiB total.
+# Adreno GPU microcode shared by the Snapdragon display initramfs drop-ins
+# (glymur-display.sh, hamoa-display.sh and board boot scripts), under 700 KiB
+# total. Merged with any additional shared Adreno microcode named by Omarchy's
+# Qualcomm hardware scripts under $root so newly added GPU firmware never drifts
+# out of sync with the pre-built UKI.
 QUALCOMM_ADRENO_FIRMWARE=(
+  qcom/a660_sqe.fw
+  qcom/a660_gmu.bin
   qcom/gen70500_sqe.fw
   qcom/gen70500_gmu.bin
   qcom/gen71500_sqe.fw
   qcom/gen71500_gmu.bin
   qcom/gen80100_sqe.fw
   qcom/gen80100_gmu.bin
+  qcom/gen80100_aqe.fw
 )
+
+# Shared Adreno GPU microcode from QUALCOMM_ADRENO_FIRMWARE plus any matching
+# qcom/(a|gen)<id>_<name>.(fw|bin) entries referenced by Omarchy's Qualcomm
+# hardware scripts under $1. Board-specific blobs (DSP .mbn, Wi-Fi board.bin,
+# audio topologies) are excluded so the shared UKI stays small and board-neutral.
+qualcomm_adreno_firmware() {
+  local root=$1
+  python3 "$BUILDER_DIR/qualcomm/adreno-firmware.py" "$root" \
+    "${QUALCOMM_ADRENO_FIRMWARE[@]+"${QUALCOMM_ADRENO_FIRMWARE[@]}"}"
+}
 
 # Build /var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi in a throwaway overlay
 # of $root with all Snapdragon DTBs (DeviceTreeAuto + HWIDs), the Qualcomm early
@@ -906,12 +921,14 @@ build_qualcomm_uki_in() {
 
 build_qualcomm_prebuilt_uki() {
   local out_dir=${1:-$root/var/lib/omarchy-iso}
-  local -a qcom_modules
+  local -a qcom_modules qcom_firmware
   mapfile -t qcom_modules < <(qualcomm_module_names "$root")
   if ((${#qcom_modules[@]} == 0)); then
     echo "WARNING: no Qualcomm initramfs modules found under $root" >&2
     return 1
   fi
+  mapfile -t qcom_firmware < <(qualcomm_adreno_firmware "$root")
+  local -a QUALCOMM_ADRENO_FIRMWARE=("${qcom_firmware[@]}")
   with_image_overlay build_qualcomm_uki_in "$out_dir"
 }
 

@@ -4972,24 +4972,30 @@ def _qualcomm_prebuilt_uki(
     recorded_inputs_path = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.inputs"
     if not uki.is_file() or not recorded_mods_path.is_file() or platform_name != "aarch64-qualcomm":
         return None
+
+    def _skip(reason: str) -> None:
+        info(f"› Qualcomm pre-built UKI skipped ({reason}); building boot images on this machine")
+        return None
+
     if (target / "etc" / "modprobe.d" / "qualcomm-adsp-nofw.conf").exists():
-        return None
+        return _skip("qualcomm-adsp-nofw.conf present")
     if _qualcomm_has_pinned_devicetree(target):
-        return None
+        return _skip("pinned DeviceTree= in uki.conf")
     if not _qualcomm_hwid_matches(target, dt_compatible_path=dt_compatible_path, live_chids=live_chids):
-        return None
+        return _skip("no matching SMBIOS CHID / HWID for board DTB")
 
     if recorded_inputs_path.is_file():
         recorded_inputs = _recorded_initramfs_inputs(recorded_inputs_path)
         if recorded_inputs is None:
-            return None
+            return _skip("unreadable prebuilt-uki-qualcomm.inputs")
         current_inputs = _qualcomm_initramfs_inputs(target)
         diffs = {
             k for k in set(recorded_inputs) | set(current_inputs)
             if recorded_inputs.get(k) != current_inputs.get(k)
         }
-        if diffs - _QUALCOMM_ALLOWED_MODPROBE_DIFFS:
-            return None
+        disallowed_diffs = sorted(diffs - _QUALCOMM_ALLOWED_MODPROBE_DIFFS)
+        if disallowed_diffs:
+            return _skip(f"changed initramfs inputs: {', '.join(disallowed_diffs)}")
 
     # Verify recorded baseline mkinitcpio.conf / drop-in hashes whenever
     # prebuilt-uki.dropins is present, and require a valid non-empty manifest on
@@ -4997,21 +5003,21 @@ def _qualcomm_prebuilt_uki(
     splash_marker = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.splash"
     is_splash = splash_marker.exists() or splash_marker.is_symlink()
     if is_splash and not splash_marker.is_file():
-        return None
+        return _skip("unreadable prebuilt-uki.splash")
     dropins_manifest = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.dropins"
     recorded_hashes = _recorded_mkinitcpio_hashes(target)
     if (is_splash or dropins_manifest.is_file()) and recorded_hashes is None:
-        return None
+        return _skip("missing or unreadable prebuilt-uki.dropins")
     if recorded_hashes is not None:
         etc = target / "etc"
         for rel, expected_digest in recorded_hashes.items():
             cand = etc / rel
             if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != expected_digest:
-                return None
+                return _skip(f"baseline config changed: {rel}")
         if is_splash and "mkinitcpio.conf" in recorded_hashes:
             main_text = _strip_shell_comments((etc / "mkinitcpio.conf").read_text(errors="ignore"))
             if "qcom_q6v5_pas" in main_text.replace("-", "_") or re.search(r"\bMODULES\s*\+?=\([^)]*\$", main_text):
-                return None
+                return _skip("mkinitcpio.conf requests qcom_q6v5_pas or dynamic MODULES")
 
     try:
         system_dropins = (
@@ -5028,7 +5034,7 @@ def _qualcomm_prebuilt_uki(
             if recorded_files_path.is_file() else set()
         )
     except (OSError, UnicodeDecodeError):
-        return None
+        return _skip("unreadable prebuilt-uki-qualcomm metadata")
     allowed_literal_files = covered_files | {"/etc/vconsole.conf", "/etc/systemd/system.conf.d/20-mount-events.conf"}
 
     extra_fw_payload: list[tuple[str, bytes]] = []
@@ -5048,7 +5054,7 @@ def _qualcomm_prebuilt_uki(
         ):
             uncommented = _strip_shell_comments(conf.read_text(errors="ignore"))
             if "qcom_q6v5_pas" in uncommented.replace("-", "_"):
-                return None
+                return _skip(f"{conf.name} requests qcom_q6v5_pas")
             continue
         if conf.name in system_dropins:
             text = conf.read_text(errors="ignore")
@@ -5056,7 +5062,7 @@ def _qualcomm_prebuilt_uki(
             try:
                 text = conf.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
-                return None
+                return _skip(f"unreadable drop-in {conf.name}")
         uncommented = _strip_shell_comments(text)
         if conf.name == INITRAMFS_MODULES_CONF and _is_installer_module_filter_dropin(text):
             continue
@@ -5064,18 +5070,18 @@ def _qualcomm_prebuilt_uki(
             from .uki_initrd_append import can_append_initrd
             extra_fw = _qualcomm_qcom_firmware_files(target)
             if extra_fw is None:
-                return None
+                return _skip("unrecognized or oversized qcom-firmware.conf")
             if extra_fw:
                 try:
                     extra_fw_payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
                 except OSError:
-                    return None
+                    return _skip("unreadable qcom-firmware.conf payload")
                 if not can_append_initrd(uki, extra_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
-                    return None
+                    return _skip("qcom-firmware.conf payload cannot be appended to UKI")
             continue
         if conf.name not in system_dropins:
             if "<<" in text or _SHELL_INDIRECTION_RE.search(uncommented):
-                return None
+                return _skip(f"unsupported shell syntax in {conf.name}")
         validated_spans: list[tuple[int, int]] = []
         mod_pattern = (
             r"(?:^|[\s;&|(])MODULES\s*\+?=\(([^)]*)\)"
@@ -5088,12 +5094,12 @@ def _qualcomm_prebuilt_uki(
                 if not tok:
                     continue
                 if not re.fullmatch(r"[A-Za-z0-9_-]+\??", tok):
-                    return None
+                    return _skip(f"unsupported module token {tok} in {conf.name}")
                 optional = tok.endswith("?")
                 mod_name = tok.rstrip("?").replace("-", "_")
                 if mod_name not in covered_mods:
                     if not (optional and _qualcomm_target_kernel_lacks_module(target, mod_name)):
-                        return None
+                        return _skip(f"uncovered module {mod_name} in {conf.name}")
             validated_spans.append(match.span())
         if conf.name in system_dropins:
             continue
@@ -5101,11 +5107,11 @@ def _qualcomm_prebuilt_uki(
             for tok in match.group(1).split():
                 tok = tok.strip("'\"")
                 if tok and tok != "omarchy-quiet-efivars":
-                    return None
+                    return _skip(f"custom hook {tok} in {conf.name}")
             validated_spans.append(match.span())
         for match in re.finditer(r"(?:^|[\s;&|(])BINARIES\+=\(([^)]*)\)", uncommented, re.M | re.S):
             if match.group(1).split():
-                return None
+                return _skip(f"extra BINARIES in {conf.name}")
             validated_spans.append(match.span())
         if "FILES" in uncommented:
             loop_items: list[str] = []
@@ -5114,9 +5120,11 @@ def _qualcomm_prebuilt_uki(
                 loop_items.extend(t.strip("'\"") for t in match.group(1).split() if t.strip("'\""))
                 loop_spans.append(match.span())
             if re.search(r"\bfor\s+firmware\b", _remove_spans(uncommented, loop_spans)):
-                return None
-            if loop_items and not all(item in covered_files for item in loop_items):
-                return None
+                return _skip(f"unsupported firmware loop in {conf.name}")
+            if loop_items:
+                missing_fw = [item for item in loop_items if item not in covered_files]
+                if missing_fw:
+                    return _skip(f"uncovered firmware {', '.join(missing_fw)} in {conf.name}")
             for match in re.finditer(r"(?:^|[\s;&|(])FILES\+=\(([^)]*)\)", uncommented, re.M | re.S):
                 for tok in match.group(1).split():
                     tok = tok.strip("'\"")
@@ -5124,15 +5132,15 @@ def _qualcomm_prebuilt_uki(
                         continue
                     if "$" in tok:
                         if not loop_items or not _QUALCOMM_LOOP_FILE_TOKEN_RE.fullmatch(tok):
-                            return None
+                            return _skip(f"unsupported firmware expansion {tok} in {conf.name}")
                     elif tok not in allowed_literal_files and _normalize_firmware_literal(tok) not in covered_files:
-                        return None
+                        return _skip(f"uncovered file {tok} in {conf.name}")
                 validated_spans.append(match.span())
         # Reject any remaining unvalidated mention of MODULES/HOOKS/FILES/BINARIES
         # (indexed, scalar, direct overwrites, unterminated arrays, etc.).
         remainder = _remove_spans(uncommented, validated_spans)
         if re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", remainder):
-            return None
+            return _skip(f"unvalidated initramfs assignment in {conf.name}")
     return uki, extra_fw_payload
 
 

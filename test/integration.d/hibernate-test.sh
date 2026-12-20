@@ -2,8 +2,8 @@
 #
 # Suspend-to-disk and resume on the installed system. `systemctl hibernate`
 # makes the guest kernel write its memory image into the swapfile (on the
-# encrypted btrfs for the encrypted variant) and power the machine off
-# through ACPI S4; the next boot has to unlock the root, find the image
+# encrypted btrfs) and power the machine off through ACPI S4; the next boot
+# has to unlock the root, find the image
 # through the resume offset and restore it. The proof of a real resume is a
 # marker in tmpfs: it cannot survive anything but a restored memory image.
 #
@@ -64,8 +64,13 @@ verify_hibernate_resume() {
   start_vm "$RUN_DIR/run.qcow2" "$RUN_DIR/setup-serial.log"
   wait_for_ssh "$BOOT_TIMEOUT"
 
-  check "the swapfile is active (somewhere for the hibernation image)" \
-    ssh_sudo "swapon --show=NAME --noheadings | grep -qx /swap/swapfile"
+  if ssh_guest "test -f /usr/share/omarchy/default/systemd/system/omarchy-hibernate-swap.service"; then
+    check "the hibernation swapfile is configured for hibernate only" \
+      ssh_sudo "test -s /swap/swapfile && systemctl is-enabled -q omarchy-hibernate-swap.service && ! swapon --show=NAME --noheadings | grep -qx /swap/swapfile"
+  else
+    check "the swapfile is active (somewhere for the hibernation image)" \
+      ssh_sudo "swapon --show=NAME --noheadings | grep -qx /swap/swapfile"
+  fi
   check "the cmdline names the resume device" ssh_guest "grep -qE '(^| )resume=' /proc/cmdline"
   check "the kernel offers suspend-to-disk" ssh_guest "grep -qw disk /sys/power/state"
 

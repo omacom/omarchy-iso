@@ -20,6 +20,9 @@ permissions:
 jobs:
   comment:
     if: github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: install-test-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
     runs-on: ubuntu-26.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -27,25 +30,49 @@ jobs:
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
     steps:
-      # The default branch's copy: the script that writes the comment.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      # A rerun keeps earlier attempts' artifacts under the same run, so take
-      # exactly the attempt that finished (and the baseline's latest attempt).
+      # "Re-run failed jobs" only re-uploads the jobs that ran in the new
+      # attempt, so download every attempt up to the current one and let
+      # test/install-test-comment pick the newest attempt per leg. Download
+      # each artifact individually so one missing or failing download never
+      # stops later artifacts from being fetched.
       - name: Fetch this run's numbers and quattro's latest
         env:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
-          gh run download "$RUN_ID" -R "$REPO" -p "install-test-$RUN_ID-$ATTEMPT*" -D "$RUNNER_TEMP/pr" || true
-          base=$(gh run list -R "$REPO" --workflow install-test.yml --branch quattro --event push \
-            --status success -L 1 --json databaseId -q '.[0].databaseId')
-          if [ -n "$base" ]; then
-            base_attempt=$(gh api "repos/$REPO/actions/runs/$base" -q .run_attempt)
-            gh run download "$base" -R "$REPO" -p "install-test-$base-$base_attempt*" -D "$RUNNER_TEMP/base" || true
+          download_run() {
+            local run_id="$1" max_att="$2" dest="$3"
+            mkdir -p "$dest"
+            local a name
+            for a in $(seq 1 "$max_att"); do
+              for name in \
+                "install-test-$run_id-$a-x86_64" \
+                "install-test-$run_id-$a-aarch64"; do
+                gh run download "$run_id" -R "$REPO" -n "$name" -D "$dest/$name" 2>/dev/null \
+                  || rm -rf "$dest/$name"
+              done
+            done
+          }
+
+          download_run "$RUN_ID" "$ATTEMPT" "$RUNNER_TEMP/pr"
+          base="" base_attempt=""
+          if row=$(gh api -X GET "repos/$REPO/actions/workflows/install-test.yml/runs" \
+            -f branch=quattro -f event=push -f status=success -f per_page=1 \
+            -q '.workflow_runs[0] | "\(.id // "") \(.run_attempt // "")"'); then
+            read -r base base_attempt <<<"$row"
+          else
+            echo "::warning::Could not look up quattro's baseline; commenting without it"
+          fi
+          if [[ $base =~ ^[0-9]+$ && $base_attempt =~ ^[0-9]+$ ]]; then
+            download_run "$base" "$base_attempt" "$RUNNER_TEMP/base"
+            echo "$base $base_attempt" >"$RUNNER_TEMP/base-run"
           fi
 
       - name: Comment on the pull request
@@ -54,36 +81,73 @@ jobs:
         run: |
           set -euo pipefail
           # The number comes from the pull request's own run, so trust it only
-          # when that pull request's head is the commit this run tested.
+          # when that pull request matches the repo, branch, and commit this run tested.
           pr=$({ find "$RUNNER_TEMP/pr" -name pr-number -exec cat {} + 2>/dev/null || true; } | head -1 | tr -dc 0-9)
           [ -n "$pr" ] || { echo "No pull request number in the artifact"; exit 0; }
-          [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
-            { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
+          matches=$(gh api --paginate -X GET "repos/$REPO/pulls" -f state=all -f head="${HEAD_REPO%%/*}:${HEAD_BRANCH}" -f per_page=100 \
+            | jq -rs --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" '
+                [.[][] | select(.head.sha == $sha and (.head.repo.full_name // "") == $repo)]
+                | (map(select(.state == "open")) | if length > 0 then . else empty end) // .
+                | .[].number
+              ')
+          # Fail closed if ambiguous (e.g., two open PRs from the same fork branch
+          # to different base branches; workflow_run omits base for fork PRs).
+          [ "$matches" = "$pr" ] ||
+            { echo "PR #$pr does not uniquely match $HEAD_REPO:$HEAD_BRANCH@$HEAD_SHA; not commenting"; exit 0; }
 
-          # An architecture's checks run in several jobs, and the status in its
-          # artifact is one job's. Give each architecture's folder the first
-          # result of its jobs that is not a pass, from the run's own record.
-          # Without that record, each artifact's own status stands: a lookup
-          # that fails must not cost the comment.
-          if ! jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
-            -q '.jobs[] | [.name, (.conclusion // "")] | @tsv'); then
-            echo "::warning::Could not read the run's jobs; each architecture shows one job's status"
-            jobs=
+          # Save per-attempt job conclusions (with started_at) so
+          # test/install-test-comment pins cloned rerun jobs to their original
+          # execution attempt and drops stale artifacts from failed reruns.
+          fetch_jobs() {
+            local run_id="$1" max_att="$2" dest="$3"
+            local job_rows="" a try attempt_jobs
+            for a in $(seq 1 "$max_att"); do
+              attempt_jobs=""
+              for try in 1 2; do
+                if attempt_jobs=$(gh api --paginate "repos/$REPO/actions/runs/$run_id/attempts/$a/jobs?per_page=100" \
+                  -q '.jobs[] | [.name, (.conclusion // ""), (.started_at // "")] | @tsv'); then
+                  break
+                fi
+                [ "$try" -eq 2 ] && return 1
+                sleep 5
+              done
+              job_rows+=$(awk -F'\t' -v att="$a" 'NF >= 2 && $2 != "" { print $1 "\t" att "\t" $2 "\t" $3 }' <<<"$attempt_jobs")$'\n'
+            done
+            {
+              printf '# attempt=%s\n' "$max_att"
+              printf '%s' "$job_rows"
+            } >"$dest/jobs.tsv"
+          }
+          fetch_jobs "$RUN_ID" "$ATTEMPT" "$RUNNER_TEMP/pr" || {
+            echo "::error::Could not fetch jobs for run $RUN_ID; leaving PR comment unchanged"
+            exit 1
+          }
+          if [ -f "$RUNNER_TEMP/base-run" ]; then
+            read -r base base_attempt <"$RUNNER_TEMP/base-run"
+            fetch_jobs "$base" "$base_attempt" "$RUNNER_TEMP/base" || {
+              echo "::warning::Could not fetch jobs for baseline run $base; commenting without baseline"
+              rm -rf "$RUNNER_TEMP/base"
+            }
           fi
-          for dir in "$RUNNER_TEMP/pr"/*/; do
-            case $(basename "$dir") in *-aarch64) arch=aarch64 ;; *) arch=x86_64 ;; esac
-            worst=$(awk -F'\t' -v prefix="$arch: " \
-              'index($1, prefix) == 1 && $2 != "success" && $2 != "skipped" && $2 != "" { print $2; exit }' <<<"$jobs")
-            [ -z "$worst" ] || echo "$worst" 2>/dev/null >"$dir/status" || true
-          done
 
           ./test/install-test-comment "$RUNNER_TEMP/pr" "$RUNNER_TEMP/base" "$CONCLUSION" "$RUN_URL" "$HEAD_SHA" >"$RUNNER_TEMP/comment.md"
 
-          existing=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
-            -q '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- omarchy-install-test -->"))) | .id' | head -1)
+          existing_json=$(gh api "repos/$REPO/issues/$pr/comments" --paginate \
+            | jq -cs 'map(.[]) | map(select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- omarchy-install-test -->")))) | .[0] // {}')
+          existing=$(jq -r '.id // empty' <<<"$existing_json")
+          prev_run=$(jq -r '(.body // "") | (try capture("\\[Run\\]\\([^)]*/runs/(?<id>[0-9]+)\\)").id catch "")' <<<"$existing_json")
+          prev_sha=$(jq -r '(.body // "") | (try capture("\\[Run\\]\\([^)]*\\) · (?<sha>[0-9a-f]{8})").sha catch "")' <<<"$existing_json")
+          if [ -n "$prev_run" ] && [ "$prev_sha" = "${HEAD_SHA:0:8}" ] && [ "$prev_run" -gt "$RUN_ID" ]; then
+            echo "PR #$pr already has results from newer run $prev_run for ${HEAD_SHA:0:8}; not commenting"
+            exit 0
+          fi
+          [ "$(gh api "repos/$REPO/pulls/$pr" -q .head.sha)" = "$HEAD_SHA" ] ||
+            { echo "PR #$pr has moved past $HEAD_SHA; not commenting"; exit 0; }
+          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" -q .run_attempt)
+          [ "$ATTEMPT" -eq "$current_attempt" ] ||
+            { echo "Run $RUN_ID has moved to attempt $current_attempt (this event is attempt $ATTEMPT); not commenting"; exit 0; }
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$RUNNER_TEMP/comment.md" >/dev/null
           else
             gh api "repos/$REPO/issues/$pr/comments" -F body=@"$RUNNER_TEMP/comment.md" >/dev/null
           fi
-          cat "$RUNNER_TEMP/comment.md"

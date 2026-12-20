@@ -43,8 +43,8 @@ unset -f ocr_screen ocr_screen_once
 for name in ocr_screen wait_for_screen wait_for_screen_any; do
   eval "$(sed -n "/^$name() {\$/,/^}\$/p" "$ROOT/$harness")"
 done
-step=$(sed -n '/^drive_configurator() {$/,/^}$/p' "$ROOT/$harness" |
-  grep -m1 -E '^[[:space:]]*wait_for_screen(_any)? "Password' || true)
+step=$(grep -m1 -E '^[[:space:]]*wait_for_screen(_any)? "Password' \
+  < <(sed -n '/^drive_configurator() {$/,/^}$/p' "$ROOT/$harness") || true)
 if [[ -z $step ]]; then
   echo "$harness no longer waits for the Password step in drive_configurator" >&2
   exit 1

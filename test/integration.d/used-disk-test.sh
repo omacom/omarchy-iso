@@ -2,10 +2,11 @@
 #
 # Installing over a disk that has had a life: the base install always starts
 # from a blank disk, and a machine people actually install on rarely has one.
-# The live ISO's udev assembles an old RAID member and activates an old LVM
-# volume group the moment it sees the disk, and anything left holding a
-# partition keeps the kernel on the old partition table, so archinstall cannot
-# partition the disk it was given.
+# The live ISO starts no RAID array of its own (a started one can write to its
+# members before anyone chose to install), but a disk can still carry old md
+# and LVM signatures, and anything left holding a partition keeps the kernel on
+# the old partition table, so archinstall cannot partition the disk it was
+# given.
 #
 # Boots the live ISO once to leave an old disk behind (an ESP, then a RAID1
 # member whose array has its own partition carrying LVM with swap and an ext4
@@ -21,8 +22,9 @@ qemu-img create -f qcow2 "$USED_DISK" 40G >/dev/null
 cp "$OVMF_VARS_TEMPLATE" "$RUN_DIR/OVMF_VARS.4m.fd"
 ACTIVE_OVMF="$RUN_DIR/OVMF_VARS.4m.fd"
 
-cat >"$RUN_DIR/old-install" <<'EOF'
-exec >/dev/ttyS0 2>&1
+{
+  printf 'exec >%s 2>&1\n' "$SERIAL_DEV"
+  cat <<'EOF'
 set -ex
 disk=/dev/vda
 sgdisk --zap-all $disk
@@ -44,11 +46,12 @@ echo "old-install:"; lsblk -rno NAME,TYPE $disk
 sync
 poweroff
 EOF
+} >"$RUN_DIR/old-install"
 
 log "Boot 1: leaving an old RAID and LVM install on the disk"
 start_vm "$USED_DISK" "$RUN_DIR/old-install-serial.log" \
   -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" \
-  -device ide-cd,drive=cdrom0,bootindex=2
+  "${CDROM_DEVICE_ARGS[@]}"
 
 # Over SSH, not typed on a console: the live boot can take the VT back for
 # the installer on tty1, and the keystrokes then go into its wizard.
@@ -88,7 +91,7 @@ ssh_guest "lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS" >"$RUN_DIR/lsblk.txt" 2>/dev/n
 
 # An empty answer is a failed query, not a clean disk.
 types=$(ssh_guest "lsblk -rno TYPE" 2>/dev/null | tr -d '\r' || true)
-check "the installer stopped the old RAID array" grep -q "Stopping /dev/md" "$RUN_DIR/omarchy-install.log"
+check "the live system started no RAID array before the install" bash -c '[ -s "$1" ] && ! grep -q "Stopping /dev/md" "$1"' _ "$RUN_DIR/omarchy-install.log"
 check "the root filesystem is btrfs" test "$(ssh_guest "findmnt -no FSTYPE /" 2>/dev/null | tr -d '\r')" = btrfs
 check "the installed system lists its partitions" grep -qx part <<<"$types"
 check "no RAID array survived" bash -c '! grep -q "^raid" <<<"$1"' _ "$types"

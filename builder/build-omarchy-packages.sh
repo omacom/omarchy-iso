@@ -71,6 +71,7 @@ for pkg in "${packages[@]}"; do
     cd '$pkg_work' &&
     PKGDEST='$work_dir' \
     OMARCHY_SRC=/omarchy-source \
+    ${SOURCE_DATE_EPOCH:+SOURCE_DATE_EPOCH='$SOURCE_DATE_EPOCH'} \
     MAKEFLAGS='-j$(nproc)' \
     makepkg --noconfirm --skippgpcheck --skipchecksums --nodeps -f
   "
@@ -99,4 +100,5 @@ done
 
 echo
 echo "Built Omarchy packages, placed in $offline_mirror_dir:"
+# shellcheck disable=SC2010 # package file names, which makepkg makes
 ls "$offline_mirror_dir"/omarchy*.pkg.tar.* | grep -v '\.sig$' | sed 's|^|  |'

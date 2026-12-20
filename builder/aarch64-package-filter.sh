@@ -23,6 +23,13 @@ filter_aarch64_packages() {
         [[ $package == "$kernel-headers" ]] || echo "aarch64: replacing $package with $kernel-headers" >&2
         printf '%s\n' "$kernel-headers"
         ;;
+      linux-omarchy-nvidia-open|linux-omarchy-v4l2loopback|linux-omarchy-xpadneo|microsoft-surface-laptop-8-support)
+        if [[ $kernel == linux-omarchy ]]; then
+          printf '%s\n' "$package"
+        else
+          echo "aarch64: excluding $package, which requires linux-omarchy (building $kernel)" >&2
+        fi
+        ;;
       nvim)
         # Arch Linux ARM still ships Neovim under its previous name.
         echo "aarch64: replacing $package with neovim" >&2
@@ -38,9 +45,9 @@ filter_aarch64_packages() {
         ;;
       amd-ucode|intel-ucode|syslinux|broadcom-wl|broadcom-wl-dkms|memtest86+|memtest86+-efi|edk2-shell|\
       apple-bcm-firmware|apple-bcm-firmware-fetcher|apple-t2-audio-config|t2fanrd|tiny-dfr|macbook12-spi-driver-dkms|facetimehd-dkms|facetimehd-firmware-fetcher|\
-      asusctl|dell-xps-touchpad-haptics|dell-xps13-sidecar-amps|linux-firmware-cirrus-dx13260|intel-ipu7-camera|intel-ipu7-drivers-dkms|linux-omarchy-ipu7|linux-omarchy-v4l2loopback|intel-lpmd|intel-media-driver|libva-intel-driver|vpl-gpu-rt|thermald|\
+      asusctl|linux-omarchy-openrazer|openrazer-driver|dell-xps13-sidecar-amps|linux-firmware-cirrus-dx13260|intel-ipu7-camera|intel-ipu7-drivers-dkms|linux-omarchy-ipu7|intel-lpmd|intel-media-driver|libva-intel-driver|vpl-gpu-rt|thermald|\
       linux-ptl|linux-ptl-headers|tuxedo-drivers-nocompatcheck-dkms|yt6801-dkms|\
-      nvidia-580xx-dkms|nvidia-580xx-utils|nvidia-dkms|lib32-*|vulkan-intel|vulkan-radeon|vulkan-asahi)
+      amdsmi|rocminfo|rocm-smi-lib|linux-omarchy-nvidia-580xx|nvidia-580xx-dkms|nvidia-580xx-utils|nvidia-dkms|lib32-*|vulkan-intel|vulkan-radeon|vulkan-asahi)
         echo "aarch64: excluding x86-only package $package" >&2
         ;;
       *)

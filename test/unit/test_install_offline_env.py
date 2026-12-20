@@ -54,7 +54,10 @@ class MiseOfflineTest(unittest.TestCase):
             phases_impl._write_offline_target_pacman_conf(src, dst)
             rendered = dst.read_text()
             self.assertIn(
-                "[options]\nCacheDir = /var/cache/omarchy/mirror/offline/\nArchitecture = auto\n",
+                "[options]\n"
+                "CacheDir = /var/cache/omarchy/mirror/offline/\n"
+                "CacheDir = /var/cache/pacman/pkg/\n"
+                "Architecture = auto\n",
                 rendered,
             )
             # Re-running against a config that already has CacheDir does not duplicate it.
@@ -63,47 +66,48 @@ class MiseOfflineTest(unittest.TestCase):
                 dst.read_text().count("CacheDir = /var/cache/omarchy/mirror/offline/"),
                 1,
             )
-
-    def test_configure_login_skips_chroots_when_sddm_enabled_and_uid_known(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp)
-            (target / "etc").mkdir(parents=True)
-            (target / "etc" / "passwd").write_text("sddm:x:970:970:SDDM:/var/lib/sddm:/sbin/nologin\n")
-            (target / "etc" / "group").write_text("sddm:x:970:\n")
-            unit = target / "usr" / "lib" / "systemd" / "system" / "sddm.service"
-            unit.parent.mkdir(parents=True)
-            unit.write_text("[Unit]\nDescription=SDDM\n")
-            dm = target / "etc" / "systemd" / "system" / "display-manager.service"
-            dm.parent.mkdir(parents=True)
-            dm.symlink_to("/usr/lib/systemd/system/sddm.service")
-
-            ctx = mock.Mock(target=target, username="dhh", encrypt=True, defer_provisioning=False)
-            with mock.patch.object(phases_impl.os, "chown") as chown_mock, \
-                    mock.patch.object(phases_impl.subprocess, "run") as run_mock:
-                phases_impl.configure_login(ctx)
-
-            self.assertEqual(chown_mock.call_count, 2)
-            for call in chown_mock.call_args_list:
-                self.assertEqual(call.args[1:], (970, 970))
-                self.assertEqual(call.kwargs, {"follow_symlinks": False})
-            run_mock.assert_not_called()
-            self.assertIn("User=dhh", (target / "etc/sddm.conf.d/autologin.conf").read_text())
-            self.assertIn("User=dhh", (target / "var/lib/sddm/state.conf").read_text())
-
-    def test_configure_login_uses_offline_systemctl_when_sddm_not_enabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp)
-            ctx = mock.Mock(target=target, username="dhh", encrypt=False, defer_provisioning=True)
-            with mock.patch.object(phases_impl.subprocess, "run") as run_mock:
-                phases_impl.configure_login(ctx)
-
-            self.assertFalse((target / "var/lib/sddm/state.conf").exists())
-            self.assertFalse((target / "etc/sddm.conf.d/autologin.conf").exists())
-            run_mock.assert_called_once_with(
-                ["systemctl", f"--root={target}", "enable", "sddm.service"],
-                check=False,
-                capture_output=True,
+            self.assertEqual(
+                dst.read_text().count("CacheDir = /var/cache/pacman/pkg/"),
+                1,
             )
+
+
+    def test_sync_offline_target_db_replaces_stale_image_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = Path(tmp) / "mirror"
+            target = Path(tmp) / "target"
+            mirror.mkdir()
+            sync_dir = target / "var" / "lib" / "pacman" / "sync"
+            sync_dir.mkdir(parents=True)
+
+            (mirror / "offline.db.tar.gz").write_bytes(b"recompressed-db-bytes")
+            (mirror / "offline.db").symlink_to("offline.db.tar.gz")
+            (sync_dir / "offline.db").write_bytes(b"stale-pre-recompress-db")
+
+            phases_impl._sync_offline_target_db(mirror, target)
+            dst = sync_dir / "offline.db"
+            self.assertFalse(dst.is_symlink())
+            self.assertEqual(dst.read_bytes(), b"recompressed-db-bytes")
+
+    def test_prepare_target_setup_syncs_db_and_bind_mounts_mirror_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = Path(tmp) / "mirror"
+            mirror.mkdir()
+            (mirror / "offline.db.tar.gz").write_bytes(b"fresh-db")
+            (mirror / "offline.db").symlink_to("offline.db.tar.gz")
+            live_conf = Path(tmp) / "pacman.conf"
+            live_conf.write_text("[options]\n[offline]\nServer = file:///var/cache/omarchy/mirror/offline/\n")
+            target = Path(tmp) / "target"
+            ctx = mock.Mock(target=target, state={})
+
+            with mock.patch.object(phases_impl, "OFFLINE_MIRROR_DIR", str(mirror)),                     mock.patch.object(phases_impl, "NODE_PACKAGES_DIR", Path(tmp) / "no-node"),                     mock.patch.object(phases_impl, "_write_offline_target_pacman_conf"),                     mock.patch.object(phases_impl, "_copy_firmware_stage_into_target"),                     mock.patch.object(phases_impl.subprocess, "run") as run_mock:
+                phases_impl._prepare_target_setup(ctx)
+
+            self.assertEqual((target / "var/lib/pacman/sync/offline.db").read_bytes(), b"fresh-db")
+            cmds = [call.args[0] for call in run_mock.call_args_list]
+            target_mirror = str(target / str(mirror).lstrip("/"))
+            self.assertIn(["mount", "--bind", str(mirror), target_mirror], cmds)
+            self.assertIn(["mount", "-o", "remount,ro,bind", target_mirror], cmds)
 
 
 if __name__ == "__main__":

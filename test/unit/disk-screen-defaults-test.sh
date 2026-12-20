@@ -18,7 +18,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 LIB="$ROOT/configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh"
 CONFIGURATOR="$ROOT/configs/airootfs/root/configurator"
 
-# shellcheck source=../configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh
+# shellcheck source=SCRIPTDIR/../../configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh
 source "$LIB"
 
 failures=0
@@ -107,7 +107,7 @@ step() { shown=true; }
 gum() { shown=true; printf '%s\n' "$CHOSEN"; }
 t() { printf '%s' "$1"; }
 get_disk_info() { printf '%s 1TB\n' "$1"; }
-findmnt() { :; }
+findmnt() { [[ -n ${BOOT_DISK:-} ]] && echo "iso9660 $BOOT_DISK"; }
 get_root_disk() { printf '%s' "${BOOT_DISK:-}"; }
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
@@ -127,6 +127,55 @@ status=0
 ( BOOT_DISK=/dev/sda; abort() { printf '%s' "$1" >"$SYSFS_BLOCK/aborted"; exit 3; }; disk_form ) || status=$?
 check "no disk but the boot medium ends the install, saying why" "3 disk.none" \
   "$status $(cat "$SYSFS_BLOCK/aborted" 2>/dev/null)"
+
+# With img_loop, lsblk can't see the filesystem behind the live ISO.
+# Exercise the real parent walk before the one-disk shortcut runs.
+media_choice() (
+  local boot=$1 loop_id=$2 fstype=${3:-iso9660}
+  eval "$(awk '/^get_root_disk\(\) \{/,/^\}/' "$CONFIGURATOR")"
+  findmnt() { echo "$fstype $boot"; }
+  readlink() {
+    case "${!#}" in
+      /dev/block/8:2) echo /dev/sda2 ;;
+      *) echo "${!#}" ;;
+    esac
+  }
+  losetup() { [[ $* == *BACK-MAJ:MIN* ]] && echo "$loop_id"; }
+  lsblk() {
+    case "$*" in
+      "-dbpno NAME,TYPE,SIZE,RM,TRAN") printf '%s\n' "$LSBLK_DISKS" ;;
+      "-dno TYPE /dev/loop0") echo loop ;;
+      "-dno PKNAME /dev/sda2") echo sda ;;
+      "-dno TYPE /dev/sda") echo disk ;;
+      "-dno PKNAME /dev/loop0") : ;;
+      "-dnro TYPE,PKNAME -- /dev/loop0") echo loop ;;
+      "-dnro TYPE,PKNAME -- /dev/sda2") echo "part sda" ;;
+      "-dnro TYPE,PKNAME -- /dev/sda") echo disk ;;
+      *) return 1 ;;
+    esac
+  }
+  abort() { echo "$1"; exit 0; }
+  step() { echo unexpected-menu; exit 1; }
+  disk="" only_disk=false
+  disk_form
+  echo "$disk $only_disk"
+)
+
+LSBLK_DISKS='/dev/sda disk 64000000000 1 usb'
+check "a loop-backed installer alone has no target" "disk.none" "$(media_choice /dev/loop0 8:2)"
+LSBLK_DISKS+=$'\n/dev/nvme0n1 disk 1000204886016 0 nvme'
+check "the other disk is the only target" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 8:2)"
+check "an unresolved loop stops selection" "disk.none" "$(media_choice /dev/loop0 '')"
+check "direct boot still excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/sda2 '')"
+
+LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
+for fs in nfs nfs4; do
+  check "$fs boot has no local disk to exclude" "/dev/nvme0n1 true" \
+    "$(media_choice server:/run/archiso/bootmnt '' "$fs")"
+done
+check "an unknown local source still stops selection" "disk.none" "$(media_choice /dev/missing '')"
+check "multiple mounts cannot hide a local source" "disk.none" \
+  "$(media_choice $'server:/export\niso9660 /dev/sda2' '' nfs)"
 
 echo "==> the configurator calls them"
 check "disk list from install_disk_candidates" "1" \

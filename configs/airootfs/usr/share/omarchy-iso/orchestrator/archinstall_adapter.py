@@ -18,7 +18,7 @@ The canonical call sequence (mirrored from archinstall.scripts.guided.py) is:
         if disk_config.config_type != DiskLayoutType.Pre_mount:
             inst.mount_ordered_layout()
         sanity_check(inst)
-        inst.generate_key_files()                     # encrypted only
+        inst.generate_key_files()
         inst.set_mirrors(handler, mirror_config, on_target=False)
         inst.minimal_installation(...)                # base + linux pacstrap
                                                       # (we unpack the root image
@@ -42,7 +42,9 @@ from the start.
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,10 +60,11 @@ from archinstall.lib.hardware import SysInfo
 from archinstall.lib.installer import Installer
 from archinstall.lib.mirror.mirror_handler import MirrorListHandler
 from archinstall.lib.models import Bootloader
-from archinstall.lib.models.device import DiskLayoutType, EncryptionType
+from archinstall.lib.models.device import DiskLayoutType
 from archinstall.lib.pacman.config import PacmanConfig
 from archinstall.lib.models.users import User
 
+from . import disk_udev
 from .command import capture
 from .ui import info
 
@@ -123,9 +126,42 @@ def load_arch_config(config_path: Path, creds_path: Path) -> ArchConfigHandler:
         "--creds", str(creds_path),
     ]
     try:
-        return ArchConfigHandler()
+        handler = ArchConfigHandler()
     finally:
         sys.argv = saved_argv
+    _verify_disk_modifications_loaded(config_path, handler.config)
+    return handler
+
+
+def _verify_disk_modifications_loaded(config_path: Path, arch_config: ArchConfig) -> None:
+    """Refuse to proceed if archinstall silently dropped a configured disk.
+
+    archinstall's DiskLayoutConfiguration.parse_arg skips any device_modification
+    whose device path is absent from DeviceHandler's map without raising, so
+    FilesystemHandler later logs "No modifications required" and the install
+    spills into the live ISO's root.
+    """
+    raw = json.loads(config_path.read_text())
+    expected = [
+        mod["device"]
+        for mod in (raw.get("disk_config") or {}).get("device_modifications") or []
+        if isinstance(mod, dict) and mod.get("device")
+    ]
+    if not expected:
+        return
+    disk_config = getattr(arch_config, "disk_config", None)
+    parsed = getattr(disk_config, "device_modifications", None) or []
+    parsed_paths = {
+        str(mod.device.device_info.path)
+        for mod in parsed
+        if getattr(getattr(mod, "device", None), "device_info", None)
+        and getattr(mod.device.device_info, "path", None)
+    }
+    missing = [dev for dev in expected if dev not in parsed_paths]
+    if missing:
+        raise RuntimeError(
+            f"archinstall dropped configured install device(s): {', '.join(missing)}"
+        )
 
 
 def make_mirror_handler(offline: bool = True) -> MirrorListHandler:
@@ -135,9 +171,141 @@ def make_mirror_handler(offline: bool = True) -> MirrorListHandler:
 # How long a committed partition table may take to show up as device nodes.
 PARTITION_NODES_TIMEOUT = 10.0
 
+# Re-exports / delegates to orchestrator.disk_udev (kept here so existing tests
+# patching module attributes continue to intercept the watchdog cleanly).
+_SETTLE_NUDGE_DELAYS = disk_udev.SETTLE_NUDGE_DELAYS
+_SYS_BLOCK = disk_udev.SYS_BLOCK
+_whole_disk_block_device = disk_udev.whole_disk_block_device
+
+
+def _nudge_if_disk_unlocked(disk_path: str, done: threading.Event | None = None) -> bool:
+    return disk_udev.nudge_if_disk_unlocked(
+        disk_path,
+        done,
+        whole_disk_fn=_whole_disk_block_device,
+        sys_block=_SYS_BLOCK,
+    )
+
+
+def _settle_disk(disk_path: str | None, settle_fn: Callable[[], object]):
+    return disk_udev.settle_disk(
+        disk_path,
+        settle_fn,
+        delays=_SETTLE_NUDGE_DELAYS,
+        nudge_fn=_nudge_if_disk_unlocked,
+    )
+
+
+_MAPPER_DIR = Path("/dev/mapper")
+
+
+def _all_partitions(arch_config: ArchConfig) -> list:
+    disk_config = getattr(arch_config, "disk_config", None)
+    if not disk_config or getattr(disk_config, "lvm_config", None):
+        return []
+    parts = []
+    for mod in getattr(disk_config, "device_modifications", None) or ():
+        parts.extend(getattr(mod, "partitions", None) or ())
+    return parts
+
+
+def has_single_throwaway_root_btrfs(arch_config: ArchConfig) -> bool:
+    """True when the disk layout has a single newly-formatted LUKS Btrfs
+    partition carrying the / (@) root subvolume and only regular non-swap
+    unencrypted non-Btrfs partitions beside it, with LUKS kept open so
+    _place_root_image can write directly to the root mapper without a
+    throwaway mkfs.btrfs, subvolume creation, or mount cycle."""
+    if (
+        os.environ.get("OMARCHY_LUKS_TUNING", "1") != "1"
+        or os.environ.get("OMARCHY_LUKS_KEEP_OPEN", "1") != "1"
+    ):
+        return False
+    parts = _all_partitions(arch_config)
+    if not parts:
+        return False
+    enc = getattr(arch_config.disk_config, "disk_encryption", None)
+    enc_type = getattr(getattr(enc, "encryption_type", None), "value", None)
+    enc_parts = list(getattr(enc, "partitions", None) or ()) if enc is not None else []
+    if enc_type != "luks":
+        return False
+
+    btrfs_parts = []
+    for part in parts:
+        if getattr(part, "is_delete", lambda: False)():
+            return False
+        fs_val = getattr(getattr(part, "fs_type", None), "value", None)
+        if fs_val == "btrfs":
+            btrfs_parts.append(part)
+        elif part.is_swap() or not part.mountpoint or not fs_val:
+            return False
+    if len(btrfs_parts) != 1:
+        return False
+    root_part = btrfs_parts[0]
+    if not getattr(root_part, "is_create_or_modify", lambda: True)():
+        return False
+    if enc_parts != [root_part]:
+        return False
+    subvols = getattr(root_part, "btrfs_subvols", None) or []
+    return any(
+        getattr(sv, "mountpoint", None) == Path("/") and str(getattr(sv, "name", "")).strip("/") == "@"
+        for sv in subvols
+    )
+
+
+def plan_throwaway_root_mounts(arch_config: ArchConfig, target: Path) -> tuple[list[dict], str] | None:
+    """Build the mount table _place_root_image expects for a single-Btrfs LUKS
+    layout whose throwaway mkfs.btrfs and mount_ordered_layout were skipped."""
+    if not has_single_throwaway_root_btrfs(arch_config):
+        return None
+    parts = _all_partitions(arch_config)
+    root_part = next(p for p in parts if getattr(getattr(p, "fs_type", None), "value", None) == "btrfs")
+    if not root_part.mapper_name:
+        return None
+    root_device = str(_MAPPER_DIR / root_part.mapper_name)
+    if not Path(root_device).exists():
+        return None
+
+    mounts: list[dict] = []
+    base_opts = list(getattr(root_part, "mount_options", None) or ())
+    subvols = [sv for sv in (getattr(root_part, "btrfs_subvols", None) or ()) if getattr(sv, "mountpoint", None)]
+    for sv in subvols:
+        name = str(sv.name).strip("/")
+        rel = str(sv.mountpoint).lstrip("/")
+        mp = target / rel if rel else target
+        opts = ",".join(["rw", *base_opts, f"subvol=/{name}"])
+        mounts.append({
+            "target": str(mp),
+            "source": f"{root_device}[/{name}]",
+            "fstype": "btrfs",
+            "options": opts,
+        })
+
+    for part in parts:
+        if part is root_part:
+            continue
+        if not part.dev_path or not part.mountpoint:
+            return None
+        rel = str(part.mountpoint).lstrip("/")
+        mp = target / rel if rel else target
+        fs_val = getattr(getattr(part, "fs_type", None), "value", "")
+        fstype = "vfat" if fs_val in ("fat32", "fat16", "fat12") else fs_val
+        opts_list = list(getattr(part, "mount_options", None) or ())
+        if part.is_efi():
+            opts_list = list(dict.fromkeys([*opts_list, "fmask=0177", "dmask=0077"]))
+        opts = ",".join(["rw", *opts_list])
+        mounts.append({
+            "target": str(mp),
+            "source": str(part.dev_path),
+            "fstype": fstype,
+            "options": opts,
+        })
+
+    mounts.sort(key=lambda m: Path(m["target"]).parts)
+    return mounts, root_device
+
 
 @contextmanager
-def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
+def _filesystem_step_tweaks(throwaway_root_fs: bool, *, skip_root_btrfs: bool = False) -> Iterator[None]:
     """Time the pieces of archinstall's filesystem step, and keep mkfs.btrfs
     from discarding the whole device when the filesystem it makes is thrown
     away.
@@ -150,9 +318,10 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     to skip). On a virtual disk that is instant; on a 1 TB laptop SSD behind
     dm-crypt it takes seconds, and much longer on a DRAM-less drive. When a
     root image is about to be written over that filesystem the TRIM only
-    delays the install: the image lands two seconds later, the installed
-    system keeps fstrim.timer enabled, and btrfs discards freed space on its
-    own. Nothing else about the step changes.
+    delays the install: the image lands two seconds later, and the
+    orchestrator stages a one-time first-boot trim for the filesystem's free
+    space (phases_impl.stage_first_boot_trim). Nothing else about the step
+    changes.
 
     archinstall's partition() runs wipefs on each new partition the moment
     parted's commit returns. parted closing the disk after writing the table
@@ -195,6 +364,9 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
         takes_options = _method_accepts(original, "additional_parted_options")
 
         def wrapper(fs_type, path, additional_parted_options=None, *args, **kwargs):
+            if skip_root_btrfs and fs_type == FilesystemType.BTRFS:
+                with _time_step("FS.mkfs.btrfs (skipped: root image overwrites)"):
+                    return None
             options = list(additional_parted_options or [])
             if throwaway_root_fs and takes_options and fs_type == FilesystemType.BTRFS and "-K" not in options:
                 options.append("-K")
@@ -203,6 +375,15 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
                 if takes_options:
                     return original(fs_type, path, options, *args, **kwargs)
                 return original(fs_type, path, *args, **kwargs)
+        return wrapper
+
+    def subvolumes_wrapper(original):
+        def wrapper(*args, **kwargs):
+            if skip_root_btrfs:
+                with _time_step("FS.create_btrfs_subvolumes (skipped: root image creates layout)"):
+                    return None
+            with _time_step("FS.create_btrfs_subvolumes"):
+                return original(*args, **kwargs)
         return wrapper
 
     def luks_wrapper(function, label):
@@ -226,7 +407,8 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     def commit_wrapper(original):
         def wrapper(disk, *args, **kwargs):
             result = original(disk, *args, **kwargs)
-            dh_module.udev_sync()
+            disk_path = getattr(getattr(disk, "device", None), "path", None)
+            _settle_disk(disk_path, dh_module.udev_sync)
             nodes = [Path(partition.path) for partition in disk.partitions]
             deadline = time.monotonic() + PARTITION_NODES_TIMEOUT
             while missing := [str(node) for node in nodes if not node.exists()]:
@@ -240,11 +422,14 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
         return wrapper
 
     try:
-        for name, label in (("partition", "FS.partition"), ("create_btrfs_volumes", "FS.create_btrfs_subvolumes")):
-            original = getattr(device_handler, name, None)
-            if callable(original):
-                setattr(device_handler, name, timed(original, label))  # instance attribute shadows the method
-                instance_patches.append(name)
+        original_partition = getattr(device_handler, "partition", None)
+        if callable(original_partition):
+            device_handler.partition = timed(original_partition, "FS.partition")
+            instance_patches.append("partition")
+        original_subvols = getattr(device_handler, "create_btrfs_volumes", None)
+        if callable(original_subvols):
+            device_handler.create_btrfs_volumes = subvolumes_wrapper(original_subvols)
+            instance_patches.append("create_btrfs_volumes")
         original_format = getattr(device_handler, "format", None)
         if callable(original_format):
             device_handler.format = format_wrapper(original_format)
@@ -313,7 +498,12 @@ def _write_locale_conf_for_prebuilt(installer, locale_config) -> bool:
     return True
 
 
-def perform_filesystem_operations(arch_config: ArchConfig, throwaway_root_fs: bool = False) -> None:
+def perform_filesystem_operations(
+    arch_config: ArchConfig,
+    throwaway_root_fs: bool = False,
+    *,
+    skip_root_btrfs: bool = False,
+) -> None:
     """Partition, format, encrypt. archinstall's FilesystemHandler is its own
     object (separate from Installer) so we run it before opening the
     Installer context manager.
@@ -343,7 +533,7 @@ def perform_filesystem_operations(arch_config: ArchConfig, throwaway_root_fs: bo
     )
 
     attempts = 3
-    with _filesystem_step_tweaks(throwaway_root_fs):
+    with _filesystem_step_tweaks(throwaway_root_fs, skip_root_btrfs=skip_root_btrfs):
         for attempt in range(1, attempts + 1):
             t0 = time.monotonic()
             udev_sync()
@@ -375,9 +565,16 @@ class OmarchyInstaller(Installer):
     def __exit__(self, exc_type, exc_value, traceback):
         if exc_type is None:
             started = time.monotonic()
+            # archinstall's Installer.__exit__ calls os.sync() after
+            # post_install_check(). The target stays mounted for Phases 4-6 and
+            # is synced on final unmount, so flushing every dirty page mid-install
+            # stalls the critical path (~80 ms on NVMe) for no safety gain.
+            saved_sync = os.sync
+            os.sync = lambda: None
             try:
                 return super().__exit__(exc_type, exc_value, traceback)
             finally:
+                os.sync = saved_sync
                 elapsed = time.monotonic() - started
                 if elapsed >= 0.05:
                     info(f"[step] STEP.installer_exit (sync + post_install_check): {elapsed:.6f}s")
@@ -587,13 +784,6 @@ def setup_zram_swap(installer: Installer) -> None:
         installer.pacman.strap("zram-generator")
     installer.enable_service("systemd-zram-setup@zram0.service")
     installer._zram_enabled = True
-
-
-def is_encrypted(arch_config: ArchConfig) -> bool:
-    disk = arch_config.disk_config
-    if not disk or not disk.disk_encryption:
-        return False
-    return disk.disk_encryption.encryption_type != EncryptionType.NO_ENCRYPTION
 
 
 def is_pre_mount(arch_config: ArchConfig) -> bool:

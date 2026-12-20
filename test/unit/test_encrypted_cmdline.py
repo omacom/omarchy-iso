@@ -1,7 +1,7 @@
 """Every encrypted cmdline reaches Limine with rd.luks.name=.
 
-The pre-built UKI unlocks the root with the systemd hooks, which read
-rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
+A legacy Plymouth pre-built UKI unlocks the root with the systemd hooks,
+which read rd.luks.name= and ignore cryptdevice=. Added on the archinstall-derived path
 only, they would leave an encrypted install into free space (the pre-mounted
 path) with a Limine entry that can never unlock: no cryptsetup job, no
 passphrase prompt, "A start job is running for /dev/mapper/omarchy_root"
@@ -55,6 +55,14 @@ class EncryptedCmdlineTest(unittest.TestCase):
     def test_the_parameters_are_added_once(self):
         once = self.luks_tuning.with_cmdline_options(ENCRYPTED)
         self.assertEqual(self.luks_tuning.with_cmdline_options(once), once)
+
+    def test_idempotent_call_does_not_reinvoke_blkid(self):
+        partuuid_cmdline = "cryptdevice=PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:root root=/dev/mapper/root rw"
+        with mock.patch.object(self.luks_tuning, "_luks_uuid_of", return_value=UUID) as lookup:
+            once = self.luks_tuning.with_cmdline_options(partuuid_cmdline)
+            twice = self.luks_tuning.with_cmdline_options(once)
+        self.assertEqual(twice, once)
+        lookup.assert_called_once_with("PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
 
     def test_an_unencrypted_cmdline_is_left_alone(self):
         plain = "root=UUID=abc rw quiet"

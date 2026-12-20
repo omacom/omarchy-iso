@@ -10,14 +10,9 @@ ssh_sudo "printf '%s\n' '$GUEST_USER ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/90
 
 # Reproduce both legacy ufw-docker blocks from the recorded installed system.
 # Installing Docker alone on a fresh Podman ISO does not recreate this state.
-python3 - "$ROOT/manifests/fresh-4.json" <<'PY' | ssh_guest 'cat >/tmp/legacy-firewall.json'
-import json
-import sys
-
-with open(sys.argv[1]) as source:
-    files = json.load(source)['files']['system_config']
-json.dump({path: files[path]['text'] for path in ('/etc/ufw/after.rules', '/etc/ufw/after6.rules')}, sys.stdout)
-PY
+helper="$ROOT/test/podman-migration-guest.py"
+ssh_guest 'cat >/tmp/podman-migration-guest.py' <"$helper"
+python3 "$helper" firewall-fixture "$ROOT/manifests/fresh-4.json" | ssh_guest 'cat >/tmp/legacy-firewall.json'
 
 ssh_guest 'cat >/tmp/podman-migration-fixture.sh' <<'GUEST'
 #!/bin/bash
@@ -26,6 +21,11 @@ set -euo pipefail
 export OMARCHY_PATH=/usr/share/omarchy
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 unset DOCKER_HOST
+helper=/tmp/podman-migration-guest.py
+if [[ ! -f $OMARCHY_PATH/migrations/1788886195.sh || ! -x $OMARCHY_PATH/bin/omarchy-migrate-docker ]]; then
+  echo 'Podman migration is absent from the installed runtime. Build the ISO with matching Omarchy and settings sources using --local-source.' >&2
+  exit 1
+fi
 # Fresh offline installs intentionally omit synchronized repository databases.
 # Refresh only this disposable fixture's indexes; keep the built runtime pinned.
 sudo pacman -Sy --noconfirm
@@ -58,13 +58,7 @@ if sudo pacman -Rns --noconfirm docker >/tmp/docker-dependency.log 2>&1; then
   echo 'Docker removal unexpectedly ignored the CLI dependency' >&2; exit 1
 fi
 grep -q 'required by omarchy-test-docker-client' /tmp/docker-dependency.log
-sudo python3 - <<'PY'
-import json
-from pathlib import Path
-
-for path, contents in json.loads(Path('/tmp/legacy-firewall.json').read_text()).items():
-    Path(path).write_text(contents)
-PY
+sudo python3 "$helper" install-firewall
 sudo ufw reload
 # Consume the complete dump: grep -q closes early and makes ip6tables-save
 # fail with SIGPIPE under pipefail when the rules exceed the pipe buffer.
@@ -89,25 +83,9 @@ sudo docker stop postgres16
 # Stock installers rely on the image's anonymous VOLUME.
 volume_name=$(sudo docker inspect postgres16 --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}')
 volume=$(sudo docker volume inspect "$volume_name" --format '{{.Mountpoint}}')
-sudo python3 - "$volume" <<'PY'
-from pathlib import Path
-import os,sys
-p=Path(sys.argv[1]);p.chmod(0o775)
-f=p/'metadata-proof';f.write_bytes(b'preserved metadata\n');f.chmod(0o640)
-os.chown(f,1000,1000);os.setxattr(f,'user.migration',b'preserved')
-os.link(f,p/'hardlink-proof');(p/'symlink-proof').symlink_to('metadata-proof')
-os.utime(f,ns=(1720000000123456789,1720000000123456789))
-PY
+sudo python3 "$helper" seed-volume "$volume"
 sudo setfacl -m u:1234:r "$volume/metadata-proof"
-sudo python3 - "$volume/metadata-proof" <<'PY'
-import json, os, stat, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-Path('/tmp/source-volume-metadata.json').write_text(json.dumps({
-    'mode': stat.S_IMODE(path.stat().st_mode),
-    'acl': os.getxattr(path, 'system.posix_acl_access').hex(),
-}))
-PY
+sudo python3 "$helper" record-volume "$volume"
 
 # A custom image/name, private named volume, non-root application user and
 # explicit resource/confinement settings should migrate without gaining access.
@@ -181,14 +159,7 @@ if grep -Fxq docker <<<"$installed"; then
   exit 1
 fi
 pacman -T docker
-sudo python3 - <<'PY'
-import json
-from pathlib import Path
-
-for path, original in json.loads(Path('/tmp/legacy-firewall.json').read_text()).items():
-    assert '# BEGIN UFW AND DOCKER' not in Path(path).read_text()
-    assert Path(path + '.before-podman').read_text() == original
-PY
+sudo python3 "$helper" check-firewall
 [[ $(podman exec redis redis-cli GET migration-proof) == "preserved" ]]
 [[ $(podman exec redis cat /migration-proof) == "writable-layer" ]]
 [[ $(podman inspect postgres16 --format '{{.State.Running}}') == "false" ]]
@@ -203,40 +174,14 @@ done
 [[ $(podman exec project-worker id -u) == "1000" ]]
 podman exec project-worker sh -ec 'grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/1/status; grep -Eq "^Seccomp:[[:space:]]+2$" /proc/1/status; for field in CapBnd CapEff CapAmb; do grep -Eq "^$field:[[:space:]]+0+$" /proc/1/status; done'
 [[ $(podman inspect project-worker --format '{{.HostConfig.Privileged}}') == "false" ]]
-podman inspect project-worker >/tmp/target-worker-inspect.json
-python3 - <<'PY'
-import json, math
-from pathlib import Path
-source = json.loads(Path('/tmp/source-worker-limits.json').read_text())
-target = json.loads(Path('/tmp/target-worker-inspect.json').read_text())[0]['HostConfig']
-for key in ('Memory', 'MemorySwap', 'PidsLimit', 'ShmSize'):
-    assert target[key] == source[key], (key, source[key], target[key])
-def cpus(config):
-    if config.get('NanoCpus', 0):
-        return config['NanoCpus'] / 1_000_000_000
-    return config['CpuQuota'] / config['CpuPeriod']
-assert math.isclose(cpus(target), cpus(source)), (source, target)
-PY
+podman inspect project-worker | python3 "$helper" check-limits
 [[ $(podman volume inspect project-state --format '{{index .Labels "fixture"}}') == "secure-migration" ]]
 worker_volume=$(podman volume inspect project-state --format '{{.Mountpoint}}')
 [[ $(podman unshare stat -c '%u:%g:%a' "$worker_volume") == "1000:1000:750" ]]
 [[ -z $(sudo podman ps -aq) ]]
 printf 'CUSTOM ROOTLESS CONFINEMENT VERIFIED\n'
 target=$(podman volume inspect "omarchy-migrated-$volume_name" --format '{{.Mountpoint}}')
-podman unshare python3 - "$target" <<'PY'
-import json, os, stat, sys
-from pathlib import Path
-p=Path(sys.argv[1]);f=p/'metadata-proof';s=f.stat()
-source = json.loads(Path('/tmp/source-volume-metadata.json').read_text())
-assert stat.S_IMODE(s.st_mode) == source['mode'] == 0o640
-assert os.getxattr(f, 'system.posix_acl_access').hex() == source['acl']
-assert p.stat().st_mode & 0o777==0o775
-assert s.st_uid==1000 and s.st_gid==1000
-assert s.st_mtime_ns==1720000000123456789
-assert os.getxattr(f,'user.migration')==b'preserved'
-assert s.st_ino==(p/'hardlink-proof').stat().st_ino
-assert (p/'symlink-proof').readlink()==Path('metadata-proof')
-PY
+podman unshare python3 "$helper" check-volume "$target"
 podman start postgres16
 for attempt in {1..60}; do
   podman exec postgres16 pg_isready -U postgres && break

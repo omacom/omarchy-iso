@@ -127,7 +127,7 @@ jobs:
 
       - name: Build the edge ISO (Snapdragon)
         if: matrix.channel == 'edge-snapdragon'
-        run: ./bin/omarchy-iso-make --snapdragon --edge --no-boot-offer
+        run: ./builder/run-ci.sh --snapdragon --edge --no-boot-offer
 
       # Good only if the signature is the release key's, the one in this repo.
       - name: Download the released ISO and check its signature

@@ -11,7 +11,7 @@ if docker run --rm --privileged --cgroupns=host \
   -e NO_BOOT_OFFER -e OMARCHY_ISO_REF -e OMARCHY_MIRROR \
   -e OMARCHY_ARCH -e OMARCHY_INSTALL_DEBUG -e SOURCE_DATE_EPOCH -e OMARCHY_ISO_BOOT_LOADER \
   -e OMARCHY_RUNTIME_PACKAGE -e OMARCHY_SETTINGS_PACKAGE -e OMARCHY_LOCAL_PACKAGES \
-  docker.io/library/ubuntu:26.04 bash -euo pipefail -c '
+  docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends podman crun sudo git ca-certificates python3

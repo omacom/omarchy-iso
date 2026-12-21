@@ -65,15 +65,15 @@ grep -qx "Unmanaged=yes" "$rule" || fail "missing Unmanaged=yes in $rule: $(<"$r
 [[ ! -e $work/nbd/run/systemd/network/10-archiso-pxe-eth1.network ]] || fail "unconfigured NIC eth1 must not be unmanaged"
 echo "ok: copytoram=n unmanages configured PXE NIC by MAC and leaves other NICs managed"
 
-# 2. HTTP PXE (copytoram=y): writes nothing so systemd-networkd configures NIC cleanly
-run_case http "dhcp" "y"
-[[ ! -d $work/http/run/systemd/network ]] || fail "copytoram=y must not write networkd rules"
+# 2. NBD PXE with copytoram=y: writes nothing despite having a server
+run_case nbd_ram "dhcp" "y" "10.42.0.1"
+[[ ! -d $work/nbd_ram/run/systemd/network ]] || fail "copytoram=y must not write networkd rules"
 echo "ok: copytoram=y writes no unmanaged rule"
 
-# 3. Local USB/ISO boot (no ip= arg): writes nothing
-run_case usb "" "n"
-[[ ! -d $work/usb/run/systemd/network ]] || fail "non-PXE boot must not write networkd rules"
-echo "ok: non-PXE boot writes no unmanaged rule"
+# 3. No ip= arg: writes nothing despite having an NBD server
+run_case no_ip "" "n" "10.42.0.1"
+[[ ! -d $work/no_ip/run/systemd/network ]] || fail "boot without ip= must not write networkd rules"
+echo "ok: boot without ip= writes no unmanaged rule"
 
 # 4. Local USB/ISO boot with ip=dhcp but no NBD/NFS root: writes nothing
 run_case usb_ip "dhcp" "n" "" ""

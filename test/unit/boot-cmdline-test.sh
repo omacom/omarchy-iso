@@ -15,8 +15,9 @@
 #
 # The PXE entries count too: the NBD and NFS hooks force copytoram=y unless
 # the cmdline says exactly n, and both keep the server's image tree mounted,
-# so pinned they can still stream the root image. HTTP cannot -- its hook only
-# downloads the airootfs into a tmpfs -- so no entry may use archiso_http_srv.
+# so pinned they can still stream the root image. HTTP works only because our
+# custom archiso_pxe_http hook downloads omarchy-root.sfs and its layers and
+# keeps /run/archiso/bootmnt mounted.
 #
 # No entry may carry cms_verify either: these ISOs are not codesigned
 # (mkarchiso is never given a certificate), and the archiso hook aborts into
@@ -37,8 +38,10 @@ count=$(printf '%s\n' "$entries" | wc -l)
 [ "$count" -ge 8 ] || { echo "expected at least 8 boot entries, found $count"; exit 1; }
 
 if grep -rq archiso_http_srv configs/syslinux configs/grub; then
-  echo "HTTP PXE entry found: that path copies only the airootfs to RAM, so the root image is never on the medium and an install can never succeed"
-  exit 1
+  if ! grep -q "omarchy-root.sfs.sha256" configs/airootfs/etc/initcpio/hooks/archiso_pxe_http 2>/dev/null; then
+    echo "HTTP PXE entry found without custom archiso_pxe_http hook fetching omarchy-root.sfs.sha256"
+    exit 1
+  fi
 fi
 
 if grep -rqE '^[^#]*cms_verify' configs/syslinux configs/grub; then

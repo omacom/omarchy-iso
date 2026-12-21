@@ -7,7 +7,7 @@ build() {
 
 help() {
     cat <<HELPEOF
-Keeps the initramfs PXE network interface unmanaged by systemd-networkd when
+Keeps the initramfs PXE network interface configured with KeepConfiguration=yes in systemd-networkd when
 copytoram is disabled so NBD and NFS root mounts keep their boot address.
 HELPEOF
 }

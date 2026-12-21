@@ -9,8 +9,9 @@
 # leases by client ID (such as dnsmasq) then offers a second IP, networkd drops
 # the first, and the active NBD/NFS mount stalls (omacom/omarchy-iso#732).
 # Matching by MACAddress in /run/systemd/network/10-archiso-pxe-*.network beats
-# 20-ethernet.network across predictable interface renames and leaves all other
-# interfaces managed normally.
+# 20-ethernet.network across predictable interface renames, keeps the boot
+# address without starting DHCP, lets systemd-networkd-wait-online --any finish
+# immediately, and leaves all other interfaces managed normally.
 
 run_latehook() {
     local conf mac dir out DEVICE IPV4ADDR
@@ -32,7 +33,7 @@ run_latehook() {
         [ -n "${mac}" ] || continue
         mkdir -p "${dir}"
         out="${dir}/10-archiso-pxe-${DEVICE}.network"
-        printf '[Match]\nMACAddress=%s\n\n[Link]\nUnmanaged=yes\n' "${mac}" >"${out}"
+        printf '[Match]\nMACAddress=%s\n\n[Network]\nKeepConfiguration=yes\nLinkLocalAddressing=no\nIPv6AcceptRA=no\n' "${mac}" >"${out}"
     done
 }
 

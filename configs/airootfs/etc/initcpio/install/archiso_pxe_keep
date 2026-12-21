@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Keep the initramfs network lease intact for NBD/NFS PXE boots (hooks/archiso_pxe_keep).
+
+build() {
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+Keeps the initramfs PXE network interface unmanaged by systemd-networkd when
+copytoram is disabled so NBD and NFS root mounts keep their boot address.
+HELPEOF
+}

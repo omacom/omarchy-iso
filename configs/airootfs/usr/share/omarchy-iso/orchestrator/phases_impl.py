@@ -2017,7 +2017,14 @@ def _join_luks_keyslot_enroll(ctx: InstallContext, *, raise_on_error: bool = Tru
 
 def stop_luks_keyslot_enroll(ctx: InstallContext) -> None:
     """Exit path: terminate any in-flight LUKS keyslot thread and delete its
-    temporary key files from /run without masking the install's own error."""
+    temporary key files and any unused pre-baked header from /run without
+    masking the install's own error."""
+    from . import luks_calibration
+
+    try:
+        luks_calibration.cleanup_prebaked_header()
+    except OSError:
+        pass
     state = getattr(ctx, "state", None)
     entries = state.pop("luks_deferred_keyslots", None) if state else None
     if not entries:

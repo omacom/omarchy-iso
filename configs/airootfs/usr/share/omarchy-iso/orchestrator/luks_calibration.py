@@ -1,4 +1,4 @@
-"""Boot-local Argon2id calibration; never stores a passphrase or a header."""
+"""Boot-local Argon2id calibration and transient LUKS2 header pre-baking."""
 from __future__ import annotations
 
 from collections.abc import Callable

@@ -419,15 +419,71 @@ class LuksPrebakeTest(unittest.TestCase):
             luks.main()
         self.assertFalse(self.prebake_dir.exists())
 
-    def test_stop_luks_keyslot_enroll_cleans_prebaked_header(self):
+    def test_main_cleans_prebaked_header_when_from_env_fails(self):
+        from orchestrator import main as orchestrator_main
+
+        self.prebake_dir.mkdir(mode=0o700, exist_ok=True)
+        (self.prebake_dir / "header.bin").write_bytes(b"stale-header")
+        (self.prebake_dir / "volume-key").write_bytes(b"stale-key")
+        with (
+            mock.patch.object(orchestrator_main.luks_calibration, "PREBAKE_DIR", self.prebake_dir),
+            mock.patch.object(
+                orchestrator_main.InstallContext,
+                "from_env",
+                side_effect=RuntimeError("selected disk vanished"),
+            ),
+            mock.patch.object(orchestrator_main, "error"),
+        ):
+            rc = orchestrator_main.main()
+        self.assertEqual(rc, 2)
+        self.assertFalse(self.prebake_dir.exists())
+
+    def test_main_cleans_prebaked_header_on_unexpected_from_env_error(self):
+        from orchestrator import main as orchestrator_main
+
+        self.prebake_dir.mkdir(mode=0o700, exist_ok=True)
+        (self.prebake_dir / "volume-key").write_bytes(b"stale-key")
+        with (
+            mock.patch.object(orchestrator_main.luks_calibration, "PREBAKE_DIR", self.prebake_dir),
+            mock.patch.object(
+                orchestrator_main.InstallContext,
+                "from_env",
+                side_effect=OSError("boom"),
+            ),
+            self.assertRaises(OSError),
+        ):
+            orchestrator_main.main()
+        self.assertFalse(self.prebake_dir.exists())
+
+    def test_main_cleans_prebaked_header_on_phase_error(self):
         from archinstall_fakes import orchestrator_module
 
-        ctx = types.SimpleNamespace(state={})
+        self.prebake_dir.mkdir(mode=0o700, exist_ok=True)
+        (self.prebake_dir / "volume-key").write_bytes(b"stale-key")
+        fake_ctx = types.SimpleNamespace(username="test", target="/mnt", state={})
         with orchestrator_module("phases_impl") as phases_impl:
-            shared = importlib.import_module("orchestrator.luks_calibration")
-            with mock.patch.object(shared, "cleanup_prebaked_header") as cleanup:
-                phases_impl.stop_luks_keyslot_enroll(ctx)
-        cleanup.assert_called_once_with()
+            orchestrator_main = importlib.import_module("orchestrator.main")
+            shared_luks = importlib.import_module("orchestrator.luks_calibration")
+            with (
+                mock.patch.object(shared_luks, "PREBAKE_DIR", self.prebake_dir),
+                mock.patch.object(orchestrator_main.InstallContext, "from_env", return_value=fake_ctx),
+                mock.patch.object(orchestrator_main, "build_phases", return_value=[]),
+                mock.patch.object(orchestrator_main, "run", side_effect=orchestrator_main.PhaseError("fail")),
+                mock.patch.object(orchestrator_main, "info"),
+                mock.patch.object(orchestrator_main, "error"),
+                mock.patch.object(phases_impl, "boost_cpu_governor", return_value={}),
+                mock.patch.object(phases_impl, "restore_cpu_governors"),
+                mock.patch.object(phases_impl, "stop_target_keyring_init"),
+                mock.patch.object(phases_impl, "stop_luks_keyslot_enroll"),
+                mock.patch.object(phases_impl, "stop_efi_boot_register"),
+                mock.patch.object(phases_impl, "stop_library_warmup"),
+                mock.patch.object(phases_impl, "cleanup_bind_mounts"),
+                mock.patch.object(phases_impl, "cleanup_target_hook_masks"),
+                mock.patch.object(phases_impl, "cleanup_protected_state"),
+            ):
+                rc = orchestrator_main.main()
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.prebake_dir.exists())
 
     def test_configurator_wires_prebake_start_stop_and_exit_trap(self):
         src = (ROOT / "configs/airootfs/root/configurator").read_text()

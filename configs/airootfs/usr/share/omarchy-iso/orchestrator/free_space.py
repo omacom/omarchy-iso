@@ -115,25 +115,30 @@ def _boot_medium_disk() -> Path | None:
         if device.parent != Path("/dev") or device in seen:
             break
         seen.add(device)
-        info = capture(["lsblk", "-dnro", "TYPE,PKNAME", "--", str(device)])
-        if info.returncode or len(info.stdout.splitlines()) != 1:
+        # Match the picker: inverse dependencies include Ventoy's device-mapper slaves.
+        ancestry = capture(["lsblk", "-srno", "TYPE,PATH", "--", str(device)])
+        if ancestry.returncode:
             break
-        fields = info.stdout.split()
-        if fields in (["disk"], ["rom"]):
-            return device
-        if fields == ["loop"]:
-            # Match the configurator: a file-backed loop has no PKNAME.
-            # Follow the open file's device ID, independent of its pathname.
-            backing = capture(["losetup", "--list", "--noheadings", "--raw", "--output",
-                               "BACK-MAJ:MIN", "--", str(device)])
-            number = backing.stdout.strip()
-            if backing.returncode or not re.fullmatch(r"[0-9]+:[0-9]+", number):
-                break
-            device = Path("/dev/block") / number
-        elif len(fields) == 2 and re.fullmatch(r"[a-zA-Z0-9._-]+", fields[1]):
-            device = Path("/dev") / fields[1]
-        else:
+        roots = {
+            (kind, path)
+            for kind, _, path in (row.partition(" ") for row in ancestry.stdout.splitlines())
+            if kind in ("disk", "rom", "loop")
+        }
+        if len(roots) != 1:
             break
+        kind, path = roots.pop()
+        root = Path(path)
+        if root.parent != Path("/dev"):
+            break
+        if kind != "loop":
+            return root
+        # Cross from a file-backed loop to its backing filesystem's block device.
+        backing = capture(["losetup", "--list", "--noheadings", "--raw", "--output",
+                           "BACK-MAJ:MIN", "--", str(root)])
+        number = backing.stdout.strip()
+        if backing.returncode or not re.fullmatch(r"[0-9]+:[0-9]+", number):
+            break
+        device = Path("/dev/block") / number
     raise RuntimeError(f"could not identify the boot medium disk for {source}")
 
 

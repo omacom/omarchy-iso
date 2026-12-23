@@ -72,10 +72,11 @@ sector-size: 512
 
 
 class BootMediumTests(unittest.TestCase):
-    def medium(self, source, devices, backing="", aliases=None):
+    def medium(self, source, devices, backing="", aliases=None, *, fstype="iso9660", status=0, error=""):
         def capture(cmd):
-            if cmd == ["findmnt", "-no", "SOURCE", str(fs.BOOT_MEDIUM_MOUNT)]:
-                value = source
+            if cmd == ["findmnt", "-nro", "FSTYPE,SOURCE", "--nofsroot", "--mountpoint", str(fs.BOOT_MEDIUM_MOUNT)]:
+                row = f"{fstype} {source}\n" if source else ""
+                return subprocess.CompletedProcess(cmd, status, stdout=row, stderr=error)
             elif cmd[:4] == ["lsblk", "-dnro", "TYPE,PKNAME", "--"]:
                 value = devices[cmd[4]]
             elif cmd == ["losetup", "--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN", "--", "/dev/loop0"]:
@@ -96,10 +97,24 @@ class BootMediumTests(unittest.TestCase):
                            "8:1", {"/dev/block/8:1": "/dev/sda1"})
         self.assertEqual(disk, Path("/dev/sda"))
 
-    def test_direct_partition_optical_and_network(self):
+    def test_direct_partition_and_optical(self):
         self.assertEqual(self.medium("/dev/sda1", {"/dev/sda1": "part sda", "/dev/sda": "disk"}), Path("/dev/sda"))
         self.assertEqual(self.medium("/dev/sr0", {"/dev/sr0": "rom"}), Path("/dev/sr0"))
-        self.assertIsNone(self.medium("server:/image", {}))
+
+    def test_no_mount_and_pxe_have_no_local_disk(self):
+        self.assertIsNone(self.medium("", {}, status=1))
+        for fstype in ("nfs", "nfs4"):
+            self.assertIsNone(self.medium("server:/image", {}, fstype=fstype))
+
+    def test_unknown_source_or_ambiguous_mount_stops_validation(self):
+        for fstype, source in (("vfat", "unknown"), ("nfs", "server:/image\niso9660 /dev/sda2"),
+                               ("iso9660", "/dev/sda2\nnfs server:/image")):
+            with self.subTest(source=source), self.assertRaisesRegex(RuntimeError, "boot medium"):
+                self.medium(source, {}, fstype=fstype)
+
+    def test_mount_lookup_error_is_not_an_absent_mount(self):
+        with self.assertRaisesRegex(RuntimeError, "boot medium"):
+            self.medium("", {}, status=1, error="cannot read mount table")
 
     def test_unresolved_block_ancestry_stops_validation(self):
         for device, backing in (("loop", ""), ("loop", "8:1\n8:2"), ("loop", "7:0"),
@@ -110,7 +125,8 @@ class BootMediumTests(unittest.TestCase):
 
 class FreeSpaceValidationTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # The sfdisk rows must name the same canonical disk as the validator.
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.fake_disk = self.tmp / "nvme0n1"
         self.fake_disk.write_bytes(b"")
         self.disk_size = 1000 * GIB

@@ -91,11 +91,20 @@ def _block_device_size(disk: str) -> int:
 
 
 def _boot_medium_disk() -> Path | None:
-    """Whole block device backing /run/archiso/bootmnt, if mounted from a block device."""
-    res = capture(["findmnt", "-no", "SOURCE", str(BOOT_MEDIUM_MOUNT)])
-    source = res.stdout.strip() if res.returncode == 0 else ""
-    if not source.startswith("/dev/"):
+    """Return the installer disk, or None for PXE or an absent mount."""
+    # As in disk_form, reject multiple rows before checking for NFS.
+    res = capture(["findmnt", "-nro", "FSTYPE,SOURCE", "--nofsroot", "--mountpoint", str(BOOT_MEDIUM_MOUNT)])
+    # findmnt also returns 1 for no match, without an error message.
+    if res.returncode == 1 and not res.stdout and not res.stderr:
         return None
+    rows = res.stdout.splitlines()
+    if res.returncode or len(rows) != 1:
+        raise RuntimeError("could not identify a single boot medium mount")
+    fstype, _, source = rows[0].partition(" ")
+    if fstype in ("nfs", "nfs4") and source:
+        return None
+    if not source.startswith("/dev/"):
+        raise RuntimeError(f"could not identify the boot medium source: {source}")
     device = Path(source)
     seen = set()
     while True:

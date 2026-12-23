@@ -137,6 +137,8 @@ media_choice() (
   readlink() {
     case "${!#}" in
       /dev/block/8:2) echo /dev/sda2 ;;
+      /dev/block/254:0 | /dev/mapper/ventoy) echo /dev/dm-0 ;;
+      /dev/mapper/raid) echo /dev/dm-1 ;;
       *) echo "${!#}" ;;
     esac
   }
@@ -144,13 +146,10 @@ media_choice() (
   lsblk() {
     case "$*" in
       "-dbpno NAME,TYPE,SIZE,RM,TRAN") printf '%s\n' "$LSBLK_DISKS" ;;
-      "-dno TYPE /dev/loop0") echo loop ;;
-      "-dno PKNAME /dev/sda2") echo sda ;;
-      "-dno TYPE /dev/sda") echo disk ;;
-      "-dno PKNAME /dev/loop0") : ;;
-      "-dnro TYPE,PKNAME -- /dev/loop0") echo loop ;;
-      "-dnro TYPE,PKNAME -- /dev/sda2") echo "part sda" ;;
-      "-dnro TYPE,PKNAME -- /dev/sda") echo disk ;;
+      "-srno TYPE,PATH -- /dev/loop0") echo "loop /dev/loop0" ;;
+      "-srno TYPE,PATH -- /dev/sda2") printf 'part /dev/sda2\ndisk /dev/sda\n' ;;
+      "-srno TYPE,PATH -- /dev/dm-0") printf 'dm /dev/mapper/ventoy\npart /dev/sda1\ndisk /dev/sda\n' ;;
+      "-srno TYPE,PATH -- /dev/dm-1") printf 'dm /dev/mapper/raid\npart /dev/sda1\ndisk /dev/sda\npart /dev/sdb1\ndisk /dev/sdb\n' ;;
       *) return 1 ;;
     esac
   }
@@ -167,6 +166,9 @@ LSBLK_DISKS+=$'\n/dev/nvme0n1 disk 1000204886016 0 nvme'
 check "the other disk is the only target" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 8:2)"
 check "an unresolved loop stops selection" "disk.none" "$(media_choice /dev/loop0 '')"
 check "direct boot still excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/sda2 '')"
+check "Ventoy device-mapper boot excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/mapper/ventoy '')"
+check "loop backed by device-mapper excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 254:0)"
+check "multi-disk device-mapper stops selection" "disk.none" "$(media_choice /dev/mapper/raid '')"
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
 for fs in nfs nfs4; do

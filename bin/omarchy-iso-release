@@ -139,6 +139,16 @@ if [[ -z $iso_sha ]] || ! printf '%s  %s\n' "$iso_sha" "${release_iso##*/}" >"$r
 fi
 echo -e "\e[32mSHA256 for $ISO_REF ISO: $iso_sha\e[0m"
 
+rm -f "$release_iso.buildinfo"
+if [[ -f "$latest_iso.buildinfo" ]]; then
+  if awk -F= -v want="$iso_sha" '$1 == "sha256" { c++; v = (NF == 2 ? $2 : "") } END { exit !(c == 1 && v == want) }' "$latest_iso.buildinfo"; then
+    cp "$latest_iso.buildinfo" "$release_iso.buildinfo"
+  else
+    echo -e "\e[31mRefused: $latest_iso.buildinfo does not match $release_iso ($iso_sha)\e[0m" >&2
+    exit 1
+  fi
+fi
+
 omarchy-iso-upload "$release_iso"
 
 # The whole point of a release is handing someone this pair.

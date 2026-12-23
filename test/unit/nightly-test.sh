@@ -354,7 +354,7 @@ cdn=$tmp/cdn
 mkdir -p "$cdn/bin" "$cdn/built/unpacked" "$cdn/count"
 head -c 300000 /dev/urandom >"$cdn/built/a.iso"
 head -c 300000 /dev/urandom >"$cdn/built/unpacked/vmlinuz"
-cp -r "$cdn/built" "$cdn/served"
+cp -R "$cdn/built" "$cdn/served"
 cat >"$cdn/bin/curl" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$@" >"$CDN/args"

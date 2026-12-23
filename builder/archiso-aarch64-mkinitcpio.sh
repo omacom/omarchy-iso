@@ -2,6 +2,7 @@
 
 configure_archiso_aarch64_mkinitcpio() {
   local config=$1
+  local cix=${2:-}
   local hook hook_body hook_line modules_line replacement
   local -a filtered_hooks=() hook_lines=() hooks=() module_lines=() modules=()
   local -a early_input_modules=(
@@ -18,8 +19,8 @@ configure_archiso_aarch64_mkinitcpio() {
   # DSP driver stays out (see grub.cfg).
   local -a snapdragon_platform_modules=(
     gcc-x1e80100? tcsrcc-x1e80100? dispcc-x1e80100? gpucc-x1e80100?
-    # The X2 (Glymur) chips. The Surface Laptop 8's panel also waits for the
-    # USB-C mux that thunderbolt registers.
+    # The Qualcomm live hook separately bundles the split X2 USB-C mux
+    # driver. Keep it out of this unconditional preload list.
     gcc-glymur? tcsrcc-glymur? dispcc-glymur? gpucc-glymur?
     pinctrl-glymur? qnoc-glymur? thunderbolt?
     pinctrl-x1e80100? qnoc-x1e80100? qcom-rpmh-regulator? fixed? spmi-pmic-arb?
@@ -35,7 +36,7 @@ configure_archiso_aarch64_mkinitcpio() {
     # and only this driver binds that. Without it the image never finds the
     # stick it started from.
     dwc3-qcom-legacy?
-    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn?
+    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn? pwrseq-pcie-m2?
     # Boards without retimers (the X13s, the Zenbook 14 UX3480QA) switch their
     # USB-C SBU lines with GPIO muxes. When the early start brings up UCSI,
     # the Type-C ports and pmic_glink_altmode wait for them; without the
@@ -94,6 +95,11 @@ configure_archiso_aarch64_mkinitcpio() {
   # excluding memtest86+ makes mkinitcpio report an incomplete ARM64 image.
   # Plymouth stays: 26.134.222-2 aborted in the GB10 initramfs, but -3 runs
   # there.
+  # CIX builds carry Orion display drivers for GRUB's board-scoped earlymodules
+  # handoff; the plain aarch64 and Snapdragon images omit them.
+  if [[ -n $cix ]]; then
+    filtered_hooks+=(omarchy-radxa-orion-live)
+  fi
   # Last, so it runs after base, which adds the init_functions it quiets
   # (builder/qualcomm/quiet-efivars-install).
   filtered_hooks+=(omarchy_quiet_efivars)
@@ -105,7 +111,11 @@ configure_archiso_aarch64_mkinitcpio() {
   # other NVIDIA boards) and the I2C-HID transport before the live root is
   # mounted. The generic keyboard hook does not include drivers under
   # hid/i2c-hid.
-  modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}" "${raspberry_pi_5_platform_modules[@]}")
+  if [[ -n $cix ]]; then
+    modules+=("${early_input_modules[@]}")
+  else
+    modules+=("${early_input_modules[@]}" "${snapdragon_platform_modules[@]}" "${raspberry_pi_5_platform_modules[@]}")
+  fi
   printf -v modules_line 'MODULES=(%s)' "${modules[*]}"
   printf '%s\n' "$modules_line" >>"$config"
 

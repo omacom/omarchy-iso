@@ -284,5 +284,109 @@ class SettleDiskNudge(StepTest):
             self.assertFalse(arch._nudge_if_disk_unlocked(str(fake_dev), already_done))
             self.assertFalse(uevent.exists())
 
+    def test_skip_root_btrfs_omits_throwaway_mkfs_and_subvolumes_but_formats_esp(self):
+        steps = []
+        tweaks, handler, _, _ = self.load(steps)
+        with tweaks(True, skip_root_btrfs=True):
+            handler.partition("disk")
+            handler.format(FilesystemType.FAT32, Path("/dev/vda1"))
+            handler.format(FilesystemType.BTRFS, Path("/dev/mapper/root"))
+            handler.create_btrfs_volumes("root_part")
+        self.assertEqual(
+            handler.calls,
+            [("partition", "disk"), ("format", "fat32", "/dev/vda1", [])],
+        )
+        self.assertTrue(any("FS.mkfs.btrfs (skipped" in s for s in steps))
+        self.assertTrue(any("FS.create_btrfs_subvolumes (skipped" in s for s in steps))
+
+    def test_plan_throwaway_root_mounts_standard_luks_and_rejects_multi_btrfs(self):
+        arch = self.enterContext(adapter({
+            "archinstall.lib.models.device": {"FilesystemType": FilesystemType},
+        }))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mapper = tmp / "root"
+        mapper.write_bytes(b"")
+        boot_dev = tmp / "vda1"
+        boot_dev.write_bytes(b"")
+        root_dev = tmp / "vda2"
+        root_dev.write_bytes(b"")
+
+        subvols = [
+            types.SimpleNamespace(name=Path("@"), mountpoint=Path("/"), is_root=lambda: True),
+            types.SimpleNamespace(name=Path("@home"), mountpoint=Path("/home"), is_root=lambda: False),
+            types.SimpleNamespace(name=Path("@log"), mountpoint=Path("/var/log"), is_root=lambda: False),
+            types.SimpleNamespace(name=Path("@pkg"), mountpoint=Path("/var/cache/pacman/pkg"), is_root=lambda: False),
+        ]
+        boot_part = types.SimpleNamespace(
+            fs_type=FilesystemType.FAT32, mountpoint=Path("/boot"), mount_options=[],
+            btrfs_subvols=[], dev_path=boot_dev, mapper_name=None,
+            is_efi=lambda: True, is_swap=lambda: False, is_root=lambda: False,
+        )
+        root_part = types.SimpleNamespace(
+            fs_type=FilesystemType.BTRFS, mountpoint=None, mount_options=["noatime", "compress=zstd:1"],
+            btrfs_subvols=subvols, dev_path=root_dev, mapper_name="root",
+            is_efi=lambda: False, is_swap=lambda: False, is_root=lambda: True,
+        )
+        enc = types.SimpleNamespace(encryption_type=types.SimpleNamespace(value="luks"), partitions=[root_part])
+        disk_config = types.SimpleNamespace(
+            lvm_config=None,
+            disk_encryption=enc,
+            device_modifications=[types.SimpleNamespace(partitions=[boot_part, root_part])],
+        )
+        cfg = types.SimpleNamespace(disk_config=disk_config)
+
+        self.assertTrue(arch.has_single_throwaway_root_btrfs(cfg))
+        with mock.patch.dict(os.environ, {"OMARCHY_LUKS_KEEP_OPEN": "0"}):
+            self.assertFalse(arch.has_single_throwaway_root_btrfs(cfg))
+        with mock.patch.dict(os.environ, {"OMARCHY_LUKS_TUNING": "0"}):
+            self.assertFalse(arch.has_single_throwaway_root_btrfs(cfg))
+
+        # Nested subvolume below /boot must sort after /boot so /boot never hides it.
+        subvols.append(types.SimpleNamespace(name=Path("@/boot/dtbs"), mountpoint=Path("/boot/dtbs"), is_root=lambda: False))
+        with mock.patch.object(arch, "_MAPPER_DIR", tmp):
+            planned = arch.plan_throwaway_root_mounts(cfg, Path("/mnt"))
+        self.assertIsNotNone(planned)
+        mounts, dev = planned
+        self.assertEqual(dev, str(mapper))
+        targets = [m["target"] for m in mounts]
+        self.assertEqual(targets[0], "/mnt")
+        self.assertLess(targets.index("/mnt/boot"), targets.index("/mnt/boot/dtbs"))
+        boot_mount = next(m for m in mounts if m["target"] == "/mnt/boot")
+        self.assertEqual(boot_mount["fstype"], "vfat")
+        self.assertIn("fmask=0177", boot_mount["options"])
+        self.assertIn("dmask=0077", boot_mount["options"])
+        self.assertIn("subvol=/@", mounts[0]["options"])
+
+        # Unencrypted root, multi-encrypted layout, existing root, and DELETE partitions must fall back.
+        enc_none = types.SimpleNamespace(encryption_type=types.SimpleNamespace(value="no_encryption"), partitions=[])
+        self.assertFalse(arch.has_single_throwaway_root_btrfs(types.SimpleNamespace(
+            disk_config=types.SimpleNamespace(
+                lvm_config=None, disk_encryption=enc_none,
+                device_modifications=[types.SimpleNamespace(partitions=[boot_part, root_part])],
+            )
+        )))
+        enc_both = types.SimpleNamespace(encryption_type=types.SimpleNamespace(value="luks"), partitions=[root_part, boot_part])
+        self.assertFalse(arch.has_single_throwaway_root_btrfs(types.SimpleNamespace(
+            disk_config=types.SimpleNamespace(
+                lvm_config=None, disk_encryption=enc_both,
+                device_modifications=[types.SimpleNamespace(partitions=[boot_part, root_part])],
+            )
+        )))
+        root_part.is_create_or_modify = lambda: False
+        self.assertFalse(arch.has_single_throwaway_root_btrfs(cfg))
+        root_part.is_create_or_modify = lambda: True
+        boot_part.is_delete = lambda: True
+        self.assertFalse(arch.has_single_throwaway_root_btrfs(cfg))
+        boot_part.is_delete = lambda: False
+
+        # A second Btrfs partition (e.g. separate /home) must fall back to archinstall.
+        extra_btrfs = types.SimpleNamespace(
+            fs_type=FilesystemType.BTRFS, mountpoint=Path("/srv"), mount_options=[],
+            btrfs_subvols=[], dev_path=root_dev, mapper_name=None,
+            is_efi=lambda: False, is_swap=lambda: False, is_root=lambda: False,
+        )
+        disk_config.device_modifications[0].partitions.append(extra_btrfs)
+        self.assertFalse(arch.has_single_throwaway_root_btrfs(cfg))
+
 if __name__ == "__main__":
     unittest.main()

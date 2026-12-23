@@ -92,7 +92,9 @@ CMP_CHUNK = 262144
 FORK_MIN_CANDIDATES = 64
 
 def xattrs(path):
-    return {k: os.getxattr(path, k, follow_symlinks=False) for k in os.listxattr(path, follow_symlinks=False)}
+    return {k: os.getxattr(path, k, follow_symlinks=False)
+            for k in os.listxattr(path, follow_symlinks=False)
+            if not k.startswith(("system.posix_acl_", "trusted.SGI_ACL_")) and k != "security.selinux"}
 
 def pseudo_path(rel):
     p = "/" + rel

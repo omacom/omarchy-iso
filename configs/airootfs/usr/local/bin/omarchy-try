@@ -129,11 +129,18 @@ mount_at -t overlay omarchy-try \
   "$nextroot" || fail "could not mount the session root"
 
 # A kernel the image has no modules for (linux-t2, which a Mac boots) keeps the
-# live system's own.
+# live system's own. Mask xpadneo's udev rules when that kernel lacks its
+# module so Bluetooth Xbox controllers keep their working driver.
 kver=$(uname -r)
 if [[ ! -d $nextroot/usr/lib/modules/$kver && -d $live_modules/$kver ]]; then
   mount_at --bind "$live_modules/$kver" "$nextroot/usr/lib/modules/$kver" ||
     fail "could not give the session the live kernel's modules"
+  if [[ -f $nextroot/usr/lib/udev/rules.d/60-xpadneo.rules ]] &&
+    ! grep -q '/hid-xpadneo\.ko' "$live_modules/$kver/modules.dep" 2>/dev/null; then
+    mkdir -p "$nextroot/etc/udev/rules.d" &&
+      ln -sf /dev/null "$nextroot/etc/udev/rules.d/60-xpadneo.rules" ||
+      fail "could not mask xpadneo udev rules for $kver"
+  fi
 fi
 
 # The session runs the hardware setup an install runs for this machine

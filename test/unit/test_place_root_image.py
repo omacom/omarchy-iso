@@ -199,7 +199,7 @@ class InstallRootImageDdTest(unittest.TestCase):
         top = self.ctx.state_dir / "image-top"
         self.assertEqual((self.target / dtb).read_text(), dtb)
         self.assertEqual(list((top / "@" / "boot").iterdir()), [])
-        self.assertLess(self.index(["mount", "-o", "rw,relatime,fmask=0077", "/dev/vda1"]),
+        self.assertLess(self.index(["mount", "-o", "rw,relatime,fmask=0077", "-t", "vfat", "/dev/vda1"]),
                         self.index(["cp", "-r"]))
         self.assertFalse((self.ctx.state_dir / "image-under-esp").exists())
 
@@ -301,6 +301,30 @@ class InstallRootImageDdTest(unittest.TestCase):
         self.assertFalse(any(p.is_symlink() for p in boot.rglob("*")))
         self.assertFalse(os.path.lexists(boot / "EFI/gone.efi"))
         self.assertEqual(list((self.ctx.state_dir / "image-top" / "@" / "boot").iterdir()), [])
+
+    def test_planned_root_image_target_skips_findmnt_and_umount_tree(self):
+        self.fail_on = None
+        esp_mount = {"target": str(self.target / "boot"), "source": "/dev/vda1", "fstype": "vfat", "options": "rw,fmask=0177,dmask=0077"}
+        self.ctx.state = {"root_image_target": ([*self.mounts, esp_mount], DEVICE)}
+        with mock.patch.object(phases_impl, "ROOT_IMAGE", self.image), \
+             mock.patch.object(phases_impl, "_root_image_target_mounts", side_effect=AssertionError("must not probe mounts")), \
+             mock.patch.object(phases_impl, "_umount_tree", side_effect=AssertionError("must not umount unmounted target")), \
+             mock.patch.object(phases_impl, "_write_root_image_parallel",
+                               side_effect=lambda i, d, *_: self.calls.append(["frames", str(i), d]) or True), \
+             mock.patch.object(phases_impl, "_wait_for_blkid_uuid",
+                               side_effect=lambda d: self.calls.append(["blkid-wait", d])), \
+             mock.patch.object(phases_impl, "_medium_bytes_read", return_value=None), \
+             mock.patch.object(phases_impl, "_boot_medium_scheduler_for_image_write",
+                               side_effect=lambda: contextlib.nullcontext()), \
+             mock.patch.object(phases_impl, "_write_phase_progress"), \
+             mock.patch.object(phases_impl, "info"), \
+             mock.patch.object(phases_impl.subprocess, "run", side_effect=self.fake_run):
+            phases_impl._place_root_image(self.ctx)
+        self.assertNotIn("root_image_target", self.ctx.state)
+        self.assertEqual(
+            ["mount", "-o", "rw,fmask=0177,dmask=0077", "-t", "vfat", "/dev/vda1", str(self.target / "boot")],
+            next(c for c in self.calls if "/dev/vda1" in c),
+        )
 
     def test_a_link_across_two_esp_mounts_is_read_before_either_is_emptied(self):
         self.image_files = ["boot/kernel.efi"]

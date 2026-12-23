@@ -357,7 +357,11 @@ try_console() {
   i18n_console_font "$TRY_CONSOLE"
   size=$(stty size 2>/dev/null <"$TRY_CONSOLE") || return 1
   logo_h=$(wc -l <"$LOGO_PATH")
-  text=$(t start.starting)
+  if i18n_needs_kmscon "${language:-en}"; then
+    text=$(i18n_load en; t start.starting)
+  else
+    text=$(t start.starting)
+  fi
   # The kernel's framebuffer console takes a console over only once the screen
   # shows it in text mode, which is this switch (fbcon's deferred takeover),
   # and sets its own grid then. The size read before can be the placeholder
@@ -741,24 +745,46 @@ get_disk_info() {
 
 get_root_disk() {
   local device="$1"
-  local parent
+  local out type path backing next root=""
+  local -A seen=()
 
-  [[ -n $device ]] || return 1
+  while [[ -n $device ]]; do
+    device=$(readlink -f -- "$device") || return 1
+    [[ $device == /dev/* && ! ${seen[$device]+set} ]] || return 1
+    seen[$device]=1
 
-  # /run/archiso/bootmnt usually resolves to the boot partition, but the
-  # installer picker works with whole disks. Walk back to the parent disk so
-  # the install media itself never shows up as a wipe target.
-  device=$(readlink -f "$device" 2>/dev/null || printf "%s\n" "$device")
+    # lsblk -s walks partitions, device-mapper (Ventoy/crypt/LVM) and RAID
+    # parents in one call; only a file-backed loop needs losetup to cross
+    # the filesystem boundary.
+    out=$(lsblk -srno TYPE,PATH -- "$device" 2>/dev/null) || return 1
+    next=""
+    while read -r type path; do
+      case "$type" in
+        disk | rom)
+          [[ $path == /dev/* ]] && path=$(readlink -f -- "$path") || return 1
+          [[ $path == /dev/* && ( -z $root || $root == "$path" ) ]] || return 1
+          root="$path"
+          ;;
+        loop)
+          [[ -z $next ]] || return 1
+          backing=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN -- "$path" 2>/dev/null) || return 1
+          [[ $backing =~ ^[0-9]+:[0-9]+$ ]] || return 1
+          next="/dev/block/$backing"
+          ;;
+      esac
+    done <<<"$out"
 
-  while true; do
-    parent=$(lsblk -dno PKNAME "$device" 2>/dev/null | tail -n1)
-    [[ -n $parent ]] || break
-    device="/dev/$parent"
+    if [[ -n $next ]]; then
+      [[ -z $root ]] || return 1
+      device="$next"
+    elif [[ -n $root ]]; then
+      printf "%s\n" "$root"
+      return 0
+    else
+      return 1
+    fi
   done
-
-  if [[ $(lsblk -dno TYPE "$device" 2>/dev/null) == "disk" ]]; then
-    printf "%s\n" "$device"
-  fi
+  return 1
 }
 
 # BitLocker writes the "-FVE-FS-" signature at offset 3 of the partition.
@@ -777,13 +803,29 @@ detect_bitlocker() {
   return 1
 }
 
-# The firmware files the device tree names that the live system lacks, less
-# those a maker's package in the offline mirror installs: a package providing
-# qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
+# customize_airootfs.sh strips Qualcomm DSP blobs from live /usr/lib/firmware,
+# leaving whiteouts over the unstripped root image already mounted read-only
+# under /run/omarchy-root/image. Point qcom-firmware-extract at the image's
+# firmware tree so files shipped by linux-firmware-qcom are not reported as
+# missing from Windows.
+qualcomm_firmware_root() {
+  if [[ -n ${QCOM_FW_FIRMWARE_ROOT:-} ]]; then
+    printf '%s\n' "$QCOM_FW_FIRMWARE_ROOT"
+  elif [[ -d /run/omarchy-root/image/usr/lib/firmware ]]; then
+    printf '%s\n' /run/omarchy-root/image/usr/lib/firmware
+  else
+    printf '%s\n' /usr/lib/firmware
+  fi
+}
+
+# The firmware files the device tree names that the target root image lacks,
+# less those a maker's package in the offline mirror installs: a package
+# providing qcom-firmware-<folder>, by the folder-to-name mapping Omarchy's
 # install/hardware/qualcomm/oem-firmware.sh uses to install it.
 qualcomm_firmware_uncovered() {
-  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name
+  local db=/var/cache/omarchy/mirror/offline/offline.db.tar.gz file folder name fw_root
   local -A provided=()
+  fw_root=$(qualcomm_firmware_root)
   if [[ -r $db ]]; then
     while IFS= read -r name; do
       provided[$name]=1
@@ -799,7 +841,7 @@ qualcomm_firmware_uncovered() {
     name=${name//\//-}
     name=${name,,}
     [[ -n ${provided[$name]:-} ]] || printf '%s\n' "$file"
-  done < <(qcom-firmware-extract --list-missing 2>/dev/null)
+  done < <(QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --list-missing 2>/dev/null)
 }
 
 # Save vendor-signed Qualcomm firmware before a full-disk install removes Windows.
@@ -816,10 +858,11 @@ stage_qualcomm_firmware() {
   command -v qcom-firmware-extract >/dev/null 2>&1 || return 0
   [[ -d /sys/firmware/devicetree/base ]] || return 0
 
-  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log
+  local stage=/run/omarchy/firmware log=/run/omarchy/firmware-stage.log fw_root
   local missing saved=0 name
   local -a uncovered=()
   local -A staged=()
+  fw_root=$(qualcomm_firmware_root)
   mapfile -t uncovered < <(qualcomm_firmware_uncovered)
   missing=${#uncovered[@]}
   ((missing > 0)) || return 0
@@ -827,7 +870,7 @@ stage_qualcomm_firmware() {
   # The redirection needs /run/omarchy; without it the shell never ran the
   # staging and every machine read "No Windows firmware found".
   mkdir -p "${log%/*}"
-  qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
+  QCOM_FW_FIRMWARE_ROOT="$fw_root" qcom-firmware-extract --stage "$stage" >"$log" 2>&1 || true
   # Count only the uncovered files Windows supplied. The manifest also lists
   # files a package covers, and those would make missing firmware look saved.
   if [[ -r $stage/manifest ]]; then
@@ -1248,10 +1291,16 @@ _EOF_
 
 disk_form() {
   # Don't offer the install media as an option (Arch ISO mounts it here)
-  local boot_source
-  local exclude_disk
-  boot_source=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
-  exclude_disk=$(get_root_disk "$boot_source")
+  local boot_mount
+  local exclude_disk=""
+  # The PXE NFS entry mounts a server export. Only local media need a
+  # parent disk, and guessing when that lookup fails risks selecting it.
+  boot_mount=$(findmnt -nro FSTYPE,SOURCE --nofsroot --mountpoint /run/archiso/bootmnt 2>/dev/null || true)
+  case "$boot_mount" in
+    *$'\n'*) abort "$(t disk.none)" ;;
+    "" | "nfs "* | "nfs4 "*) ;;
+    *) exclude_disk=$(get_root_disk "${boot_mount#* }") || abort "$(t disk.none)" ;;
+  esac
 
   # Installable disks, internal ones first, without the boot device
   local available_disks

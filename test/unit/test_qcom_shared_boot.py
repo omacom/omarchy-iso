@@ -419,7 +419,14 @@ else:
         script=self.root/'install'; script.write_text(hook)
         manifest=self.root/'dtbs'; manifest.write_text('test.dtb\n')
         harness='''
-add_module() { echo "module $1"; [ "$1" != "$FAIL_MODULE" ]; }
+declare -A _addedmodules=()
+if [[ $MUX == existing ]]; then _addedmodules[msm]=1; fi
+add_module() {
+    echo "module $1"
+    if [[ $1 == 'thunderbolt_qcom?' && $MUX == split ]]; then _addedmodules[msm]=1; fi
+    [ "$1" != "$FAIL_MODULE" ]
+}
+add_file() { echo "file $* $(cat)"; [ "$MUX" != split ] || [ "$FAIL_FILE" != yes ]; }
 add_binary() { echo "binary $1"; [ "$1" != "$FAIL_BINARY" ]; }
 add_firmware() { echo "firmware $1"; }
 add_runscript() { echo RUNSCRIPT; }
@@ -428,11 +435,21 @@ error() { echo "error $*"; }
 source "$SCRIPT"
 build
 '''
-        env=self.env | {'SCRIPT':str(script),'OMARCHY_QCOM_DTBS_FILE':str(manifest),'FAIL_MODULE':'','FAIL_BINARY':''}
+        env=self.env | {'SCRIPT':str(script),'OMARCHY_QCOM_DTBS_FILE':str(manifest),'FAIL_MODULE':'','FAIL_BINARY':'','MUX':'split','FAIL_FILE':''}
         result=subprocess.run(['bash','-c',harness],env=env,capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         for module in ('qrtr','qrtr_smd','qcom_pd_mapper','qcom_q6v5_pas','pmic_glink','pmic_glink_altmode','ucsi_glink'):
             self.assertIn('module '+module+'\n',result.stdout)
+        self.assertIn('module thunderbolt_qcom?\n',result.stdout)
+        self.assertIn('file - /etc/modprobe.d/omarchy-qcom-mux.conf 644 blacklist msm\n',result.stdout)
+        # Don't interfere with a pre-existing KMS setup or a kernel without the split driver.
+        for mode in ('existing','absent'):
+            other=subprocess.run(['bash','-c',harness],env=env | {'MUX':mode},capture_output=True,text=True)
+            self.assertEqual(other.returncode,0,other.stderr)
+            self.assertNotIn('blacklist msm',other.stdout)
+        failed=subprocess.run(['bash','-c',harness],env=env | {'FAIL_FILE':'yes'},capture_output=True,text=True)
+        self.assertNotEqual(failed.returncode,0)
+        self.assertNotIn('RUNSCRIPT',failed.stdout)
         self.assertIn('firmware qcom/test/adsp.mbn',result.stdout)
         for gpu_fw in ('qcom/gen70500_sqe.fw','qcom/gen70500_gmu.bin',
                        'qcom/gen71500_sqe.fw','qcom/gen71500_gmu.bin',
@@ -470,6 +487,7 @@ class ConfiguratorFirmwareTests(unittest.TestCase):
         self.env=os.environ | {'PATH':str(self.root/'bin')+':'+os.environ['PATH'], 'TEST_ROOT':str(self.root)}
         # Two missing files: one in a folder a maker's package provides, one not.
         self.executable('qcom-firmware-extract','''#!/bin/bash
+printf '%s %s\\n' "$1" "${QCOM_FW_FIRMWARE_ROOT:-}" >>"$TEST_ROOT/fw-root-calls"
 if [[ $1 == --list-missing ]]; then
   if [[ -n ${MISSING_LIST:-} ]]; then
     printf '%s\\n' $MISSING_LIST
@@ -488,9 +506,9 @@ fi
             tar.addfile(info,io.BytesIO(desc))
         code=(ROOT/'configs/airootfs/root/configurator').read_text()
         functions=''.join(re.search(r'^'+name+r'\(\) \{\n.*?^\}\n', code, re.S|re.M).group(0)
-                          for name in ('qualcomm_firmware_uncovered','stage_qualcomm_firmware','render_firmware_notice','confirm_install'))
-        for old,new in (('/var/cache/omarchy/mirror/offline',str(self.root/'mirror')),('/run/omarchy',str(self.root/'run/omarchy')),
-                        ('/sys/firmware/devicetree/base',str(self.root/'dt'))):
+                          for name in ('qualcomm_firmware_root','qualcomm_firmware_uncovered','stage_qualcomm_firmware','render_firmware_notice','confirm_install'))
+        for old,new in (('/var/cache/omarchy/mirror/offline',str(self.root/'mirror')),('/run/omarchy-root/image/usr/lib/firmware',str(self.root/'root-image-fw')),
+                        ('/run/omarchy',str(self.root/'run/omarchy')),('/sys/firmware/devicetree/base',str(self.root/'dt'))):
             functions=functions.replace(old,new)
         (self.root/'dt').mkdir()
         self.functions=functions
@@ -601,6 +619,69 @@ fi
         self.assertNotIn('firmware.none',without_notice.stdout)
         self.assertIn('say FREESPACE_HEADING',without_notice.stdout)
 
+    def test_firmware_root_prefers_mounted_root_image(self):
+        # Without /run/omarchy-root/image/usr/lib/firmware, falls back to /usr/lib/firmware.
+        result=self.run_bash('stage_qualcomm_firmware')
+        self.assertEqual(result.returncode,0,result.stderr)
+        calls=(self.root/'fw-root-calls').read_text().splitlines()
+        self.assertEqual(calls,['--list-missing /usr/lib/firmware','--stage /usr/lib/firmware'])
+        # When the unstripped root image firmware directory exists, both calls use it.
+        (self.root/'fw-root-calls').unlink()
+        (self.root/'root-image-fw').mkdir()
+        result=self.run_bash('stage_qualcomm_firmware')
+        self.assertEqual(result.returncode,0,result.stderr)
+        calls=(self.root/'fw-root-calls').read_text().splitlines()
+        expected=str(self.root/'root-image-fw')
+        self.assertEqual(calls,[f'--list-missing {expected}',f'--stage {expected}'])
+        # An explicit QCOM_FW_FIRMWARE_ROOT override is preserved.
+        (self.root/'fw-root-calls').unlink()
+        result=self.run_bash('QCOM_FW_FIRMWARE_ROOT=/custom/fw stage_qualcomm_firmware')
+        self.assertEqual(result.returncode,0,result.stderr)
+        calls=(self.root/'fw-root-calls').read_text().splitlines()
+        self.assertEqual(calls,['--list-missing /custom/fw','--stage /custom/fw'])
+
+    def test_orchestrator_stage_qualcomm_firmware_uses_root_image_firmware(self):
+        import sys, types
+        from unittest import mock
+        sys.path.insert(0,str(ROOT/'configs/airootfs/usr/share/omarchy-iso'))
+        sys.modules.setdefault('orchestrator.archinstall_adapter',types.ModuleType('orchestrator.archinstall_adapter'))
+        try:
+            from orchestrator import phases_impl
+        finally:
+            sys.path.pop(0)
+        root_fw=self.root/'orchestrator-root-fw'
+        root_fw.mkdir()
+        recorded={}
+        def fake_run(cmd, env=None, check=False):
+            recorded['cmd']=cmd
+            recorded['env']=env
+        clean_env={k:v for k,v in os.environ.items() if k!='QCOM_FW_FIRMWARE_ROOT'}
+        with mock.patch.dict(os.environ,clean_env,clear=True), \
+             mock.patch.object(phases_impl,'LIVE_ROOT_IMAGE_FIRMWARE',root_fw), \
+             mock.patch.object(phases_impl.shutil,'which',return_value='/usr/bin/qcom-firmware-extract'), \
+             mock.patch.object(phases_impl,'info'), \
+             mock.patch.object(phases_impl.subprocess,'run',side_effect=fake_run):
+            phases_impl._stage_qualcomm_firmware()
+        self.assertEqual(recorded['env']['QCOM_FW_FIRMWARE_ROOT'],str(root_fw))
+        # Respects an explicit QCOM_FW_FIRMWARE_ROOT override.
+        recorded.clear()
+        with mock.patch.dict(os.environ,clean_env|{'QCOM_FW_FIRMWARE_ROOT':'/override/fw'},clear=True), \
+             mock.patch.object(phases_impl,'LIVE_ROOT_IMAGE_FIRMWARE',root_fw), \
+             mock.patch.object(phases_impl.shutil,'which',return_value='/usr/bin/qcom-firmware-extract'), \
+             mock.patch.object(phases_impl,'info'), \
+             mock.patch.object(phases_impl.subprocess,'run',side_effect=fake_run):
+            phases_impl._stage_qualcomm_firmware()
+        self.assertIsNone(recorded['env'])
+        # Falls back to default environment when root image firmware dir does not exist.
+        recorded.clear()
+        with mock.patch.dict(os.environ,clean_env,clear=True), \
+             mock.patch.object(phases_impl,'LIVE_ROOT_IMAGE_FIRMWARE',self.root/'missing-fw'), \
+             mock.patch.object(phases_impl.shutil,'which',return_value='/usr/bin/qcom-firmware-extract'), \
+             mock.patch.object(phases_impl,'info'), \
+             mock.patch.object(phases_impl.subprocess,'run',side_effect=fake_run):
+            phases_impl._stage_qualcomm_firmware()
+        self.assertIsNone(recorded['env'])
+
     def test_stage_live_qcom_provided_lists_extracts_only_passed_packages(self):
         mirror=self.root/'pkg-mirror'; mirror.mkdir()
         airootfs=self.root/'live-airootfs'; airootfs.mkdir()
@@ -612,6 +693,12 @@ fi
             other=b'binary'
             info=tarfile.TarInfo('usr/lib/firmware/qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn.xz')
             info.size=len(other); tar.addfile(info,io.BytesIO(other))
+        # A board-support package (no qcom-firmware-* provides) also contributes provided.d lists.
+        support_pkg=mirror/'anduril-bluechip-support-1-11-aarch64.pkg.tar.gz'
+        with tarfile.open(support_pkg,'w:gz') as tar:
+            body=b'qcom/glymur/soccp.mbn\nqcom/glymur/soccp_dtb.mbn\n'
+            info=tarfile.TarInfo('usr/share/qcom-firmware-extract/provided.d/anduril,bluechip.list')
+            info.size=len(body); tar.addfile(info,io.BytesIO(body))
         # A second resolved OEM package without provided.d must succeed cleanly.
         other_oem=mirror/'other-qcom-firmware-1-1-aarch64.pkg.tar.gz'
         with tarfile.open(other_oem,'w:gz') as tar:
@@ -623,12 +710,15 @@ fi
             info=tarfile.TarInfo('usr/share/qcom-firmware-extract/provided.d/unrelated.list')
             info.size=len(body); tar.addfile(info,io.BytesIO(body))
         script=(f'set -euo pipefail\nsource "{ROOT/"builder/qcom-oem-firmware.sh"}"\n'
-                f'stage_live_qcom_provided_lists "{airootfs}" "{oem_pkg}" "{other_oem}"\n')
+                f'stage_live_qcom_provided_lists "{airootfs}" "{oem_pkg}" "{support_pkg}" "{other_oem}"\n')
         result=subprocess.run(['bash','-c',script],capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         extracted=airootfs/'usr/share/qcom-firmware-extract/provided.d/asus,zenbook-a16-ux3607oa.list'
         self.assertTrue(extracted.is_file())
         self.assertEqual(extracted.read_text(),'qcom/glymur/ASUSTeK/UX3607OA/qcadsp8480.mbn\n')
+        extracted_support=airootfs/'usr/share/qcom-firmware-extract/provided.d/anduril,bluechip.list'
+        self.assertTrue(extracted_support.is_file())
+        self.assertEqual(extracted_support.read_text(),'qcom/glymur/soccp.mbn\nqcom/glymur/soccp_dtb.mbn\n')
         self.assertFalse((airootfs/'usr/share/qcom-firmware-extract/provided.d/unrelated.list').exists())
         self.assertFalse((airootfs/'usr/lib/firmware').exists())
         # A corrupt/unreadable package fails loudly instead of being silently ignored.

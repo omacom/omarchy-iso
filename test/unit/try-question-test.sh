@@ -139,6 +139,7 @@ console="$work/tty7"
   t() { printf '%s' "Starting"; }
   display_width() { printf '%s' "${#1}"; }
   i18n_console_font() { :; }
+  i18n_needs_kmscon() { return 1; }
   stty() {
     local n
     n=$(($(cat "$WORK/stty-calls" 2>/dev/null || echo 0) + 1))
@@ -168,6 +169,7 @@ rm -f "$work/stty-calls"
   t() { printf '%s' "Starting"; }
   display_width() { printf '%s' "${#1}"; }
   i18n_console_font() { :; }
+  i18n_needs_kmscon() { return 1; }
   stty() {
     local n
     n=$(($(cat "$WORK/stty-calls" 2>/dev/null || echo 0) + 1))
@@ -179,6 +181,28 @@ rm -f "$work/stty-calls"
   try_console
 ) 2>/dev/null || fail "try_console said the screen did not switch after it had"
 pass "a draw that fails after the switch still counts as on the starting console"
+
+# The starting console is a plain Linux VT with Terminus, not kmscon, so a
+# kmscon-only language (such as the cn preset) must fall back to English there
+# while keeping its loaded catalog in the caller for kmscon screens.
+console="$work/tty7-cjk"
+: >"$console"
+(
+  export WORK=$work PATH="$work/bin:$PATH" OMARCHY_KMSCON=1
+  # shellcheck disable=SC2034 # used by the try_console under test
+  LOGO_PATH="$work/logo.txt" LOGO_WIDTH=4 TRY_VT=7 TRY_CONSOLE=$console TRY_SCREEN="$work/run-cjk/console" language=zh-CN
+  # shellcheck source=../../configs/airootfs/usr/share/omarchy-iso/i18n.sh
+  source "$ROOT/configs/airootfs/usr/share/omarchy-iso/i18n.sh"
+  i18n_load zh-CN
+  i18n_console_font() { :; }
+  stty() { echo "24 80"; }
+  sleep() { :; }
+  eval "$try_console_source"
+  try_console
+  [[ $(t start.failed) == "无法启动 Omarchy 试用。未安装任何内容。" ]] || exit 9
+) || fail "try_console broke the caller catalog for a CJK language"
+grep -q "Starting Omarchy from this drive\.\.\." "$console" || fail "try_console drew non-ASCII CJK text onto the plain Linux VT: $(cat "$console")"
+pass "the starting console stays English for kmscon-only languages without resetting the caller catalog"
 
 # The welcome comes back after a Try that could not start, and only Install
 # carries on to the language. OEM media skip the welcome, and a cidata drive
@@ -235,7 +259,7 @@ systemctl reset-failed omarchy-mirror-verify.service omarchy-root-image-verify.s
 systemctl --no-wall soft-reboot"
 [[ $(<"$work/t/calls") == "$expected" ]] || fail "omarchy-try ran:
 $(cat "$work/t/calls")"
-grep -v '^\s*#' "$TRY" | grep -Eq 'kexec|systemctl (reboot|kexec)' && fail "omarchy-try reboots another way than a soft reboot"
+grep -Eq 'kexec|systemctl (reboot|kexec)' < <(grep -v '^\s*#' "$TRY") && fail "omarchy-try reboots another way than a soft reboot"
 [[ ! -s $work/t/err ]] || fail "an empty PCI bus printed: $(cat "$work/t/err")"
 pass "the Try layer and a tmpfs go over the image at /run/nextroot, the installer's background work stops, and the soft reboot starts it"
 
@@ -271,7 +295,8 @@ grep -Fq "lowerdir=$work/t/run/driver:$work/t/run/layer:$work/t/image," "$work/t
 pass "a card Omarchy's detector gives nvidia-open gets that layer on top"
 
 setup_try
-mkdir -p "$work/t/pci/0000:00:00.0"
+mkdir -p "$work/t/pci/0000:00:00.0" "$work/t/nextroot/usr/lib/udev/rules.d"
+: >"$work/t/nextroot/usr/lib/udev/rules.d/60-xpadneo.rules"
 echo 0x106b >"$work/t/pci/0000:00:00.0/vendor"
 echo 0x1801 >"$work/t/pci/0000:00:00.0/device"
 run_try KVER=7.2.15-t2
@@ -280,8 +305,10 @@ status=$?
 grep -Fq "$work/t/medium/omarchy-try-t2.sfs $work/t/run/driver" "$work/t/calls" || fail "the T2 layer was not mounted: $(cat "$work/t/calls")"
 grep -Fq "mount --bind $work/t/live-modules/7.2.15-t2 $work/t/nextroot/usr/lib/modules/7.2.15-t2" "$work/t/calls" ||
   fail "linux-t2's modules were not given to the session: $(cat "$work/t/calls")"
+[[ $(readlink "$work/t/nextroot/etc/udev/rules.d/60-xpadneo.rules" 2>/dev/null) == /dev/null ]] ||
+  fail "omarchy-try did not mask xpadneo udev rules for linux-t2"
 [[ $(tail -1 "$work/t/calls") == "systemctl --no-wall soft-reboot" ]] || fail "the soft reboot is not the last step"
-pass "a T2 Mac gets its layer and the live kernel's modules"
+pass "a T2 Mac gets its layer, the live kernel's modules, and masked xpadneo udev rules"
 
 setup_try
 mkdir -p "$work/t/pci/0000:00:00.0"
@@ -714,13 +741,16 @@ ACTION=="add|bind|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", \
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="0329", \
   ATTR{power/control}="auto"
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="04b4|05ac", ATTR{power/control}="auto"
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1107", \
+  TEST=="link/l1_aspm", ATTR{link/l1_aspm}="0"
+ACTION=="add", SUBSYSTEM=="pci", ATTRS{vendor}=="0x1234", ATTR{device}=="0xabcd|0xef01", ATTR{power/control}="auto"
 RULES
 EOF
 chmod +x "$hw/omarchy/bin/omarchy-apply-hardware-multi"
 mv "$hw/omarchy/bin/omarchy-apply-hardware" "$hw/omarchy/bin/omarchy-apply-hardware.orig"
 mv "$hw/omarchy/bin/omarchy-apply-hardware-multi" "$hw/omarchy/bin/omarchy-apply-hardware"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
-  fail "the session's hardware setup failed on multi-line USB/platform rules"
+  fail "the session's hardware setup failed on multi-line USB, PCI and platform rules"
 mv "$hw/omarchy/bin/omarchy-apply-hardware.orig" "$hw/omarchy/bin/omarchy-apply-hardware"
 [[ ! -s $hw/err ]] || fail "multi-line udev rules printed unexpected warnings: $(cat "$hw/err")"
 [[ $(grep -c '^udevadm trigger --action=add --subsystem-match=platform$' "$hw/calls") == 1 ]] ||
@@ -729,6 +759,10 @@ grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVend
   fail "USB rule was not scoped by idVendor/idProduct: $(cat "$hw/calls")"
 grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=04b4 --attr-match=idVendor=05ac' "$hw/calls" ||
   fail "pipe-separated idVendor values were not split: $(cat "$hw/calls")"
+[[ $(grep '^udevadm trigger --action=add --subsystem-match=pci' "$hw/calls") == \
+"udevadm trigger --action=add --subsystem-match=pci --attr-match=vendor=0x17cb --attr-match=device=0x1107
+udevadm trigger --action=add --subsystem-match=pci --attr-match=device=0xabcd --attr-match=device=0xef01" ]] ||
+  fail "PCI replay lost a device match or applied a parent match to the device: $(cat "$hw/calls")"
 rm -f "$hw/root/etc/udev/rules.d/90-multiline.rules"
 # Pure GOTO/LABEL flow-control guards (such as 90-asus-zenbook-14-ux3480qa-power.rules)
 # are skipped silently, while action-bearing rules without SUBSYSTEM/KERNEL still warn.

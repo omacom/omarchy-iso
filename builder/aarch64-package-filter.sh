@@ -23,6 +23,13 @@ filter_aarch64_packages() {
         [[ $package == "$kernel-headers" ]] || echo "aarch64: replacing $package with $kernel-headers" >&2
         printf '%s\n' "$kernel-headers"
         ;;
+      linux-omarchy-nvidia-open|linux-omarchy-v4l2loopback|linux-omarchy-xpadneo|microsoft-surface-laptop-8-support)
+        if [[ $kernel == linux-omarchy ]]; then
+          printf '%s\n' "$package"
+        else
+          echo "aarch64: excluding $package, which requires linux-omarchy (building $kernel)" >&2
+        fi
+        ;;
       nvim)
         # Arch Linux ARM still ships Neovim under its previous name.
         echo "aarch64: replacing $package with neovim" >&2

@@ -410,7 +410,31 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
         bodies = {
             "omarchy-n1x-input.conf": "MODULES+=(i2c_mt65xx i2c_hid_acpi)\n",
             "nvidia.conf": "MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)\n",
-            "omarchy-n1x-nvidia-firmware.conf": "add_firmware() { return 0; }\n",
+            "omarchy-n1x-nvidia-firmware.conf": (
+                "# N1x: the Blackwell GPU boots its GSP from the ga10x firmware. The nvidia\n"
+                "# module also lists Turing's (tu10x), which only Turing GPUs load: leave it out\n"
+                "# of the initramfs, about 32 MB. mkinitcpio sources this file again after the\n"
+                "# hooks run, so add_firmware is wrapped only once. It returns the status of the\n"
+                "# firmware it did add, which add_module reads to warn about missing firmware.\n"
+                "if declare -F add_firmware >/dev/null && ! declare -F _omarchy_n1x_add_firmware >/dev/null; then\n"
+                '  eval "_omarchy_n1x_$(declare -f add_firmware)"\n'
+                "  add_firmware() {\n"
+                "    local fw\n"
+                "    local -a kept=()\n"
+                "    local -i status=0\n"
+                "    for fw; do\n"
+                "      case $fw in\n"
+                "        nvidia/*/gsp_tu10x.bin | nvidia/*/ucodes_tu10x.bin) ;;\n"
+                '        *) kept+=("$fw") ;;\n'
+                "      esac\n"
+                "    done\n"
+                "    if ((${#kept[@]})); then\n"
+                '      _omarchy_n1x_add_firmware "${kept[@]}" || status=$?\n'
+                "    fi\n"
+                '    return "$status"\n'
+                "  }\n"
+                "fi\n"
+            ),
             "zz-omarchy-n1x-boot-brightness.conf": (
                 "_omarchy_n1x_hooks=()\n"
                 'for _omarchy_n1x_hook in "${HOOKS[@]}"; do\n'
@@ -502,6 +526,13 @@ class SplashFinalizeLimineBootTest(unittest.TestCase):
                 'HOOKS=("${_omarchy_n1x_hooks[@]}")\n'
             )),
             ("n1x_sh_modules_wipe", "omarchy-n1x-input.conf", "MODULES=(i2c_mt65xx i2c_hid_acpi)\n"),
+            ("n1x_sh_fw_arbitrary_eval", "omarchy-n1x-nvidia-firmware.conf", "eval \"HOOKS+=(resume)\"\n"),
+            ("n1x_sh_fw_source", "omarchy-n1x-nvidia-firmware.conf", "source /etc/mkinitcpio.conf.d/extra.conf\n"),
+            ("n1x_sh_fw_hooks", "omarchy-n1x-nvidia-firmware.conf", "HOOKS+=(resume)\n"),
+            ("n1x_sh_fw_extra_eval_line", "omarchy-n1x-nvidia-firmware.conf", bodies["omarchy-n1x-nvidia-firmware.conf"].replace(
+                'eval "_omarchy_n1x_$(declare -f add_firmware)"\n',
+                'eval "_omarchy_n1x_$(declare -f add_firmware)"\n  eval "add_file /etc/extra"\n',
+            )),
         ):
             with self.subTest(n1x_contract=bad_label):
                 t3 = self._make_target()

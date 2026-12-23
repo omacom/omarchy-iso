@@ -133,6 +133,55 @@ class BuildTryLayerTest(unittest.TestCase):
         self.assertIn("systemd-networkd.service", self.text)
         self.assertIn("systemd-networkd-wait-online.service", self.text)
 
+    def test_disables_drive_automount_in_try(self):
+        # Hyprland autostart runs omarchy-drive-automount via uwsm-app with
+        # /usr/share/omarchy/bin ahead of /usr/local/bin on PATH.
+        self.assertIn("if [[ -x $merged/usr/bin/udiskie ]]; then", self.text)
+        m = re.search(
+            r'for target in "\$merged/usr/bin/omarchy-drive-automount" "\$merged/usr/share/omarchy/bin/omarchy-drive-automount"; do.*?\ndone',
+            self.text,
+            re.S,
+        )
+        self.assertIsNotNone(m, "omarchy-drive-automount is not replaced with a no-op in Try")
+
+        # Execute the replacement loop against both packaged (symlinked) and
+        # un-symlinked /usr/share/omarchy/bin layouts.
+        with tempfile.TemporaryDirectory() as tmp:
+            merged = Path(tmp) / "packaged"
+            (merged / "usr/bin").mkdir(parents=True)
+            (merged / "usr/share/omarchy/bin").mkdir(parents=True)
+            real = merged / "usr/bin/omarchy-drive-automount"
+            real.write_text("#!/bin/bash\nexit 42\n")
+            real.chmod(0o755)
+            # Point the symlink at an existing sentinel so [[ -f $link ]] is
+            # true and only && ! -L $target protects it from replacement.
+            sentinel = Path(tmp) / "host-automount"
+            sentinel.write_text("#!/bin/bash\nexit 99\n")
+            link = merged / "usr/share/omarchy/bin/omarchy-drive-automount"
+            link.symlink_to(sentinel)
+
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'merged="{merged}"\n{m.group(0)}'],
+                check=True,
+            )
+            self.assertTrue(link.is_symlink())
+            self.assertIn("exit 99", sentinel.read_text())
+            res = subprocess.run([str(real)], capture_output=True)
+            self.assertEqual(res.returncode, 0)
+
+            local = Path(tmp) / "local-source"
+            (local / "usr/share/omarchy/bin").mkdir(parents=True)
+            local_bin = local / "usr/share/omarchy/bin/omarchy-drive-automount"
+            local_bin.write_text("#!/bin/bash\nexit 42\n")
+            local_bin.chmod(0o755)
+
+            subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'merged="{local}"\n{m.group(0)}'],
+                check=True,
+            )
+            res = subprocess.run([str(local_bin)], capture_output=True)
+            self.assertEqual(res.returncode, 0)
+
     def test_masks_disk_and_hibernate_units(self):
         for unit in (
             "systemd-hibernate-clear.service",

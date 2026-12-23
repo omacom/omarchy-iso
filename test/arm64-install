@@ -63,6 +63,7 @@ ssh-keygen -q -t ed25519 -N '' -C arm64-install -f "$SSH_KEY"
 eval "$(sed -n '/^detect_packages() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 eval "$(sed -n '/^build_cidata() {$/,/^  mcopy -i "\$CIDATA_IMG"/p' "$ROOT/test/integration.d/base-test.sh"; echo '}')"
 eval "$(sed -n '/^cidata_cloud_init() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
+eval "$(sed -n '/^check_install_fast_path() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
 # ... and the harness's settings, with its defaults, which build_cidata reads:
 # the disk it lays the partitions out for, the UKI and keyboard choices. All
 # of them, so a setting the harness adds later comes along too.
@@ -274,6 +275,8 @@ check() { # description, then a command run in the guest that must succeed
   fi
   if [[ ${PLATFORM:-} == aarch64-n1x ]]; then
     check "the NVIDIA module is built for the running kernel" 'modinfo -k "$(uname -r)" nvidia'
+    check "the installer extracted the RTX Spark hardware layer" \
+      "echo $GUEST_PASSWORD | sudo -S -p '' grep -aq 'extracting layer (.* from omarchy-layer\.aarch64-n1x\.tar\.zst)' /var/log/omarchy-install.log"
   fi
 } | tee "$out/checks"
 failures=$(grep -c '^not ok' "$out/checks" || true)
@@ -292,6 +295,9 @@ guest 'systemd-analyze' >"$out/first-boot-systemd-analyze.txt" 2>/dev/null || tr
 ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$GUEST_USER@127.0.0.1" "sudo -S -p '' cat /var/log/omarchy-install.log" \
   <<<"$GUEST_PASSWORD" >"$out/omarchy-install.log" 2>/dev/null || true
+if ! ISO="$iso" INSTALL_KERNEL="${KERNEL:-linux-omarchy}" check_install_fast_path "$out/omarchy-install.log" "$out/omarchy-install-timing.json"; then
+  failures=$((failures + 1))
+fi
 screen "$out/shots/installed.png" >/dev/null
 # The boot of every day after the first, as the x86_64 test measures it.
 mkdir -p "$out/runs/everyday-boot"

@@ -88,6 +88,6 @@ echo "ok - every path in profiledef.sh exists"
 # 4. mksquashfs is told to leave out what it cannot store.
 sed "s|/usr/bin/mksquashfs|echo|; s|^  bash .*dedup-airootfs.*|  :|" "$ROOT/builder/mksquashfs-shim/mksquashfs" >"$work/mksquashfs"
 mkdir "$work/airootfs"
-[[ $(OMARCHY_ROOT_IMAGE=x bash "$work/mksquashfs" "$work/airootfs" out) == *" -xattrs-exclude ^system\\.posix_acl_" ]] ||
+[[ $(OMARCHY_ROOT_IMAGE=x bash "$work/mksquashfs" "$work/airootfs" out) == *" -xattrs-exclude "*system\\.posix_acl_* ]] ||
   fail "the live root's POSIX ACLs go to mksquashfs"
 echo "ok - the live root's POSIX ACLs stay out of mksquashfs"

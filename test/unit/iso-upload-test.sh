@@ -88,4 +88,19 @@ RCLONE_S3_UPLOAD_CONCURRENCY="" RCLONE_S3_CHUNK_SIZE="" PATH="$BOX/shim:$PATH" "
 check "empty env falls back cleanly to 16 x 64M" "16 64M" "$(sed -n '1p' "$BOX/rclone.env")"
 check "empty env is unset on sidecars" "unset unset" "$(sed -n '2p' "$BOX/rclone.env")"
 
+# Buildinfo sidecar uploads write-once alongside the ISO when present, does not
+# inherit ISO multipart tuning, and refuses mismatched bytes on re-run.
+iso=$BOX/release/omarchy-9.9.13.iso
+release "image-bi" "signature-bi"
+printf 'commit=abc123\nsource_date_epoch=1796222567\n' >"$iso.buildinfo"
+: >"$BOX/rclone.env"
+env -u RCLONE_S3_UPLOAD_CONCURRENCY -u RCLONE_S3_CHUNK_SIZE PATH="$BOX/shim:$PATH" "$UPLOAD" "$iso" >"$BOX/out" 2>&1
+check "buildinfo sidecar publishes" "$(cat "$iso.buildinfo")" "$(published omarchy-9.9.13.iso.buildinfo)"
+check "buildinfo does not inherit ISO multipart tuning" "unset unset" "$(sed -n '4p' "$BOX/rclone.env")"
+check "identical buildinfo re-run passes" 0 "$(run)"
+
+printf 'commit=xyz789\nsource_date_epoch=1796222567\n' >"$iso.buildinfo"
+check "mismatched buildinfo re-run is refused" 1 "$(run)"
+check "published buildinfo keeps original bytes" $'commit=abc123\nsource_date_epoch=1796222567' "$(published omarchy-9.9.13.iso.buildinfo)"
+
 exit $fails

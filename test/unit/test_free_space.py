@@ -513,14 +513,25 @@ class PhasesIntegrationTests(unittest.TestCase):
             self.assertEqual(ctx.omarchy_install["storage"]["root_device"], root_dev)
             self.assertEqual(ctx.omarchy_install["storage"]["root_mapper"], "/dev/mapper/omarchy_root")
             self.assertEqual(ctx.omarchy_install["storage"]["luks_uuid"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-            self.assertIn(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", "/dev/mapper/omarchy_root"], cmds)
-            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@", "/dev/mapper/omarchy_root", str(ctx.target)], cmds)
-            self.assertIn(["mount", "-o", "noatime,compress=zstd:1,subvol=@home", "/dev/mapper/omarchy_root", str(ctx.target / "home")], cmds)
-            self.assertIn(["mount", "-t", "vfat", efi_dev, str(ctx.target / "boot")], cmds)
+            self.assertFalse(any(c and c[0] == "mkfs.btrfs" for c in cmds), f"unexpected throwaway mkfs.btrfs: {cmds}")
+            self.assertFalse(any(c[:3] == ["btrfs", "subvolume", "create"] for c in cmds))
+            self.assertIn(["mkfs.fat", "-F32", "-n", "OMARCHY_EFI", efi_dev], cmds)
             self.assertIn(["wipefs", "-af", efi_dev], cmds)
             self.assertIn(["wipefs", "-af", root_dev], cmds)
-            v_mounts.assert_called_once_with(ctx)
-            v_empty.assert_called_once_with(ctx, "/dev/mapper/omarchy_root")
+            planned_mounts, planned_dev = ctx.state["root_image_target"]
+            self.assertEqual(planned_dev, "/dev/mapper/omarchy_root")
+            self.assertEqual(
+                [(m["target"], m["fstype"]) for m in planned_mounts],
+                [
+                    (str(ctx.target), "btrfs"),
+                    (str(ctx.target / "home"), "btrfs"),
+                    (str(ctx.target / "var/log"), "btrfs"),
+                    (str(ctx.target / "var/cache/pacman/pkg"), "btrfs"),
+                    (str(ctx.target / "boot"), "vfat"),
+                ],
+            )
+            v_mounts.assert_not_called()
+            v_empty.assert_not_called()
 
 
 

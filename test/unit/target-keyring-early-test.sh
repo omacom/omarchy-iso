@@ -81,7 +81,8 @@ DATE_CALLS="$work/date-calls" run || fail "a run across a clock change succeeds"
 stepped=$(cat "$work/run/complete")
 awk -v s="$stepped" 'BEGIN{exit !(s >= 2000000000 && s <= 2000000060)}' || fail "a clock set back does not date the marker before the keyring: $stepped"
 rm "$work/bin/date"
-[[ $(stat -c %a "$work/run/gnupg") == 700 ]] || fail "the keyring directory is 0700"
+[[ $(stat -c %a "$work/run") == 700 ]] || fail "the staging parent directory is 0700"
+[[ $(stat -c %a "$work/run/gnupg") == 755 ]] || fail "the keyring directory is 0755"
 
 # A second run starts over, and is not complete until it has finished.
 touch "$work/run/gnupg/left-over"

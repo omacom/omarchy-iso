@@ -3,9 +3,9 @@
 Unifies free-space installs with full-disk sequencing: the configurator writes
 only a declarative `omarchy_install.free_space_plan`, the orchestrator verifies
 the install medium and validates the plan before touching the disk, then
-creates the two new partitions, formats, sets up in-process deferred LUKS2,
-mounts the btrfs subvolumes and ESP, and rolls back ONLY the partitions it
-created if anything fails.
+creates the two new partitions, formats the ESP, sets up in-process deferred
+LUKS2, hands the planned subvolumes and ESP mounts to _place_root_image, and
+rolls back ONLY the partitions it created if anything fails.
 """
 
 from __future__ import annotations
@@ -357,13 +357,12 @@ def _run_disk_cmd(cmd: list[str], desc: str) -> None:
 
 def execute_free_space_plan(ctx) -> None:
     """Execute `omarchy_install.free_space_plan`: partition, settle, wipefs,
-    in-process deferred LUKS2, mkfs.btrfs -K + subvolumes + mounts,
-    mkfs.fat + typed mount -t vfat, populate storage intent, and verify."""
+    in-process deferred LUKS2, mkfs.fat on the ESP, record the planned mount
+    table for _place_root_image (skipping throwaway mkfs.btrfs and mounts),
+    and populate storage intent."""
     from .phases_impl import (
         _boot_intent,
         _time_step,
-        verify_pre_mounted_root_empty,
-        verify_protected_mounts,
     )
 
     resolved = validate_free_space_plan(ctx)
@@ -421,56 +420,31 @@ def execute_free_space_plan(ctx) -> None:
         if not luks_uuid:
             raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
 
-    with _time_step("FS.free_space_mkfs_and_mount"):
-        # -K skips whole-device TRIM on this throwaway btrfs (the root image overwrites
-        # it moments later, and stage_first_boot_trim trims free space on first boot).
-        _run_disk_cmd(["mkfs.btrfs", "-K", "-f", "-L", "OMARCHY", root_mapper], f"creating Btrfs on {root_mapper}")
+    with _time_step("FS.free_space_mkfs_esp"):
         wait_for_device(root_mapper)
-
-        btrfs_root = ctx.target / "btrfs-root"
-        btrfs_root.mkdir(parents=True, exist_ok=True)
-        _run_disk_cmd(["mount", root_mapper, str(btrfs_root)], f"mounting {root_mapper}")
-        try:
-            for subvol in ("@", "@home", "@log", "@pkg"):
-                _run_disk_cmd(
-                    ["btrfs", "subvolume", "create", str(btrfs_root / subvol)],
-                    f"creating subvolume {subvol}",
-                )
-        finally:
-            subprocess.run(["umount", str(btrfs_root)], check=False, capture_output=True, text=True)
-            try:
-                btrfs_root.rmdir()
-            except OSError:
-                pass
-
-        _run_disk_cmd(
-            ["mount", "-o", "noatime,compress=zstd:1,subvol=@", root_mapper, str(ctx.target)],
-            f"mounting target root {ctx.target}",
-        )
-        esp_target = ctx.target / esp_mount.lstrip("/")
-        for rel in ("home", "var/log", "var/cache/pacman/pkg"):
-            (ctx.target / rel).mkdir(parents=True, exist_ok=True)
-        esp_target.mkdir(parents=True, exist_ok=True)
-
-        for subvol, rel in (("@home", "home"), ("@log", "var/log"), ("@pkg", "var/cache/pacman/pkg")):
-            _run_disk_cmd(
-                ["mount", "-o", f"noatime,compress=zstd:1,subvol={subvol}", root_mapper, str(ctx.target / rel)],
-                f"mounting /{rel}",
-            )
-
         _run_disk_cmd(["mkfs.fat", "-F32", "-n", "OMARCHY_EFI", efi_dev], f"creating ESP filesystem on {efi_dev}")
-        # Typed mount (-t vfat): avoids /proc/filesystems probing squashfs before udev finishes.
-        _run_disk_cmd(["mount", "-t", "vfat", efi_dev, str(esp_target)], f"mounting ESP at {esp_target}")
+
+    esp_target = ctx.target / esp_mount.lstrip("/")
+    ctx.state["root_image_target"] = (
+        [
+            {"target": str(ctx.target), "source": f"{root_mapper}[/@]", "fstype": "btrfs",
+             "options": "rw,noatime,compress=zstd:1,subvol=/@"},
+            {"target": str(ctx.target / "home"), "source": f"{root_mapper}[/@home]", "fstype": "btrfs",
+             "options": "rw,noatime,compress=zstd:1,subvol=/@home"},
+            {"target": str(ctx.target / "var/log"), "source": f"{root_mapper}[/@log]", "fstype": "btrfs",
+             "options": "rw,noatime,compress=zstd:1,subvol=/@log"},
+            {"target": str(ctx.target / "var/cache/pacman/pkg"), "source": f"{root_mapper}[/@pkg]", "fstype": "btrfs",
+             "options": "rw,noatime,compress=zstd:1,subvol=/@pkg"},
+            {"target": str(esp_target), "source": efi_dev, "fstype": "vfat", "options": "rw"},
+        ],
+        root_mapper,
+    )
 
     storage = ctx.omarchy_install.setdefault("storage", {})
     storage["esp_device"] = efi_dev
     storage["root_device"] = root_dev
     storage["root_mapper"] = root_mapper
     storage["luks_uuid"] = luks_uuid
-
-    with _time_step("FS.free_space_verify"):
-        verify_protected_mounts(ctx)
-        verify_pre_mounted_root_empty(ctx, root_mapper)
 
     info(f"› free-space layout ready: esp={efi_dev} root={root_dev} mapper={root_mapper}")
 

@@ -171,6 +171,7 @@ for kind in db files; do
     LC_ALL=C.UTF-8 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
       --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
       -cf - -C "$work/$kind" -T - | gzip -n >"$dir/offline.$kind.tar.gz"
+  touch -m -d "@$epoch" "$dir/offline.$kind.tar.gz"
   ln -s "offline.$kind.tar.gz" "$dir/offline.$kind"
 done
 echo "Indexed ${#packages[@]} packages $indexed_note."

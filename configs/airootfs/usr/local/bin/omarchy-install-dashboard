@@ -984,7 +984,7 @@ PKG_LAST_CHANGE=$NOW
 launch_child
 
 frame=0
-while jobs -pr | grep -qx "$child_pid"; do
+while grep -qx "$child_pid" <<<"$(jobs -pr)"; do
   # Keep state reads at 5 Hz so sub-5s installs track 1:1; animate at 10 Hz.
   (( frame % 2 == 0 )) && update_progress
   render_dynamic >"$TTY_PATH" 2>/dev/null || true

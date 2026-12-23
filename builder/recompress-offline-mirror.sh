@@ -342,6 +342,7 @@ if [[ -f "$dir/offline.db.tar.gz" ]]; then
       LC_ALL=C.UTF-8 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
         --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
         -cf - -C "$repack_dir" -T - | gzip -n >"$work/offline.$kind.tar.gz"
+    touch -m -d "@$epoch" "$work/offline.$kind.tar.gz"
     mv -f "$work/offline.$kind.tar.gz" "$dir/offline.$kind.tar.gz"
   done
 fi

@@ -173,5 +173,6 @@ rm -f /run/omarchy-install/state.json
     --creds /root/user_credentials.json \
     --authorized-keys-file /root/authorized_keys \
     --tailscale-authkey-file /root/tailscale_authkey \
+    --cidata-dir /run/cidata \
     --defer-provisioning-file /root/defer-provisioning \
     --oem-dir /usr/share/omarchy-iso/oem

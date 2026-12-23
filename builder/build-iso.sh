@@ -71,6 +71,8 @@ source /builder/try-kernel.sh
 source /builder/boot-menu-theme.sh
 # shellcheck source=SCRIPTDIR/required-packages.sh
 source /builder/required-packages.sh
+# shellcheck source=SCRIPTDIR/pacman-proxy.sh
+source /builder/pacman-proxy.sh
 
 # The online pacman configuration drives every package download below: one per
 # architecture and channel. On aarch64 it points at Omarchy's aarch64
@@ -237,6 +239,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # The container image arrives pointed at Arch Linux ARM's own mirrors. Its
   # packages come from the same place the ISO's do: Omarchy's mirror of them.
   channel_core_server "$online_pacman_conf" >/etc/pacman.d/mirrorlist || exit 1
+  pacman_proxy_rewrite /etc/pacman.d/mirrorlist
   sed -i -E 's/^#?ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 16/' /etc/pacman.conf
   pacman --noconfirm -Sy --needed archlinuxarm-keyring
   pacman-key --populate archlinuxarm
@@ -261,6 +264,7 @@ else
   # reaches through its Include.
   core_server=$(channel_core_server "$online_pacman_conf") || exit 1
   sed -i "1i $core_server" /etc/pacman.d/mirrorlist
+  pacman_proxy_rewrite /etc/pacman.d/mirrorlist
   sed -i -E 's/^#?ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 16/' /etc/pacman.conf
   pacman --noconfirm -Sy --needed archlinux-keyring
   # Full upgrade, not just -Sy: the pinned container can fall behind the mirror
@@ -303,6 +307,16 @@ sed -i 's|^    _msg_info "Creating ISO image..."$|    find "${isofs_dir}" -newer
     -o /usr/local/bin/omarchy-image-write /builder/omarchy-image-write.c -lzstd
 ) &
 image_write_gcc_pid=$!
+
+# --pacman-proxy: the online configuration tries the local cache first from
+# here on. A copy, as /configs is read-only; channel_core_server read the
+# original above.
+if [[ -n ${OMARCHY_PACMAN_PROXY:-} ]]; then
+  cp "$online_pacman_conf" /tmp/pacman-online-proxy.conf
+  online_pacman_conf=/tmp/pacman-online-proxy.conf
+  pacman_proxy_rewrite "$online_pacman_conf"
+  pacman_proxy_check "$online_pacman_conf"
+fi
 
 # Pre-import the omarchy signing key (so pacman trusts our [omarchy] repo
 # during the build without keyserver lookups).

@@ -15,6 +15,7 @@ OEM_SCRIPTS=()
 OEM_BUNDLE_DIR=""
 REHEARSAL=""
 PRESET=""
+PACMAN_PROXY="${OMARCHY_PACMAN_PROXY:-}"
 while [[ $# -gt 0 ]]; do
   case $1 in
   --arch)
@@ -105,6 +106,16 @@ while [[ $# -gt 0 ]]; do
     NO_CACHE=1
     shift
     ;;
+  --pacman-proxy)
+    # A local pacoloco-style cache the build's package downloads try first
+    # (README.md). OMARCHY_PACMAN_PROXY sets the same.
+    PACMAN_PROXY="${2:-}"
+    if [[ -z $PACMAN_PROXY ]]; then
+      echo "Error: --pacman-proxy requires a URL, e.g. http://127.0.0.1:9129/repo" >&2
+      exit 1
+    fi
+    shift 2
+    ;;
   # Accepted for backwards compatibility. The builder uses its own
   # per-channel cache directory and never wipes the host pacman cache.
   --keep-pkg-cache)
@@ -166,8 +177,8 @@ while [[ $# -gt 0 ]]; do
     ;;
   *)
     echo "Unknown option: $1"
-    echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
-    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
+    echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--pacman-proxy URL] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
+    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc] [--pacman-proxy URL] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
     exit 1
     ;;
   esac
@@ -183,6 +194,12 @@ if [[ -n $CIX && $OMARCHY_ARCH != aarch64 ]]; then
 fi
 if [[ -n $SNAPDRAGON && -n $CIX ]]; then
   echo "Error: --snapdragon and --cix cannot be combined" >&2
+  exit 1
+fi
+
+PACMAN_PROXY=${PACMAN_PROXY%/}
+if [[ -n $PACMAN_PROXY && ! $PACMAN_PROXY =~ ^https?://[^[:space:]]+$ ]]; then
+  echo "Error: --pacman-proxy must be an http:// or https:// URL, e.g. http://127.0.0.1:9129/repo (got '$PACMAN_PROXY')" >&2
   exit 1
 fi
 
@@ -353,6 +370,7 @@ DOCKER_ARGS=(
   -e "OMARCHY_CIX=$CIX"
   -e "OMARCHY_KERNEL=$OMARCHY_KERNEL"
   -e "OMARCHY_N1X_DEV_SSH=${N1X_DEV_SSH_KEY:+1}"
+  -e "OMARCHY_PACMAN_PROXY=$PACMAN_PROXY"
   # Optional overrides of the Omarchy package pair build-iso.sh installs, e.g.
   # the release recipes (omarchy, omarchy-settings) built from --local-source
   # instead of the -dev ones that track quattro.
@@ -396,6 +414,11 @@ fi
 
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   DOCKER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
+fi
+
+# A proxy on this host's 127.0.0.1 is reachable only on the host's network.
+if [[ -n $PACMAN_PROXY ]]; then
+  DOCKER_ARGS+=(--network host)
 fi
 
 # Mount the build cache directories where packages are downloaded. Channels and

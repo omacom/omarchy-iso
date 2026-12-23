@@ -745,7 +745,7 @@ get_disk_info() {
 
 get_root_disk() {
   local device="$1"
-  local info type parent backing
+  local out type path backing next root=""
   local -A seen=()
 
   while [[ -n $device ]]; do
@@ -753,26 +753,36 @@ get_root_disk() {
     [[ $device == /dev/* && ! ${seen[$device]+set} ]] || return 1
     seen[$device]=1
 
-    info=$(lsblk -dnro TYPE,PKNAME -- "$device" 2>/dev/null) || return 1
-    [[ $info != *$'\n'* ]] || return 1
-    read -r type parent <<<"$info"
-    case "$type" in
-      disk | rom)
-        printf "%s\n" "$device"
-        return 0
-        ;;
-      loop)
-        # lsblk has no parent for a file-backed loop. Follow the device
-        # ID of its open backing file, which survives renames and escaping.
-        backing=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN -- "$device" 2>/dev/null) || return 1
-        [[ $backing =~ ^[0-9]+:[0-9]+$ ]] || return 1
-        device="/dev/block/$backing"
-        ;;
-      *)
-        [[ $parent =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
-        device="/dev/$parent"
-        ;;
-    esac
+    # lsblk -s walks partitions, device-mapper (Ventoy/crypt/LVM) and RAID
+    # parents in one call; only a file-backed loop needs losetup to cross
+    # the filesystem boundary.
+    out=$(lsblk -srno TYPE,PATH -- "$device" 2>/dev/null) || return 1
+    next=""
+    while read -r type path; do
+      case "$type" in
+        disk | rom)
+          [[ $path == /dev/* ]] && path=$(readlink -f -- "$path") || return 1
+          [[ $path == /dev/* && ( -z $root || $root == "$path" ) ]] || return 1
+          root="$path"
+          ;;
+        loop)
+          [[ -z $next ]] || return 1
+          backing=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN -- "$path" 2>/dev/null) || return 1
+          [[ $backing =~ ^[0-9]+:[0-9]+$ ]] || return 1
+          next="/dev/block/$backing"
+          ;;
+      esac
+    done <<<"$out"
+
+    if [[ -n $next ]]; then
+      [[ -z $root ]] || return 1
+      device="$next"
+    elif [[ -n $root ]]; then
+      printf "%s\n" "$root"
+      return 0
+    else
+      return 1
+    fi
   done
   return 1
 }

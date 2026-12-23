@@ -979,6 +979,14 @@ drive_configurator() {
   capture_console "success-installer-09-review"
   press ret
 
+  # The disk encryption step comes next, with encryption first: Return keeps
+  # it. An ISO from before that step goes straight on to the disk.
+  wait_for_screen_any "Encrypt the disk" "install disk\|installation mode\|recovery possible" 60
+  if [[ $SCREEN_MATCHED == "Encrypt the disk" ]]; then
+    capture_console "success-installer-10-encryption"
+    press ret
+  fi
+
   # The VM's one virtio disk is taken without a disk list, except by an ISO
   # from before that (a stable release), which lists it first.
   wait_for_screen "install disk\|installation mode\|recovery possible" 60

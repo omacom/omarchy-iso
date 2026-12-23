@@ -99,6 +99,27 @@ class ContextDeferProvisioningTest(unittest.TestCase):
         self.write_creds({"users": [{"username": "jeff"}]})
         self.assertIsNone(self.from_env(OMARCHY_INSTALL_OEM_DIR=str(oem)).oem_dir)
 
+    def test_unencrypted_install_is_opt_in_and_never_deferred(self):
+        self.write_creds({"users": [{"username": "jeff"}]})
+        self.write_config(self.base_config())
+        self.assertTrue(self.from_env().encrypt)
+
+        config = self.base_config()
+        config["omarchy_install"]["encrypt"] = False
+        self.write_config(config)
+        self.assertFalse(self.from_env().encrypt)
+
+        config["disk_config"]["disk_encryption"] = {"encryption_type": "luks", "partitions": ["x"]}
+        self.write_config(config)
+        with self.assertRaisesRegex(RuntimeError, "asks for LUKS"):
+            self.from_env()
+
+        config = self.base_config(defer_provisioning=True)
+        config["omarchy_install"]["encrypt"] = False
+        self.write_config(config)
+        with self.assertRaisesRegex(RuntimeError, "always encrypted"):
+            self.from_env()
+
     def test_missing_credentials_without_defer_provisioning_raises(self):
         self.write_config(self.base_config())
         with self.assertRaisesRegex(RuntimeError, "credentials file missing"):
@@ -488,6 +509,13 @@ class ConfigureLoginDeferProvisioningTest(unittest.TestCase):
 
         self.assertIn(self.login("jeff", "--autologin"), self.calls)
         self.assertNotIn("arch-chroot", [cmd[0] for cmd in self.calls])
+
+    def test_unencrypted_login_asks_for_the_password(self):
+        # With no LUKS prompt in front of it, autologin would let anyone in.
+        ctx = make_ctx(self.target, defer_provisioning=False, username="jeff", encrypt=False)
+        phases_impl.configure_login(ctx)
+
+        self.assertIn(self.login("jeff"), self.calls)
 
 
 class ConfigureSshAccessDeferProvisioningTest(unittest.TestCase):

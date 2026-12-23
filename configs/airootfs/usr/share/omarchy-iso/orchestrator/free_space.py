@@ -237,9 +237,9 @@ def validate_free_space_plan(ctx) -> Path:
                     f"but {len(existing)} partition(s) already exist"
                 )
 
-    # Every install is encrypted, a free-space one too.
+    # An encrypted free-space install formats LUKS itself, so it needs the passphrase.
     password = (getattr(ctx, "user_credentials", None) or {}).get("encryption_password") or ""
-    if not password:
+    if getattr(ctx, "encrypt", True) and not password:
         raise RuntimeError("free-space install needs encryption_password in user_credentials.json")
 
     return resolved
@@ -357,7 +357,8 @@ def _run_disk_cmd(cmd: list[str], desc: str) -> None:
 
 def execute_free_space_plan(ctx) -> None:
     """Execute `omarchy_install.free_space_plan`: partition, settle, wipefs,
-    in-process deferred LUKS2, mkfs.fat on the ESP, record the planned mount
+    in-process deferred LUKS2 (unless the install is unencrypted, when the root
+    image lands on the partition itself), mkfs.fat on the ESP, record the planned mount
     table for _place_root_image (skipping throwaway mkfs.btrfs and mounts),
     and populate storage intent."""
     from .phases_impl import (
@@ -405,20 +406,25 @@ def execute_free_space_plan(ctx) -> None:
         _run_disk_cmd(["wipefs", "-af", efi_dev], f"clearing stale signatures on {efi_dev}")
         _run_disk_cmd(["wipefs", "-af", root_dev], f"clearing stale signatures on {root_dev}")
 
-    with _time_step("FS.free_space_luks"):
-        passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
-        deferred = format_and_open_luks(
-            root_dev,
-            "omarchy_root",
-            passphrase,
-            staged_keyslot=bool(getattr(ctx, "defer_provisioning", False)),
-        )
-        if deferred is not None:
-            ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
-        root_mapper = "/dev/mapper/omarchy_root"
-        luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
-        if not luks_uuid:
-            raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
+    encrypt = getattr(ctx, "encrypt", True)
+    if not encrypt:
+        root_mapper = root_dev
+        luks_uuid = None
+    else:
+        with _time_step("FS.free_space_luks"):
+            passphrase = (ctx.user_credentials.get("encryption_password") or "").encode("utf-8")
+            deferred = format_and_open_luks(
+                root_dev,
+                "omarchy_root",
+                passphrase,
+                staged_keyslot=bool(getattr(ctx, "defer_provisioning", False)),
+            )
+            if deferred is not None:
+                ctx.state.setdefault("luks_deferred_keyslots", []).append(deferred)
+            root_mapper = "/dev/mapper/omarchy_root"
+            luks_uuid = capture(["blkid", "-p", "-s", "UUID", "-o", "value", root_dev]).stdout.strip()
+            if not luks_uuid:
+                raise RuntimeError(f"blkid -p returned no LUKS UUID for {root_dev}")
 
     with _time_step("FS.free_space_mkfs_esp"):
         wait_for_device(root_mapper)

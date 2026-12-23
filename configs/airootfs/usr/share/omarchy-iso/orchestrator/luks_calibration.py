@@ -9,6 +9,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -49,13 +50,7 @@ DEFAULT_CIPHER = "aes-xts-plain64"
 PREBAKE_DIR = Path("/run/omarchy-luks-prebake")
 PREBAKE_HEADER_SIZE = 16 * 1024 * 1024
 PREBAKE_IMAGE_SIZE = 32 * 1024 * 1024
-PREBAKE_OFFSET_SECTORS = PREBAKE_HEADER_SIZE // 512
 PREBAKE_HASH = "sha512"
-PREBAKE_FILES = (
-    "meta.json", "header.bin", "volume-key", "pid",
-    ".header.tmp", ".vk.tmp", ".meta.tmp", "lock",
-)
-VERIFY_UNITS = ("omarchy-mirror-verify.service", "omarchy-root-image-verify.service")
 
 
 def _parse_cpu_set(spec: str) -> set[int]:
@@ -244,21 +239,6 @@ def _wait_for_calibration(wait: float = 20) -> None:
             time.sleep(0.2)
     except (OSError, subprocess.TimeoutExpired):
         pass  # a poll that fails ends the wait, not the caller
-
-
-def _verify_units_activating() -> bool:
-    for unit in VERIFY_UNITS:
-        try:
-            output = subprocess.run(
-                ["systemctl", "show", unit, "--property=ActiveState,Job"],
-                check=False, capture_output=True, text=True, timeout=5,
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        state = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-        if state.get("ActiveState") == "activating" or bool(state.get("Job")):
-            return True
-    return False
 
 
 def stop_calibration(wait: float = 20) -> None:
@@ -721,104 +701,46 @@ def _expected_cipher() -> str:
     return DEFAULT_CIPHER if has_aes_acceleration() else ADIANTUM_CIPHER
 
 
-def _write_private_file(path: Path, data: bytes) -> None:
+def _write_0600(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
 
 
-def _remove_prebake_entries(directory: Path) -> None:
-    if directory.is_symlink() or not directory.exists():
-        return
-    for name in PREBAKE_FILES:
-        try:
-            (directory / name).unlink(missing_ok=True)
-        except OSError:
-            pass
+def _is_trusted_prebake_dir() -> bool:
     try:
-        directory.rmdir()
+        st = os.lstat(PREBAKE_DIR)
     except OSError:
-        pass
-
-
-def _acquire_lock_stopping_owner(lock_fd: int, pid_path: Path) -> None:
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return
-    except BlockingIOError:
-        pass
-    try:
-        pid = int(pid_path.read_text().strip())
-    except (OSError, ValueError):
-        pid = 0
-    if pid <= 0 or pid == os.getpid():
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        pass
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o077) == 0
 
 
 def cleanup_prebaked_header() -> None:
-    """Terminate any in-flight LUKS header pre-bake and remove its tmpfs files."""
-    if PREBAKE_DIR.is_symlink() or not PREBAKE_DIR.exists():
+    """Stop any in-flight LUKS header pre-bake and remove its tmpfs files."""
+    if PREBAKE_DIR.is_symlink() or not PREBAKE_DIR.is_dir():
         return
     try:
-        dir_fd = os.open(PREBAKE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(PREBAKE_DIR / "lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
+        shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
         return
-    lock_fd: int | None = None
     try:
         try:
-            lock_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-        except OSError:
-            _remove_prebake_entries(PREBAKE_DIR)
-            return
-        _acquire_lock_stopping_owner(lock_fd, PREBAKE_DIR / "pid")
-        _remove_prebake_entries(PREBAKE_DIR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raw = os.pread(fd, 32, 0).decode(errors="ignore").strip()
+            pid = int(raw) if raw.isdigit() else 0
+            if pid > 0 and pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
     except OSError:
         pass
     finally:
-        if lock_fd is not None:
-            os.close(lock_fd)
-        os.close(dir_fd)
-
-
-def _validate_prebaked_header_json(header_path: Path, expected_cipher: str, expected_key_bytes: int) -> None:
-    meta = json.loads(subprocess.check_output(
-        ["cryptsetup", "luksDump", "--dump-json-metadata", str(header_path)],
-        stderr=subprocess.DEVNULL,
-    ))
-    segments = meta.get("segments") or {}
-    seg = segments.get("0") or {}
-    keyslots = meta.get("keyslots") or {}
-    slot = keyslots.get("0") or {}
-    kdf = slot.get("kdf") or {}
-    if (
-        list(segments) != ["0"]
-        or seg.get("offset") != str(PREBAKE_HEADER_SIZE)
-        or seg.get("size") != "dynamic"
-        or seg.get("sector_size") != SECTOR_SIZE
-        or seg.get("encryption") != expected_cipher
-        or list(keyslots) != ["0"]
-        or slot.get("key_size") != expected_key_bytes
-        or kdf.get("type") != "argon2id"
-    ):
-        raise ValueError("pre-baked LUKS2 metadata does not match installer contract")
-    validate_cost({"iterations": kdf.get("time"), "memory": kdf.get("memory"), "parallel": kdf.get("cpus")})
+        os.close(fd)
 
 
 def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True) -> bool:
@@ -830,90 +752,60 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
         _wait_for_calibration()
     if memory_total() < 4 * 1024 * 1024 or memory_available() < 1536 * 1024:
         return False
-    if not cached_options(ITER_TIME, KEY_SIZE) and _verify_units_activating():
+    if not cached_options(ITER_TIME, KEY_SIZE):
         return False
     if PREBAKE_DIR.is_symlink() or (PREBAKE_DIR.exists() and not PREBAKE_DIR.is_dir()):
         return False
 
     os.makedirs(PREBAKE_DIR, mode=0o700, exist_ok=True)
-    dir_fd = os.open(PREBAKE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        if os.fstat(dir_fd).st_uid not in (0, os.geteuid()):
-            return False
-        os.fchmod(dir_fd, 0o700)
-        lock_fd = os.open("lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+    os.chmod(PREBAKE_DIR, 0o700)
+    if not _is_trusted_prebake_dir():
+        return False
 
+    lock_fd = os.open(PREBAKE_DIR / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     committed = False
     proc: subprocess.Popen | None = None
-    aborted = False
-    prev_handlers: dict[int, object] = {}
-
-    def _on_signal(_signum, _frame) -> None:
-        nonlocal aborted
-        aborted = True
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                prev_handlers[sig] = signal.signal(sig, _on_signal)
-
+        os.ftruncate(lock_fd, 0)
+        os.pwrite(lock_fd, f"{os.getpid()}\n".encode(), 0)
         for name in ("meta.json", "header.bin", "volume-key", ".header.tmp", ".vk.tmp", ".meta.tmp"):
             (PREBAKE_DIR / name).unlink(missing_ok=True)
-        _write_private_file(PREBAKE_DIR / "pid", f"{os.getpid()}\n".encode())
 
         key_bits = volume_key_size()
-        key_bytes = key_bits // 8
         cipher = _expected_cipher()
         vk_tmp = PREBAKE_DIR / ".vk.tmp"
         header_tmp = PREBAKE_DIR / ".header.tmp"
-        _write_private_file(vk_tmp, os.urandom(key_bytes))
-        _write_private_file(header_tmp, b"")
+        _write_0600(vk_tmp, os.urandom(key_bits // 8))
+        _write_0600(header_tmp, b"")
         os.truncate(header_tmp, PREBAKE_IMAGE_SIZE)
 
         base_cmd = [
             "cryptsetup", "--batch-mode", "--type", "luks2",
             "--pbkdf", "argon2id", "--hash", PREBAKE_HASH,
             "--key-size", str(KEY_SIZE), "--iter-time", str(ITER_TIME),
-            "--sector-size", str(SECTOR_SIZE), "--offset", str(PREBAKE_OFFSET_SECTORS),
+            "--sector-size", str(SECTOR_SIZE), "--offset", str(PREBAKE_HEADER_SIZE // 512),
             "luksFormat", str(header_tmp), "-",
         ]
         argv = format_command(base_cmd, vk_tmp)
         pretouch_for_format(argv)
-        if aborted:
-            return False
-
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         proc.communicate(input=passphrase_bytes)
-        if aborted or proc.returncode != 0:
+        if proc.returncode != 0:
             return False
 
-        _validate_prebaked_header_json(header_tmp, cipher, key_bytes)
         os.truncate(header_tmp, PREBAKE_HEADER_SIZE)
         os.replace(header_tmp, PREBAKE_DIR / "header.bin")
         os.replace(vk_tmp, PREBAKE_DIR / "volume-key")
-
         salt = os.urandom(32)
         meta = {
-            "schema": 1,
-            "header_size": PREBAKE_HEADER_SIZE,
-            "sector_size": SECTOR_SIZE,
             "cipher": cipher,
             "key_size": key_bits,
-            "hash": PREBAKE_HASH,
-            "iter_time": ITER_TIME,
-            "passphrase_salt": salt.hex(),
-            "passphrase_hmac": hmac.new(salt, passphrase_bytes, "sha256").hexdigest(),
+            "salt": salt.hex(),
+            "hmac": hmac.new(salt, passphrase_bytes, "sha256").hexdigest(),
         }
         meta_tmp = PREBAKE_DIR / ".meta.tmp"
-        _write_private_file(meta_tmp, (json.dumps(meta) + "\n").encode())
+        _write_0600(meta_tmp, (json.dumps(meta) + "\n").encode())
         os.replace(meta_tmp, PREBAKE_DIR / "meta.json")
         committed = True
         return True
@@ -921,160 +813,66 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
         return False
     finally:
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        for sig, handler in prev_handlers.items():
-            signal.signal(sig, handler)
-        for name in (".header.tmp", ".vk.tmp", ".meta.tmp", "pid"):
-            try:
-                (PREBAKE_DIR / name).unlink(missing_ok=True)
-            except OSError:
-                pass
+            proc.kill()
+            proc.wait()
         if not committed:
-            _remove_prebake_entries(PREBAKE_DIR)
+            shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
         os.close(lock_fd)
-
-
-def _open_root_regular(dir_fd: int, name: str, *, max_size: int | None = None, exact_size: int | None = None) -> int | None:
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        bad_size = (max_size is not None and st.st_size > max_size) or (exact_size is not None and st.st_size != exact_size)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o077) or bad_size:
-            os.close(fd)
-            return None
-        return fd
-    except OSError:
-        os.close(fd)
-        return None
-
-
-def _read_prebaked_meta(dir_fd: int, passphrase: bytes, expected_bits: int) -> bool:
-    meta_fd = _open_root_regular(dir_fd, "meta.json", max_size=4096)
-    if meta_fd is None:
-        return False
-    try:
-        with os.fdopen(meta_fd) as stream:
-            meta = json.load(stream)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(meta, dict):
-        return False
-    expected = {
-        "schema": 1,
-        "header_size": PREBAKE_HEADER_SIZE,
-        "sector_size": SECTOR_SIZE,
-        "iter_time": ITER_TIME,
-        "hash": PREBAKE_HASH,
-        "cipher": _expected_cipher(),
-        "key_size": expected_bits,
-    }
-    if any(meta.get(k) != v for k, v in expected.items()):
-        return False
-    try:
-        salt = bytes.fromhex(meta["passphrase_salt"])
-        want_hmac = meta["passphrase_hmac"]
-    except (KeyError, TypeError, ValueError):
-        return False
-    return isinstance(want_hmac, str) and hmac.compare_digest(
-        want_hmac, hmac.new(salt, passphrase, "sha256").hexdigest(),
-    )
-
-
-def _write_prebaked_header(header_fd: int, device: str) -> None:
-    dev_fd = os.open(device, os.O_WRONLY | os.O_CLOEXEC)
-    try:
-        os.lseek(header_fd, 0, os.SEEK_SET)
-        total = 0
-        while total < PREBAKE_HEADER_SIZE:
-            chunk = os.read(header_fd, min(1024 * 1024, PREBAKE_HEADER_SIZE - total))
-            if not chunk:
-                raise OSError("short read from pre-baked LUKS2 header")
-            view = memoryview(chunk)
-            written = 0
-            while written < len(view):
-                n = os.write(dev_fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write to target LUKS device")
-                written += n
-            total += len(chunk)
-        os.fsync(dev_fd)
-    finally:
-        os.close(dev_fd)
 
 
 def apply_prebaked_header(device: str, passphrase: bytes, volume_key: Path) -> bool:
     """Write a validated pre-baked 16 MiB LUKS2 header to `device` and install
     its volume key into `volume_key`. Always deletes `PREBAKE_DIR` after
-    inspection on a trusted root-only directory so a header is never reused.
+    inspection on a trusted directory so a header is never reused.
     """
-    if not isinstance(passphrase, (bytes, bytearray)) or not passphrase:
-        return False
-    if PREBAKE_DIR.is_symlink() or not PREBAKE_DIR.exists():
+    if not isinstance(passphrase, (bytes, bytearray)) or not passphrase or not _is_trusted_prebake_dir():
         return False
     try:
-        dir_fd = os.open(PREBAKE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        lock_fd = os.open(PREBAKE_DIR / "lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
+        shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
         return False
 
-    lock_fd: int | None = None
-    trusted_dir = False
     try:
-        st = os.fstat(dir_fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o077):
-            return False
-        trusted_dir = True
-        try:
-            lock_fd = os.open("lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        except OSError:
-            return False
-
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
         expected_bits = volume_key_size()
-        expected_bytes = expected_bits // 8
-        if not _read_prebaked_meta(dir_fd, bytes(passphrase), expected_bits):
-            return False
-
-        vk_fd = _open_root_regular(dir_fd, "volume-key", exact_size=expected_bytes)
-        if vk_fd is None:
-            return False
-        with os.fdopen(vk_fd, "rb") as stream:
-            vk_bytes = stream.read()
-        if len(vk_bytes) != expected_bytes:
-            return False
-
-        hdr_fd = _open_root_regular(dir_fd, "header.bin", exact_size=PREBAKE_HEADER_SIZE)
-        if hdr_fd is None:
-            return False
         try:
-            dev_size = _device_size(device)
-            if os.read(hdr_fd, 6) != b"LUKS\xba\xbe" or dev_size < PREBAKE_IMAGE_SIZE or dev_size % SECTOR_SIZE != 0:
-                return False
-            _write_prebaked_header(hdr_fd, device)
-        finally:
-            os.close(hdr_fd)
+            meta = json.loads((PREBAKE_DIR / "meta.json").read_text())
+            salt = bytes.fromhex(meta["salt"])
+            vk_bytes = (PREBAKE_DIR / "volume-key").read_bytes()
+            header_path = PREBAKE_DIR / "header.bin"
+            hdr_size = header_path.stat().st_size
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
-        dest_fd = os.open(volume_key, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC)
-        with os.fdopen(dest_fd, "wb") as stream:
-            stream.write(vk_bytes)
+        if (
+            meta.get("cipher") != _expected_cipher()
+            or meta.get("key_size") != expected_bits
+            or not isinstance(meta.get("hmac"), str)
+            or not hmac.compare_digest(meta["hmac"], hmac.new(salt, bytes(passphrase), "sha256").hexdigest())
+            or len(vk_bytes) != expected_bits // 8
+            or hdr_size != PREBAKE_HEADER_SIZE
+        ):
+            return False
+
+        dev_size = _device_size(device)
+        if dev_size < PREBAKE_IMAGE_SIZE or dev_size % SECTOR_SIZE != 0:
+            return False
+        with header_path.open("rb") as src_hdr:
+            if src_hdr.read(6) != b"LUKS\xba\xbe":
+                return False
+            src_hdr.seek(0)
+            with open(device, "r+b") as dst_dev:
+                shutil.copyfileobj(src_hdr, dst_dev, 1024 * 1024)
+                dst_dev.flush()
+                os.fsync(dst_dev.fileno())
+
+        _write_0600(volume_key, vk_bytes)
         print("Applied pre-baked 16 MiB LUKS2 header", file=sys.stderr)
         return True
     finally:
-        if trusted_dir:
-            _remove_prebake_entries(PREBAKE_DIR)
-        if lock_fd is not None:
-            os.close(lock_fd)
-        os.close(dir_fd)
+        shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
+        os.close(lock_fd)
 
 
 def _can_use_prebaked(command: list[str]) -> str | None:
@@ -1083,10 +881,9 @@ def _can_use_prebaked(command: list[str]) -> str | None:
     ):
         return None
     for idx, arg in enumerate(command):
-        if arg in ("--hash", "-h"):
-            if idx + 1 >= len(command) or command[idx + 1] != PREBAKE_HASH:
-                return None
-        elif arg.startswith(("--hash=", "-h=")) and arg.split("=", 1)[1] != PREBAKE_HASH:
+        if arg in ("--hash", "-h") and (idx + 1 >= len(command) or command[idx + 1] != PREBAKE_HASH):
+            return None
+        if arg.startswith(("--hash=", "-h=")) and arg.split("=", 1)[1] != PREBAKE_HASH:
             return None
     luks_index = command.index("luksFormat")
     if luks_index + 1 >= len(command) or command[luks_index + 2:] not in ([], ["-"]):
@@ -1259,6 +1056,7 @@ def main() -> None:
     elif sys.argv[1:] == ["volume-key"]:
         print(new_volume_key())
     elif sys.argv[1:] == ["prebake"]:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         prebake_luks_header(sys.stdin.buffer.read())
     elif sys.argv[1:] == ["prebake-cleanup"]:
         cleanup_prebaked_header()

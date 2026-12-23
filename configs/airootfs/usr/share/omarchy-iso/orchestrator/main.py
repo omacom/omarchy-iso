@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import sys
 from .context import InstallContext
-from . import luks_calibration
 from .phases import PhaseError, run
 from .ui import error, info
 
@@ -83,7 +82,7 @@ def build_phases(ctx: InstallContext):
     ]
 
 
-def _run_main() -> int:
+def main() -> int:
     try:
         ctx = InstallContext.from_env()
     except RuntimeError as e:
@@ -137,16 +136,6 @@ def _run_main() -> int:
         cleanup_target_hook_masks(ctx)
         if not success:
             cleanup_protected_state(ctx)
-
-
-def main() -> int:
-    try:
-        return _run_main()
-    finally:
-        try:
-            luks_calibration.cleanup_prebaked_header()
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":

@@ -6492,7 +6492,7 @@ def _key_lines(path: Path) -> tuple[str, ...]:
     return tuple(key for key in keys if key and not key.startswith("#"))
 
 
-def _authorized_keys(path: Path) -> list[str]:
+def _authorized_keys(path: Path) -> tuple[str, ...]:
     """Read the autoinstall authorized_keys: sshd's own format, one public key
     per line, with blank lines and # comments dropped.
 
@@ -6500,7 +6500,7 @@ def _authorized_keys(path: Path) -> list[str]:
     into a machine nobody can log into is worse than one that stops with the
     reason on screen.
     """
-    keys = list(_key_lines(path))
+    keys = _key_lines(path)
     if not keys:
         raise RuntimeError(f"{path} contains no SSH keys")
 
@@ -6599,7 +6599,7 @@ def _tailscale_authkey(path: Path) -> str:
     _authorized_keys: a machine that "succeeds" into never joining the
     tailnet is worse than one that stops with the reason on screen.
     """
-    keys = list(_key_lines(path))
+    keys = _key_lines(path)
     if not keys:
         raise RuntimeError(f"{path} contains no auth key")
     if len(keys) > 1:

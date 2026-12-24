@@ -71,6 +71,8 @@ class InstallDiskReleaseTest(unittest.TestCase):
             user_configuration=copy.deepcopy(FULL_DISK),
             user_credentials={"encryption_password": "pw"},
             omarchy_install={},
+            authorized_keys_path=None,
+            tailscale_authkey_path=None,
             arch_config_path=Path("/root/user_configuration.json"),
             creds_path=Path("/root/user_credentials.json"),
             state={},

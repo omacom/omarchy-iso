@@ -354,6 +354,7 @@ def prepare_install_target(ctx: InstallContext) -> None:
     image, its checksum, a layout the image can land on and its encryption
     are all checked here, where failing costs nothing. The disk is released
     last."""
+    verify_access_files(ctx)
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
@@ -374,6 +375,15 @@ def prepare_install_target(ctx: InstallContext) -> None:
     verify_install_medium(ctx)
     if not ctx.is_protected:
         _release_install_disk(ctx)
+
+
+def verify_access_files(ctx: InstallContext) -> None:
+    """An autoinstall drive's SSH and Tailscale key files hold what their
+    phases will read from them, long after the disk has been wiped."""
+    if ctx.authorized_keys_path is not None:
+        _authorized_keys(ctx.authorized_keys_path)
+    if ctx.tailscale_authkey_path is not None:
+        _tailscale_authkey(ctx.tailscale_authkey_path)
 
 
 def verify_disk_encryption(ctx: InstallContext) -> None:

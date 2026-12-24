@@ -381,6 +381,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
             is_protected=False, target=Path("/mnt"), omarchy_install={},
             user_configuration={"disk_config": {**btrfs_root_layout(), "disk_encryption": disk_encryption}},
             user_credentials=user_credentials,
+            authorized_keys_path=None, tailscale_authkey_path=None,
         )
 
     def test_full_disk_checks_json_layout_then_image(self):
@@ -403,15 +404,31 @@ class PrepareInstallTargetTest(unittest.TestCase):
         protected = types.SimpleNamespace(
             is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": None}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+            authorized_keys_path=None, tailscale_authkey_path=None,
         )
         with self.assertRaisesRegex(RuntimeError, "every install is encrypted"):
             phases_impl.prepare_install_target(protected)
         self.assertEqual(self.calls, ["verify_root_image_layout"] * 4)
 
+    def test_an_unusable_key_file_fails_before_the_disk(self):
+        for field, text, reason in (
+            ("authorized_keys_path", "# no keys yet\n", "contains no SSH keys"),
+            ("tailscale_authkey_path", "tskey-auth-kONE\ntskey-auth-kTWO\n", "expected exactly one"),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "keys"
+                path.write_text(text)
+                ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
+                setattr(ctx, field, path)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    phases_impl.prepare_install_target(ctx)
+        self.assertNotIn("_release_install_disk", self.calls)
+
     def test_protected_checks_real_mounts_then_image(self):
         ctx = types.SimpleNamespace(
             is_protected=True, target=Path("/mnt"), omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+            authorized_keys_path=None, tailscale_authkey_path=None,
         )
         phases_impl.prepare_install_target(ctx)
         self.assertEqual(
@@ -435,6 +452,7 @@ class VerifyPreMountedRootEmptyTest(unittest.TestCase):
             is_protected=True, target=Path("/mnt"), state_dir=Path(tmp.name) / "state",
             omarchy_install={"storage": {"luks_uuid": "dead-beef"}},
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
+            authorized_keys_path=None, tailscale_authkey_path=None,
         )
         self.calls = []
         for name in ("verify_protected_mounts", "verify_install_medium"):

@@ -1,0 +1,542 @@
+# mkfs.btrfs --rootdir compresses every extent on one thread, which was over 7
+# of the 9 minutes of an ISO build at zstd:15. This compresses the extents ahead
+# on all CPUs and leaves allocation, checksums and tree updates to the main
+# thread in their original order, so the image is byte-identical to one built
+# without it. Not upstream.
+--- i/mkfs/rootdir.c
++++ w/mkfs/rootdir.c
+@@ -24,6 +24,8 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <ftw.h>
++#include <pthread.h>
++#include <sched.h>
+ #include <errno.h>
+ #include <limits.h>
+ #include <stdlib.h>
+@@ -739,6 +741,7 @@ struct source_descriptor {
+ 	char *comp_buf;
+ 	char *wrkmem;
+ 	dev_t st_dev;
++	ino_t st_ino;
+ };
+ 
+ static int do_reflink_write(struct btrfs_fs_info *info,
+@@ -809,6 +812,11 @@ static int do_reflink_write(struct btrfs_fs_info *info,
+ 	return 0;
+ }
+ 
++#if COMPRESSION_ZSTD
++static bool zra_take(dev_t st_dev, ino_t st_ino, u64 pos, u32 length,
++		     ssize_t *ret_ret, char **ret_data);
++#endif
++
+ static s32 read_from_source(const struct btrfs_fs_info *fs_info, const char *path,
+ 			    int fd, char *buf, u64 filepos, u32 length)
+ {
+@@ -855,11 +863,27 @@ static int try_compressed_write(struct btrfs_trans_handle *trans,
+ 	u32 to_write;
+ 	ssize_t comp_ret;
+ 	int ret;
++#if COMPRESSION_ZSTD
++	char *ready = NULL;
++#endif
+ 
+ 	UASSERT(length > 0);
+ 	length = min_t(u32, length, BTRFS_MAX_COMPRESSED);
+ 	if (length <= root->fs_info->sectorsize)
+ 		return -E2BIG;
++#if COMPRESSION_ZSTD
++	/* The workers compress the start of a file, and only that, as first. */
++	if (g_compression == BTRFS_COMPRESS_ZSTD && first_sector == (filepos == 0) &&
++	    zra_take(source->st_dev, source->st_ino, filepos, length,
++		     &comp_ret, &ready)) {
++		if (comp_ret < 0)
++			return comp_ret;
++		sb_flags |= BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD;
++		memcpy(source->comp_buf, ready, comp_ret);
++		free(ready);
++		goto compressed;
++	}
++#endif
+ 	ret = read_from_source(root->fs_info, source->path_name, source->fd,
+ 			       source->buf, filepos, length);
+ 	if (ret < 0)
+@@ -893,6 +917,9 @@ static int try_compressed_write(struct btrfs_trans_handle *trans,
+ 	if (comp_ret < 0)
+ 		return comp_ret;
+ 
++#if COMPRESSION_ZSTD
++compressed:
++#endif
+ 	to_write = round_up(comp_ret, blocksize);
+ 	memset(source->comp_buf + comp_ret, 0, to_write - comp_ret);
+ 	inode_flags |= BTRFS_INODE_COMPRESS;
+@@ -1400,6 +1427,411 @@ out:
+ }
+ #endif
+ 
++#if COMPRESSION_ZSTD
++/*
++ * Parallel zstd read-ahead for --rootdir --compress zstd.
++ *
++ * Compressing an extent depends only on its data, its length, the level and
++ * whether it starts the file. Worker threads therefore compress the extents
++ * the main thread is about to ask for, in walk order, and the main thread
++ * takes each result instead of compressing it again. Everything that decides
++ * the layout (allocation, checksums, tree updates) stays in the main thread in
++ * its original order, so the image is byte-identical to a serial run.
++ *
++ * It is only ever a cache: an extent the workers did not prepare (a sparse
++ * file, a hard link repeated in another subvolume, a failed read) is
++ * compressed by the main thread as before.
++ */
++struct zra_file {
++	char *path;
++	u64 size;
++	dev_t st_dev;
++	ino_t st_ino;
++	/* The first extent didn't compress, so no other will be asked for. */
++	bool nocompress;
++};
++
++struct zra_slot {
++	size_t file;
++	u64 pos;
++	u32 length;
++	bool done;
++	/* What the compression returned, and the data if that is > 0. */
++	ssize_t ret;
++	char *data;
++};
++
++#define ZRA_SLOTS_PER_THREAD	32
++#define ZRA_MAX_THREADS		64
++
++static struct {
++	bool active;
++	bool stop;
++	u32 sectorsize;
++	u32 max_inline;
++
++	struct zra_file *files;
++	size_t nr_files;
++	size_t alloc_files;
++	/* Finds a file by st_dev and st_ino; values point into by_inode. */
++	size_t *by_inode;
++
++	/* The next extent to hand to a worker. */
++	size_t next_file;
++	u64 next_pos;
++
++	/* Extents handed out and not yet dropped: [head, tail). */
++	struct zra_slot *slots;
++	size_t nr_slots;
++	size_t head;
++	size_t tail;
++
++	pthread_t threads[ZRA_MAX_THREADS];
++	int nr_threads;
++	pthread_mutex_t lock;
++	pthread_cond_t work;
++	pthread_cond_t done;
++} zra = {
++	.lock = PTHREAD_MUTEX_INITIALIZER,
++	.work = PTHREAD_COND_INITIALIZER,
++	.done = PTHREAD_COND_INITIALIZER,
++};
++
++static bool zra_is_inline(u64 size)
++{
++	return size <= zra.max_inline && size < zra.sectorsize;
++}
++
++/* Set up the next extent in @slot. Called with the lock held. */
++static bool zra_next_extent(struct zra_slot *slot)
++{
++	while (zra.next_file < zra.nr_files) {
++		const struct zra_file *file = &zra.files[zra.next_file];
++		const u64 pos = zra.next_pos;
++
++		if (pos < file->size && !file->nocompress &&
++		    (file->size - pos > zra.sectorsize ||
++		     zra_is_inline(file->size))) {
++			slot->file = zra.next_file;
++			slot->pos = pos;
++			slot->length = min_t(u64, file->size - pos,
++					     BTRFS_MAX_COMPRESSED);
++			slot->done = false;
++			slot->ret = -EAGAIN;
++			slot->data = NULL;
++			zra.next_pos += slot->length;
++			return true;
++		}
++		zra.next_file++;
++		zra.next_pos = 0;
++	}
++	return false;
++}
++
++static ssize_t zra_compress(int fd, const struct zra_slot *slot, bool is_inline,
++			    char *in, char *out, char **data)
++{
++	ssize_t ret;
++	u32 cur = 0;
++
++	while (cur < slot->length) {
++		ret = pread(fd, in + cur, slot->length - cur, slot->pos + cur);
++		/* Let the main thread run into it and report it. */
++		if (ret <= 0)
++			return -EAGAIN;
++		cur += ret;
++	}
++
++	if (is_inline)
++		return zstd_compress_inline_extent(in, slot->length, data);
++
++	ret = zstd_compress_extent(slot->pos == 0, zra.sectorsize, in,
++				   slot->length, out);
++	if (ret > 0) {
++		*data = malloc(ret);
++		if (!*data)
++			return -EAGAIN;
++		memcpy(*data, out, ret);
++	}
++	return ret;
++}
++
++static void *zra_worker(void *arg)
++{
++	char *in = malloc(BTRFS_MAX_COMPRESSED);
++	char *out = malloc(BTRFS_MAX_COMPRESSED);
++	size_t open_file = 0;
++	int fd = -1;
++
++	pthread_mutex_lock(&zra.lock);
++	while (!zra.stop) {
++		struct zra_slot *slot = &zra.slots[zra.tail % zra.nr_slots];
++		struct zra_slot job;
++		struct zra_file *file;
++		char *data = NULL;
++		ssize_t ret = -EAGAIN;
++		bool is_inline;
++
++		if (zra.tail - zra.head >= zra.nr_slots ||
++		    !zra_next_extent(slot)) {
++			pthread_cond_wait(&zra.work, &zra.lock);
++			continue;
++		}
++		zra.tail++;
++		job = *slot;
++		file = &zra.files[job.file];
++		is_inline = zra_is_inline(file->size);
++		pthread_mutex_unlock(&zra.lock);
++
++		if (fd >= 0 && open_file != job.file) {
++			close(fd);
++			fd = -1;
++		}
++		if (fd < 0) {
++			fd = open(file->path, O_RDONLY | O_CLOEXEC);
++			open_file = job.file;
++		}
++		if (fd >= 0 && in && out)
++			ret = zra_compress(fd, &job, is_inline, in, out, &data);
++
++		pthread_mutex_lock(&zra.lock);
++		if (ret == -E2BIG && job.pos == 0)
++			file->nocompress = true;
++		/* The slot can't be reused before it is done. */
++		slot->ret = ret;
++		slot->data = data;
++		slot->done = true;
++		pthread_cond_signal(&zra.done);
++	}
++	pthread_mutex_unlock(&zra.lock);
++
++	if (fd >= 0)
++		close(fd);
++	free(in);
++	free(out);
++	return NULL;
++}
++
++static int zra_cmp_inode(const void *a, const void *b)
++{
++	const size_t ia = *(const size_t *)a, ib = *(const size_t *)b;
++	const struct zra_file *fa = &zra.files[ia], *fb = &zra.files[ib];
++
++	if (fa->st_dev != fb->st_dev)
++		return fa->st_dev < fb->st_dev ? -1 : 1;
++	if (fa->st_ino != fb->st_ino)
++		return fa->st_ino < fb->st_ino ? -1 : 1;
++	/* Hard links: the first one in walk order is the one written. */
++	return ia < ib ? -1 : ia > ib;
++}
++
++static bool zra_same_inode(const struct zra_file *file, dev_t st_dev, ino_t st_ino)
++{
++	return file->st_dev == st_dev && file->st_ino == st_ino;
++}
++
++/* Index of the first file with this inode, or nr_files. */
++static size_t zra_find_file(dev_t st_dev, ino_t st_ino)
++{
++	size_t lo = 0, hi = zra.nr_files;
++
++	while (lo < hi) {
++		const size_t mid = lo + (hi - lo) / 2;
++		const struct zra_file *file = &zra.files[zra.by_inode[mid]];
++
++		if (file->st_dev < st_dev ||
++		    (file->st_dev == st_dev && file->st_ino < st_ino))
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	if (lo < zra.nr_files &&
++	    zra_same_inode(&zra.files[zra.by_inode[lo]], st_dev, st_ino))
++		return zra.by_inode[lo];
++	return zra.nr_files;
++}
++
++static int zra_add_file(const char *full_path, const struct stat *st,
++			int typeflag, struct FTW *ftwbuf)
++{
++	struct zra_file *file;
++
++	/* The real walk reports what can't be read. */
++	if (typeflag == FTW_NS || typeflag == FTW_DNR ||
++	    !S_ISREG(st->st_mode) || st->st_size == 0)
++		return 0;
++
++	if (zra.nr_files == zra.alloc_files) {
++		const size_t alloc = zra.alloc_files ? zra.alloc_files * 2 : 4096;
++
++		file = realloc(zra.files, alloc * sizeof(*file));
++		if (!file)
++			return -ENOMEM;
++		zra.files = file;
++		zra.alloc_files = alloc;
++	}
++	file = &zra.files[zra.nr_files];
++	memset(file, 0, sizeof(*file));
++	file->path = strdup(full_path);
++	if (!file->path)
++		return -ENOMEM;
++	file->size = st->st_size;
++	file->st_dev = st->st_dev;
++	file->st_ino = st->st_ino;
++	zra.nr_files++;
++	return 0;
++}
++
++static void zra_stop(void)
++{
++	pthread_mutex_lock(&zra.lock);
++	zra.stop = true;
++	pthread_cond_broadcast(&zra.work);
++	pthread_mutex_unlock(&zra.lock);
++	for (int i = 0; i < zra.nr_threads; i++)
++		pthread_join(zra.threads[i], NULL);
++	zra.nr_threads = 0;
++	zra.active = false;
++
++	for (; zra.head < zra.tail; zra.head++)
++		free(zra.slots[zra.head % zra.nr_slots].data);
++	for (size_t i = 0; i < zra.nr_files; i++)
++		free(zra.files[i].path);
++	free(zra.files);
++	free(zra.by_inode);
++	free(zra.slots);
++	zra.files = NULL;
++	zra.by_inode = NULL;
++	zra.slots = NULL;
++	zra.nr_files = 0;
++	zra.alloc_files = 0;
++}
++
++/* Start the workers. Without them everything is compressed serially. */
++static void zra_start(const struct btrfs_fs_info *fs_info, const char *source_dir)
++{
++	cpu_set_t cpus;
++	int nr_cpus, ret;
++
++	if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0)
++		nr_cpus = CPU_COUNT(&cpus);
++	else
++		nr_cpus = sysconf(_SC_NPROCESSORS_ONLN);
++	if (nr_cpus < 2)
++		return;
++	nr_cpus = min_t(int, nr_cpus, ZRA_MAX_THREADS);
++
++	zra.stop = false;
++	zra.next_file = 0;
++	zra.next_pos = 0;
++	zra.head = 0;
++	zra.tail = 0;
++	zra.sectorsize = fs_info->sectorsize;
++	zra.max_inline = BTRFS_MAX_INLINE_DATA_SIZE(fs_info);
++
++	/* The same walk, so the files are in the order they are asked for. */
++	if (reproducible_is_enabled())
++		ret = path_sorted_walk(source_dir, zra_add_file);
++	else
++		ret = nftw(source_dir, zra_add_file, 32, FTW_PHYS);
++	if (ret || zra.nr_files == 0)
++		goto fail;
++
++	zra.nr_slots = nr_cpus * ZRA_SLOTS_PER_THREAD;
++	zra.slots = calloc(zra.nr_slots, sizeof(*zra.slots));
++	zra.by_inode = malloc(zra.nr_files * sizeof(*zra.by_inode));
++	if (!zra.slots || !zra.by_inode)
++		goto fail;
++	for (size_t i = 0; i < zra.nr_files; i++)
++		zra.by_inode[i] = i;
++	qsort(zra.by_inode, zra.nr_files, sizeof(*zra.by_inode), zra_cmp_inode);
++	/* Later hard links are not written again, so don't compress them. */
++	for (size_t i = 1; i < zra.nr_files; i++) {
++		const struct zra_file *prev = &zra.files[zra.by_inode[i - 1]];
++		struct zra_file *file = &zra.files[zra.by_inode[i]];
++
++		if (zra_same_inode(prev, file->st_dev, file->st_ino))
++			file->nocompress = true;
++	}
++
++	for (int i = 0; i < nr_cpus; i++) {
++		if (pthread_create(&zra.threads[i], NULL, zra_worker, NULL))
++			break;
++		zra.nr_threads++;
++	}
++	if (zra.nr_threads == 0)
++		goto fail;
++	zra.active = true;
++	return;
++
++fail:
++	zra_stop();
++}
++
++/*
++ * Take the compressed extent at @pos of a file, waiting for it if a worker has
++ * it. On true, @ret_ret is what the compression returned, and @ret_data the
++ * data, to be freed by the caller, when that is > 0. On false the caller has to
++ * compress it.
++ */
++static bool zra_take(dev_t st_dev, ino_t st_ino, u64 pos, u32 length,
++		     ssize_t *ret_ret, char **ret_data)
++{
++	struct zra_slot *slot;
++	size_t index;
++	bool found = false;
++
++	if (!zra.active)
++		return false;
++	index = zra_find_file(st_dev, st_ino);
++	if (index == zra.nr_files)
++		return false;
++
++	pthread_mutex_lock(&zra.lock);
++	/* The main thread only moves forward, so drop what it has passed. */
++	while (zra.head < zra.tail) {
++		slot = &zra.slots[zra.head % zra.nr_slots];
++		if (slot->file > index || (slot->file == index && slot->pos >= pos))
++			break;
++		while (!slot->done)
++			pthread_cond_wait(&zra.done, &zra.lock);
++		free(slot->data);
++		zra.head++;
++		pthread_cond_signal(&zra.work);
++	}
++	/* Nothing handed out yet at or after this extent: resume from here. */
++	if (zra.head == zra.tail &&
++	    (zra.next_file < index ||
++	     (zra.next_file == index && zra.next_pos <= pos))) {
++		struct zra_slot probe;
++
++		zra.next_file = index;
++		zra.next_pos = pos;
++		/* Leave this one to the caller and let the workers go on. */
++		zra_next_extent(&probe);
++		pthread_cond_broadcast(&zra.work);
++	} else if (zra.head < zra.tail) {
++		slot = &zra.slots[zra.head % zra.nr_slots];
++		if (slot->file == index && slot->pos == pos &&
++		    slot->length == length) {
++			while (!slot->done)
++				pthread_cond_wait(&zra.done, &zra.lock);
++			if (slot->ret > 0 || slot->ret == -E2BIG) {
++				*ret_ret = slot->ret;
++				*ret_data = slot->data;
++				found = true;
++			} else {
++				free(slot->data);
++			}
++			zra.head++;
++			pthread_cond_signal(&zra.work);
++		}
++	}
++	pthread_mutex_unlock(&zra.lock);
++	return found;
++}
++#endif
++
+ int btrfs_mkfs_validate_subvols(const char *source_dir, struct list_head *subvols)
+ {
+ 	struct rootdir_subvol *rds;
+@@ -1512,6 +1944,9 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+ 	struct btrfs_fs_info *fs_info = trans->fs_info;
+ 	int ret = -1;
+ 	ssize_t ret_read;
++#if COMPRESSION_ZSTD
++	ssize_t ready_ret;
++#endif
+ 	u32 sectorsize = fs_info->sectorsize;
+ 	u64 file_pos = 0;
+ 	char *buf = NULL, *comp_buf = NULL, *wrkmem = NULL;
+@@ -1571,8 +2006,12 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+ #endif
+ #if COMPRESSION_ZSTD
+ 		case BTRFS_COMPRESS_ZSTD:
+-			ret = zstd_compress_inline_extent(buffer, st->st_size,
+-							  &comp_buf);
++			if (zra_take(st->st_dev, st->st_ino, 0, st->st_size,
++				     &ready_ret, &comp_buf))
++				ret = ready_ret;
++			else
++				ret = zstd_compress_inline_extent(buffer,
++							st->st_size, &comp_buf);
+ 			break;
+ #endif
+ 		default:
+@@ -1659,6 +2098,7 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+ 	source.comp_buf = comp_buf;
+ 	source.wrkmem = wrkmem;
+ 	source.st_dev = st->st_dev;
++	source.st_ino = st->st_ino;
+ 
+ 	while (file_pos < st->st_size) {
+ 		ret = add_file_item_extent(trans, root, btrfs_inode, objectid,
+@@ -2217,6 +2657,11 @@ int btrfs_mkfs_fill_dir(struct btrfs_trans_handle *trans, const char *source_dir
+ 	g_do_reflink = do_reflink;
+ 	INIT_LIST_HEAD(&current_path.inode_list);
+ 
++#if COMPRESSION_ZSTD
++	if (compression == BTRFS_COMPRESS_ZSTD && !do_reflink)
++		zra_start(trans->fs_info, source_dir);
++#endif
++
+ 	/*
+ 	 * A reproducible image needs a sorted traversal, which costs extra
+ 	 * allocation and CPU. A regular mkfs doesn't, so use nftw() there.
+@@ -2225,6 +2670,10 @@ int btrfs_mkfs_fill_dir(struct btrfs_trans_handle *trans, const char *source_dir
+ 		ret = path_sorted_walk(source_dir, ftw_add_inode);
+ 	else
+ 		ret = nftw(source_dir, ftw_add_inode, 32, FTW_PHYS);
++#if COMPRESSION_ZSTD
++	if (zra.active)
++		zra_stop();
++#endif
+ 	if (ret) {
+ 		error("unable to traverse directory %s: %d", source_dir, ret);
+ 		return ret;

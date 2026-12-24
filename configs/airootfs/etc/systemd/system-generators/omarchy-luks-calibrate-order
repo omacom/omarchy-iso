@@ -1,0 +1,78 @@
+#!/bin/bash
+# Serialize medium verification behind omarchy-luks-calibrate.service unless
+# the bare-metal host has enough online physical cores (>= 6) and usable RAM
+# (MemTotal >= 11 GiB, nominal 12+ GiB) to overlap single-threaded Nice=19
+# sha256sum verification with 4-thread / 1 GiB Argon2id calibration without
+# SMT core contention, hypervisor/cgroup overcommit, or page-cache reclaim.
+set -euo pipefail
+
+normal_dir=${1:-}
+[[ -n $normal_dir ]] || exit 0
+
+sys_cpu=${OMARCHY_CPU_SYSFS_DIR:-/sys/devices/system/cpu}
+meminfo=${OMARCHY_MEMINFO:-/proc/meminfo}
+detect_virt=${OMARCHY_DETECT_VIRT:-systemd-detect-virt}
+min_cores=6
+min_mem_kb=$((11 * 1024 * 1024))
+
+should_overlap() {
+  local virt mem_kb online_spec part lo hi cpu topo f raw cores_seen="" core_count=0
+  local -a online_cpus=()
+
+  # VMs and containers can expose host topology or more vCPUs/RAM than their
+  # real physical core or cgroup budget; serialize unless systemd-detect-virt
+  # explicitly reports bare metal ("none").
+  virt=$("$detect_virt" 2>/dev/null || true)
+  [[ $virt == none ]] || return 1
+
+  mem_kb=$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo" 2>/dev/null || echo 0)
+  [[ $mem_kb =~ ^[0-9]+$ ]] && ((mem_kb >= min_mem_kb)) || return 1
+
+  [[ -r $sys_cpu/online ]] || return 1
+  online_spec=$(<"$sys_cpu/online")
+  [[ -n $online_spec ]] || return 1
+
+  IFS=, read -ra parts <<<"$online_spec"
+  for part in "${parts[@]}"; do
+    if [[ $part =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      lo=${BASH_REMATCH[1]}
+      hi=${BASH_REMATCH[2]}
+      ((lo <= hi)) || return 1
+      for ((cpu = lo; cpu <= hi; cpu++)); do
+        online_cpus+=("$cpu")
+      done
+    elif [[ $part =~ ^[0-9]+$ ]]; then
+      online_cpus+=("$part")
+    else
+      return 1
+    fi
+  done
+
+  for cpu in "${online_cpus[@]}"; do
+    topo="$sys_cpu/cpu$cpu/topology"
+    if [[ -r $topo/core_cpus_list ]]; then
+      f="$topo/core_cpus_list"
+    elif [[ -r $topo/thread_siblings_list ]]; then
+      f="$topo/thread_siblings_list"
+    else
+      return 1
+    fi
+    raw=$(<"$f")
+    [[ -n $raw ]] || return 1
+    case $'\n'"$cores_seen"$'\n' in
+      *$'\n'"$raw"$'\n'*) ;;
+      *) cores_seen+="$raw"$'\n'; core_count=$((core_count + 1)) ;;
+    esac
+  done
+  ((core_count >= min_cores))
+}
+
+if should_overlap; then
+  exit 0
+fi
+
+mkdir -p "$normal_dir/omarchy-luks-calibrate.service.d"
+cat >"$normal_dir/omarchy-luks-calibrate.service.d/10-serialize-verify.conf" <<'DROPIN'
+[Unit]
+Before=omarchy-mirror-verify.service omarchy-root-image-verify.service
+DROPIN

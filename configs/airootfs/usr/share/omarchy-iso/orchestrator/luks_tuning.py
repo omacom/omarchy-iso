@@ -13,13 +13,18 @@ initramfs flavours.
 
 The format itself is archinstall's. For the configurator's 2 s Argon2id
 policy, a completed calibration from this live boot can replace the search.
+The format is given the volume key in a file, and that first open uses the
+same file, so it derives nothing: the passphrase's key was derived a moment
+before, by the format.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 from subprocess import CalledProcessError
+from typing import Iterator
 
 from archinstall.lib.command import run
 from archinstall.lib.disk.luks import Luks2
@@ -32,9 +37,26 @@ from archinstall.lib.log import debug
 # here: in the install VM the image write onto the virtio disk takes
 # 6.7-7.5 s with it and 5.0 s without, although a plain dd of zeros is
 # faster with it (2.3 s against 3.4 s).
-OPEN_FLAGS = ["--persistent", "--allow-discards", "--perf-no_read_workqueue"]
+from .luks_calibration import OPEN_FLAGS
 # The same options as the busybox encrypt hook and crypttab spell them.
 CMDLINE_OPTIONS = "allow-discards,no-read-workqueue"
+
+# The installed system also bypasses the write workqueue where that helps:
+# an NVMe SSD, a CPU with AES instructions, and real hardware. dm-crypt's write
+# path otherwise hands every write to one kcryptd thread that sorts all pending
+# writes by sector, so a small fsync from the desktop waits behind a background
+# writer's backlog. On a Ryzen AI Max+ 395 with a Samsung 990 PRO 4TB (LUKS2 +
+# btrfs, kernel 7.2) a 4K write+fdatasync under a buffered 6.5 GB/s background
+# writer went from p99 114 ms / max 199 ms to p99 23 ms / max 46 ms, 6x more
+# syncs completed; the background writer lost 9% (6.7 -> 6.1 GB/s) and 4K
+# random reads under that load rose from p99 0.45 ms to 2 ms. The sorting helps
+# rotating disks, and the offload helps when encryption is slow; neither holds
+# for an NVMe SSD with AES instructions. In a VM (virtio) the install image
+# write was slower with it, so VMs keep the queue. The install itself keeps
+# OPEN_FLAGS above either way; this only adds the option to what the installed
+# system opens with. OMARCHY_LUKS_WRITE_WORKQUEUE=bypass|keep overrides the check.
+WRITE_WORKQUEUE_OPTION = "no-write-workqueue"
+WRITE_WORKQUEUE_ENV = "OMARCHY_LUKS_WRITE_WORKQUEUE"
 
 
 def _unlock(self: Luks2, key_file: Path | None = None) -> None:
@@ -44,13 +66,24 @@ def _unlock(self: Luks2, key_file: Path | None = None) -> None:
     if self.is_unlocked():
         debug(f"{self.mapper_name} is already open; not deriving the key again")
         return
-    key_file_arg, passphrase = self._get_passphrase_args(key_file)
+    # The volume key the format just used, when this is the open after it.
+    volume_key = getattr(self, "omarchy_volume_key", None)
+    keep_volume_key = getattr(self, "omarchy_keep_volume_key", False)
+    self.omarchy_volume_key = None
+    self.omarchy_keep_volume_key = False
+    if volume_key is not None:
+        key_file_arg, passphrase = ["--volume-key-file", str(volume_key)], None
+    else:
+        key_file_arg, passphrase = self._get_passphrase_args(key_file)
     cmd = ["cryptsetup", "open", str(self.luks_dev_path), str(self.mapper_name),
            *key_file_arg, "--type", "luks2", *OPEN_FLAGS]
     try:
         result = run(cmd, input_data=passphrase)
     except CalledProcessError as err:
         raise DiskError(f'Could not unlock luks2 device "{self.luks_dev_path}": {err.stdout.decode().rstrip()}')
+    finally:
+        if volume_key is not None and not keep_volume_key:
+            volume_key.unlink(missing_ok=True)
     debug(f"cryptsetup open output: {result.stdout.decode().rstrip()}")
     if not self.is_unlocked():
         raise DiskError(f"Failed to unlock luks2 device: {self.luks_dev_path}")
@@ -76,8 +109,16 @@ def _chroot_argv(self, *args: str) -> list[str]:
     wraps each one in a transient systemd unit (systemd-run). Measured in a
     traced install: useradd 0.77 s of which 0.6 s is useradd itself, a
     chpasswd 0.15 s for 5 ms of work. The orchestrator's own chroots use
-    plain arch-chroot, and so do these."""
-    return ["arch-chroot", str(self.target), *args]
+    plain arch-chroot, and so do these.
+
+    When the orchestrator sets _omarchy_empty_skel on the installer, useradd
+    skips copying /etc/skel byte-by-byte so the host can reflink-copy it
+    across btrfs subvolumes instead."""
+    argv = list(args)
+    empty_skel = getattr(self, "_omarchy_empty_skel", None)
+    if empty_skel and argv and argv[0] == "useradd" and "-k" not in argv and "--skel" not in argv:
+        argv = [argv[0], "-k", str(empty_skel), *argv[1:]]
+    return ["arch-chroot", str(self.target), *argv]
 
 
 def _locale_archive_has_all(target: Path) -> bool:
@@ -109,21 +150,93 @@ def _run_command(self, cmd: str, peek_output: bool = False):
     return SysCommand(f"arch-chroot {self.target} {cmd}", peek_output=peek_output)
 
 
+_deferred_keyslots: list | None = None
+_staged_keyslot: bool = False
+
+
+@contextmanager
+def defer_argon2_keyslot(*, staged_keyslot: bool = False) -> Iterator[list]:
+    """Allow Luks2.encrypt inside this block to defer Argon2id slot-0
+    enrollment so the orchestrator can overlap it with post-image-write setup.
+    When staged_keyslot is True (deferred provisioning), format the throwaway
+    keyslot synchronously with minimal PBKDF2 instead.
+    Standalone callers outside this block stay synchronous."""
+    global _deferred_keyslots, _staged_keyslot
+    previous = _deferred_keyslots
+    previous_staged = _staged_keyslot
+    collected: list = []
+    _deferred_keyslots = collected
+    _staged_keyslot = staged_keyslot
+    try:
+        yield collected
+    except BaseException:
+        for entry in collected:
+            entry.abort()
+        raise
+    finally:
+        _deferred_keyslots = previous
+        _staged_keyslot = previous_staged
+
+
 def _with_calibration(original_encrypt):
     def encrypt(self, *args, **kwargs):
         from archinstall.lib.disk import luks
-        from .luks_calibration import format_command, stop_calibration
-        stop_calibration()
+        from .luks_calibration import (
+            DeferredKeyslot,
+            new_volume_key,
+            run_luks_format,
+        )
         original_run = luks.run
+        volume_key = new_volume_key()
+        deferred_entry: DeferredKeyslot | None = None
+        calibration_stopped = False
+
         # Keep archinstall's passphrase/key-file handling, return value and
         # error handling intact. Only adjust its format argv, for this call.
         def calibrated_run(command, *run_args, **run_kwargs):
-            return original_run(format_command(command), *run_args, **run_kwargs)
+            nonlocal deferred_entry, calibration_stopped
+            input_data = run_kwargs.get("input_data")
+
+            def run_deferred(cmd: list[str]):
+                no_input_kwargs = {k: v for k, v in run_kwargs.items() if k != "input_data"}
+                return original_run(cmd, *run_args, **no_input_kwargs)
+
+            def run_sync(cmd: list[str]):
+                return original_run(cmd, *run_args, **run_kwargs)
+
+            result, entry = run_luks_format(
+                command,
+                volume_key=volume_key,
+                passphrase=input_data if isinstance(input_data, (bytes, bytearray)) else None,
+                run_deferred=run_deferred,
+                run_sync=run_sync,
+                allow_defer=_deferred_keyslots is not None and deferred_entry is None,
+                staged_keyslot=_staged_keyslot,
+                stop_calibration_first=not calibration_stopped,
+            )
+            calibration_stopped = True
+            if entry is not None:
+                deferred_entry = entry
+            return result
+
         luks.run = calibrated_run
         try:
-            return original_encrypt(self, *args, **kwargs)
+            result = original_encrypt(self, *args, **kwargs)
+        except BaseException:
+            if deferred_entry is not None:
+                deferred_entry.abort()
+            else:
+                volume_key.unlink(missing_ok=True)
+            raise
         finally:
             luks.run = original_run
+        # For the unlock that follows on this handler, which removes it unless
+        # a deferred keyslot enrollment still needs it.
+        self.omarchy_volume_key = volume_key
+        if deferred_entry is not None:
+            self.omarchy_keep_volume_key = True
+            _deferred_keyslots.append(deferred_entry)
+        return result
     return encrypt
 
 
@@ -138,6 +251,14 @@ def apply() -> None:
     Installer.run_command = _run_command   # type: ignore[method-assign]
 
 
+def _spec_device(spec: str) -> Path:
+    """The device path a cryptdevice= spec names (UUID=, PARTUUID=, or a path)."""
+    if "=" in spec:
+        tag, _, value = spec.partition("=")
+        return Path("/dev/disk") / f"by-{tag.lower()}" / value
+    return Path(spec)
+
+
 def _luks_uuid_of(spec: str) -> str | None:
     """LUKS header UUID of the device a cryptdevice= spec names
     (UUID=, PARTUUID=, or a path).
@@ -147,13 +268,10 @@ def _luks_uuid_of(spec: str) -> str | None:
     fallback whenever the link is not there yet or blkid has nothing to say:
     a lookup hiccup must never silently drop the unlock parameters."""
     fallback = None
-    if "=" in spec:
-        tag, _, value = spec.partition("=")
-        dev = Path("/dev/disk") / f"by-{tag.lower()}" / value
-        if tag.upper() == "UUID":
-            fallback = value
-    else:
-        dev = Path(spec)
+    tag, _, value = spec.partition("=")
+    if value and tag.upper() == "UUID":
+        fallback = value
+    dev = _spec_device(spec)
     if not dev.exists():
         return fallback
     try:
@@ -162,31 +280,127 @@ def _luks_uuid_of(spec: str) -> str | None:
         return fallback
 
 
+def _in_vm() -> bool | None:
+    try:
+        return run(["systemd-detect-virt", "--vm"]).stdout.decode().strip() not in ("", "none")
+    except CalledProcessError as exc:
+        output = exc.stdout if exc.stdout is not None else exc.output
+        if isinstance(output, bytes):
+            output = output.decode(errors="ignore")
+        if (output or "").strip() == "none":
+            return False  # exit status 1 and "none": not virtualized
+        return None       # unexpected error: keep the default queue, do not cache
+    except OSError:
+        return None       # cannot tell: keep the default queue, do not cache
+
+
+def _cpu_has_aes(cpuinfo: Path = Path("/proc/cpuinfo")) -> bool | None:
+    """AES instructions: x86 lists `aes` in flags, arm64 in Features;
+    None when /proc/cpuinfo cannot be read."""
+    try:
+        for line in cpuinfo.read_text().splitlines():
+            key, _, values = line.partition(":")
+            if key.strip() in ("flags", "Features") and "aes" in values.split():
+                return True
+    except OSError:
+        return None
+    return False
+
+
+def _is_nvme_ssd(dev: Path) -> bool | None:
+    """True when the disk under dev (a partition or a whole disk) is a
+    non-rotational NVMe device; None when probing fails."""
+    try:
+        parent = run(["lsblk", "-ndo", "PKNAME", str(dev)]).stdout.decode().strip()
+        disk = f"/dev/{parent}" if parent else str(dev)
+        fields = run(["lsblk", "-ndo", "TRAN,ROTA", disk]).stdout.decode().split()
+    except (CalledProcessError, OSError):
+        return None
+    return fields == ["nvme", "0"]
+
+
+_write_workqueue_cache: dict[str, bool] = {}
+
+
+def bypass_write_workqueue(spec: str) -> bool:
+    """Whether the installed system should open this LUKS device with
+    no-write-workqueue (see WRITE_WORKQUEUE_OPTION)."""
+    forced = os.environ.get(WRITE_WORKQUEUE_ENV, "").strip().lower()
+    if forced in ("bypass", "keep"):
+        return forced == "bypass"
+    dev = _spec_device(spec)
+    if not dev.exists():
+        return False
+    key = str(dev.resolve())
+    if key in _write_workqueue_cache:
+        return _write_workqueue_cache[key]
+    in_vm = _in_vm()
+    if in_vm is None:
+        return False
+    if in_vm:
+        _write_workqueue_cache[key] = False
+        return False
+    has_aes = _cpu_has_aes()
+    if has_aes is None:
+        return False
+    if not has_aes:
+        _write_workqueue_cache[key] = False
+        return False
+    is_nvme = _is_nvme_ssd(dev)
+    if is_nvme is None:
+        return False
+    _write_workqueue_cache[key] = is_nvme
+    return is_nvme
+
+
+def cmdline_options(spec: str) -> str:
+    """dm-crypt options for the installed system, in the busybox encrypt
+    hook's spelling (crypttab and rd.luks.options= say discard for
+    allow-discards; see crypttab_options)."""
+    if bypass_write_workqueue(spec):
+        return f"{CMDLINE_OPTIONS},{WRITE_WORKQUEUE_OPTION}"
+    return CMDLINE_OPTIONS
+
+
+def crypttab_options(options: str) -> str:
+    return options.replace("allow-discards", "discard")
+
+
 def with_cmdline_options(cmdline: str) -> str:
     """Append the dm-crypt options to a cryptdevice=UUID=...:name parameter
     that has none, and add the sd-encrypt spelling of the same mapping
     (rd.luks.name= / rd.luks.options=), leaving anything else untouched.
 
     Limine boots the pre-built UKI with this cmdline (limine-entry-tool
-    writes it into the entry, overriding the UKI's embedded one). That
-    initramfs has the systemd hooks, which ignore cryptdevice= and would wait
-    on root=/dev/mapper/root forever; the rd.luks.* parameters make it
-    unlock the same partition under the same mapper name. A later
-    limine-mkinitcpio rebuild from the busybox drop-ins reads cryptdevice=
-    and ignores rd.luks.*, so one cmdline serves both initramfs flavours."""
+    writes it into the entry, overriding the UKI's embedded one). Legacy
+    Plymouth pre-built UKIs use systemd hooks, which ignore cryptdevice= and
+    need rd.luks.* to unlock the partition, whereas busybox omarchy-splash
+    UKIs and later limine-mkinitcpio rebuilds read cryptdevice= and ignore
+    rd.luks.*, so one cmdline serves both initramfs flavours."""
     out = []
     extra = []
-    for param in cmdline.split():
+    tokens = cmdline.split()
+    existing_rd_names = {
+        token.rsplit("=", 1)[1]
+        for token in tokens
+        if token.startswith("rd.luks.name=") and token.count("=") >= 2
+    }
+    for param in tokens:
         if param.startswith("cryptdevice=") and param.count(":") == 1:
-            param = f"{param}:{CMDLINE_OPTIONS}"
+            param = f"{param}:{cmdline_options(param[len('cryptdevice='):].partition(':')[0])}"
         if param.startswith("cryptdevice="):
             spec, _, rest = param[len("cryptdevice="):].partition(":")
-            name = rest.split(":")[0] or "root"
-            uuid = _luks_uuid_of(spec)
+            name, _, options = rest.partition(":")
+            name = name or "root"
             # Idempotent: every cmdline passes through here once at the
             # writer, and the archinstall-derived one has been here before.
-            if uuid and f"rd.luks.name={uuid}=" not in cmdline:
-                extra += [f"rd.luks.name={uuid}={name}",
-                          f"rd.luks.options={uuid}={CMDLINE_OPTIONS.replace('allow-discards', 'discard')}"]
+            # Skip shelling out to blkid once this mapper already has an
+            # rd.luks.name= parameter on the cmdline.
+            if name not in existing_rd_names:
+                uuid = _luks_uuid_of(spec)
+                if uuid and f"rd.luks.name={uuid}=" not in cmdline:
+                    extra += [f"rd.luks.name={uuid}={name}",
+                              f"rd.luks.options={uuid}={crypttab_options(options or CMDLINE_OPTIONS)}"]
+                    existing_rd_names.add(name)
         out.append(param)
     return " ".join(out + extra)

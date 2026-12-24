@@ -15,7 +15,12 @@ image=$(sed -n 's/^ *CONTAINER_IMAGE=\(ghcr\.io\/menci\/archlinuxarm@sha256:[0-9
 
 docker=(docker)
 docker version >/dev/null 2>&1 || docker=(sudo docker)
-"${docker[@]}" run --rm --device /dev/kvm -v "$PWD:/w" -w /w -e KERNEL -e PLATFORM -e MEM -e MACHINE "$image" bash -euo pipefail -c '
+"${docker[@]}" run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+  -e KERNEL -e PLATFORM -e MEM -e MACHINE -e NO_TRY -e EXPECTED_LOADER \
+  -e OMARCHY_INTEGRATION_ISO -e OMARCHY_INTEGRATION_VARIANT -e OMARCHY_INTEGRATION_KB_LAYOUT \
+  -e OMARCHY_INTEGRATION_EXPECTED_LOADER -e OMARCHY_INTEGRATION_DISK_CACHE -e OMARCHY_INTEGRATION_DISCARD_DISKS \
+  -e OMARCHY_INTEGRATION_MEMORY -e OMARCHY_INTEGRATION_INSTALL_TIMEOUT -e OMARCHY_INTEGRATION_NO_PREVIEW \
+  -e OMARCHY_INTEGRATION_MACHINE "$image" bash -euo pipefail -c '
   # A runner kernel without Landlock: pacman cannot fence its downloads there.
   # Arch'"'"'s own x86_64 image ships this line; Arch Linux ARM'"'"'s does not.
   sed -i "/^\[options\]/a DisableSandboxFilesystem" /etc/pacman.conf
@@ -23,7 +28,7 @@ docker version >/dev/null 2>&1 || docker=(sudo docker)
   pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinuxarm >/dev/null 2>&1
   for attempt in 1 2 3; do
     pacman -Syu --noconfirm --needed qemu-system-aarch64 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \
-      qemu-img mtools dosfstools jq openssl openssh \
+      qemu-img socat imagemagick mtools dosfstools jq openssl openssh \
       python tesseract tesseract-data-eng libarchive curl ${PLATFORM:+acpica gnu-efi gcc binutils} >/dev/null && break
     [ "$attempt" -lt 3 ] || { echo "arm64-container: could not install the test tools" >&2; exit 1; }
     sleep 15
@@ -36,6 +41,8 @@ docker version >/dev/null 2>&1 || docker=(sudo docker)
   curl -fsSL --retry 3 -o "/tmp/$file" "$arch_mirror/$file"
   echo "$sum  /tmp/$file" | sha256sum -c - >/dev/null
   pacman -U --noconfirm "/tmp/$file" >/dev/null
+  printf '"'"'#!/bin/sh\nexit 0\n'"'"' >/usr/local/bin/omarchy-pkg-add
+  chmod 0755 /usr/local/bin/omarchy-pkg-add
   qemu-system-aarch64 --version | head -1
   exec "$@"
 ' arm64-container "$@"

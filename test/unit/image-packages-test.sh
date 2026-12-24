@@ -4,8 +4,8 @@
 # go only to the machines that need them: archinstall's audio step adds the
 # firmware by the loaded sound driver, and Tailscale comes with an autoinstall
 # auth key. In the image they land on every disk, and every update downloads
-# them again. Both microcodes stay: the pre-built UKI bundles both, so every
-# machine early-loads its own on first boot.
+# them again. Both microcodes stay: a pre-built UKI, where the image has one,
+# bundles both, so every machine early-loads its own on first boot.
 
 set -euo pipefail
 
@@ -20,17 +20,20 @@ trap 'rm -rf "$work"' EXIT
   awk '/^image_package_list\(\) \{$/,/^\}$/' "$ROOT/builder/build-iso.sh"
 } | sed "s#/builder/#$ROOT/builder/#g" >"$work/fn.sh"
 grep -q '^image_package_list() {' "$work/fn.sh" || { echo "image_package_list not found in builder/build-iso.sh"; exit 1; }
+# shellcheck source=/dev/null # the function this test just took out of the builder
 source "$work/fn.sh"
 
 archinstall_packages_file=$ROOT/builder/archinstall.packages
 build_cache_dir=$work/cache
 mkdir -p "$build_cache_dir/airootfs/usr/share/omarchy-iso"
 printf '%s\n' hyprland snapper >"$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.packages"
+# shellcheck disable=SC2034 # read by image_package_list, taken out of the builder
 image_arch_packages=()
+# shellcheck disable=SC2034 # as above
 OMARCHY_RUNTIME_PACKAGE=omarchy OMARCHY_SETTINGS_PACKAGE=omarchy-settings OMARCHY_NVIM_PACKAGE=omarchy-nvim
 
 mapfile -t image < <(image_package_list)
-has() { printf '%s\n' "${image[@]}" | grep -qxF "$1"; }
+has() { grep -qxF "$1" < <(printf '%s\n' "${image[@]}"); }
 
 fail=0
 for pkg in alsa-firmware sof-firmware tailscale; do
@@ -51,3 +54,56 @@ done
 (( fail == 0 )) || exit 1
 
 echo "ok: the image leaves the audio firmware and Tailscale to the machines that need them"
+
+# A Snapdragon ISO installs Snapdragon laptops only, so its root image bakes in
+# the Qualcomm default set instead of pacstrapping it at install time.
+printf '%s\n' hyprland snapper linux-firmware-qcom qcom-firmware-extract >"$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-base.aarch64-qualcomm.packages"
+mapfile -t snapdragon_image < <(OMARCHY_SNAPDRAGON=1 image_package_list)
+for pkg in linux-firmware-qcom qcom-firmware-extract; do
+  grep -qxF "$pkg" < <(printf '%s\n' "${snapdragon_image[@]}") || {
+    echo "the Snapdragon image lacks $pkg from omarchy-base.aarch64-qualcomm.packages"
+    exit 1
+  }
+done
+echo "ok: the Snapdragon image bakes in the Qualcomm default package set"
+
+# linux-omarchy-xpadneo and xpadneo are baked into the root image whenever
+# linux-omarchy is the image kernel and both packages are in the mirror, and
+# omitted for custom kernels or mirrors that lack them.
+# shellcheck disable=SC2034 # read by image_package_list
+all_packages=(linux-omarchy-xpadneo xpadneo)
+mapfile -t xpadneo_image < <(image_package_list)
+for pkg in linux-omarchy-xpadneo xpadneo; do
+  grep -qxF "$pkg" < <(printf '%s\n' "${xpadneo_image[@]}") || {
+    echo "the root image lacks $pkg when linux-omarchy and both packages are in the mirror"
+    exit 1
+  }
+done
+printf '%s\n' linux-aarch64 linux-aarch64-headers >"$work/other-kernel.packages"
+mapfile -t other_kernel_image < <(archinstall_packages_file="$work/other-kernel.packages" image_package_list)
+for pkg in linux-omarchy-xpadneo xpadneo; do
+  if grep -qxF "$pkg" < <(printf '%s\n' "${other_kernel_image[@]}"); then
+    echo "a non-linux-omarchy image unexpectedly included $pkg"
+    exit 1
+  fi
+done
+# shellcheck disable=SC2034 # read by image_package_list
+mapfile -t missing_pair_image < <(all_packages=(xpadneo); image_package_list)
+if grep -qxF xpadneo < <(printf '%s\n' "${missing_pair_image[@]}"); then
+  echo "the root image included xpadneo when linux-omarchy-xpadneo was absent"
+  exit 1
+fi
+echo "ok: linux-omarchy images bake in linux-omarchy-xpadneo and xpadneo when in the mirror"
+
+# x86_64 default systemd-boot builds bake omarchy-boot-systemd into the root
+# image in place of limine so UEFI installs skip the pacman boot-stack swap.
+mapfile -t baked_sdboot_image < <(bake_systemd_boot=1 image_package_list)
+grep -qxF omarchy-boot-systemd < <(printf '%s\n' "${baked_sdboot_image[@]}") || {
+  echo "bake_systemd_boot=1 root image lacks omarchy-boot-systemd"
+  exit 1
+}
+if grep -qxF limine < <(printf '%s\n' "${baked_sdboot_image[@]}"); then
+  echo "bake_systemd_boot=1 root image still included limine"
+  exit 1
+fi
+echo "ok: bake_systemd_boot=1 bakes omarchy-boot-systemd in place of limine"

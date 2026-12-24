@@ -96,6 +96,14 @@ elif "--bootnext" in args:
         sys.exit(5)
     nvram["next"] = num
 json.dump(nvram, open(path, "w"))
+# FAKE_VERBOSE_CREATE: mimic real efibootmgr 18, which reads NVRAM back and
+# prints the updated boot list on --create --verbose.
+if "--create" in args and os.environ.get("FAKE_VERBOSE_CREATE"):
+    print("BootCurrent: 0001")
+    print("BootOrder: " + ",".join(nvram["order"]))
+    for num, (label, dp, *flags) in sorted(nvram["entries"].items()):
+        star = " " if "inactive" in flags else "*"
+        print(f"Boot{num}{star} {label}" if os.environ.get("FAKE_NO_PATHS") else f"Boot{num}{star} {label}\t{dp}")
 # FAKE_NON_UTF8: firmware whose legacy entries carry raw bytes. efibootmgr
 # prints the boot list after every write (test_command_capture.py has the
 # bytes from a real machine), and its own messages come through stderr.
@@ -106,13 +114,18 @@ if os.environ.get("FAKE_NON_UTF8"):
 
 FAKE_LSBLK = r'''#!/usr/bin/env python3
 import json, os, sys
+guids = json.loads(os.environ["FAKE_GUIDS"])
 dev = sys.argv[-1]
-for key, guid in json.loads(os.environ["FAKE_GUIDS"]).items():
-    disk, part = key.rsplit(":", 1)
-    if "PARTN,PARTUUID" in sys.argv and disk == dev:
-        print(part, guid)
-    elif "PARTUUID" in sys.argv and dev == f"{disk}p{part}":
+if dev == "PARTUUID":
+    for guid in guids.values():
         print(guid)
+else:
+    for key, guid in guids.items():
+        disk, part = key.rsplit(":", 1)
+        if "PARTN,PARTUUID" in sys.argv and disk == dev:
+            print(part, guid)
+        elif "PARTUUID" in sys.argv and dev == f"{disk}p{part}":
+            print(guid)
 '''
 
 FAKE_FINDMNT = r'''#!/usr/bin/env python3
@@ -151,8 +164,8 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
     def entry(self, label, guid, part=1, loader=LOADER):
         return [label, f"HD({part},GPT,{guid},0x800,0x400000)/{loader}"]
 
-    def register(self):
-        phases_impl._register_limine_efi_entry(Path("/dev/nvme1n1"), 3, LOADER)
+    def register(self, replaced_guids=None):
+        phases_impl._register_limine_efi_entry(Path("/dev/nvme1n1"), 3, LOADER, replaced_guids=replaced_guids)
         return json.loads(self.nvram.read_text())
 
     def calls(self):
@@ -355,7 +368,7 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         self.nvram_with({"0004": self.entry("Limine", OTHER)}, ["0004"])
         warnings = []
         with mock.patch.dict(os.environ, {"FAKE_REFUSE_CREATE": "1"}), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             nvram = self.register()
         self.assertEqual(nvram, {"entries": {"0004": self.entry("Limine", OTHER)}, "order": ["0004"]})
         self.assertEqual(len(warnings), 1)
@@ -368,10 +381,10 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         self.nvram_with(old, ["0003", "0004"])
         warnings = []
         with mock.patch.dict(os.environ, {"FAKE_REFUSE_CREATE": "1"}), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             nvram = self.register()
         self.assertEqual(nvram, {"entries": old, "order": ["0003", "0004"], "next": "0003"})
-        self.assertEqual(self.writes(), ["--bootorder", "--bootnext"])
+        self.assertEqual(self.writes(), ["--bootnext"])
         self.assertEqual(warnings, [])
 
     def test_an_entry_the_firmware_answers_a_create_with_is_ours(self):
@@ -384,7 +397,7 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         )
         warnings = []
         with mock.patch.dict(os.environ, {"FAKE_REUSE": "1"}), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             phases_impl._register_limine_efi_entry(
                 Path("/dev/nvme1n1"), 3, LOADER,
                 pre_state={"entries": {"0000": "Windows Boot Manager"}, "order": ["0000"]},
@@ -408,7 +421,7 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
                 Path(str(self.nvram) + ".log").unlink(missing_ok=True)
                 warnings = []
                 with mock.patch.dict(os.environ, {"FAKE_SLOTS": slots}), \
-                        mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                        mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
                     nvram = self.register()
                 self.assertEqual(nvram["entries"], old)
                 self.assertEqual(self.writes(), ["--bootorder", "--bootnext"])
@@ -428,13 +441,51 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         self.nvram_with(old, ["0000", "0004", "0005"])
         warnings = []
         with mock.patch.dict(os.environ, {"FAKE_SLOTS": "3"}), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             nvram = self.register()
         self.assertEqual(nvram, {"entries": old, "order": ["0000", "0004", "0005"]})
         self.assertEqual(self.writes(), ["--create"])
         self.assertEqual(len(warnings), 1)
         self.assertIn("No space left on device", warnings[0])
 
+    def test_stale_limine_entries_for_replaced_partitions_are_pruned_and_disconnected_disks_survive(self):
+        # A previous install on the disk this install just wiped left a "Limine"
+        # entry whose GUID is in replaced_guids. Pruning it before --create
+        # frees the slot (even when NVRAM was full), while a "Limine" entry for
+        # a disconnected disk (not attached AND not in replaced_guids) survives.
+        replaced = "11111111-2222-3333-4444-555555555555"
+        disconnected = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        self.nvram_with(
+            {
+                "0000": self.entry("Windows Boot Manager", WINDOWS),
+                "0002": self.entry("Omarchy", replaced, loader="\\EFI\\Linux\\omarchy_linux.efi"),
+                "0003": self.entry("Limine", replaced),
+                "0004": self.entry("Limine", OTHER),
+                "0005": self.entry("Limine", disconnected),
+            },
+            ["0003", "0004", "0005", "0000", "0002"],
+        )
+        with mock.patch.dict(os.environ, {"FAKE_SLOTS": "5"}):
+            nvram = self.register(replaced_guids={replaced})
+        self.assertIn("0000", nvram["entries"])
+        self.assertIn("0002", nvram["entries"])
+        self.assertIn("0004", nvram["entries"])
+        self.assertIn("0005", nvram["entries"], "disconnected disk entry must not be deleted")
+        ours = next(num for num, (label, dp) in nvram["entries"].items() if label == "Limine" and OURS in dp)
+        self.assertNotIn(replaced, str(nvram["entries"][ours]))
+        self.assertEqual(nvram["order"], [ours, "0004", "0005", "0000", "0002"])
+        self.assertEqual(nvram.get("next"), ours)
+
+
+    def test_a_limine_install_prunes_an_earlier_systemd_boot_install_s_entry(self):
+        replaced = "11111111-2222-3333-4444-555555555555"
+        self.nvram_with(
+            {"0003": self.entry("Omarchy Boot", replaced, loader="\\EFI\\systemd\\systemd-bootx64.efi")},
+            ["0003"],
+        )
+        nvram = self.register(replaced_guids={replaced})
+        self.assertNotIn("0003", nvram["entries"])
+        self.assertEqual(self.writes()[0], "--delete-bootnum")
 
     def test_boot_check_does_not_count_another_installs_entry(self):
         # validate_boot: our entry was dropped and no fallback was deployed.
@@ -474,8 +525,23 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FAKE_NON_UTF8": "1"}), \
                 mock.patch.object(phases_impl, "error", lambda _message: None):
             nvram = self.register()
-        self.assertEqual(self.writes(), ["--create", "--bootorder", "--bootnext"])
+        self.assertEqual(self.writes(), ["--create", "--bootnext"])
         self.assertEqual(nvram.get("next"), nvram["order"][0])
+
+    def test_verbose_create_output_avoids_second_efibootmgr_read(self):
+        # Real efibootmgr --create --verbose prints the updated boot list;
+        # parsing it directly skips a second full NVRAM listing read.
+        self.nvram_with(
+            {"0000": self.entry("Windows Boot Manager", WINDOWS, loader="\\EFI\\Microsoft\\Boot\\bootmgfw.efi")},
+            ["0000"],
+        )
+        with mock.patch.dict(os.environ, {"FAKE_VERBOSE_CREATE": "1"}):
+            nvram = self.register()
+        reads = [args for args in self.calls() if args in ([], ["--verbose"], ["-v"])]
+        self.assertEqual(len(reads), 1, self.calls())
+        self.assertEqual(self.writes(), ["--create", "--bootnext"])
+        self.assertEqual(nvram["order"], ["0001", "0000"])
+        self.assertEqual(nvram.get("next"), "0001")
 
     def test_an_unreadable_variable_store_skips_registration(self):
         # Every NVRAM write would fail the same way, so none is tried, and
@@ -483,7 +549,7 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
         self.nvram_with({}, [])
         warnings = []
         with mock.patch.dict(os.environ, {"FAKE_NO_EFIVARS": "1"}), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             self.register()
         self.assertEqual(self.writes(), [])
         self.assertEqual(len(warnings), 1)
@@ -503,7 +569,7 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
                 mock.patch.object(phases_impl, "_install_limine_efi",
                                   lambda _ctx, *, disk, part, pre_state, **_: phases_impl._register_limine_efi_entry(
                                       disk, part, LOADER, pre_state=pre_state)), \
-                mock.patch.object(phases_impl, "_warn_boot_entry_refused", warnings.append):
+                mock.patch.object(phases_impl, "_warn_boot_entry_refused", lambda reason, *_: warnings.append(reason)):
             phases_impl._install_pre_mounted_limine(ctx)
         self.assertEqual(self.writes(), [])
         self.assertEqual(len(warnings), 1)
@@ -522,6 +588,155 @@ class RegisterLimineEfiEntryTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:
                 phases_impl._validate_uefi_boot_routes(esp, loader=LOADER, fallback_is_ours=False)
         self.assertIn("cannot be read", str(caught.exception))
+
+
+class DeferredEfiBootRegisterTest(unittest.TestCase):
+    """_install_limine_efi(..., defer_register=True) overlaps slow UEFI NVRAM
+    writes with subsequent install phases and joins cleanly in validate_boot
+    or on early teardown."""
+
+    def test_defer_register_runs_in_background_and_joins(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def fake_register(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=5)
+            finished.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usr/share/limine").mkdir(parents=True)
+            (root / "usr/share/limine/BOOTX64.EFI").write_bytes(b"MZ")
+            ctx = types.SimpleNamespace(target=root, state={}, omarchy_install={})
+            with mock.patch.object(phases_impl.platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(phases_impl, "_register_limine_efi_entry", side_effect=fake_register):
+                phases_impl._install_limine_efi(
+                    ctx, esp_mount="/boot", disk=Path("/dev/nvme0n1"), part=1, defer_register=True,
+                )
+                # Copy finished synchronously while NVRAM registration is still in flight.
+                self.assertTrue((root / "boot/EFI/limine/limine_x64.efi").is_file())
+                self.assertTrue(started.wait(timeout=2))
+                self.assertFalse(finished.is_set())
+                self.assertIn("efi_boot_register", ctx.state)
+                release.set()
+                phases_impl._join_efi_boot_register(ctx)
+                self.assertTrue(finished.is_set())
+                self.assertNotIn("efi_boot_register", ctx.state)
+
+    def test_join_propagates_worker_exception_and_stop_swallows_it(self):
+        ctx = types.SimpleNamespace(state={})
+        phases_impl._run_efi_boot_register(
+            ctx, lambda: (_ for _ in ()).throw(RuntimeError("nvram boom")), defer=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "nvram boom"):
+            phases_impl._join_efi_boot_register(ctx)
+        # Second join is a no-op.
+        phases_impl._join_efi_boot_register(ctx)
+
+        ctx2 = types.SimpleNamespace(state={})
+        phases_impl._run_efi_boot_register(
+            ctx2, lambda: (_ for _ in ()).throw(RuntimeError("nvram boom")), defer=True,
+        )
+        phases_impl.stop_efi_boot_register(ctx2)
+        self.assertNotIn("efi_boot_register", ctx2.state)
+
+    def test_serial_env_forces_synchronous_registration(self):
+        ran = []
+        ctx = types.SimpleNamespace(state={})
+        with mock.patch.dict(os.environ, {"OMARCHY_SERIAL_EFI_REGISTER": "1"}):
+            phases_impl._run_efi_boot_register(ctx, lambda: ran.append(True), defer=True)
+        self.assertEqual(ran, [True])
+        self.assertNotIn("efi_boot_register", ctx.state)
+
+    def test_deferred_output_is_buffered_until_join(self):
+        import threading
+
+        done = threading.Event()
+        seen = []
+
+        def emit_from_worker():
+            phases_impl._efi_emit("info", "reused entry")
+            phases_impl._efi_emit("error", "nvram warning")
+            done.set()
+
+        ctx = types.SimpleNamespace(state={})
+        with mock.patch.object(phases_impl, "info", lambda msg: seen.append(("info", msg))), \
+                mock.patch.object(phases_impl, "error", lambda msg: seen.append(("error", msg))):
+            phases_impl._run_efi_boot_register(ctx, emit_from_worker, defer=True)
+            self.assertTrue(done.wait(timeout=2))
+            # Nothing written to stdout/stderr while the worker ran.
+            self.assertEqual(seen, [])
+            phases_impl._join_efi_boot_register(ctx)
+        self.assertEqual(seen, [("info", "reused entry"), ("error", "nvram warning")])
+
+    def test_systemd_boot_defer_register_runs_in_background(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_register(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usr/lib/systemd/boot/efi").mkdir(parents=True)
+            (root / "usr/lib/systemd/boot/efi/systemd-bootx64.efi").write_bytes(b"MZ")
+            ctx = types.SimpleNamespace(target=root, state={}, omarchy_install={})
+            with mock.patch.object(phases_impl.platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(phases_impl, "_boot_loader", return_value="systemd-boot"), \
+                    mock.patch.object(phases_impl, "_register_limine_efi_entry", side_effect=fake_register):
+                phases_impl._install_limine_efi(
+                    ctx, esp_mount="/boot", disk=Path("/dev/nvme0n1"), part=1, defer_register=True,
+                )
+                self.assertTrue((root / "boot/EFI/systemd/systemd-bootx64.efi").is_file())
+                self.assertTrue(started.wait(timeout=2))
+                release.set()
+                phases_impl._join_efi_boot_register(ctx)
+
+    def test_validate_boot_joins_before_validating_routes_and_main_stops_on_teardown(self):
+        from orchestrator import main as orchestrator_main
+
+        order = []
+        ctx = types.SimpleNamespace(
+            target=Path("/mnt"),
+            state={},
+            is_protected=False,
+            defer_provisioning=False,
+            omarchy_install={"boot": {"esp_mount": "/boot"}, "storage": {}},
+        )
+        with mock.patch.object(phases_impl, "_join_efi_boot_register", side_effect=lambda _c: order.append("join")), \
+                mock.patch.object(phases_impl, "_assert_boot_hooks_restored"), \
+                mock.patch.object(phases_impl, "_validate_kernel_headers"), \
+                mock.patch.object(phases_impl, "_validate_limine_boot", side_effect=lambda *_a: order.append("validate")), \
+                mock.patch.object(phases_impl, "_validate_package_signing"), \
+                mock.patch.object(phases_impl, "_join_luks_keyslot_enroll"):
+            phases_impl.validate_boot(ctx)
+        self.assertEqual(order, ["join", "validate"])
+
+        teardown = []
+        main_ctx = types.SimpleNamespace(username="omarchy", target=Path("/mnt"), state={})
+        with mock.patch.object(orchestrator_main.InstallContext, "from_env", return_value=main_ctx), \
+                mock.patch.object(orchestrator_main, "run", side_effect=orchestrator_main.PhaseError("fail")), \
+                mock.patch.object(orchestrator_main, "build_phases", return_value=[]), \
+                mock.patch.object(orchestrator_main, "info"), \
+                mock.patch.object(orchestrator_main, "error"), \
+                mock.patch.object(phases_impl, "boost_cpu_governor", return_value={}), \
+                mock.patch.object(phases_impl, "restore_cpu_governors"), \
+                mock.patch.object(phases_impl, "stop_target_keyring_init"), \
+                mock.patch.object(phases_impl, "stop_luks_keyslot_enroll"), \
+                mock.patch.object(phases_impl, "stop_efi_boot_register", side_effect=lambda _c: teardown.append("stop_efi")), \
+                mock.patch.object(phases_impl, "stop_library_warmup"), \
+                mock.patch.object(phases_impl, "cleanup_bind_mounts", side_effect=lambda _c: teardown.append("cleanup_bind")), \
+                mock.patch.object(phases_impl, "cleanup_target_hook_masks"), \
+                mock.patch.object(phases_impl, "cleanup_protected_state"):
+            self.assertEqual(orchestrator_main.main(), 1)
+        self.assertEqual(teardown, ["stop_efi", "cleanup_bind"])
 
 
 if __name__ == "__main__":

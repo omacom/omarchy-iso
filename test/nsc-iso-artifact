@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Upload and fetch CI ISOs via Namespace Artifact Storage + tuned aria2c.
+
+Usage:
+  test/nsc-iso-artifact upload <name>
+  test/nsc-iso-artifact fetch <name>
+
+Uploads the raw ISO (no zip wrapper) with `nsc artifact upload`, followed by a
+small JSON manifest carrying the ISO filename and optional build metrics
+(`test-runs/build-seconds`, `test-runs/iso-bytes`). Fetching resolves the
+manifest and pre-signed ISO URL through Namespace's ArtifactsService
+ResolveArtifact endpoint and pulls the ISO over 8 parallel HTTP Range streams
+with aria2c, verifying both byte size and SHA-256 digest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_ENDPOINT = "https://ord.storage.namespaceapis.com"
+DEFAULT_NAMESPACE = "main"
+ARTIFACT_PREFIX = "install-test"
+EXPIRES_IN = "168h"
+MAX_ATTEMPTS = 3
+RETRYABLE_HTTP = frozenset({408, 429, 500, 502, 503, 504})
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def validate_name(name: str) -> str:
+    if not name or name == "." or ".." in name or not NAME_RE.match(name):
+        raise ValueError(f"invalid artifact name: {name!r}")
+    return name
+
+
+def validate_iso_filename(filename: str) -> str:
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or not filename.endswith(".iso")
+        or pathlib.Path(filename).name != filename
+    ):
+        raise ValueError(f"invalid ISO filename in manifest: {filename!r}")
+    return filename
+
+
+def load_token() -> str:
+    for path_str in (os.environ.get("NSC_TOKEN_FILE", ""), "/var/run/nsc/token.json"):
+        if not path_str:
+            continue
+        p = pathlib.Path(path_str)
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            tok = data.get("bearer_token") or ""
+            if tok:
+                return str(tok)
+    proc = subprocess.run(
+        ["nsc", "auth", "generate-dev-token"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    tok = proc.stdout.strip()
+    if not tok:
+        raise RuntimeError("nsc auth generate-dev-token returned an empty token")
+    return tok
+
+
+def storage_endpoint() -> str:
+    return (os.environ.get("NSC_STORAGE_ENDPOINT") or DEFAULT_ENDPOINT).rstrip("/")
+
+
+def _http_json(req: urllib.request.Request, label: str, timeout: int = 30) -> dict:
+    host = urllib.parse.urlparse(req.full_url).netloc
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status in RETRYABLE_HTTP and attempt < MAX_ATTEMPTS:
+                time.sleep(attempt)
+                continue
+            raise RuntimeError(f"{label} from {host} failed with HTTP {status}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(attempt)
+                continue
+            reason = getattr(exc, "reason", exc)
+            raise RuntimeError(f"{label} from {host} failed: {reason}") from None
+    raise RuntimeError(f"{label} from {host} failed after {MAX_ATTEMPTS} attempts")
+
+
+def resolve_artifact(remote_path: str, token: str, namespace: str = DEFAULT_NAMESPACE) -> dict:
+    url = f"{storage_endpoint()}/namespace.cloud.storage.v1beta.ArtifactsService/ResolveArtifact"
+    body = json.dumps({"path": remote_path, "namespace": namespace}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    return _http_json(req, f"ResolveArtifact({remote_path})")
+
+
+def extract_sha256_label(description: dict) -> str:
+    # proto3 repeated namespace.stdlib.Label serializes as [{"name": ..., "value": ...}]
+    labels = description.get("labels") or []
+    if isinstance(labels, dict):
+        return str(labels.get("artifact.digest.sha256") or "")
+    for item in labels:
+        if isinstance(item, dict) and item.get("name") == "artifact.digest.sha256":
+            return str(item.get("value") or "")
+    return ""
+
+
+def upload_iso(name: str, workdir: pathlib.Path | None = None) -> None:
+    name = validate_name(name)
+    root = pathlib.Path(workdir) if workdir is not None else pathlib.Path.cwd()
+    isos = sorted(p for p in (root / "release").glob("*.iso") if p.is_file())
+    if len(isos) != 1:
+        raise RuntimeError(f"expected 1 ISO in {root / 'release'}, found {len(isos)}")
+    iso = isos[0]
+    iso_size = iso.stat().st_size
+
+    meta: dict[str, object] = {
+        "filename": validate_iso_filename(iso.name),
+        "size": iso_size,
+    }
+    for key, rel in (("build_seconds", "test-runs/build-seconds"), ("iso_bytes", "test-runs/iso-bytes")):
+        metric = root / rel
+        if metric.is_file():
+            val = metric.read_text(encoding="utf-8").strip()
+            if val:
+                meta[key] = val
+
+    remote_iso = f"{ARTIFACT_PREFIX}/{name}.iso"
+    remote_meta = f"{ARTIFACT_PREFIX}/{name}.meta.json"
+
+    t0 = time.monotonic()
+    subprocess.run(
+        [
+            "nsc", "artifact", "upload", str(iso), remote_iso,
+            "--namespace", DEFAULT_NAMESPACE, "--expires_in", EXPIRES_IN,
+        ],
+        check=True,
+    )
+    dt = time.monotonic() - t0
+    rate = (iso_size / 1e6 / dt) if dt > 0 else 0.0
+    print(f"nsc-iso-artifact: uploaded {iso.name} ({iso_size / 1048576:.0f} MiB) in {dt:.1f}s ({rate:.1f} MB/s)")
+
+    fd, tmp_meta = tempfile.mkstemp(prefix="nsc-iso-meta-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh)
+        subprocess.run(
+            [
+                "nsc", "artifact", "upload", tmp_meta, remote_meta,
+                "--namespace", DEFAULT_NAMESPACE, "--expires_in", EXPIRES_IN,
+            ],
+            check=True,
+        )
+    finally:
+        try:
+            os.unlink(tmp_meta)
+        except OSError:
+            pass
+
+
+def build_aria2_cmd(
+    signed_url: str,
+    release_dir: pathlib.Path,
+    filename: str,
+    expected_sha256: str = "",
+) -> list[str]:
+    # Tuned for 10 Gbps Namespace runners under 21-way fan-out:
+    # - 8 parallel HTTP Range streams halve aggregate fan-out (~168 vs 336 sockets)
+    #   while still saturating multi-gigabit regional blob links.
+    # - 64 MiB disk cache reorders out-of-order range writes in RAM before NVMe flush.
+    # - falloc allocates ext4/xfs extents immediately without zero-filling.
+    # - 30s socket timeout drops truly stalled connections without aborting
+    #   contended-but-progressing downloads (no speed floor).
+    cmd = [
+        "aria2c",
+        "--max-connection-per-server=8",
+        "--split=8",
+        "--min-split-size=16M",
+        "--disk-cache=64M",
+        "--file-allocation=falloc",
+        "--continue=true",
+        "--connect-timeout=15",
+        "--timeout=30",
+        "--max-tries=5",
+        "--retry-wait=2",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--quiet=true",
+        f"--dir={release_dir}",
+        f"--out={filename}",
+    ]
+    if expected_sha256:
+        if not SHA256_RE.match(expected_sha256):
+            raise ValueError(f"invalid sha256 digest in artifact metadata: {expected_sha256!r}")
+        cmd.append(f"--checksum=sha-256={expected_sha256.lower()}")
+    cmd.append(signed_url)
+    return cmd
+
+
+def fetch_iso(name: str, workdir: pathlib.Path | None = None) -> None:
+    name = validate_name(name)
+    root = pathlib.Path(workdir) if workdir is not None else pathlib.Path.cwd()
+    token = load_token()
+
+    remote_meta = f"{ARTIFACT_PREFIX}/{name}.meta.json"
+    remote_iso = f"{ARTIFACT_PREFIX}/{name}.iso"
+
+    meta_res = resolve_artifact(remote_meta, token)
+    meta_url = meta_res.get("signedDownloadUrl") or ""
+    if not meta_url.startswith(("https://", "http://")):
+        raise RuntimeError(f"ResolveArtifact returned no signedDownloadUrl for {remote_meta}")
+    meta = _http_json(urllib.request.Request(meta_url, method="GET"), f"fetch manifest({remote_meta})")
+
+    filename = validate_iso_filename(str(meta.get("filename", "")))
+    release_dir = root / "release"
+    release_dir.mkdir(parents=True, exist_ok=True)
+    out_path = release_dir / filename
+    control_path = pathlib.Path(f"{out_path}.aria2")
+
+    runs_dir = root / "test-runs"
+    for key, rel in (("build_seconds", "build-seconds"), ("iso_bytes", "iso-bytes")):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            (runs_dir / rel).write_text(f"{val.strip()}\n", encoding="utf-8")
+
+    started = time.monotonic()
+    last_host = ""
+    expected_size = int(meta.get("size") or 0)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        res = resolve_artifact(remote_iso, token)
+        signed_url = res.get("signedDownloadUrl") or ""
+        if not signed_url.startswith(("https://", "http://")):
+            raise RuntimeError(f"ResolveArtifact returned no signedDownloadUrl for {remote_iso}")
+        last_host = urllib.parse.urlparse(signed_url).netloc
+
+        desc = res.get("description") or {}
+        if desc.get("size"):
+            expected_size = int(desc["size"])
+        expected_sha256 = extract_sha256_label(desc)
+
+        if expected_size > 0:
+            existing = out_path.stat().st_size if out_path.is_file() else 0
+            needed = max(0, expected_size - existing)
+            free = shutil.disk_usage(release_dir).free
+            if free <= needed:
+                raise RuntimeError(
+                    f"{release_dir} has {free // 1048576} MiB free, need {needed // 1048576} MiB for {filename}"
+                )
+
+        cmd = build_aria2_cmd(signed_url, release_dir, filename, expected_sha256)
+        proc = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if proc.returncode == 0:
+            actual_size = out_path.stat().st_size if out_path.is_file() else -1
+            if expected_size > 0 and actual_size != expected_size:
+                print(
+                    f"nsc-iso-artifact: attempt {attempt} size mismatch ({actual_size} != {expected_size}), retrying",
+                    file=sys.stderr,
+                )
+                out_path.unlink(missing_ok=True)
+                control_path.unlink(missing_ok=True)
+            else:
+                dt = time.monotonic() - started
+                rate = (actual_size / 1e6 / dt) if dt > 0 else 0.0
+                print(
+                    f"nsc-iso-artifact: fetched {filename} ({actual_size / 1048576:.0f} MiB) "
+                    f"from {last_host} in {dt:.1f}s ({rate:.1f} MB/s)"
+                )
+                return
+        else:
+            # Checksum/corruption failure (aria2 exit code 32) must not resume corrupt bytes.
+            if proc.returncode == 32:
+                out_path.unlink(missing_ok=True)
+                control_path.unlink(missing_ok=True)
+            if attempt < MAX_ATTEMPTS:
+                print(
+                    f"nsc-iso-artifact: attempt {attempt} from {last_host} failed (rc={proc.returncode}), retrying",
+                    file=sys.stderr,
+                )
+
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(3)
+
+    raise RuntimeError(f"failed to fetch {remote_iso} after {MAX_ATTEMPTS} attempts (last host: {last_host})")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3 or argv[1] not in ("upload", "fetch"):
+        print("usage: nsc-iso-artifact <upload|fetch> <name>", file=sys.stderr)
+        return 2
+    if argv[1] == "upload":
+        upload_iso(argv[2])
+    else:
+        fetch_iso(argv[2])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -36,7 +36,9 @@ cat >"$stubs/docker" <<'STUB'
 #!/bin/bash
 [[ $1 == run ]] || exit 0
 printf '%s\n' "$@" | grep -E '^OMARCHY_(ISO_REF|MIRROR|INSTALL_CHANNEL)=' >"$DOCKER_ENV"
-printf 'not really an iso\n' >"$SANDBOX/release/omarchy-2099.01.01-x86_64.iso"
+printf '%s\n' "$@" >"$SANDBOX/docker-args"
+arch=$(sed -n 's/^OMARCHY_ARCH=//p' "$SANDBOX/docker-args")
+printf 'not really an iso\n' >"$SANDBOX/release/omarchy-2099.01.01-$arch.iso"
 STUB
 
 # git: the submodule update. sudo: the host package cache purge, which a
@@ -50,6 +52,7 @@ cat >"$stubs/curl" <<'STUB'
 #!/bin/bash
 out=""
 while [[ $# -gt 0 ]]; do
+  [[ $1 == https://* ]] && echo "$1" >"$SANDBOX/db-url"
   [[ $1 == -o ]] && { out=$2; shift; }
   shift
 done
@@ -89,9 +92,12 @@ make_env() { # make_env <omarchy-iso-make args...>: the channel environment it b
 }
 
 # --- omarchy-iso-make -----------------------------------------------------------
-env=$(make_env --stable-from-rc) || fail "--stable-from-rc builds" "$(cat "$work/make-err")"
+env=$(OMARCHY_RUNTIME_PACKAGE=omarchy-dev OMARCHY_SETTINGS_PACKAGE=omarchy-settings-dev make_env --stable-from-rc) || fail "--stable-from-rc builds" "$(cat "$work/make-err")"
 [[ $env == "OMARCHY_ISO_REF=release OMARCHY_MIRROR=rc OMARCHY_INSTALL_CHANNEL=stable" ]] ||
   fail "--stable-from-rc builds from rc and installs onto stable" "$env"
+grep -qx 'OMARCHY_RUNTIME_PACKAGE=omarchy' "$sandbox/docker-args" &&
+  grep -qx 'OMARCHY_SETTINGS_PACKAGE=omarchy-settings' "$sandbox/docker-args" ||
+  fail "--stable-from-rc ignores development package overrides"
 [[ -f $sandbox/release/omarchy-2099.01.01-x86_64-release.iso ]] ||
   fail "--stable-from-rc names its ISO for the release ref" "$(ls "$sandbox/release")"
 pass "--stable-from-rc builds from rc and installs onto stable"
@@ -153,7 +159,7 @@ for pair in "edge stable" "stable rc" "rc edge" "edge rc"; do
     fail "build-iso.sh refuses $pair"
   fi
 done
-installed=$(unset OMARCHY_INSTALL_CHANNEL; OMARCHY_MIRROR=edge; eval "$check"; echo "$OMARCHY_INSTALL_CHANNEL")
+installed=$(unset OMARCHY_INSTALL_CHANNEL; export OMARCHY_MIRROR=edge; eval "$check"; echo "${OMARCHY_INSTALL_CHANNEL:?}")
 [[ $installed == edge ]] || fail "build-iso.sh installs the build channel when none is named" "$installed"
 grep -Fq 'echo "$OMARCHY_INSTALL_CHANNEL" > "$build_cache_dir/airootfs/root/omarchy_mirror"' "$ROOT/builder/build-iso.sh" ||
   fail "the ISO tells the installer the install channel, not the build channel"
@@ -163,21 +169,25 @@ pass "build-iso.sh installs the install channel, and only stable from rc"
 
 # --- omarchy-iso-release --------------------------------------------------------
 release() { # release <args...>
-  rm -f "$sandbox/release"/*
+  rm -f "$sandbox/release"/* "$DOCKER_ENV" "$sandbox/db-url"
   : >"$UPLOADS"
   omarchy-iso-release "$@" >/dev/null 2>"$work/release-err"
 }
 
-RC_PACKAGES="omarchy-4.5.0-1 omarchy-settings-4.5.0-1" release --stable-from-rc 4.5.0 ||
-  fail "a final release builds from rc once rc serves it" "$(cat "$work/release-err")"
-[[ $(cat "$UPLOADS") == omarchy-4.5.0.iso ]] ||
-  fail "a final release built from rc keeps the final release's name" "$(cat "$UPLOADS")"
-[[ $(paste -sd' ' "$DOCKER_ENV") == *"OMARCHY_INSTALL_CHANNEL=stable" ]] ||
-  fail "omarchy-iso-release --stable-from-rc installs onto stable" "$(cat "$DOCKER_ENV")"
-pass "omarchy-iso-release --stable-from-rc releases omarchy-4.5.0.iso, installing onto stable"
+for arch in x86_64 aarch64; do
+  suffix=${arch/x86_64/x86}
+  OMARCHY_FAST_COMPRESSION=1 OMARCHY_OEM_INSTALL=1 RC_PACKAGES="omarchy-4.5.0-1 omarchy-settings-4.5.0-1" release --arch "$arch" --stable-from-rc 4.5.0 ||
+    fail "a final release builds from rc once rc serves it" "$(cat "$work/release-err")"
+  [[ $(cat "$sandbox/db-url") == "https://pkgs.omarchy.org/rc/$arch/omarchy.db.tar.zst" ]] ||
+    fail "the release checks rc for $arch"
+  [[ $(cat "$UPLOADS") == "omarchy-4.5.0-$suffix.iso" ]] ||
+    fail "a final release built from rc keeps the final release's name" "$(cat "$UPLOADS")"
+  grep -qx 'OMARCHY_INSTALL_CHANNEL=stable' "$DOCKER_ENV" ||
+    fail "omarchy-iso-release --stable-from-rc installs onto stable" "$(cat "$DOCKER_ENV")"
+  pass "omarchy-iso-release --stable-from-rc releases omarchy-4.5.0-$suffix.iso, installing onto stable"
+done
 
 for packages in "omarchy-4.5.0rc3-1 omarchy-settings-4.5.0rc3-1" "omarchy-4.5.0-1 omarchy-settings-4.5.0rc3-1" "omarchy-4.5.0-1"; do
-  rm -f "$DOCKER_ENV"
   if RC_PACKAGES=$packages release --stable-from-rc 4.5.0; then
     fail "a final release is refused while rc serves $packages"
   fi
@@ -186,15 +196,22 @@ for packages in "omarchy-4.5.0rc3-1 omarchy-settings-4.5.0rc3-1" "omarchy-4.5.0-
 done
 pass "a final release isn't built until rc serves its omarchy and omarchy-settings"
 
-if CURL_FAIL=1 release --stable-from-rc 4.5.0; then
-  fail "a final release is refused when rc's database can't be read"
-fi
+refused() {
+  local reason=$1
+  shift
+  if release "$@"; then
+    fail "omarchy-iso-release accepted $*"
+  fi
+  grep -Fq -- "$reason" "$work/release-err" || fail "$*" "$(cat "$work/release-err")"
+  [[ ! -f $DOCKER_ENV && ! -s $UPLOADS ]] || fail "$* built or uploaded an ISO"
+}
+
+RC_PACKAGES="omarchy-4.5.0-1 omarchy-settings-4.5.0-1" refused "doesn't serve" --stable-from-rc '4.5.[0]'
+CURL_FAIL=1 refused "could not read rc's x86_64 package database" --stable-from-rc 4.5.0
 pass "a final release is refused when rc's database can't be read"
 
-for args in "--stable-from-rc 4.5.0rc4" "--stable-from-rc --rc 4.5.0" "--rc --stable-from-rc 4.5.0"; do
-  # shellcheck disable=SC2086
-  if RC_PACKAGES="omarchy-4.5.0-1 omarchy-settings-4.5.0-1" release $args; then
-    fail "omarchy-iso-release refuses $args"
-  fi
-done
-pass "--stable-from-rc is only for a final release"
+refused "not a candidate" --stable-from-rc 4.5.0rc4
+refused "can't be combined with --rc" --stable-from-rc --rc 4.5.0
+refused "can't be combined with --rc" --rc --stable-from-rc 4.5.0
+refused "can't verify an existing ISO" --no-make --stable-from-rc 4.5.0
+pass "--stable-from-rc is only for a fresh final release build"

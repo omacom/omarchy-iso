@@ -25,7 +25,7 @@ sys.modules.setdefault(
     types.ModuleType("orchestrator.archinstall_adapter"),
 )
 from orchestrator import phases_impl  # noqa: E402
-from orchestrator.uki_cmdline import PLACEHOLDER, embed_cmdline  # noqa: E402
+from orchestrator.uki_cmdline import PLACEHOLDER, cmdline_fits, embed_cmdline  # noqa: E402
 
 SECTION = 0x400  # where the synthesised image's .cmdline starts
 ROOM = 1800
@@ -34,22 +34,35 @@ REAL = ("cryptdevice=UUID=8a7c:omarchy_root root=/dev/mapper/omarchy_root rw  qu
 
 
 def uki(cmdline: bytes) -> bytes:
-    """A PE image with a .cmdline section followed by a .linux section."""
+    """A PE image with .cmdline, .linux, and .initrd sections."""
     pe = 0x80
     header = bytearray(SECTION)
     header[:2] = b"MZ"
     struct.pack_into("<I", header, 0x3C, pe)
     header[pe:pe + 4] = b"PE\0\0"
-    struct.pack_into("<H", header, pe + 6, 2)        # two sections
+    struct.pack_into("<H", header, pe + 4, 0x8664)   # AMD64 machine
+    struct.pack_into("<H", header, pe + 6, 3)        # three sections
     struct.pack_into("<H", header, pe + 20, 0xF0)    # optional header size
+    struct.pack_into("<H", header, pe + 24, 0x20B)   # PE32+ optional header magic
+    struct.pack_into("<I", header, pe + 24 + 56, 0x4000)   # SizeOfImage
+    struct.pack_into("<I", header, pe + 24 + 60, SECTION)  # SizeOfHeaders
     table = pe + 24 + 0xF0
     raw = (len(cmdline) + 0x1FF) & ~0x1FF
-    sections = [(b".cmdline", len(cmdline), raw, SECTION), (b".linux", 16, 0x200, SECTION + raw)]
+    sections = [
+        (b".cmdline", len(cmdline), raw, SECTION),
+        (b".linux", 16, 0x200, SECTION + raw),
+        (b".initrd", 16, 0x200, SECTION + raw + 0x200),
+    ]
     for i, (name, vsize, rsize, roff) in enumerate(sections):
         entry = table + 40 * i
         header[entry:entry + 8] = name.ljust(8, b"\0")
         struct.pack_into("<IIII", header, entry + 8, vsize, 0x1000 * (i + 1), rsize, roff)
-    return bytes(header) + cmdline.ljust(raw, b"\0") + b"KERNEL-BYTES-16b".ljust(0x200, b"\0")
+    return (
+        bytes(header)
+        + cmdline.ljust(raw, b"\0")
+        + b"KERNEL-BYTES-16b".ljust(0x200, b"\0")
+        + b"INITRD-BYTES-16b".ljust(0x200, b"\0")
+    )
 
 
 def with_room() -> bytes:
@@ -119,6 +132,7 @@ class EmbedBeforeTheHashTest(unittest.TestCase):
             "etc/snapper/configs/root": "",
             "boot/limine.conf": "/+Omarchy\n",
             "var/lib/omarchy-iso/prebuilt-uki.kernel": "linux-omarchy\n",
+            "usr/lib/modules/7.3.6-omarchy/pkgbase": "linux-omarchy\n",
         }.items():
             (target / path).parent.mkdir(parents=True, exist_ok=True)
             (target / path).write_text(text)
@@ -156,6 +170,7 @@ class PrebuiltUkiNameTest(unittest.TestCase):
             "etc/snapper/configs/root": "",
             "boot/limine.conf": "/+Omarchy\n",
             "var/lib/omarchy-iso/prebuilt-uki.kernel": "linux-omarchy\n",
+            "usr/lib/modules/7.3.6-omarchy/pkgbase": "linux-omarchy\n",
         }.items():
             (target / path).parent.mkdir(parents=True, exist_ok=True)
             (target / path).write_text(text)
@@ -196,6 +211,103 @@ class PrebuiltUkiNameTest(unittest.TestCase):
         ]:
             with self.subTest(config=config):
                 self.assertEqual(phases_impl._uki_prefix(target, config), prefix)
+
+
+    def test_cmdline_fits_checks_room_without_modifying_uki(self):
+        from orchestrator.uki_cmdline import uki_sections_intact
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.efi"
+            orig = with_room()
+            path.write_bytes(orig)
+            self.assertTrue(cmdline_fits(path, REAL))
+            self.assertTrue(uki_sections_intact(path))
+            self.assertFalse(cmdline_fits(path, "x" * (ROOM + 1)))
+            self.assertEqual(path.read_bytes(), orig)
+
+            # Zeroed magic, PE32 (0x10B) on 64-bit EFI, and non-64-bit machine must all fail.
+            for label, off, val in (
+                ("zero_magic", 24, 0),
+                ("pe32_magic", 24, 0x10B),
+                ("i386_machine", 4, 0x14C),
+            ):
+                with self.subTest(bad_pe=label):
+                    bad = bytearray(orig)
+                    struct.pack_into("<H", bad, 0x80 + off, val)
+                    path.write_bytes(bytes(bad))
+                    self.assertFalse(uki_sections_intact(path))
+                    self.assertFalse(cmdline_fits(path, REAL, require_boot_sections=True))
+                    self.assertFalse(embed_cmdline(path, REAL))
+
+            # Truncated optional header (64B) with valid moved section table must still fail.
+            short_opt = bytearray(orig)
+            old_table = 0x80 + 24 + 0xF0
+            new_table = 0x80 + 24 + 64
+            struct.pack_into("<H", short_opt, 0x80 + 20, 64)
+            short_opt[new_table:new_table + 120] = orig[old_table:old_table + 120]
+            path.write_bytes(bytes(short_opt))
+            self.assertFalse(uki_sections_intact(path))
+            self.assertFalse(cmdline_fits(path, REAL, require_boot_sections=True))
+            self.assertFalse(embed_cmdline(path, REAL))
+
+            # Overlapping raw/virtual ranges, RVA past SizeOfImage, and raw data inside
+            # SizeOfHeaders padding must all fail both preflight checks and embed_cmdline.
+            table = 0x80 + 24 + 0xF0
+            initrd_roff = struct.unpack_from("<I", orig, table + 40 * 2 + 20)[0]
+            initrd_rva = struct.unpack_from("<I", orig, table + 40 * 2 + 12)[0]
+            for label, sec_idx, field_off, bad_val in (
+                ("raw_overlap", 1, 20, initrd_roff),
+                ("virt_overlap", 1, 12, initrd_rva),
+                ("rva_past_size_of_image", 1, 12, 0x5000),
+                ("raw_inside_size_of_headers", 0, 20, SECTION - 0x100),
+            ):
+                with self.subTest(bad_bounds=label):
+                    mutated = bytearray(orig)
+                    struct.pack_into("<I", mutated, table + 40 * sec_idx + field_off, bad_val)
+                    path.write_bytes(bytes(mutated))
+                    self.assertFalse(uki_sections_intact(path))
+                    self.assertFalse(cmdline_fits(path, REAL, require_boot_sections=True))
+                    self.assertFalse(embed_cmdline(path, REAL))
+
+            # Data directory table extending past SizeOfOptionalHeader (240B header + 17 dirs) must fail
+            # while leaving the section table intact so only the directory-bounds check rejects it.
+            bad_dirs = bytearray(orig)
+            struct.pack_into("<I", bad_dirs, 0x80 + 24 + 108, 17)
+            path.write_bytes(bytes(bad_dirs))
+            self.assertFalse(uki_sections_intact(path))
+            self.assertFalse(cmdline_fits(path, REAL, require_boot_sections=True))
+
+            # Raw-backed section with VirtualSize=0 reusing .linux's RVA must fail virtual overlap check.
+            bad_vzero = bytearray(orig)
+            linux_rva = struct.unpack_from("<I", bad_vzero, table + 40 * 1 + 12)[0]
+            struct.pack_into("<I", bad_vzero, table + 40 * 2 + 8, 0)         # .initrd VirtualSize=0 (raw_size=0x200)
+            struct.pack_into("<I", bad_vzero, table + 40 * 2 + 12, linux_rva)  # overlaps .linux RVA
+            path.write_bytes(bytes(bad_vzero))
+            self.assertFalse(uki_sections_intact(path))
+            self.assertFalse(cmdline_fits(path, REAL))
+
+            # read_cmdline must return None on OSError and on UKIs truncated past .cmdline.
+            from orchestrator.uki_cmdline import extract_initrd, read_cmdline
+            self.assertIsNone(read_cmdline(Path(tmp) / "missing.efi"))
+            path.write_bytes(orig[:-0x100])  # trims .initrd after intact .cmdline
+            self.assertIsNone(read_cmdline(path))
+
+            # extract_initrd writes exact .initrd bytes, appends 4-byte-aligned
+            # extra CPIO when given, and refuses truncated/corrupt images without
+            # leaving a partial output file behind.
+            dest = Path(tmp) / "initrd.img"
+            self.assertFalse(extract_initrd(path, dest))
+            self.assertFalse(dest.exists())
+            path.write_bytes(orig)
+            self.assertTrue(extract_initrd(path, dest))
+            self.assertEqual(dest.read_bytes(), b"INITRD-BYTES-16b")
+
+            # Verify 4-byte padding when .initrd virtual_size is not a multiple of 4.
+            odd = bytearray(orig)
+            struct.pack_into("<I", odd, table + 40 * 2 + 8, 13)
+            path.write_bytes(bytes(odd))
+            self.assertTrue(extract_initrd(path, dest, extra_cpio=b"EXTRA"))
+            self.assertEqual(dest.read_bytes(), b"INITRD-BYTES-" + b"\x00\x00\x00" + b"EXTRA")
 
 
 if __name__ == "__main__":

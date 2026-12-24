@@ -42,11 +42,8 @@ pacman -Sy --noconfirm
 : "${OMARCHY_SETTINGS_PACKAGE:=omarchy-settings-dev}"
 : "${OMARCHY_NVIM_PACKAGE:=omarchy-nvim}"
 
-packages=(
-  "$OMARCHY_SETTINGS_PACKAGE"
-  "$OMARCHY_RUNTIME_PACKAGE"
-  "$OMARCHY_NVIM_PACKAGE"
-)
+# build-iso.sh names them in OMARCHY_LOCAL_PACKAGES; all three by default.
+read -ra packages <<<"${OMARCHY_LOCAL_PACKAGES:-$OMARCHY_SETTINGS_PACKAGE $OMARCHY_RUNTIME_PACKAGE $OMARCHY_NVIM_PACKAGE}"
 
 # Local-source packages must replace every cached build of the same package,
 # even when the checkout's generated pkgver sorts below a published build.
@@ -74,6 +71,7 @@ for pkg in "${packages[@]}"; do
     cd '$pkg_work' &&
     PKGDEST='$work_dir' \
     OMARCHY_SRC=/omarchy-source \
+    ${SOURCE_DATE_EPOCH:+SOURCE_DATE_EPOCH='$SOURCE_DATE_EPOCH'} \
     MAKEFLAGS='-j$(nproc)' \
     makepkg --noconfirm --skippgpcheck --skipchecksums --nodeps -f
   "
@@ -102,4 +100,5 @@ done
 
 echo
 echo "Built Omarchy packages, placed in $offline_mirror_dir:"
+# shellcheck disable=SC2010 # package file names, which makepkg makes
 ls "$offline_mirror_dir"/omarchy*.pkg.tar.* | grep -v '\.sig$' | sed 's|^|  |'

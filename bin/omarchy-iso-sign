@@ -2,31 +2,36 @@
 
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: omarchy-iso-sign [release/omarchy.iso]"
+if [[ $# -lt 1 ]]; then
+  echo "usage: omarchy-iso-sign <iso> [iso...]"
   exit 1
 fi
 
-iso="$1"
 key_ref="op://Shared/Omarchy GPG Private Key/omarchy-private.asc"
 
-if [[ ! -f $iso ]]; then
-  echo "ISO not found: $iso" >&2
-  exit 1
-fi
+for iso in "$@"; do
+  if [[ ! -f $iso ]]; then
+    echo "ISO not found: $iso" >&2
+    exit 1
+  fi
+done
 
 if ! command -v op >/dev/null; then
   echo "1Password CLI is required to retrieve the signing key." >&2
   exit 1
 fi
 
-if ! pacman -Q gnupg >/dev/null 2>&1; then
+if ! command -v gpg >/dev/null; then
   sudo pacman -S --noconfirm --needed --quiet gnupg
 fi
 
 gnupg_home="$(mktemp -d)"
 chmod 700 "$gnupg_home"
-trap 'rm -rf "$gnupg_home"' EXIT
+cleanup() {
+  gpgconf --homedir "$gnupg_home" --kill gpg-agent >/dev/null 2>&1 || :
+  rm -rf "$gnupg_home"
+}
+trap cleanup EXIT
 
 op read "$key_ref" --account Omarchy |
   gpg --batch --homedir "$gnupg_home" --import >/dev/null
@@ -41,8 +46,10 @@ if [[ -z $signing_key ]]; then
   exit 1
 fi
 
-gpg --batch --yes \
-  --homedir "$gnupg_home" \
-  --local-user "$signing_key" \
-  --output "$iso.sig" \
-  --detach-sig "$iso"
+for iso in "$@"; do
+  gpg --batch --yes \
+    --homedir "$gnupg_home" \
+    --local-user "$signing_key" \
+    --output "$iso.sig" \
+    --detach-sig -- "$iso"
+done

@@ -85,8 +85,12 @@ if mount -t squashfs -o ro,threads=multi "$sfs_loop" "$work/sfs" 2>/dev/null ||
    mount -t squashfs -o ro "$sfs_loop" "$work/sfs" 2>/dev/null; then
   :
 else
-  losetup -d "$sfs_loop" || true
-  sfs_loop=""
+  # The kernel cannot mount this squashfs (the L4T kernel has no
+  # SQUASHFS_ZSTD). On a failed detach keep sfs_loop set so cleanup retries
+  # and reports it.
+  if losetup -d "$sfs_loop"; then
+    sfs_loop=""
+  fi
   unsquashfs -f -d "$work/sfs" "$sfs" omarchy-root.img
 fi
 img_loop=$(attach_ro_loop "$work/sfs/omarchy-root.img")

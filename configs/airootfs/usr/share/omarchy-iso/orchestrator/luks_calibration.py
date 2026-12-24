@@ -750,7 +750,11 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
     passphrase_bytes = bytes(passphrase)
     if wait_for_calibration:
         _wait_for_calibration()
-    if memory_total() < 4 * 1024 * 1024 or memory_available() < 1536 * 1024:
+    if (
+        memory_total() < 4 * 1024 * 1024
+        or memory_available() < 1536 * 1024
+        or memory_free() < FREE_HEADROOM
+    ):
         return False
     if not cached_options(ITER_TIME, KEY_SIZE):
         return False

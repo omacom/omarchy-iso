@@ -143,6 +143,8 @@ class LuksPrebakeTest(unittest.TestCase):
     def test_skips_prebake_on_low_ram_or_uncached_calibration(self):
         with mock.patch.object(luks, "memory_total", return_value=2 * 1024 * 1024):
             self.assertFalse(luks.prebake_luks_header(b"pw", wait_for_calibration=False))
+        with mock.patch.object(luks, "memory_free", return_value=luks.FREE_HEADROOM - 1):
+            self.assertFalse(luks.prebake_luks_header(b"pw", wait_for_calibration=False))
         with mock.patch.object(luks, "cached_options", return_value=[]):
             self.assertFalse(luks.prebake_luks_header(b"pw", wait_for_calibration=False))
         self.assertFalse(self.prebake_dir.exists())

@@ -306,8 +306,13 @@ _run_in_image_overlay() {
   # builder's own root is an overlay, which cannot be an upper layer.
   mount -t tmpfs -o size=6G omarchy-layer "$overlay/rw" || exit 1
   mkdir -p "$overlay/rw/upper" "$overlay/rw/work"
+  # The upper layer is packed as a plain tarball, so it must hold whole files
+  # and nothing overlayfs-specific. With the defaults of Arch's and Omarchy's
+  # kernels (Ubuntu's differ) every new directory is marked opaque, which
+  # write_layer takes for a deletion, and a file with only its mode or owner
+  # changed is stored without its data.
   mount -t overlay omarchy-layer \
-    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off" "$overlay/merged" || exit 1
   "$run" "$overlay/merged" "$overlay/rw/upper" "$@"
 }
 
@@ -510,8 +515,9 @@ _n1x_install_stage() {
   local overlay=$1
   local -a n1x_packages
   trap 'exit 143' TERM INT
+  # These options for the same reason as in _run_in_image_overlay.
   mount -t overlay omarchy-n1x-layer \
-    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off" "$overlay/merged" || exit 1
   mapfile -t n1x_packages < <(grep -hv '^\s*#\|^\s*$' "$overlay/merged/usr/share/omarchy/install/omarchy-aarch64-n1x.packages")
   ((${#n1x_packages[@]})) || exit 1
   # shellcheck disable=SC2034 # read by install_layer_packages

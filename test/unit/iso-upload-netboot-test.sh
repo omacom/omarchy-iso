@@ -97,6 +97,8 @@ check "a different ISO cannot resume a partial upload" 1 "$(run_up "$iso_partial
 check "a refused partial retry leaves its single object intact" 1 "$(find "$partial" -type f | wc -l)"
 make_fake_iso "$iso_partial" "root-v1"
 check "a matching ISO resumes a partial upload" 0 "$(run_up "$iso_partial")"
+check "resuming uploads the missing live filesystem" "airootfs-data" "$(cat "$partial/arch/x86_64/airootfs.sfs" 2>/dev/null)"
+check "resuming publishes boot.ipxe for the completed tree" 1 "$(grep -Fxc 'set base https://iso.omarchy.org/netboot/9.9.14' "$partial/boot.ipxe" 2>/dev/null)"
 
 iso_t2="$BOX/release/omarchy-9.9.15-x86.iso"
 make_fake_iso "$iso_t2" "root-v1" '' t2-kernel-only

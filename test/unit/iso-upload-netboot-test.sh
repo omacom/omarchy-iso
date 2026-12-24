@@ -29,15 +29,19 @@ mkdir -p "$HOME/.config/rclone" "$BOX/work" "$BOX/release"
 printf '[Omarchy]\ntype = local\n' >"$HOME/.config/rclone/rclone.conf"
 cd "$BOX/work"
 
-make_fake_iso() { # dest, root_bytes, [corrupt_sha]
+make_fake_iso() { # dest, root_bytes, [corrupt_sha], [kernel_set]
   local dest=$1 root_bytes=$2 corrupt=${3:-}
   local src=$BOX/src
   rm -rf "$src"
   mkdir -p "$src/arch/boot/x86_64" "$src/arch/x86_64"
   printf 'kernel-omarchy' >"$src/arch/boot/x86_64/vmlinuz-linux-omarchy"
   printf 'initrd-omarchy' >"$src/arch/boot/x86_64/initramfs-linux-omarchy.img"
-  printf 'kernel-t2' >"$src/arch/boot/x86_64/vmlinuz-linux-t2"
-  printf 'initrd-t2' >"$src/arch/boot/x86_64/initramfs-linux-t2.img"
+  if [[ ${4:-} != standard-only ]]; then
+    printf 'kernel-t2' >"$src/arch/boot/x86_64/vmlinuz-linux-t2"
+  fi
+  if [[ ${4:-} != standard-only && ${4:-} != t2-kernel-only ]]; then
+    printf 'initrd-t2' >"$src/arch/boot/x86_64/initramfs-linux-t2.img"
+  fi
   printf 'airootfs-data' >"$src/arch/x86_64/airootfs.sfs"
   printf '%s' "$root_bytes" >"$src/arch/x86_64/omarchy-root.sfs"
   printf 'layer-data' >"$src/arch/x86_64/omarchy-layer.intel-ptl-ipu7.tar.zst"
@@ -75,6 +79,29 @@ check "re-run with same ISO succeeds" 0 "$(run_up "$iso")"
 make_fake_iso "$iso" "root-v2"
 check "re-spin with changed bytes is refused" 1 "$(run_up "$iso")"
 check "published omarchy-root.sfs keeps original bytes" "root-v1" "$(cat omarchy/netboot/9.9.9/arch/x86_64/omarchy-root.sfs)"
+
+iso_extra="$BOX/release/omarchy-9.9.13-x86.iso"
+make_fake_iso "$iso_extra" "root-v1" '' standard-only
+check "release without optional T2 files publishes" 0 "$(run_up "$iso_extra")"
+make_fake_iso "$iso_extra" "root-v1"
+check "adding a T2 kernel to a published version is refused" 1 "$(run_up "$iso_extra")"
+check "refusing the re-spin leaves no T2 kernel behind" 0 "$([[ -e omarchy/netboot/9.9.13/arch/boot/x86_64/vmlinuz-linux-t2 ]] && echo 1 || echo 0)"
+check "refusing the re-spin leaves no T2 initramfs behind" 0 "$([[ -e omarchy/netboot/9.9.13/arch/boot/x86_64/initramfs-linux-t2.img ]] && echo 1 || echo 0)"
+
+iso_partial="$BOX/release/omarchy-9.9.14-x86.iso"
+partial=omarchy/netboot/9.9.14
+mkdir -p "$partial/arch/x86_64"
+printf 'root-v1' >"$partial/arch/x86_64/omarchy-root.sfs"
+make_fake_iso "$iso_partial" "root-v2"
+check "a different ISO cannot resume a partial upload" 1 "$(run_up "$iso_partial")"
+check "a refused partial retry leaves its single object intact" 1 "$(find "$partial" -type f | wc -l)"
+make_fake_iso "$iso_partial" "root-v1"
+check "a matching ISO resumes a partial upload" 0 "$(run_up "$iso_partial")"
+
+iso_t2="$BOX/release/omarchy-9.9.15-x86.iso"
+make_fake_iso "$iso_t2" "root-v1" '' t2-kernel-only
+check "a T2 kernel missing its initramfs is refused" 1 "$(run_up "$iso_t2")"
+check "the refusal identifies the missing T2 initramfs" 1 "$(grep -Fc 'missing required netboot entry arch/boot/x86_64/initramfs-linux-t2.img' "$BOX/out")"
 
 # 4. Corrupt root image fails verification before uploading
 iso_bad="$BOX/release/omarchy-9.9.10-x86.iso"
@@ -120,8 +147,10 @@ rc=0
 (cd "$BOX/ro-cwd" && env -u TMPDIR PATH="$BOX/shim:$PATH" "$UPLOAD" "$BOX/ro-iso/omarchy-9.9.12-x86.iso" >"$BOX/out" 2>&1) || rc=$?
 chmod 755 "$BOX/ro-iso" "$BOX/ro-cwd"
 check "read-only ISO dir and read-only PWD upload cleanly via /tmp" 0 "$rc"
-check "arch/ uploads first" 1 "$(sed -n '1p' "$BOX/rclone.calls" | grep -c 'netboot/9.9.12/arch/')"
-check "boot.ipxe uploads second" 1 "$(sed -n '2p' "$BOX/rclone.calls" | grep -c 'netboot/9.9.12/')"
-check "boot.ipxe is scoped via --files-from" 1 "$(sed -n '2p' "$BOX/rclone.calls" | grep -c -- '--files-from')"
+mapfile -t uploads < <(grep '^copy ' "$BOX/rclone.calls")
+check "two uploads are made" 2 "${#uploads[@]}"
+check "arch/ uploads first" 1 "$(grep -c 'netboot/9.9.12/arch/' <<<"${uploads[0]:-}")"
+check "boot.ipxe uploads second" 1 "$(grep -c 'netboot/9.9.12/' <<<"${uploads[1]:-}")"
+check "boot.ipxe is scoped via --files-from" 1 "$(grep -c -- '--files-from' <<<"${uploads[1]:-}")"
 
 ((fails == 0))

@@ -91,7 +91,7 @@ extract=(
 )
 
 has_t2=0
-if has_entry "arch/boot/x86_64/vmlinuz-linux-t2" && has_entry "arch/boot/x86_64/initramfs-linux-t2.img"; then
+if has_entry "arch/boot/x86_64/vmlinuz-linux-t2" || has_entry "arch/boot/x86_64/initramfs-linux-t2.img"; then
   has_t2=1
   extract+=(
     "arch/boot/x86_64/vmlinuz-linux-t2"
@@ -152,17 +152,46 @@ chmod -R u+w "$stage"
 [[ -n ${RCLONE_S3_UPLOAD_CONCURRENCY:-} ]] || unset RCLONE_S3_UPLOAD_CONCURRENCY
 [[ -n ${RCLONE_S3_CHUNK_SIZE:-} ]] || unset RCLONE_S3_CHUNK_SIZE
 
+remote="Omarchy:omarchy/netboot/$version/"
+existing=$(rclone lsf "$remote" --recursive --files-only 2>"$stage/.rclone-error") || {
+  status=$?
+  # A fresh local remote has no version directory yet.
+  if (( status != 3 )); then
+    cat "$stage/.rclone-error" >&2
+    exit 1
+  fi
+}
+rm -f "$stage/.rclone-error"
+
+# Once boot.ipxe exists, even adding a new object changes a published tree.
+if grep -Fxq 'boot.ipxe' <<<"$existing"; then
+  if ! rclone check "$stage" "$remote"; then
+    echo "Refused: iso.omarchy.org already has a different netboot/$version tree." >&2
+    echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
+    exit 1
+  fi
+  echo "Netboot tree already published: $base_url/$version/boot.ipxe"
+  exit 0
+fi
+
+# Before resuming a partial upload, check that all its objects match this ISO.
+if [[ -n $existing ]] && ! rclone check "$remote" "$stage" --one-way; then
+  echo "Refused: iso.omarchy.org already has a different partial netboot/$version tree." >&2
+  echo "Resume with the original ISO or publish under a new version." >&2
+  exit 1
+fi
+
 # Upload arch/ first and boot.ipxe last so an interrupted upload never leaves a
 # live boot.ipxe pointing at missing images.
 if ! RCLONE_S3_UPLOAD_CONCURRENCY="${RCLONE_S3_UPLOAD_CONCURRENCY:-16}" \
   RCLONE_S3_CHUNK_SIZE="${RCLONE_S3_CHUNK_SIZE:-64M}" \
-  rclone copy "$stage/arch/" "Omarchy:omarchy/netboot/$version/arch/" -P --checksum --immutable --no-traverse; then
+  rclone copy "$stage/arch/" "${remote}arch/" -P --checksum --immutable --no-traverse; then
   echo "Refused: iso.omarchy.org already has netboot/$version/arch with other bytes, or the upload failed." >&2
   echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
   exit 1
 fi
 
-if ! rclone copy "$stage" "Omarchy:omarchy/netboot/$version/" -P --files-from <(printf 'boot.ipxe\n') --checksum --immutable --no-traverse; then
+if ! rclone copy "$stage" "$remote" -P --files-from <(printf 'boot.ipxe\n') --checksum --immutable --no-traverse; then
   echo "Refused: iso.omarchy.org already has netboot/$version/boot.ipxe with other bytes, or the upload failed." >&2
   echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
   exit 1

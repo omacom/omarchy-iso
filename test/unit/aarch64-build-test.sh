@@ -228,7 +228,17 @@ for cfg in grub.cfg loopback.cfg; do
   grep -Fq -- "--id 'archlinux-console'" "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the console entry"
   grep -Fqx 'timeout=5' "$fixture/thor-$cfg" || fail "$cfg (--thor) does not show the boot menu for 5 s"
   grep -Fqx 'timeout_style=menu' "$fixture/thor-$cfg" || fail "$cfg (--thor) keeps the boot menu hidden"
+  # Every Thor entry blacklists the PSEQ RTC: its driver registers rtc0 about
+  # 12 s into boot and sets the clock from the unset RTC (1970).
+  while IFS= read -r thor_line; do
+    [[ $thor_line == *'module_blacklist=nvvrs-pseq-rtc,nvvrs_pseq_rtc'* ]] \
+      || fail "$cfg (--thor) Thor kernel entry does not blacklist the PSEQ RTC"
+  done < <(grep -F 'vmlinuz-raytone-thor-linux ' "$fixture/thor-$cfg")
 done
+[[ -f "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" ]] \
+  || fail "the live root does not ship the PSEQ RTC blacklist"
+grep -qx 'blacklist nvvrs-pseq-rtc' "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" \
+  || fail "the live PSEQ RTC blacklist does not name nvvrs-pseq-rtc"
 
 # --- arm64 archiso patch still applies to the pinned submodule ---------------
 if have_archiso; then

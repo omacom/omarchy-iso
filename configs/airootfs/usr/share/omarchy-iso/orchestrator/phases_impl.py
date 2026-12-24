@@ -56,6 +56,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 
 from . import archinstall_adapter as arch
@@ -6475,6 +6476,22 @@ def configure_dev_ssh(ctx: InstallContext) -> None:
     subprocess.run([str(DEV_SSH_SCRIPT), "--target", str(ctx.target)], check=True)
 
 
+@cache
+def _key_lines(path: Path) -> tuple[str, ...]:
+    """The lines of a key file that aren't blank or a # comment. Read once and
+    kept: the file is checked before the disk is wiped and used after, and one
+    handed over as a pipe has nothing left to give the second time."""
+    try:
+        # utf-8-sig drops the byte order mark some editors put first, which
+        # would otherwise become part of the first key or comment.
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"{path} is not readable: {exc}") from exc
+
+    keys = (line.strip() for line in lines)
+    return tuple(key for key in keys if key and not key.startswith("#"))
+
+
 def _authorized_keys(path: Path) -> list[str]:
     """Read the autoinstall authorized_keys: sshd's own format, one public key
     per line, with blank lines and # comments dropped.
@@ -6483,13 +6500,7 @@ def _authorized_keys(path: Path) -> list[str]:
     into a machine nobody can log into is worse than one that stops with the
     reason on screen.
     """
-    try:
-        lines = path.read_text().splitlines()
-    except OSError as exc:
-        raise RuntimeError(f"{path} is not readable: {exc}") from exc
-
-    keys = [line.strip() for line in lines]
-    keys = [key for key in keys if key and not key.startswith("#")]
+    keys = list(_key_lines(path))
     if not keys:
         raise RuntimeError(f"{path} contains no SSH keys")
 
@@ -6588,13 +6599,7 @@ def _tailscale_authkey(path: Path) -> str:
     _authorized_keys: a machine that "succeeds" into never joining the
     tailnet is worse than one that stops with the reason on screen.
     """
-    try:
-        lines = path.read_text().splitlines()
-    except OSError as exc:
-        raise RuntimeError(f"{path} is not readable: {exc}") from exc
-
-    keys = [line.strip() for line in lines]
-    keys = [key for key in keys if key and not key.startswith("#")]
+    keys = list(_key_lines(path))
     if not keys:
         raise RuntimeError(f"{path} contains no auth key")
     if len(keys) > 1:

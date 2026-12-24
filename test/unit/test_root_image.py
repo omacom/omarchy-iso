@@ -414,6 +414,7 @@ class PrepareInstallTargetTest(unittest.TestCase):
         for field, text, reason in (
             ("authorized_keys_path", "# no keys yet\n", "contains no SSH keys"),
             ("tailscale_authkey_path", "tskey-auth-kONE\ntskey-auth-kTWO\n", "expected exactly one"),
+            ("tailscale_authkey_path", "\ufeff# add the key later\n", "contains no auth key"),
         ):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "keys"
@@ -423,6 +424,16 @@ class PrepareInstallTargetTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, reason):
                     phases_impl.prepare_install_target(ctx)
         self.assertNotIn("_release_install_disk", self.calls)
+
+    def test_a_piped_key_survives_the_check(self):
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        os.write(write_end, b"tskey-auth-kPIPED\n")
+        os.close(write_end)
+        ctx = self.full_disk({"encryption_type": "luks", "partitions": ["root"]}, {"encryption_password": "pw"})
+        ctx.tailscale_authkey_path = Path(f"/dev/fd/{read_end}")
+        phases_impl.prepare_install_target(ctx)
+        self.assertEqual(phases_impl._tailscale_authkey(ctx.tailscale_authkey_path), "tskey-auth-kPIPED")
 
     def test_protected_checks_real_mounts_then_image(self):
         ctx = types.SimpleNamespace(

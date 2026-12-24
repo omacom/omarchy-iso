@@ -207,6 +207,17 @@ class KeyboardConfigurationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 KEYBOARD.configure_keyboard(target, "unknown", "pinyin")
 
+    def test_input_choices_added_to_the_setup_form_are_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            form = Path(directory) / "setup-form.sh"
+            form.write_text("OMARCHY_KEYBOARD_LAYOUTS=$'English (US)|us\nVietnamese|us|unikey\nPersian|us||ir:winkeys'\n")
+            with mock.patch.dict(os.environ, {"SETUP_FORM": str(form)}):
+                KEYBOARD.validate_input_selection("unikey", "")
+                KEYBOARD.validate_input_selection("none", "ir:winkeys")
+                for method, layout in (("ir:winkeys", ""), ("none", "unikey"), ("none", "ir"), ("none", "ir:winkeys\nKEYMAP=ru")):
+                    with self.subTest(method=method, layout=layout), self.assertRaises(ValueError):
+                        KEYBOARD.validate_input_selection(method, layout)
+
     def test_invalid_input_preferences_are_rejected_without_writes(self):
         for method, layout in (("unknown", ""), ("hangul", "kr\nKEYMAP=ru"), ("hangul", "kr:dvorak"), ("none", "az")):
             with tempfile.TemporaryDirectory() as directory:

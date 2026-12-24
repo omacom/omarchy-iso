@@ -104,8 +104,33 @@ def configure_keyboard(target: Path, language: str, input_method: str | None = N
     return True
 
 
+INPUT_METHODS = {"none", "mozc", "hangul", "pinyin", "chewing", "cangjie5"}
+INPUT_LAYOUTS = {"", "kr", "kr:kr104", "la"}
+
+
+def offered_input_choices() -> tuple[set[str], set[str]]:
+    """Return the input methods and desktop layouts the setup form offers.
+
+    The form ships from Omarchy, so a keyboard added there is accepted here
+    without a change to the installer. Its rows read
+    label|keymap|input method|desktop layout, the last two optional.
+    """
+    form = setup_form_path()
+    if form is None:
+        return set(), set()
+    result = capture(["bash", "-c", 'source "$1" && printf "%s\n" "$OMARCHY_KEYBOARD_LAYOUTS"', "bash", str(form)])
+    if result.returncode != 0:
+        return set(), set()
+    rows = [line.split("|") for line in result.stdout.splitlines()]
+    return {row[2] for row in rows if len(row) > 2 and row[2]}, {row[3] for row in rows if len(row) > 3 and row[3]}
+
+
 def validate_input_selection(input_method: str | None, xkb_layout: str) -> None:
-    if input_method is not None and input_method not in {"none", "mozc", "hangul", "pinyin", "chewing", "cangjie5"}:
+    methods, layouts = INPUT_METHODS, INPUT_LAYOUTS
+    if (input_method is not None and input_method not in methods) or xkb_layout not in layouts:
+        offered_methods, offered_layouts = offered_input_choices()
+        methods, layouts = methods | offered_methods, layouts | offered_layouts
+    if input_method is not None and input_method not in methods:
         raise ValueError(f"Unknown input method: {input_method}")
-    if xkb_layout not in {"", "kr", "kr:kr104", "la"}:
+    if xkb_layout not in layouts:
         raise ValueError(f"Unknown input keyboard layout: {xkb_layout}")

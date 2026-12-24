@@ -81,3 +81,39 @@ su() { return 1; }
 if install_build_dependencies "$work" 2>/dev/null; then fail "unreadable package metadata did not stop the build"; fi
 [[ ! -e $work/pacman-args ]] || fail "dependencies were installed after metadata failed"
 echo "ok - local package dependencies use the selected channel and retain version constraints"
+
+# A rehearsal's runtime can depend on the exact, still unpublished version
+# just built for settings. Exercise pacman's real dependency resolution against
+# the builder's local repository without installing anything on the host.
+unset -f su pacman
+eval "$(sed -n '/^register_local_builds() {$/,/^}$/p' "$ROOT/builder/build-omarchy-packages.sh")"
+work_dir="$work/local-repository"
+mkdir -p "$work_dir" "$work/pkg" "$work/db/sync" "$work/root"
+cat >"$work/pkg/.PKGINFO" <<'PKGINFO'
+pkgname = omarchy-settings
+pkgbase = omarchy-settings
+pkgver = 9999.1-1
+pkgdesc = rehearsal fixture
+url = https://example.invalid
+builddate = 1
+packager = test
+size = 0
+arch = any
+PKGINFO
+bsdtar -czf "$work_dir/omarchy-settings-9999.1-1-any.pkg.tar.gz" -C "$work/pkg" .PKGINFO
+online_pacman_conf="$work/channel.conf"
+local_pacman_conf="$work_dir/local-pacman.conf"
+printf '[options]\nArchitecture = auto\nSigLevel = Never\n' >"$online_pacman_conf"
+eval "$(sed -n '/^local_pacman_conf="\$work_dir\/local-pacman.conf"$/,/^} >"\$local_pacman_conf"$/p' "$ROOT/builder/build-omarchy-packages.sh")"
+pacman() { [[ $* == "--config $local_pacman_conf -Sy --noconfirm" ]]; }
+register_local_builds >/dev/null
+unset -f pacman
+[[ $online_pacman_conf == "$local_pacman_conf" ]] || fail "subsequent builds do not use the local repository"
+cp -L "$work_dir/omarchy-local-build.db" "$work/db/sync/omarchy-local-build.db"
+resolved=$(pacman --config "$local_pacman_conf" --dbpath "$work/db" --root "$work/root" -Sp 'omarchy-settings=9999.1') ||
+  fail "the unpublished settings version cannot satisfy the runtime"
+[[ $resolved == *"/omarchy-settings-9999.1-1-any.pkg.tar.gz" ]] || fail "the wrong settings package was selected: $resolved"
+if pacman --config "$local_pacman_conf" --dbpath "$work/db" --root "$work/root" -Sp 'omarchy-settings=9999.2' >/dev/null 2>&1; then
+  fail "a mismatched unpublished version satisfies the runtime"
+fi
+echo "ok - an unpublished local settings package satisfies only its matching version"

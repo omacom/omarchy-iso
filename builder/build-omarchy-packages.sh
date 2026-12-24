@@ -37,6 +37,23 @@ install_build_dependencies() {
   fi
 }
 
+register_local_builds() {
+  local package_file
+  local -a archives=()
+  shopt -s nullglob
+  for package_file in "$work_dir"/*.pkg.tar.*; do
+    [[ $package_file == *.sig ]] || archives+=("$package_file")
+  done
+  shopt -u nullglob
+  if (( ${#archives[@]} == 0 )); then
+    echo "ERROR: makepkg produced no package archives in $work_dir" >&2
+    return 1
+  fi
+  repo-add "$work_dir/omarchy-local-build.db.tar.gz" "${archives[@]}"
+  pacman --config "$local_pacman_conf" -Sy --noconfirm
+  online_pacman_conf="$local_pacman_conf"
+}
+
 if [[ ! -d /omarchy-source ]]; then
   echo "ERROR: /omarchy-source not mounted (pass --local-source)" >&2
   exit 1
@@ -64,6 +81,11 @@ chmod 440 /etc/sudoers.d/99-omarchy-pkg-builder
 chown builder:builder "$work_dir"
 
 pacman --config "$online_pacman_conf" -Sy --noconfirm
+local_pacman_conf="$work_dir/local-pacman.conf"
+{
+  printf '[omarchy-local-build]\nSigLevel = Optional DatabaseOptional\nServer = file://%s\n\n' "$work_dir"
+  cat "$online_pacman_conf"
+} >"$local_pacman_conf"
 
 : "${OMARCHY_RUNTIME_PACKAGE:=omarchy-dev}"
 : "${OMARCHY_SETTINGS_PACKAGE:=omarchy-settings-dev}"
@@ -104,6 +126,7 @@ for pkg in "${packages[@]}"; do
     MAKEFLAGS='-j$(nproc)' \
     makepkg --noconfirm --skippgpcheck --skipchecksums --nodeps -f
   "
+  register_local_builds
 done
 
 mkdir -p "$offline_mirror_dir"

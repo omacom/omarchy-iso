@@ -221,6 +221,8 @@ grep -qF 'ensure_reproducible_mkfs_btrfs' "$ROOT/builder/build-iso.sh" ||
   fail "build-iso.sh must run ensure_reproducible_mkfs_btrfs"
 [[ -s "$ROOT/builder/btrfs-progs-v7.3-reproducible-subvol.patch" ]] ||
   fail "missing builder/btrfs-progs-v7.3-reproducible-subvol.patch"
+[[ -s "$ROOT/builder/btrfs-progs-v7.3-parallel-zstd.patch" ]] ||
+  fail "missing builder/btrfs-progs-v7.3-parallel-zstd.patch"
 mkdir -p "$work/uuid-a/var/lib/pacman/local/foo-1.0-1" "$work/uuid-a/var/lib/pacman/local/bar-2.0-1"
 mkdir -p "$work/uuid-b/var/lib/pacman/local/bar-2.0-1" "$work/uuid-b/var/lib/pacman/local/foo-1.0-1"
 mkdir -p "$work/uuid-c/var/lib/pacman/local/foo-1.0-2" "$work/uuid-c/var/lib/pacman/local/bar-2.0-1"

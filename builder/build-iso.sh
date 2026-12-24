@@ -581,7 +581,7 @@ fi
 # trees and drop them in the offline mirror. Otherwise pacman -Syw below
 # downloads the published versions from the omarchy network mirror.
 if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
-  bash /builder/build-omarchy-packages.sh "$offline_mirror_dir"
+  bash /builder/build-omarchy-packages.sh "$offline_mirror_dir" "$online_pacman_conf"
   LOCAL_OMARCHY_BUILD=1
   # A rebuild of the same revision produces the same filename with different
   # bytes. pacman consults /var/cache/pacman/pkg (the host's cache, kept across

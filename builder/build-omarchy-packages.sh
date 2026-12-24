@@ -4,11 +4,38 @@
 
 set -e
 
-offline_mirror_dir="$1"
-if [[ -z $offline_mirror_dir ]]; then
-  echo "Usage: build-omarchy-packages.sh <offline-mirror-dir>" >&2
+offline_mirror_dir="${1:-}"
+online_pacman_conf="${2:-}"
+if [[ -z $offline_mirror_dir || -z $online_pacman_conf ]]; then
+  echo "Usage: build-omarchy-packages.sh <offline-mirror-dir> <online-pacman-conf>" >&2
   exit 1
 fi
+if [[ ! -f $online_pacman_conf ]]; then
+  echo "ERROR: online pacman config not found: $online_pacman_conf" >&2
+  exit 1
+fi
+
+install_build_dependencies() {
+  local pkg_work="$1" srcinfo arch="${OMARCHY_ARCH:-x86_64}"
+  local -a package_build_dependencies=()
+  if ! srcinfo=$(su builder -c "cd '$pkg_work' && makepkg --printsrcinfo"); then
+    echo "ERROR: cannot read build dependencies for $pkg_work" >&2
+    return 1
+  fi
+  mapfile -t package_build_dependencies < <(
+    printf '%s\n' "$srcinfo" |
+      awk -F ' = ' -v arch="$arch" '{
+        sub(/^[[:space:]]+/, "", $1)
+        if ($1 == "depends" || $1 == "makedepends" || $1 == "checkdepends" ||
+            $1 == "depends_" arch || $1 == "makedepends_" arch || $1 == "checkdepends_" arch)
+          print $2
+      }' |
+      sort -u
+  )
+  if (( ${#package_build_dependencies[@]} > 0 )); then
+    pacman --config "$online_pacman_conf" -S --needed --noconfirm "${package_build_dependencies[@]}"
+  fi
+}
 
 if [[ ! -d /omarchy-source ]]; then
   echo "ERROR: /omarchy-source not mounted (pass --local-source)" >&2
@@ -36,7 +63,7 @@ echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/99-omarchy-p
 chmod 440 /etc/sudoers.d/99-omarchy-pkg-builder
 chown builder:builder "$work_dir"
 
-pacman -Sy --noconfirm
+pacman --config "$online_pacman_conf" -Sy --noconfirm
 
 : "${OMARCHY_RUNTIME_PACKAGE:=omarchy-dev}"
 : "${OMARCHY_SETTINGS_PACKAGE:=omarchy-settings-dev}"
@@ -64,14 +91,7 @@ for pkg in "${packages[@]}"; do
   cp -a "/omarchy-pkgs/pkgbuilds/$pkg" "$pkg_work"
   chown -R builder:builder "$pkg_work"
 
-  mapfile -t package_build_dependencies < <(
-    su builder -c "cd '$pkg_work' && makepkg --printsrcinfo" |
-      sed -n -E '/^[[:space:]]*(depends|makedepends|checkdepends) = /s/^[[:space:]]*(depends|makedepends|checkdepends) = ([^<>=]+).*$/\2/p' |
-      sort -u
-  )
-  if (( ${#package_build_dependencies[@]} > 0 )); then
-    pacman -S --needed --noconfirm "${package_build_dependencies[@]}"
-  fi
+  install_build_dependencies "$pkg_work"
 
   # The container's makepkg.conf compresses single-threaded and makes with one
   # job; use every core of the build host for both. su resets the environment,

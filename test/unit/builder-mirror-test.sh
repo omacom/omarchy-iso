@@ -51,3 +51,33 @@ grep -qF 'fastly.mirror.pkgbuild.com' <<<"$servers" || fail "the image's own mir
 online_pacman_conf="$work/foreign.conf"
 if (eval "$step") 2>/dev/null; then fail "the x86_64 step carries on with a foreign [core] mirror"; fi
 echo "ok - the x86_64 build container prefers the channel's Omarchy mirror and keeps the rest as fallback"
+
+eval "$(sed -n '/^install_build_dependencies() {$/,/^}$/p' "$ROOT/builder/build-omarchy-packages.sh")"
+declare -F install_build_dependencies >/dev/null || fail "the local package builder has no dependency installer"
+su() {
+  cat <<'SRCINFO'
+pkgbase = example
+  depends = omarchy-speedtest
+  makedepends = aquamarine>=0.16.0-2.3
+  checkdepends = jq
+  depends_x86_64 = x86-only
+  depends_aarch64 = arm-only>=2
+SRCINFO
+}
+pacman() { printf '%s\n' "$@" >"$work/pacman-args"; }
+online_pacman_conf="$work/selected-channel.conf"
+OMARCHY_ARCH=aarch64
+install_build_dependencies "$work"
+mapfile -t args <"$work/pacman-args"
+[[ ${args[0]} == "--config" && ${args[1]} == "$online_pacman_conf" ]] ||
+  fail "local build dependencies do not use the selected channel's repositories"
+grep -Fxq 'omarchy-speedtest' "$work/pacman-args" || fail "a channel-only dependency is not installed"
+grep -Fxq 'aquamarine>=0.16.0-2.3' "$work/pacman-args" || fail "a minimum dependency version was discarded"
+grep -Fxq 'jq' "$work/pacman-args" || fail "check dependencies are not installed"
+grep -Fxq 'arm-only>=2' "$work/pacman-args" || fail "the target architecture's dependency is not installed"
+! grep -Fxq 'x86-only' "$work/pacman-args" || fail "another architecture's dependency was installed"
+rm "$work/pacman-args"
+su() { return 1; }
+if install_build_dependencies "$work" 2>/dev/null; then fail "unreadable package metadata did not stop the build"; fi
+[[ ! -e $work/pacman-args ]] || fail "dependencies were installed after metadata failed"
+echo "ok - local package dependencies use the selected channel and retain version constraints"

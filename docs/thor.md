@@ -75,6 +75,15 @@ detector wrapper and package list are added.
 - **Initcpio hooks:** `raytone-thor-core` carries `fix-initcpio-l4t-modules.sh`
   (installed by the builder) to make the modules above optional for future
   kernel updates.
+- **Clock and the PSEQ RTC:** the L4T `nvvrs-pseq-rtc` module registers as
+  `rtc0` several seconds into boot and sets the system clock from the board RTC
+  (often 1970 when unset), undoing the `/usr/lib/clock-epoch` seed. On the live
+  image gpg then rejects 2026 signing keys ("created in the future") and the
+  installer's per-machine pacman keyring fails. `--thor` GRUB entries pass
+  `module_blacklist=nvvrs-pseq-rtc,nvvrs_pseq_rtc` and the live root ships
+  `/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf`; the target-side blacklist
+  and `/etc/cmdline.d/99-raytone-thor-rtc.conf` come from
+  `raytone-thor-omarchy` 0.1.0-22.
 - **Hardware detection:** the live image's
   `/usr/share/omarchy-iso/omarchy-hw-platform` wrapper returns `aarch64-thor`
   for a device tree naming `nvidia,tegra264` and delegates all other boards to

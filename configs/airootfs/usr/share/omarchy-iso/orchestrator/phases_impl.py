@@ -4075,8 +4075,12 @@ OEM_SETUP_FILES = ("oem.json", "eula.txt")
 
 
 def _stage_oem_bundle(ctx: InstallContext) -> None:
-    if ctx.oem_dir is None or not (ctx.oem_dir / "oem.json").is_file():
+    if ctx.oem_dir is None:
         return
+
+    for name in OEM_SETUP_FILES:
+        if not (ctx.oem_dir / name).is_file():
+            raise RuntimeError(f"this ISO's OEM bundle has no {name}, so first boot would not ask for the agreement")
 
     runtime = ctx.target / "usr/share/omarchy/install/provisioning/oem.sh"
     if not runtime.exists():
@@ -4093,10 +4097,8 @@ def _stage_oem_bundle(ctx: InstallContext) -> None:
     oem_target.mkdir(parents=True)
     oem_target.chmod(0o755)
     for name in OEM_SETUP_FILES:
-        source = ctx.oem_dir / name
-        if source.is_file():
-            shutil.copyfile(source, oem_target / name)
-            (oem_target / name).chmod(0o644)
+        shutil.copyfile(ctx.oem_dir / name, oem_target / name)
+        (oem_target / name).chmod(0o644)
 
 
 # build-iso.sh bundles the build for the CPU the ISO runs on, and only for a
@@ -7004,11 +7006,9 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
 
     # A machine must not ship without the agreement its ISO carries, or with
     # one the build never checked.
-    if ctx.oem_dir is not None and (ctx.oem_dir / "oem.json").is_file():
+    if ctx.oem_dir is not None:
         for name in OEM_SETUP_FILES:
             bundled, laid_down = ctx.oem_dir / name, ctx.target / OEM_TARGET_DIR / name
-            if not bundled.is_file():
-                continue
             if not laid_down.is_file():
                 raise RuntimeError(f"OEM install but {laid_down} is missing")
             if laid_down.read_bytes() != bundled.read_bytes():

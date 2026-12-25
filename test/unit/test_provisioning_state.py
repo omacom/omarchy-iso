@@ -381,8 +381,22 @@ class StageProvisioningStateTest(unittest.TestCase):
         earlier = self.target / "etc/omarchy/oem"
         earlier.mkdir(parents=True)
         (earlier / "eula.txt").write_text("another OEM's terms")
-        phases_impl.stage_provisioning_state(make_ctx(self.target, oem_dir=self.oem_bundle("oem.json")))
-        self.assertEqual([path.name for path in earlier.iterdir()], ["oem.json"])
+        (earlier / "leftover.txt").write_text("another OEM's file")
+        phases_impl.stage_provisioning_state(make_ctx(self.target, oem_dir=self.oem_bundle("oem.json", "eula.txt")))
+        self.assertEqual(sorted(path.name for path in earlier.iterdir()), ["eula.txt", "oem.json"])
+        self.assertEqual((earlier / "eula.txt").read_text(), "eula.txt")
+
+    def test_an_oem_bundle_missing_a_file_stops_the_install(self):
+        # The build requires both; a bundle without one would ship a machine that never asks.
+        self.install_runtime_provisioning_support()
+        (self.target / "usr/share/omarchy/install/provisioning/oem.sh").write_text("")
+        oem = self.oem_bundle("oem.json", "eula.txt")
+        for name in ("oem.json", "eula.txt"):
+            with self.subTest(missing=name):
+                (oem / name).unlink()
+                with self.assertRaisesRegex(RuntimeError, f"OEM bundle has no {name}"):
+                    phases_impl.stage_provisioning_state(make_ctx(self.target, oem_dir=oem))
+                (oem / name).write_text(name)
 
     def test_an_oem_bundle_against_a_runtime_that_cannot_show_it_fails_clearly(self):
         # Without this the machine would ship with no agreement asked, silently.

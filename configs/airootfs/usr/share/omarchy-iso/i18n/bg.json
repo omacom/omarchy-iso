@@ -97,8 +97,6 @@
   "finish.title": "Omarchy е инсталиран",
   "finish.titleWithTime": "Omarchy е инсталиран за %1",
   "finish.reboot": "Рестартирай",
-  "finish.startingTiny": "Стартиране в режим Tiny...",
-  "finish.tinyFailed": "Режимът Tiny не можа да бъде включен. Натисни Enter за нормален рестарт.",
   "finish.removeMedium": "Вече можеш да извадиш инсталационния носител",
   "finish.keepMedium": "Остави инсталационния носител, докато рестартът завърши",
   "finish.fallback": "Инсталацията завърши",

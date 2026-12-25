@@ -97,8 +97,6 @@
   "finish.title": "Omarchy a fost instalat",
   "finish.titleWithTime": "Omarchy a fost instalat în %1",
   "finish.reboot": "Repornește acum",
-  "finish.startingTiny": "Se pornește în modul Tiny...",
-  "finish.tinyFailed": "Nu s-a putut activa modul Tiny. Apasă Enter pentru repornire normală.",
   "finish.removeMedium": "Poți scoate acum mediul de instalare",
   "finish.keepMedium": "Lasă mediul de instalare conectat până se termină repornirea",
   "finish.fallback": "Instalare terminată",

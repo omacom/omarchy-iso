@@ -97,8 +97,6 @@
   "finish.title": "Omarchy terpasang",
   "finish.titleWithTime": "Omarchy terpasang dalam %1",
   "finish.reboot": "Mulai ulang sekarang",
-  "finish.startingTiny": "Memulai dalam mode Tiny...",
-  "finish.tinyFailed": "Tidak dapat mengaktifkan mode Tiny. Tekan Enter untuk mulai ulang.",
   "finish.removeMedium": "Anda sekarang dapat melepas media pemasangan",
   "finish.keepMedium": "Biarkan media pemasangan terpasang sampai mulai ulang selesai",
   "finish.fallback": "Pemasangan selesai",

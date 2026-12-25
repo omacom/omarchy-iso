@@ -97,8 +97,6 @@
   "finish.title": "Omarchy をインストールしました",
   "finish.titleWithTime": "Omarchy をインストールしました（所要時間 %1）",
   "finish.reboot": "今すぐ再起動",
-  "finish.startingTiny": "Tiny モードで起動しています...",
-  "finish.tinyFailed": "Tiny モードを有効にできませんでした。Enter で通常通り再起動します。",
   "finish.removeMedium": "インストールメディアを取り外せます",
   "finish.keepMedium": "再起動が終わるまでインストールメディアを取り外さないでください",
   "finish.fallback": "インストールが完了しました",

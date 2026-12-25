@@ -97,8 +97,6 @@
   "finish.title": "Omarchy įdiegta",
   "finish.titleWithTime": "Omarchy įdiegta per %1",
   "finish.reboot": "Paleisti iš naujo",
-  "finish.startingTiny": "Paleidžiama Tiny režimu...",
-  "finish.tinyFailed": "Nepavyko įjungti Tiny režimo. Paspauskite Enter įprastam paleidimui.",
   "finish.removeMedium": "Dabar galite išimti diegimo laikmeną",
   "finish.keepMedium": "Palikite diegimo laikmeną, kol baigsis paleidimas iš naujo",
   "finish.fallback": "Diegimas baigtas",

@@ -97,8 +97,6 @@
   "finish.title": "Na-install ang Omarchy",
   "finish.titleWithTime": "Na-install ang Omarchy sa loob ng %1",
   "finish.reboot": "I-reboot Ngayon",
-  "finish.startingTiny": "Nagsisimula sa Tiny mode...",
-  "finish.tinyFailed": "Hindi ma-enable ang Tiny mode. Pindutin ang Enter upang mag-reboot.",
   "finish.removeMedium": "Maaari mo nang tanggalin ang install medium",
   "finish.keepMedium": "Huwag munang tanggalin ang install medium hanggang matapos ang reboot",
   "finish.fallback": "Tapos na ang installation",

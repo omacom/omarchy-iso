@@ -556,34 +556,19 @@ finish_button() {
   local cols label pad
   cols="$(term_cols)"
   label="$(t finish.reboot)"
-  # Two spaces of padding either side, matching the button width.
   pad=$(( (cols - $(display_width "$label") - 4) / 2 ))
   (( pad < 0 )) && pad=0
   printf '%s%d;1H%s%*s\033[30;42m  %s  %s' \
     "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" "$pad" '' "$label" "$RESET"
 }
 
-render_starting_tiny() {
-  local cols text pad
+finish_note() {
+  local offset=$1 color=$2 text=$3 cols pad
   cols="$(term_cols)"
-  text="$(t finish.startingTiny)"
   pad=$(( (cols - $(display_width "$text")) / 2 ))
   (( pad < 0 )) && pad=0
   printf '%s%d;1H%s%*s%s%s%s' \
-    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" \
-    "$pad" '' "$DIM" "$text" "$RESET"
-}
-
-render_tiny_failed() {
-  local cols text pad
-  cols="$(term_cols)"
-  text="$(t finish.tinyFailed)"
-  pad=$(( (cols - $(display_width "$text")) / 2 ))
-  (( pad < 0 )) && pad=0
-  finish_button
-  printf '%s%d;1H%s%*s%s%s%s' \
-    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 7))" "$CLEAR_LINE" \
-    "$pad" '' "$RED" "$text" "$RESET"
+    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + offset))" "$CLEAR_LINE" "$pad" '' "$color" "$text" "$RESET"
 }
 
 render_finish() {
@@ -675,56 +660,34 @@ render_finish() {
 TARGET_RELEASED=yes
 TINY_AVAILABLE=no
 TINY_ENABLE_SLEEP_LOCK=no
-TINY_USER_HOME=""
-TINY_UID=""
-TINY_GID=""
-TINY_HOME_SOURCE=""
-TINY_HOME_FSTYPE=""
-TINY_HOME_SUBVOL=""
-TINY_HOME_REL=""
-TINY_LUKS_DEV=""
-TINY_LUKS_KEY=""
+TINY_USER_HOME="" TINY_UID="" TINY_GID=""
+TINY_HOME_SOURCE="" TINY_HOME_FSTYPE="" TINY_HOME_SUBVOL="" TINY_HOME_REL=""
+TINY_LUKS_DEV="" TINY_LUKS_KEY=""
 REBOOT_CHOICE="full"
 
-# Collect everything needed to arm Tiny mode (~/.local/state/omarchy/tiny) if
-# the user presses T on the finish screen, before release_target unmounts the
-# target and closes LUKS. On a TPM2-enrolled install, omarchy-luks-tpm2 retired
-# the bare passphrase slot and staged a plain recovery key in the user's state
-# directory; keep that key in memory so reopening LUKS needs no TPM2 plugins.
+# Capture what arm_tiny_mode needs before release_target unmounts /mnt and
+# closes LUKS. On TPM2-enrolled installs, omarchy-luks-tpm2 retired the bare
+# passphrase slot and staged a plain recovery key in the user's state dir.
 probe_tiny_target() {
-  local target creds config username passwd_line uid gid home full_home
-  local mnt_info source_raw fstype options mount_target subvol rel mapper dm_uuid luks_dev rk_file
+  local target creds username passwd_line uid gid home full_home
+  local mnt_info source_raw fstype options mount_target subvol rel mapper luks_dev rk_file
 
-  TINY_AVAILABLE=no
-  TINY_ENABLE_SLEEP_LOCK=no
-  TINY_USER_HOME=""
-  TINY_UID=""
-  TINY_GID=""
-  TINY_HOME_SOURCE=""
-  TINY_HOME_FSTYPE=""
-  TINY_HOME_SUBVOL=""
-  TINY_HOME_REL=""
-  TINY_LUKS_DEV=""
-  TINY_LUKS_KEY=""
+  TINY_AVAILABLE=no TINY_ENABLE_SLEEP_LOCK=no TINY_LUKS_DEV="" TINY_LUKS_KEY=""
 
   target=$(jq -r '.target // "/mnt"' "$STATE_FILE" 2>/dev/null) || target=/mnt
-  [[ -n $target ]] || target=/mnt
-  target=${target%/}
-  [[ -n $target ]] || target=/
+  target=${target%/}; target=${target:-/}
   mountpoint -q "$target" 2>/dev/null || return 0
 
-  # Only offer Tiny when the installed runtime ships omarchy-system-tiny as a
-  # real file inside $target: never follow an absolute symlink onto the live ISO.
+  # Require a real executable inside $target (never follow a symlink to the live ISO).
   if ! { [[ ! -L $target/usr/bin/omarchy-system-tiny && -f $target/usr/bin/omarchy-system-tiny && -x $target/usr/bin/omarchy-system-tiny ]]; } &&
      ! { [[ ! -L $target/usr/share/omarchy/bin/omarchy-system-tiny && -f $target/usr/share/omarchy/bin/omarchy-system-tiny && -x $target/usr/share/omarchy/bin/omarchy-system-tiny ]]; }; then
     return 0
   fi
 
   creds="${OMARCHY_INSTALL_CREDS:-/root/user_credentials.json}"
-  config="${OMARCHY_INSTALL_CONFIG:-/root/user_configuration.json}"
-  [[ -r $creds ]] || return 0
+  [[ -r $creds && -r $target/etc/passwd ]] || return 0
   username=$(jq -r '.users[0].username // empty' "$creds" 2>/dev/null) || return 0
-  [[ -n $username && -r $target/etc/passwd ]] || return 0
+  [[ -n $username ]] || return 0
 
   passwd_line=$(awk -F: -v u="$username" '$1 == u { print $3 "\t" $4 "\t" $6; exit }' "$target/etc/passwd" 2>/dev/null) || return 0
   IFS=$'\t' read -r uid gid home <<<"$passwd_line"
@@ -747,20 +710,14 @@ probe_tiny_target() {
 
   subvol=""
   if [[ ,$options, == *,subvol=* ]]; then
-    subvol=${options#*subvol=}
-    subvol=${subvol%%,*}
-    subvol=${subvol#/}
+    subvol=${options#*subvol=}; subvol=${subvol%%,*}; subvol=${subvol#/}
   fi
 
   TINY_HOME_SOURCE=${source_raw%%[*}
   if [[ $TINY_HOME_SOURCE == /dev/mapper/* ]]; then
     mapper=${TINY_HOME_SOURCE#/dev/mapper/}
-    dm_uuid=$(dmsetup info -c --noheadings -o uuid "$mapper" 2>/dev/null || true)
-    if [[ $dm_uuid == CRYPT-* ]]; then
+    if [[ $(dmsetup info -c --noheadings -o uuid "$mapper" 2>/dev/null || true) == CRYPT-* ]]; then
       luks_dev=$(cryptsetup status "$mapper" 2>/dev/null | awk '$1 == "device:" { print $2; exit }' || true)
-      if [[ -z $luks_dev ]]; then
-        luks_dev=$(lsblk -nsrpo NAME,FSTYPE "$TINY_HOME_SOURCE" 2>/dev/null | awk '$2 == "crypto_LUKS" { print $1; exit }' || true)
-      fi
       [[ -n $luks_dev ]] || return 0
       rk_file="$full_home/.local/state/omarchy/disk-recovery-key"
       if [[ -f $target/var/lib/omarchy/tpm2 ]]; then
@@ -768,25 +725,17 @@ probe_tiny_target() {
         IFS= read -r TINY_LUKS_KEY <"$rk_file" || true
       else
         TINY_LUKS_KEY=$(jq -r '.encryption_password // empty' "$creds" 2>/dev/null || true)
-        if [[ -z $TINY_LUKS_KEY && -r $config ]]; then
-          TINY_LUKS_KEY=$(jq -r '.disk_config.disk_encryption.encryption_password // empty' "$config" 2>/dev/null || true)
-        fi
       fi
       [[ -n $TINY_LUKS_KEY ]] || return 0
       TINY_LUKS_DEV=$luks_dev
     fi
   fi
 
-  if [[ ! -L $target/usr/lib/systemd/user/omarchy-sleep-lock.service && -f $target/usr/lib/systemd/user/omarchy-sleep-lock.service ]]; then
+  [[ ! -L $target/usr/lib/systemd/user/omarchy-sleep-lock.service && -f $target/usr/lib/systemd/user/omarchy-sleep-lock.service ]] &&
     TINY_ENABLE_SLEEP_LOCK=yes
-  fi
 
-  TINY_USER_HOME=$full_home
-  TINY_UID=$uid
-  TINY_GID=$gid
-  TINY_HOME_FSTYPE=$fstype
-  TINY_HOME_SUBVOL=$subvol
-  TINY_HOME_REL=$rel
+  TINY_USER_HOME=$full_home TINY_UID=$uid TINY_GID=$gid
+  TINY_HOME_FSTYPE=$fstype TINY_HOME_SUBVOL=$subvol TINY_HOME_REL=$rel
   TINY_AVAILABLE=yes
 }
 
@@ -798,8 +747,7 @@ ensure_owned_dir() {
     dir="$dir/$part"
     if [[ ! -d $dir ]]; then
       [[ ! -e $dir && ! -L $dir ]] || return 1
-      mkdir "$dir" || return 1
-      chown "$uid:$gid" "$dir" || return 1
+      mkdir "$dir" && chown "$uid:$gid" "$dir" || return 1
     elif [[ -L $dir ]]; then
       return 1
     fi
@@ -807,23 +755,17 @@ ensure_owned_dir() {
 }
 
 write_tiny_marker() {
-  local user_home=$1 uid=$2 gid=$3
-  local marker want_dir want_link
+  local user_home=$1 uid=$2 gid=$3 marker want_link
   ensure_owned_dir "$user_home" "$uid" "$gid" .local state omarchy || return 1
   marker="$user_home/.local/state/omarchy/tiny"
-  [[ ! -L $marker ]] || return 1
-  : >"$marker" || return 1
-  chown "$uid:$gid" "$marker" || return 1
+  [[ ! -L $marker ]] && : >"$marker" && chown "$uid:$gid" "$marker" || return 1
 
-  # Tiny skips first-run autostart (enable-user-units.sh), so enable
-  # omarchy-sleep-lock.service directly to ensure suspend signs out on first boot.
+  # Tiny skips first-run autostart, so enable omarchy-sleep-lock directly.
   if [[ $TINY_ENABLE_SLEEP_LOCK == yes ]]; then
     ensure_owned_dir "$user_home" "$uid" "$gid" .config systemd user graphical-session.target.wants || return 1
-    want_dir="$user_home/.config/systemd/user/graphical-session.target.wants"
-    want_link="$want_dir/omarchy-sleep-lock.service"
+    want_link="$user_home/.config/systemd/user/graphical-session.target.wants/omarchy-sleep-lock.service"
     if [[ ! -e $want_link && ! -L $want_link ]]; then
-      ln -s /usr/lib/systemd/user/omarchy-sleep-lock.service "$want_link" || return 1
-      chown -h "$uid:$gid" "$want_link" || return 1
+      ln -s /usr/lib/systemd/user/omarchy-sleep-lock.service "$want_link" && chown -h "$uid:$gid" "$want_link" || return 1
     fi
   fi
 }
@@ -831,72 +773,43 @@ write_tiny_marker() {
 arm_tiny_mode() {
   [[ $TINY_AVAILABLE == yes ]] || return 1
 
-  # If release_target failed, the target is still mounted; write directly.
   if [[ $TARGET_RELEASED != yes && -d $TINY_USER_HOME ]]; then
-    if write_tiny_marker "$TINY_USER_HOME" "$TINY_UID" "$TINY_GID"; then
-      sync
-      dashboard_log "tiny: armed in still-mounted target ($TINY_USER_HOME)"
-      return 0
-    fi
-    dashboard_log "tiny: failed to write marker in still-mounted target ($TINY_USER_HOME)"
+    write_tiny_marker "$TINY_USER_HOME" "$TINY_UID" "$TINY_GID" && sync && return 0
+    dashboard_log "tiny: failed to write marker in $TINY_USER_HOME"
     return 1
   fi
 
-  local mapper="omarchy-tiny-arm"
-  local mount_dir="${OMARCHY_TINY_MOUNT_DIR:-/run/omarchy-tiny-arm}"
-  local dev="$TINY_HOME_SOURCE"
-  local opened=0 mounted=0 rc=0 user_home
-  local -a mount_opts=(rw)
-  [[ -n $TINY_HOME_SUBVOL ]] && mount_opts+=("subvol=$TINY_HOME_SUBVOL")
+  local mapper="omarchy-tiny-arm" mount_dir="${OMARCHY_TINY_MOUNT_DIR:-/run/omarchy-tiny-arm}"
+  local dev="$TINY_HOME_SOURCE" opened=0 mounted=0 rc=0 user_home
+  local mount_opts="rw${TINY_HOME_SUBVOL:+,subvol=$TINY_HOME_SUBVOL}"
 
   if [[ -n $TINY_LUKS_DEV ]]; then
-    if [[ $TARGET_RELEASED != yes && -b $TINY_HOME_SOURCE ]]; then
-      # Unmount succeeded but cryptsetup close failed: reuse the still-open mapper.
-      dev="$TINY_HOME_SOURCE"
-    elif printf '%s' "$TINY_LUKS_KEY" | DM_DISABLE_UDEV=1 cryptsetup open --disable-external-tokens --key-file - "$TINY_LUKS_DEV" "$mapper" >>"$LOG_FILE" 2>&1; then
-      # DM_DISABLE_UDEV=1 lets libdevmapper manage /dev/mapper/$mapper directly
-      # without waiting on udev workers or rule helpers that may live on an
-      # already-removed install medium.
-      opened=1
-      dev="/dev/mapper/$mapper"
+    # DM_DISABLE_UDEV=1 avoids waiting on udev workers/helpers after USB removal.
+    if printf '%s' "$TINY_LUKS_KEY" | DM_DISABLE_UDEV=1 cryptsetup open --disable-external-tokens --key-file - "$TINY_LUKS_DEV" "$mapper" >>"$LOG_FILE" 2>&1; then
+      opened=1 dev="/dev/mapper/$mapper"
     else
       dashboard_log "tiny: could not reopen LUKS device $TINY_LUKS_DEV"
       return 1
     fi
   fi
 
-  if mkdir -p "$mount_dir" && mount -t "$TINY_HOME_FSTYPE" -o "$(IFS=,; printf '%s' "${mount_opts[*]}")" "$dev" "$mount_dir" >>"$LOG_FILE" 2>&1; then
+  if mkdir -p "$mount_dir" && mount -t "$TINY_HOME_FSTYPE" -o "$mount_opts" "$dev" "$mount_dir" >>"$LOG_FILE" 2>&1; then
     mounted=1
-    user_home="$mount_dir"
-    [[ -n $TINY_HOME_REL ]] && user_home="$mount_dir/$TINY_HOME_REL"
-    if ! write_tiny_marker "$user_home" "$TINY_UID" "$TINY_GID"; then
-      dashboard_log "tiny: failed to write marker under $user_home"
-      rc=1
-    fi
+    user_home="${mount_dir}${TINY_HOME_REL:+/$TINY_HOME_REL}"
+    write_tiny_marker "$user_home" "$TINY_UID" "$TINY_GID" || { dashboard_log "tiny: failed to write marker under $user_home"; rc=1; }
   else
     dashboard_log "tiny: could not mount $dev ($TINY_HOME_FSTYPE)"
     rc=1
   fi
 
-  # Do not flip TARGET_RELEASED=no on cleanup failure: if the finish screen
-  # already invited the user to remove the install medium, reboot_now must stay
-  # on the medium-free -ff path rather than starting stop jobs that read the USB.
+  # Keep TARGET_RELEASED=yes on cleanup failure so reboot_now never starts stop
+  # jobs that read an already-removed install medium.
   sync
-  if (( mounted )); then
-    if ! umount "$mount_dir" >>"$LOG_FILE" 2>&1; then
-      dashboard_log "tiny: could not unmount $mount_dir"
-      rc=1
-    fi
-  fi
+  (( mounted )) && { umount "$mount_dir" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not unmount $mount_dir"; rc=1; }; }
   rmdir "$mount_dir" 2>/dev/null || true
-  if (( opened )); then
-    if ! DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1; then
-      dashboard_log "tiny: could not close mapper $mapper"
-      rc=1
-    fi
-  fi
+  (( opened )) && { DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not close mapper $mapper"; rc=1; }; }
   sync
-  (( rc == 0 )) && dashboard_log "tiny: armed Tiny mode for first boot"
+  (( rc == 0 )) && dashboard_log "tiny: armed Tiny mode"
   return "$rc"
 }
 
@@ -1395,11 +1308,11 @@ fi
 
 while reboot_prompt; do
   if [[ $REBOOT_CHOICE == tiny ]]; then
-    render_starting_tiny >"$TTY_PATH" 2>/dev/null || true
+    finish_note 5 "$DIM" "Starting in Tiny mode..." >"$TTY_PATH" 2>/dev/null || true
     if ! arm_tiny_mode; then
       TINY_LUKS_KEY=""
       TINY_AVAILABLE=no
-      render_tiny_failed >"$TTY_PATH" 2>/dev/null || true
+      { finish_button; finish_note 7 "$RED" "Could not enable Tiny mode. Press Return to reboot."; } >"$TTY_PATH" 2>/dev/null || true
       continue
     fi
     TINY_LUKS_KEY=""

@@ -97,6 +97,8 @@
   "finish.title": "Omarchy geïnstalleerd",
   "finish.titleWithTime": "Omarchy geïnstalleerd in %1",
   "finish.reboot": "Nu herstarten",
+  "finish.tiny": "...of druk op T om in Tiny-modus te starten",
+  "finish.startingTiny": "Starten in Tiny-modus...",
   "finish.removeMedium": "Je kunt het installatiemedium nu verwijderen",
   "finish.keepMedium": "Laat het installatiemedium zitten tot het herstarten klaar is",
   "finish.fallback": "Installatie voltooid",

@@ -97,6 +97,8 @@
   "finish.title": "Omarchy oʻrnatildi",
   "finish.titleWithTime": "Omarchy %1 da oʻrnatildi",
   "finish.reboot": "Qayta ishga tushirish",
+  "finish.tiny": "...yoki Tiny rejimida boshlash uchun T ni bosing",
+  "finish.startingTiny": "Tiny rejimida ishga tushirilmoqda...",
   "finish.removeMedium": "Endi oʻrnatish vositasini chiqarib olishingiz mumkin",
   "finish.keepMedium": "Qayta ishga tushirish tugaguncha oʻrnatish vositasini qoldiring",
   "finish.fallback": "Oʻrnatish tugadi",

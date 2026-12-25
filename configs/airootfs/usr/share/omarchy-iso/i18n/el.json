@@ -97,6 +97,8 @@
   "finish.title": "Το Omarchy εγκαταστάθηκε",
   "finish.titleWithTime": "Το Omarchy εγκαταστάθηκε σε %1",
   "finish.reboot": "Επανεκκίνηση",
+  "finish.tiny": "...ή πάτα T για εκκίνηση σε λειτουργία Tiny",
+  "finish.startingTiny": "Εκκίνηση σε λειτουργία Tiny...",
   "finish.removeMedium": "Μπορείς τώρα να αφαιρέσεις το μέσο εγκατάστασης",
   "finish.keepMedium": "Άφησε το μέσο εγκατάστασης μέχρι να ολοκληρωθεί η επανεκκίνηση",
   "finish.fallback": "Η εγκατάσταση ολοκληρώθηκε",

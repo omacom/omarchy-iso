@@ -97,6 +97,8 @@
   "finish.title": "Zainstalowano Omarchy",
   "finish.titleWithTime": "Zainstalowano Omarchy w %1",
   "finish.reboot": "Uruchom ponownie",
+  "finish.tiny": "...lub naciśnij T, aby uruchomić w trybie Tiny",
+  "finish.startingTiny": "Uruchamianie w trybie Tiny...",
   "finish.removeMedium": "Możesz teraz wyjąć nośnik instalacyjny",
   "finish.keepMedium": "Pozostaw nośnik instalacyjny do zakończenia ponownego uruchomienia",
   "finish.fallback": "Instalacja zakończona",

@@ -1315,11 +1315,11 @@ fi
 
 while reboot_prompt; do
   if [[ $REBOOT_CHOICE == tiny ]]; then
-    finish_note 5 "$DIM" "Starting in Tiny mode..." >"$TTY_PATH" 2>/dev/null || true
+    finish_note 5 "$DIM" "$(t finish.startingTiny)" >"$TTY_PATH" 2>/dev/null || true
     if ! arm_tiny_mode; then
       TINY_LUKS_KEY=""
       TINY_AVAILABLE=no
-      { finish_button; finish_note 7 "$RED" "Could not enable Tiny mode. Press Return to reboot."; } >"$TTY_PATH" 2>/dev/null || true
+      { finish_button; finish_note 7 "$RED" "$(t finish.tinyFailed)"; } >"$TTY_PATH" 2>/dev/null || true
       continue
     fi
     TINY_LUKS_KEY=""

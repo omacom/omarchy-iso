@@ -76,6 +76,8 @@ Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `
 
 Despite the folder name, the first argument is the Omarchy runtime checkout (commands, configs, themes, shell, migrations); the installer itself lives in this repository.
 
+Use `--stable-from-rc` to build a final ISO before promotion. The build uses rc packages and Arch mirrors, and the installed machine follows stable. Until promotion, machines installed from it see the previous stable release on their first update. Other builds install onto their build channel.
+
 ### Preset ISOs
 
 `--preset <code>` builds `omarchy-<code>-*.iso` from `presets/<code>.json` (ISO 3166-1 alpha-2 code) to pre-answer installer questions. Each key is optional:
@@ -176,6 +178,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 - **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync` and `omarchy.db`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
+- **Build before promotion** with `./bin/omarchy-iso-release --stable-from-rc VERSION`. This local command checks that rc serves both `omarchy` and `omarchy-settings` at `VERSION` before building. It keeps the final filename (for example, `omarchy-4.5.0-x86.iso`). It signs and uploads immediately to a public URL. It rejects `--no-make` because it cannot verify the packages in an existing image.
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
 - **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig`, `.sha256`, and optional `.buildinfo` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
 

@@ -10,6 +10,8 @@ SNAPDRAGON=""
 CIX=""
 N1X_DEV_SSH_KEY=""
 PACKAGE_DIR=""
+# Set only by --stable-from-rc; every other build installs its own channel.
+OMARCHY_INSTALL_CHANNEL=""
 OEM_CONFIG=""
 OEM_SCRIPTS=()
 OEM_BUNDLE_DIR=""
@@ -155,6 +157,20 @@ while [[ $# -gt 0 ]]; do
     OMARCHY_MIRROR=rc
     shift
     ;;
+  --stable-from-rc)
+    # A final release's ISO, built before rc is promoted to stable: rc's
+    # packages and Arch mirror, installed onto the stable channel. Ship holds
+    # the promotion until stable's Arch mirror serves rc's snapshot, and the
+    # promotion copies rc's packages to stable as they are, so once it has run
+    # stable serves what this ISO carries.
+    OMARCHY_ISO_REF=release
+    OMARCHY_MIRROR=rc
+    OMARCHY_INSTALL_CHANNEL=stable
+    # Build the same package pair that omarchy-iso-release checks on rc.
+    OMARCHY_RUNTIME_PACKAGE=omarchy
+    OMARCHY_SETTINGS_PACKAGE=omarchy-settings
+    shift
+    ;;
   # The release rehearsal: --local-source holds omarchy-pkgs with omarchy and
   # omarchy-settings pinned the way a release is (test/rehearsal-pins). Those
   # two are built from it, under their release names, and omarchy-boot-systemd
@@ -166,12 +182,23 @@ while [[ $# -gt 0 ]]; do
     ;;
   *)
     echo "Unknown option: $1"
-    echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
-    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
+    echo "Usage: $0 [--oem [--oem-config FILE] [--oem-script FILE]...] [--preset CODE] [--no-cache] [--keep-pkg-cache] [--no-boot-offer] [--debug] [--fast] [--edge] [--dev|--rc|--stable-from-rc] [--local-source <omarchy-checkout> <pkgs-checkout> [--rehearsal]]"
+    echo "       $0 --arch aarch64|--snapdragon|--cix [--fast] [--edge|--rc|--stable-from-rc] [--package-dir DIR] [--dev-ssh <pubkey>] [--local-source <omarchy-checkout> <pkgs-checkout>] [...]"
     exit 1
     ;;
   esac
 done
+
+# --stable-from-rc names the build channel and the install channel together, so
+# a flag that moves the build to another channel, or puts anything but rc's
+# published packages into it, would leave an ISO that installs stable from
+# packages stable will never serve. A local source keeps its mounts whichever
+# order the flags come in, so it is checked on its own.
+if [[ -n $OMARCHY_INSTALL_CHANNEL ]] &&
+  [[ $OMARCHY_ISO_REF != release || $OMARCHY_MIRROR != rc || -n $LOCAL_OMARCHY_PATH || -n $PACKAGE_DIR || -n $N1X_DEV_SSH_KEY ]]; then
+  echo "Error: --stable-from-rc builds a release from rc's packages, so it can't be combined with --edge, --dev, --rc, --quattro, --local-source, --package-dir or --dev-ssh" >&2
+  exit 1
+fi
 
 if [[ -n $SNAPDRAGON && $OMARCHY_ARCH != aarch64 ]]; then
   echo "Error: --snapdragon builds an aarch64 image" >&2
@@ -336,6 +363,9 @@ mkdir -p "$BUILD_RELEASE_PATH"
 
 OMARCHY_ISO_REF="${OMARCHY_ISO_REF:-quattro}"
 OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
+# The channel the installed machine follows. It is the build channel unless
+# --stable-from-rc says otherwise.
+OMARCHY_INSTALL_CHANNEL="${OMARCHY_INSTALL_CHANNEL:-$OMARCHY_MIRROR}"
 
 DOCKER_ARGS=(
   --rm
@@ -344,6 +374,7 @@ DOCKER_ARGS=(
   -e "LC_ALL=C.UTF-8"
   -e "OMARCHY_ISO_REF=$OMARCHY_ISO_REF"
   -e "OMARCHY_MIRROR=$OMARCHY_MIRROR"
+  -e "OMARCHY_INSTALL_CHANNEL=$OMARCHY_INSTALL_CHANNEL"
   -e "OMARCHY_OEM_INSTALL=${OMARCHY_OEM_INSTALL:-}"
   -e "OMARCHY_PRESET=$PRESET"
   -e "OMARCHY_INSTALL_DEBUG=${OMARCHY_INSTALL_DEBUG:-}"

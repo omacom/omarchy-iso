@@ -1,0 +1,8 @@
+# mkinitcpio preset for the live linux-omarchy-cix kernel.
+
+PRESETS=('archiso')
+
+ALL_kver='/boot/vmlinuz-linux-omarchy-cix'
+archiso_config='/etc/mkinitcpio.conf.d/archiso.conf'
+
+archiso_image='/boot/initramfs-linux-omarchy-cix.img'

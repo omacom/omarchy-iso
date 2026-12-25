@@ -66,7 +66,7 @@ cleanup() {
 trap cleanup EXIT
 
 tarball="$work/ventoy-$VENTOY_VERSION-linux.tar.gz"
-curl -fsSL --retry 3 -o "$tarball" \
+curl -fsSL --retry 3 --retry-all-errors -o "$tarball" \
   "https://github.com/ventoy/Ventoy/releases/download/v$VENTOY_VERSION/ventoy-$VENTOY_VERSION-linux.tar.gz"
 echo "$VENTOY_SHA256  $tarball" | sha256sum -c --quiet -
 tar -xzf "$tarball" -C "$work"

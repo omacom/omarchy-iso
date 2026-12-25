@@ -43,13 +43,25 @@ printf 'upload %s\n' "$*" >>"$TEST_LOG"
 STUB
 
 # Log one argument per field rather than "$*": the point of several cases below
-# is that a path survives as a single argument, which "$*" cannot show.
+# is that a path survives as a single argument, which "$*" cannot show. The
+# uploader names each file through --files-from, so the stub logs the name in
+# the list in place of the list's path.
 cat >"$work/stubs/rclone" <<'STUB'
 #!/bin/bash
+args=()
+while (($#)); do
+  if [[ $1 == --files-from ]]; then
+    args+=("--files-from=$(<"$2")")
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
 printf 'rclone'
-printf '|%s' "$@"
+printf '|%s' "${args[@]}"
 printf '\n'
-[[ -n ${RCLONE_FAIL_ON:-} && $* == *"$RCLONE_FAIL_ON"* ]] && exit 1
+[[ -n ${RCLONE_FAIL_ON:-} && ${args[*]} == *"$RCLONE_FAIL_ON"* ]] && exit 1
 exit 0
 STUB
 
@@ -129,7 +141,7 @@ printf 'checksum\n' >"$upload_iso.sha256"
 run_upload "$upload_iso"
 
 for suffix in "" ".sig" ".sha256"; do
-  grep -qxF "rclone|copy|$upload_iso$suffix|Omarchy:omarchy/|-P" "$work/rclone-log" ||
+  grep -qF "rclone|copy|$work/release builds|Omarchy:omarchy/|-P|--files-from=omarchy-9.9.9.iso$suffix|" "$work/rclone-log" ||
     fail "upload ships the ISO, its signature and its checksum, path spaces intact" \
       "$(cat "$work/rclone-log")"
 done
@@ -141,7 +153,7 @@ run_upload "$upload_iso"
 if grep -qF ".sig" "$work/rclone-log"; then
   fail "upload skips a sidecar that is not there" "$(cat "$work/rclone-log")"
 fi
-grep -qF "$upload_iso.sha256" "$work/rclone-log" ||
+grep -qF -- "--files-from=omarchy-9.9.9.iso.sha256|" "$work/rclone-log" ||
   fail "upload still ships the checksum without a signature" "$(cat "$work/rclone-log")"
 pass "upload skips a sidecar that is not there"
 
@@ -154,7 +166,7 @@ upload_status=$?
 set -e
 (( upload_status != 0 )) ||
   fail "a failed sidecar copy fails the upload" "$(cat "$work/rclone-log")"
-grep -qF "$upload_iso.sha256" "$work/rclone-log" ||
+grep -qF -- "--files-from=omarchy-9.9.9.iso.sha256|" "$work/rclone-log" ||
   fail "a failed sidecar copy still attempts the rest" "$(cat "$work/rclone-log")"
 pass "a failed sidecar copy fails the upload without skipping the rest"
 
@@ -173,3 +185,47 @@ run_upload "$upload_iso"
 grep -qF "nobody can verify" "$work/upload-err" ||
   fail "upload warns when there is no checksum to publish" "$(cat "$work/upload-err")"
 pass "upload warns when there is no checksum to publish"
+
+# Buildinfo sidecar: copy when sha256 matches, remove stale copy when absent,
+# and refuse a mismatched buildinfo instead of publishing wrong metadata.
+bi_iso="$sandbox/release/omarchy-2099.01.03-x86_64-quattro.iso"
+rm -f "$sandbox/release"/omarchy-2099.*.iso "$sandbox/release"/omarchy-2099.*.iso.buildinfo
+printf 'reproducible iso bytes\n' >"$bi_iso"
+bi_sha=$(sha256sum "$bi_iso" | cut -d " " -f 1)
+printf 'commit=deadbeef\nchannel=stable\narch=x86_64\nsource_date_epoch=1796222567\nsha256=%s\n' "$bi_sha" >"$bi_iso.buildinfo"
+
+PATH="$work/stubs:$PATH" "$sandbox/bin/omarchy-iso-release" --no-make 9.9.10 >/dev/null
+rel_bi="$sandbox/release/omarchy-9.9.10-x86.iso.buildinfo"
+[[ -f $rel_bi ]] || fail "release copies matching buildinfo beside the release ISO" "missing: $rel_bi"
+cmp -s "$bi_iso.buildinfo" "$rel_bi" || fail "copied buildinfo differs from source"
+pass "release copies matching buildinfo beside the release ISO"
+
+# When the source ISO has no buildinfo, any stale release buildinfo is removed.
+rm "$bi_iso.buildinfo"
+PATH="$work/stubs:$PATH" "$sandbox/bin/omarchy-iso-release" --no-make 9.9.10 >/dev/null
+[[ ! -e $rel_bi ]] || fail "release removes stale buildinfo when source has none"
+pass "release removes stale buildinfo when source has none"
+
+# A mismatched or duplicate-digest buildinfo stops the release before uploading.
+cat >"$work/stubs/omarchy-iso-upload" <<UPLOAD_STUB
+#!/bin/bash
+printf '%s\n' "\$*" >>"$work/upload-calls"
+UPLOAD_STUB
+chmod +x "$work/stubs/omarchy-iso-upload"
+: >"$work/upload-calls"
+
+for bad_bi in   "commit=deadbeef"$'\n'"sha256=0000000000000000000000000000000000000000000000000000000000000000"$'\n'   "commit=deadbeef"$'\n'"sha256=$bi_sha"$'\n'"sha256=0000000000000000000000000000000000000000000000000000000000000000"$'\n'; do
+  printf '%s' "$bad_bi" >"$bi_iso.buildinfo"
+  set +e
+  PATH="$work/stubs:$PATH" "$sandbox/bin/omarchy-iso-release" --no-make 9.9.11 >/dev/null 2>"$work/bi-err"
+  bi_status=$?
+  set -e
+  (( bi_status != 0 )) || fail "release refuses invalid/mismatched buildinfo"
+  grep -qF "does not match" "$work/bi-err" ||
+    fail "refused buildinfo did not report digest mismatch" "$(cat "$work/bi-err")"
+  [[ ! -e "$sandbox/release/omarchy-9.9.11-x86.iso.buildinfo" ]] ||
+    fail "refused buildinfo must not be copied to the release path"
+  [[ ! -s "$work/upload-calls" ]] ||
+    fail "refused buildinfo must stop before omarchy-iso-upload runs" "$(cat "$work/upload-calls")"
+done
+pass "release refuses mismatched or duplicate-digest buildinfo before upload"

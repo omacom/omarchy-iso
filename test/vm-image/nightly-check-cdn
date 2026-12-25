@@ -11,7 +11,8 @@
 # in the checksum. So a failed fetch is fetched again whole, and a pass that
 # needed it warns on the run's page. A file that arrives with other bytes fails
 # at once: every version has paths of its own, so no cache holds older bytes
-# for them. A transfer that stalls fails too, after a minute below 1 KiB/s,
+# for them. Each attempt is bounded to a 30 s connect timeout, 10 minutes total,
+# and a minute below 1 KiB/s, so a slow or hung transfer fails and retries
 # instead of holding the job until its timeout.
 set -euo pipefail
 dir=$1
@@ -29,7 +30,7 @@ retried=()
 while read -r file; do
   want=$(sha256sum "$dir/$file" | cut -d" " -f1)
   for (( attempt = 1; ; attempt++ )); do
-    if got=$(curl -fsSL --speed-limit 1024 --speed-time 60 "$site/$file" | sha256sum | cut -d" " -f1); then
+    if got=$(curl -fsSL --connect-timeout 30 --max-time 600 --speed-limit 1024 --speed-time 60 "$site/$file" | sha256sum | cut -d" " -f1); then
       break
     fi
     if (( attempt == attempts )); then

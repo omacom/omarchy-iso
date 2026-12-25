@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# bin/omarchy-iso-make's OEM bundle flags, as far as the check that runs before
+# bin/omarchy-iso-make's OEM bundle flag, as far as the check that runs before
 # anything is built: a bundle that is refused stops the command there.
 
 set -euo pipefail
@@ -31,9 +31,9 @@ grep -q '"name" is required' "$work/err" || fail "a config named like an option 
 printf '{"name": "Acme"}' >brand.json
 ! bash "$make" --oem-config brand.json 2>"$work/err" || fail "an OEM config was accepted without --oem"
 grep -q -- "add --oem" "$work/err" || fail "an OEM config without --oem was refused without saying why: $(cat "$work/err")"
-printf 'if true; then\n' >broken.sh
-! bash "$make" --oem-script broken.sh --oem 2>"$work/err" || fail "a script that does not parse was accepted"
-grep -q "not a bash script that parses" "$work/err" || fail "a script that does not parse was not named: $(cat "$work/err")"
+
+! bash "$make" --preset xx 2>"$work/err" || fail "a preset with no file was accepted"
+grep -q "no preset xx; the presets are: cn" "$work/err" || fail "an unknown preset was refused without naming the presets: $(cat "$work/err")"
 
 [[ ! -e $work/reached ]] || fail "a refused bundle got as far as: $(cat "$work/reached")"
 

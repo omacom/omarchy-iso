@@ -20,7 +20,7 @@ comment: Omarchy
   protocol: linux
   module_path: boot():/machine/7.2/initramfs#abcd
   path: boot():/machine/7.2/vmlinuz#abcd
-  cmdline: root=UUID=test rw
+  cmdline: cryptdevice=UUID=test:root root=UUID=test rw
 """
 SNAPSHOTS = """
      //Snapshots
@@ -40,10 +40,10 @@ class BootValidationTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.ctx = types.SimpleNamespace(
             target=self.root, omarchy_install={"storage": {"kernel": "linux-aarch64"}},
-            user_configuration={}, encrypt=False, is_protected=False, defer_provisioning=False,
+            user_configuration={}, is_protected=False, defer_provisioning=False,
         )
         self.write("boot/limine.conf", LINUX_ENTRY)
-        self.write("etc/kernel/cmdline", "root=UUID=test rw\n")
+        self.write("etc/kernel/cmdline", "cryptdevice=UUID=test:root root=UUID=test rw\n")
         self.write("etc/default/limine", "CUSTOM_UKI_NAME=omarchy\n")
         self.write("etc/limine-entry-tool.d/omarchy-uki.conf", "ENABLE_UKI=yes\n")
         self.write("boot/EFI/limine/limine_x64.efi", "bootloader")
@@ -131,14 +131,13 @@ class BootValidationTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     phases.validate_boot(self.ctx)
 
-    def test_encrypted_install_requires_cryptdevice_on_linux_entry(self):
+    def test_linux_entry_requires_cryptdevice(self):
         self.disable_uki()
-        self.ctx.encrypt = True
         # A comment or another entry containing cryptdevice is not sufficient.
-        self.write("boot/limine.conf", "# cryptdevice=UUID=test:root\n" + LINUX_ENTRY)
+        self.write("boot/limine.conf", "# cryptdevice=UUID=test:root\n" + LINUX_ENTRY.replace("cryptdevice=UUID=test:root ", ""))
         with self.assertRaisesRegex(RuntimeError, "no bootable Omarchy Linux entry"):
             phases.validate_boot(self.ctx)
-        self.write("boot/limine.conf", LINUX_ENTRY.replace("rw", "rw cryptdevice=UUID=test:root"))
+        self.write("boot/limine.conf", LINUX_ENTRY)
         phases.validate_boot(self.ctx)
 
     def test_disabled_uki_still_requires_firmware_bootloader_and_entry(self):

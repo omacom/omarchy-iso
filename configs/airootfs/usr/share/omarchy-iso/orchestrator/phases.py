@@ -4,10 +4,12 @@ the InstallContext and either return cleanly or raise to abort the install."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 
 from .context import InstallContext, hw_platform
@@ -16,15 +18,56 @@ from .ui import error, info
 
 PhaseFn = Callable[[InstallContext], None]
 
+GREETER_READY_FILE = Path("/run/omarchy-iso/greeter-ready")
+
 
 class PhaseError(Exception):
     """Raised when a phase fails. Wrapped with the phase name."""
 
 
+def record_step(
+    ctx: InstallContext, name: str, elapsed: float, *, parallel: bool = False
+) -> None:
+    """Record a named sub-step duration on the active phase, if any."""
+    state = getattr(ctx, "state", None)
+    if not isinstance(state, dict):
+        return
+    steps = state.get("_phase_steps")
+    if steps is not None:
+        entry: dict[str, object] = {"name": name, "elapsed": elapsed}
+        if parallel:
+            entry["parallel"] = True
+        steps.append(entry)
+
+
+@contextmanager
+def time_substep(ctx: InstallContext, name: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        record_step(ctx, name, time.monotonic() - started)
+
+
+def _live_boot_seconds() -> float | None:
+    env_path = os.environ.get("OMARCHY_GREETER_READY_FILE")
+    marker = Path(env_path) if env_path else GREETER_READY_FILE
+    try:
+        value = float(marker.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if not (math.isfinite(value) and value > 0):
+        return None
+    return value
+
+
 def run(ctx: InstallContext, phases: list[tuple[str, PhaseFn]]) -> None:
     ctx.state_dir.mkdir(parents=True, exist_ok=True)
     state_path = ctx.state_dir / "state.json"
-    state = {
+    # Measure durations on the monotonic clock so a mid-install NTP or timezone
+    # wall-clock step cannot skew phase elapsed times or the reported total.
+    run_mono_start = time.monotonic()
+    state: dict = {
         "started_at": time.time(),
         # The dashboard counts packages under <target>/var/lib/pacman/local;
         # publish the path rather than have the UI assume /mnt.
@@ -34,7 +77,14 @@ def run(ctx: InstallContext, phases: list[tuple[str, PhaseFn]]) -> None:
         "current_phase": "Starting installation",
         "phases": [],
     }
+    live_boot = _live_boot_seconds()
+    if live_boot is not None:
+        state["live_boot_seconds"] = live_boot
     write_state(state_path, state)
+
+    ctx_state = getattr(ctx, "state", None)
+    if not isinstance(ctx_state, dict):
+        ctx_state = None
 
     for index, (name, fn) in enumerate(phases):
         state["current_index"] = index
@@ -46,30 +96,44 @@ def run(ctx: InstallContext, phases: list[tuple[str, PhaseFn]]) -> None:
         write_state(state_path, state)
 
         info(f"› {name}")
-        started = time.time()
+        steps: list[dict[str, object]] = []
+        if ctx_state is not None:
+            ctx_state["_phase_steps"] = steps
+        started = time.monotonic()
         try:
             fn(ctx)
         except Exception as exc:  # noqa: BLE001
-            elapsed = time.time() - started
-            state["phases"].append({
+            elapsed = time.monotonic() - started
+            entry: dict[str, object] = {
                 "name": name,
                 "status": "failed",
                 "elapsed": elapsed,
                 "error": str(exc),
-            })
+            }
+            if steps:
+                entry["steps"] = steps
+            state["phases"].append(entry)
             write_state(state_path, state)
 
             error(f"Phase '{name}' failed after {elapsed:.1f}s: {exc}")
             traceback.print_exc()
             raise PhaseError(f"phase {name} failed: {exc}") from exc
+        finally:
+            if ctx_state is not None:
+                ctx_state.pop("_phase_steps", None)
 
-        elapsed = time.time() - started
-        state["phases"].append({"name": name, "status": "ok", "elapsed": elapsed})
+        elapsed = time.monotonic() - started
+        entry = {"name": name, "status": "ok", "elapsed": elapsed}
+        if steps:
+            entry["steps"] = steps
+        state["phases"].append(entry)
         write_state(state_path, state)
 
+    duration = time.monotonic() - run_mono_start
     state["current_index"] = max(len(phases) - 1, 0)
     state["current_phase"] = "Installation complete"
-    state["finished_at"] = time.time()
+    state["duration"] = duration
+    state["finished_at"] = state["started_at"] + duration
     # Expected vs actual for the bar's denominator, so drift is visible in
     # acceptance runs rather than only by watching a bar creep.
     state["installed_packages"] = _installed_package_count(ctx.target)

@@ -41,7 +41,7 @@ OVMF_VARS_TEMPLATE="$work/OVMF_VARS.template"
 RUN_DIR="$work"
 ISO="$work/omarchy.iso"
 BOOT_TIMEOUT=60
-FREE_SPACE=false PROVISION=false ENCRYPT=false NO_NETWORK=true
+FREE_SPACE=false PROVISION=false NO_NETWORK=true
 OEM=false
 touch "$SSH_KEY" "$OVMF_VARS_TEMPLATE"
 
@@ -49,6 +49,7 @@ log() { :; }
 qemu-img() { :; }
 start_vm() { :; }
 drive_configurator() { :; }
+unlock_luks() { :; }
 wait_for_install() { :; } # pressed Reboot Now and returned, as it does
 bootstrap_ssh() { fail "bootstrap_ssh needs a network"; }
 vm_running() { true; }
@@ -134,15 +135,18 @@ naming=$(sed -n '/^BASE_NAME="/,/^BASE_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base image with BASE_NAME"
 base_name() { # [VAR=value | VAR+=(value)]...
   ISO="$work/omarchy.iso" KEYBOARD_LABEL="English (US)" REPO_DIR="$work"
-  ENCRYPT=false PROVISION=false FREE_SPACE=false
+  PROVISION=false FREE_SPACE=false
   FAKE_PCI=() SMBIOS=() CPU_ID="" BATTERY=false ACPI_HIDS=() NO_NETWORK=false
   local setting
   for setting; do eval "$setting"; done
   eval "$naming"
+  # shellcheck disable=SC2154 # set by the naming lines run through eval
   echo "$BASE_NAME"
 }
 
-[[ $(base_name) == omarchy ]] || fail "the plain install's base image moved to $(base_name), so existing ones are not reused"
+# Every install is encrypted: its base image keeps the name encrypted ones had,
+# so a saved unencrypted one is never reused for it.
+[[ $(base_name) == omarchy-encrypted ]] || fail "the install's base image moved to $(base_name), so existing ones are not reused"
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \
@@ -231,8 +235,8 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
 
 (
   take drive_provision_owner drive_oem_agreement wait_for_screen wait_for_screen_any
-  KEYBOARD_LABEL="English (US)" GUEST_USER=owner GUEST_PASSWORD=secret GUEST_HOSTNAME=box
-  GREETER_TEXT="Linux by DHH" GREETER_OCR_THRESHOLD=50 OEM_EULA=false
+  KEYBOARD_LABEL="English (US)" GUEST_USER=owner GUEST_PASSWORD=secret
+  OEM_EULA=false
   press() {
     [[ $(sed -n "$(($(<"$work/screen") - 1))p" "$work/screens") != "Let's set your timezone..." ]] ||
       fail "the harness answered the timezone heading, before the picker was up"
@@ -243,7 +247,8 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
   # As offline_install above: an `||` around the driver would switch set -e
   # off inside it and hide a step that failed.
   drive() {
-    : >"$work/actions" >"$work/captured-progress"
+    : >"$work/actions"
+    : >"$work/captured-progress"
     screens "$@"
     set +e
     (set -e; drive_provision_owner) 2>"$work/err"
@@ -254,44 +259,43 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
 
   zones="Timezone > Filter... America/Chicago Africa/Abidjan" # one line: a scripted screen is a line
   drive "Linux by DHH" "Language" "Select keyboard layout" "$zones" "Username>" "Username>" "Password>" \
-    "Confirm>" "Hostname>" "Does this look right?" "477" "" "" "48>" "desktop" "" "login:" "never read"
+    "Confirm>" "Does this look right?" "477" "" "" "48>" "desktop" "" "login:" "never read"
   driven_ok
   # OCR reads the percent sign as anything, and from a screen caught mid-redraw
   # nothing at all: the progress screen lasts until two readable screens in a
   # row are not it.
-  [[ -s $work/captured-progress && $(<"$work/screen") == 18 ]] || fail "the setup progress screen was not followed to its end"
-  expected="press ret,press ret,press down,press ret,press ret,type owner,press ret,type secret,press ret,type secret,press ret,type box,press ret,press ret,"
+  [[ -s $work/captured-progress && $(<"$work/screen") == 17 ]] || fail "the setup progress screen was not followed to its end"
+  expected="press ret,press ret,press down,press ret,press ret,type owner,press ret,type secret,press ret,type secret,press ret,press ret,"
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the installer's order was answered as: $(tr '\n' ' ' <"$work/actions")"
 
   # The older runtime names the step in a heading while it fetches its guess;
   # a Return then is lost, so only the picker itself is answered.
-  drive "Linux by DHH" "Select keyboard layout" "Username>" "Password>" "Confirm>" "Hostname>" \
+  drive "Linux by DHH" "Select keyboard layout" "Username>" "Password>" "Confirm>" \
     "Let's set your timezone..." "$zones" "Does this look right?" "desktop" "desktop"
   driven_ok
-  expected="press ret,press down,press ret,type owner,press ret,type secret,press ret,type secret,press ret,type box,press ret,press ret,press ret,"
+  expected="press ret,press down,press ret,type owner,press ret,type secret,press ret,type secret,press ret,press ret,press ret,"
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the older order was answered as: $(tr '\n' ' ' <"$work/actions")"
 
-  # An OEM's greeter carries its own tagline, so it is known by its hint, and
-  # its agreement is the form's last question: the driver reads on, comes back
-  # from Ctrl+C's reboot offer and from declining, and only then accepts.
-  GREETER_TEXT="Start Setup" OEM_EULA=true
+  # An OEM's agreement is the form's last question: the driver reads on, comes
+  # back from Ctrl+C's reboot offer and from declining, and only then accepts.
+  OEM_EULA=true
   agreement="Do you accept this agreement?"
-  drive "Acme Book 14, pouwered by Omarchy Press Return to Start Setup" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
-    "Confirm>" "Hostname>" "Does this look right?" "$agreement" "Reboot this machine?" "$agreement" \
+  drive "Linux by DHH" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
+    "Confirm>" "Does this look right?" "$agreement" "Reboot this machine?" "$agreement" \
     "Shut doun this machine? Yes, shut doun No, back to the agreement" "$agreement" "50%" "desktop" "desktop"
   driven_ok
-  expected="press ret,press ret,press down,press ret,press ret,type owner,press ret,type secret,press ret,type secret,press ret,type box,press ret,press ret,"
+  expected="press ret,press ret,press down,press ret,press ret,type owner,press ret,type secret,press ret,type secret,press ret,press ret,"
   expected+="press pgdn,press ctrl-c,press right,press ret,press tab,press ret,press ret,press end,press ret,"
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the OEM's agreement was answered as: $(tr '\n' ' ' <"$work/actions")"
 
   # An ISO whose agreement never comes up was not built with the config named.
-  drive "Press Return to Start Setup" "Select keyboard layout" "Does this look right?" "50%"
+  drive "Linux by DHH" "Select keyboard layout" "Does this look right?" "50%"
   ((driven != 0)) && grep -q "waiting for screen: accept this agreement" "$work/err" ||
     fail "a first boot without the expected agreement passed: $(cat "$work/err")"
-  GREETER_TEXT="Linux by DHH" OEM_EULA=false
+  OEM_EULA=false
 
   # A form that stops on a screen the driver cannot answer fails the run.
   drive "Linux by DHH" "Select keyboard layout" "Passwords didn't match!"
@@ -332,7 +336,7 @@ echo "ok - first-boot setup is answered in whichever order it asks"
   verified() { (set -e; verify_oem_setup) 2>"$work/err"; }
   terms=$(sha256sum <"$OEM_BUNDLE/eula.txt" | cut -d' ' -f1)
 
-  cp -r "$OEM_BUNDLE" "$guest/etc/omarchy/oem"
+  cp -R "$OEM_BUNDLE" "$guest/etc/omarchy/oem"
   accepted "Acme Computers" "$terms" owner
   verified || fail "a machine carrying the bundle and its accepted agreement was refused: $(cat "$work/err")"
 
@@ -357,8 +361,8 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
 (
   take drive_configurator
   source "$ROOT/configs/airootfs/usr/share/omarchy-iso/disk-partitioning.sh"
-  mapfile -t modes < <(install_mode_choices true 2)
-  FREE_SPACE=true PROVISION=false ENCRYPT=true
+  mapfile -t modes < <(install_mode_choices true false)
+  FREE_SPACE=true PROVISION=false
   KEYBOARD_LABEL="English (US)" GUEST_USER=omarchy GUEST_PASSWORD=omarchy
   picking=false selected=0 choice=""
   type_text() { :; }
@@ -383,3 +387,59 @@ echo "ok - an OEM install is held to its config's bundle and to a record of its 
   drive_configurator
 )
 echo "ok - the free-space wizard harness preserves the fixture's existing partitions"
+
+# wait_for_install retries Enter past ttfx celebration and transient OCR drops,
+# and fails promptly if the reboot prompt stays stuck or the VM exits.
+(
+  take wait_for_install
+  INSTALL_TIMEOUT=60 PROVISION=false
+  presses=0
+  press() { [[ $1 == ret ]] && ((presses += 1)); }
+  # 1) Celebration title, transient blank OCR miss, button renders, then two cleared frames.
+  screens "Installed Omarchy in 12.5s" "" "Reboot Now" "" ""
+  wait_for_install || fail "wait_for_install did not confirm reboot after celebration"
+  ((presses == 2)) || fail "expected 2 Enter presses (celebration + button), got $presses"
+
+  # 2) Stuck reboot prompt fails closed with screenshot.
+  presses=0 captured=()
+  screens "Installed Omarchy in 12.5s" "Reboot Now"
+  if wait_for_install 2>"$work/reboot-err"; then
+    fail "wait_for_install succeeded even though Reboot Now never cleared"
+  fi
+  grep -q "Timed out waiting for the reboot prompt to clear" "$work/reboot-err"     || fail "unexpected stuck-reboot message: $(cat "$work/reboot-err")"
+  [[ " ${captured[*]} " == *" failure-installer-reboot-stuck "* ]]     || fail "missing failure-installer-reboot-stuck capture: ${captured[*]}"
+
+  # 3) VM exit after a cleared frame still reports exit instead of counting a stale frame.
+  polls=0
+  alive=1
+  sleep() { ((polls += 1)); ((polls == 2)) && alive=0 || true; }
+  vm_running() { ((alive)); }
+  screens "Installed Omarchy in 12.5s" "" ""
+  if wait_for_install 2>"$work/exit-err"; then
+    fail "wait_for_install succeeded after VM exited"
+  fi
+  grep -q "VM exited while confirming the reboot prompt" "$work/exit-err"     || fail "unexpected VM-exit message: $(cat "$work/exit-err")"
+
+  # 4) Failed OCR reads never count toward cleared frames (state in a file because
+  # ocr_screen runs inside a command substitution subshell).
+  vm_running() { true; }
+  sleep() { :; }
+  presses=0 captured=()
+  rm -f "$work/ocr-called"
+  ocr_screen() {
+    if [[ ! -e $work/ocr-called ]]; then
+      touch "$work/ocr-called"
+      echo "Installed Omarchy in 12.5s"
+      return 0
+    fi
+    [[ ${OCR_STRICT:-0} != 1 ]]
+  }
+  if wait_for_install 2>"$work/ocr-err"; then
+    fail "wait_for_install counted failed OCR reads as a cleared reboot screen"
+  fi
+  ((presses == 1)) || fail "expected only the initial Enter across failed OCR reads, got $presses"
+  grep -q "Timed out waiting for the reboot prompt to clear" "$work/ocr-err" \
+    || fail "unexpected OCR-failure message: $(cat "$work/ocr-err")"
+
+)
+echo "ok - wait_for_install retries Enter until the reboot screen clears"

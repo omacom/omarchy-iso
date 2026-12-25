@@ -149,7 +149,7 @@ confirm_disk_overwrite() {{ exit 99; }}
 detect_kernel() {{ echo linux-omarchy; }}
 python3() {{ echo /dev/nvme0n1; return {selection_status}; }}
 lsblk() {{ echo 137438953472; }}
-write_user_files() {{ echo "$encrypt_installation" >user_encrypt_installation.txt; echo '{{"users":[]}}' >user_credentials.json; }}
+write_user_files() {{ echo '{{"users":[]}}' >user_credentials.json; }}
 '''
         return subprocess.run(["bash", "-c", prelude + flow, "configurator", "--oem"],
                               cwd=directory, stdin=subprocess.DEVNULL, capture_output=True, text=True)

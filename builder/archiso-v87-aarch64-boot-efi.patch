@@ -11,7 +11,7 @@
      install -m 0644 -- "${pacstrap_dir}/boot/initramfs-"*".img" "${isofs_dir}/${install_dir}/boot/${arch}/"
      install -m 0644 -- "${pacstrap_dir}/boot/vmlinuz-"* "${isofs_dir}/${install_dir}/boot/${arch}/"
 +    # A unified kernel image built into /boot travels with the kernel it wraps,
-+    # where a GRUB entry can chainload it.
++    # where a GRUB entry can boot it with linux.
 +    for uki in "${pacstrap_dir}/boot/"*.efi; do
 +        [[ -e "${uki}" ]] || continue
 +        install -m 0644 -- "${uki}" "${isofs_dir}/${install_dir}/boot/${arch}/"

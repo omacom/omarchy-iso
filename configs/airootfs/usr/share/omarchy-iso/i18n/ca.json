@@ -97,6 +97,8 @@
   "finish.title": "Omarchy instal·lat",
   "finish.titleWithTime": "Omarchy instal·lat en %1",
   "finish.reboot": "Reinicia ara",
+  "finish.startingTiny": "Iniciant en mode Tiny...",
+  "finish.tinyFailed": "No s'ha pogut activar el mode Tiny. Prem Retorn per reiniciar normalment.",
   "finish.removeMedium": "Ja pots retirar el medi d'instal·lació",
   "finish.keepMedium": "Deixa el medi d'instal·lació fins que acabi el reinici",
   "finish.fallback": "Instal·lació acabada",

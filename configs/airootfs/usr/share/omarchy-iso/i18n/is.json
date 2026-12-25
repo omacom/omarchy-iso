@@ -97,6 +97,8 @@
   "finish.title": "Omarchy uppsett",
   "finish.titleWithTime": "Omarchy uppsett á %1",
   "finish.reboot": "Endurræsa núna",
+  "finish.startingTiny": "Ræsi í Tiny-ham...",
+  "finish.tinyFailed": "Ekki tókst að virkja Tiny-ham. Ýttu á Enter til að endurræsa venjulega.",
   "finish.removeMedium": "Þú getur nú fjarlægt uppsetningarmiðilinn",
   "finish.keepMedium": "Skildu uppsetningarmiðilinn eftir þar til endurræsingu lýkur",
   "finish.fallback": "Uppsetningu lokið",

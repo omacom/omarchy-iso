@@ -107,3 +107,31 @@ if grep -qxF limine < <(printf '%s\n' "${baked_sdboot_image[@]}"); then
   exit 1
 fi
 echo "ok: bake_systemd_boot=1 bakes omarchy-boot-systemd in place of limine"
+
+# build-root-image.sh must place base first before pacstrap so pacman's
+# dependency sort installs base (grep, pacman, systemd) before alphabetically
+# earlier desktop packages whose scriptlets rely on it.
+eval "$(sed -n '/^order_pacstrap_packages() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")"
+declare -F order_pacstrap_packages >/dev/null || { echo "order_pacstrap_packages not found in builder/build-root-image.sh"; exit 1; }
+grep -qF 'mapfile -t packages < <(order_pacstrap_packages "${packages[@]}")' "$ROOT/builder/build-root-image.sh" || {
+  echo "build-root-image.sh does not reorder packages with order_pacstrap_packages"
+  exit 1
+}
+
+assert_order() {
+  local expected=$1
+  shift
+  local actual
+  actual=$(order_pacstrap_packages "$@" | tr '\n' ' ')
+  actual=${actual% }
+  if [[ $actual != "$expected" ]]; then
+    echo "order_pacstrap_packages $* -> '$actual' (expected '$expected')"
+    exit 1
+  fi
+}
+
+assert_order "base aether alsa-utils pipewire" aether alsa-utils base pipewire
+assert_order "base" base
+assert_order "base aether pipewire" aether base base pipewire
+assert_order "aether pipewire" aether pipewire
+echo "ok: build-root-image.sh orders base first for pacstrap"

@@ -955,6 +955,28 @@ build_n1x_prebuilt_uki() {
   fi
 }
 
+# Put base first when present so pacman's dependency sort installs base
+# (grep, pacman, systemd) before desktop packages whose scriptlets assume it.
+# Otherwise an alphabetically earlier package (e.g. aether -> webkitgtk-6.0 ->
+# xdg-desktop-portal) pulls in pipewire before systemd and systemd before grep.
+order_pacstrap_packages() {
+  local pkg has_base=0
+  local -a rest=()
+  for pkg in "$@"; do
+    if [[ $pkg == base ]]; then
+      has_base=1
+    else
+      rest+=("$pkg")
+    fi
+  done
+  if (( has_base )); then
+    printf '%s\n' base
+  fi
+  if (( ${#rest[@]} > 0 )); then
+    printf '%s\n' "${rest[@]}"
+  fi
+}
+
 pacman_conf="${1:-}"
 output="${2:-}"
 shift 2 || true
@@ -964,6 +986,7 @@ if [[ -z $pacman_conf || -z $output || ${#packages[@]} -eq 0 ]]; then
   echo "Usage: build-root-image.sh <pacman.conf> <output.sfs> <package>..." >&2
   exit 1
 fi
+mapfile -t packages < <(order_pacstrap_packages "${packages[@]}")
 if [[ ! -r $pacman_conf ]]; then
   echo "ERROR: pacman config not readable: $pacman_conf" >&2
   exit 1

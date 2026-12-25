@@ -98,6 +98,7 @@
   "finish.titleWithTime": "Omarchy 安裝完成，用時 %1",
   "finish.reboot": "立即重啟",
   "finish.startingTiny": "正在以 Tiny 模式啟動...",
+  "finish.tinyFailed": "無法啟用 Tiny 模式。按 Enter 鍵正常重啟。",
   "finish.removeMedium": "現在可以移除安裝媒體",
   "finish.keepMedium": "重啟完成前請勿移除安裝媒體",
   "finish.fallback": "安裝完成",

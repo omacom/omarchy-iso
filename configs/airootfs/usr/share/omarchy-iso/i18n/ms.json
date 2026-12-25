@@ -98,6 +98,7 @@
   "finish.titleWithTime": "Omarchy dipasang dalam %1",
   "finish.reboot": "But semula sekarang",
   "finish.startingTiny": "Memulakan dalam mod Tiny...",
+  "finish.tinyFailed": "Tidak dapat mengaktifkan mod Tiny. Tekan Enter untuk but semula biasa.",
   "finish.removeMedium": "Anda kini boleh menanggalkan media pemasangan",
   "finish.keepMedium": "Biarkan media pemasangan sehingga but semula selesai",
   "finish.fallback": "Pemasangan selesai",

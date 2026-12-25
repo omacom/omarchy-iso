@@ -107,8 +107,14 @@ if [[ $(uname -m) == "x86_64" ]]; then
   )
 fi
 
+TTY_RAW=0
+
 cleanup() {
   TINY_LUKS_KEY=""
+  if (( TTY_RAW )); then
+    stty sane <"$TTY_PATH" 2>/dev/null || true
+    TTY_RAW=0
+  fi
   [[ -n ${sanitizer_dir:-} ]] && rm -rf "$sanitizer_dir" 2>/dev/null || true
   printf '%s%s' "$RESET" "$SHOW_CURSOR" >"$TTY_PATH" 2>/dev/null || true
 }
@@ -568,6 +574,18 @@ render_starting_tiny() {
     "$pad" '' "$DIM" "$text" "$RESET"
 }
 
+render_tiny_failed() {
+  local cols text pad
+  cols="$(term_cols)"
+  text="$(t finish.tinyFailed)"
+  pad=$(( (cols - $(display_width "$text")) / 2 ))
+  (( pad < 0 )) && pad=0
+  finish_button
+  printf '%s%d;1H%s%*s%s%s%s' \
+    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 7))" "$CLEAR_LINE" \
+    "$pad" '' "$RED" "$text" "$RESET"
+}
+
 render_finish() {
   local duration effect_canvas_width title
   duration="$(install_duration || true)"
@@ -656,6 +674,7 @@ render_finish() {
 
 TARGET_RELEASED=yes
 TINY_AVAILABLE=no
+TINY_ENABLE_SLEEP_LOCK=no
 TINY_USER_HOME=""
 TINY_UID=""
 TINY_GID=""
@@ -677,6 +696,7 @@ probe_tiny_target() {
   local mnt_info source_raw fstype options mount_target subvol rel mapper dm_uuid luks_dev rk_file
 
   TINY_AVAILABLE=no
+  TINY_ENABLE_SLEEP_LOCK=no
   TINY_USER_HOME=""
   TINY_UID=""
   TINY_GID=""
@@ -693,9 +713,10 @@ probe_tiny_target() {
   [[ -n $target ]] || target=/
   mountpoint -q "$target" 2>/dev/null || return 0
 
-  # Only offer Tiny when the installed runtime ships omarchy-system-tiny.
-  if [[ ! -x $target/usr/share/omarchy/bin/omarchy-system-tiny ]] &&
-     ! { [[ ! -L $target/usr/bin/omarchy-system-tiny && -x $target/usr/bin/omarchy-system-tiny ]]; }; then
+  # Only offer Tiny when the installed runtime ships omarchy-system-tiny as a
+  # real file inside $target: never follow an absolute symlink onto the live ISO.
+  if ! { [[ ! -L $target/usr/bin/omarchy-system-tiny && -f $target/usr/bin/omarchy-system-tiny && -x $target/usr/bin/omarchy-system-tiny ]]; } &&
+     ! { [[ ! -L $target/usr/share/omarchy/bin/omarchy-system-tiny && -f $target/usr/share/omarchy/bin/omarchy-system-tiny && -x $target/usr/share/omarchy/bin/omarchy-system-tiny ]]; }; then
     return 0
   fi
 
@@ -756,6 +777,10 @@ probe_tiny_target() {
     fi
   fi
 
+  if [[ ! -L $target/usr/lib/systemd/user/omarchy-sleep-lock.service && -f $target/usr/lib/systemd/user/omarchy-sleep-lock.service ]]; then
+    TINY_ENABLE_SLEEP_LOCK=yes
+  fi
+
   TINY_USER_HOME=$full_home
   TINY_UID=$uid
   TINY_GID=$gid
@@ -765,11 +790,11 @@ probe_tiny_target() {
   TINY_AVAILABLE=yes
 }
 
-write_tiny_marker() {
-  local user_home=$1 uid=$2 gid=$3
-  local dir=$user_home part marker
-  [[ -d $user_home && ! -L $user_home ]] || return 1
-  for part in .local state omarchy; do
+ensure_owned_dir() {
+  local dir=$1 uid=$2 gid=$3 part
+  shift 3
+  [[ -d $dir && ! -L $dir ]] || return 1
+  for part in "$@"; do
     dir="$dir/$part"
     if [[ ! -d $dir ]]; then
       [[ ! -e $dir && ! -L $dir ]] || return 1
@@ -779,10 +804,28 @@ write_tiny_marker() {
       return 1
     fi
   done
-  marker="$dir/tiny"
+}
+
+write_tiny_marker() {
+  local user_home=$1 uid=$2 gid=$3
+  local marker want_dir want_link
+  ensure_owned_dir "$user_home" "$uid" "$gid" .local state omarchy || return 1
+  marker="$user_home/.local/state/omarchy/tiny"
   [[ ! -L $marker ]] || return 1
   : >"$marker" || return 1
   chown "$uid:$gid" "$marker" || return 1
+
+  # Tiny skips first-run autostart (enable-user-units.sh), so enable
+  # omarchy-sleep-lock.service directly to ensure suspend signs out on first boot.
+  if [[ $TINY_ENABLE_SLEEP_LOCK == yes ]]; then
+    ensure_owned_dir "$user_home" "$uid" "$gid" .config systemd user graphical-session.target.wants || return 1
+    want_dir="$user_home/.config/systemd/user/graphical-session.target.wants"
+    want_link="$want_dir/omarchy-sleep-lock.service"
+    if [[ ! -e $want_link && ! -L $want_link ]]; then
+      ln -s /usr/lib/systemd/user/omarchy-sleep-lock.service "$want_link" || return 1
+      chown -h "$uid:$gid" "$want_link" || return 1
+    fi
+  fi
 }
 
 arm_tiny_mode() {
@@ -810,7 +853,10 @@ arm_tiny_mode() {
     if [[ $TARGET_RELEASED != yes && -b $TINY_HOME_SOURCE ]]; then
       # Unmount succeeded but cryptsetup close failed: reuse the still-open mapper.
       dev="$TINY_HOME_SOURCE"
-    elif printf '%s' "$TINY_LUKS_KEY" | cryptsetup open --disable-external-tokens --key-file - "$TINY_LUKS_DEV" "$mapper" >>"$LOG_FILE" 2>&1; then
+    elif printf '%s' "$TINY_LUKS_KEY" | DM_DISABLE_UDEV=1 cryptsetup open --disable-external-tokens --key-file - "$TINY_LUKS_DEV" "$mapper" >>"$LOG_FILE" 2>&1; then
+      # DM_DISABLE_UDEV=1 lets libdevmapper manage /dev/mapper/$mapper directly
+      # without waiting on udev workers or rule helpers that may live on an
+      # already-removed install medium.
       opened=1
       dev="/dev/mapper/$mapper"
     else
@@ -832,19 +878,20 @@ arm_tiny_mode() {
     rc=1
   fi
 
+  # Do not flip TARGET_RELEASED=no on cleanup failure: if the finish screen
+  # already invited the user to remove the install medium, reboot_now must stay
+  # on the medium-free -ff path rather than starting stop jobs that read the USB.
   sync
   if (( mounted )); then
     if ! umount "$mount_dir" >>"$LOG_FILE" 2>&1; then
       dashboard_log "tiny: could not unmount $mount_dir"
-      TARGET_RELEASED=no
       rc=1
     fi
   fi
   rmdir "$mount_dir" 2>/dev/null || true
   if (( opened )); then
-    if ! cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1; then
+    if ! DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1; then
       dashboard_log "tiny: could not close mapper $mapper"
-      TARGET_RELEASED=no
       rc=1
     fi
   fi
@@ -872,8 +919,8 @@ warm_reboot_path() {
   local binary path dep
   local -a binaries=(systemctl ttfx timeout stty ${OMARCHY_KMSCON:+kmscon})
   if [[ $TINY_AVAILABLE == yes ]]; then
-    binaries+=(mount umount mkdir chown rmdir sync)
-    [[ -n $TINY_LUKS_DEV ]] && binaries+=(cryptsetup blkid)
+    binaries+=(mount umount mkdir chown ln rmdir sync)
+    [[ -n $TINY_LUKS_DEV ]] && binaries+=(cryptsetup)
   fi
   # Everything the post-note window still execs: the note goes up inside
   # render_finish, so the logo effect (up to 8s of it), the timeout in front
@@ -903,9 +950,9 @@ warm_reboot_path() {
     mount --version >/dev/null 2>&1 || true
     umount --version >/dev/null 2>&1 || true
     chown --version >/dev/null 2>&1 || true
+    ln --version >/dev/null 2>&1 || true
     if [[ -n $TINY_LUKS_DEV ]]; then
       cryptsetup --version >/dev/null 2>&1 || true
-      blkid --version >/dev/null 2>&1 || true
     fi
   fi
 }
@@ -925,7 +972,7 @@ reboot_now() {
 }
 
 reboot_prompt() {
-  local status key
+  local status key rest rc=1
   REBOOT_CHOICE="full"
 
   # Nobody to confirm; the OMARCHY_UI_AUTO_REBOOT check at the call site still
@@ -934,27 +981,49 @@ reboot_prompt() {
 
   finish_button >"$TTY_PATH"
 
-  # Return reboots into the full desktop; T silently arms Tiny mode and reboots.
+  # Return reboots into the full desktop; T (or its Cyrillic/Greek keycap or
+  # Ctrl+T on non-Latin layouts) silently arms Tiny mode and reboots; Esc, q,
+  # n, or EOF dismisses the prompt without rebooting, matching gum confirm.
+  # Keep the tty sane around read -rsN1: bash's read toggles raw/no-echo
+  # itself and unwinds to the saved (sane) termios on return or Ctrl+C.
   stty sane <"$TTY_PATH" 2>/dev/null || true
-  stty -icanon -echo <"$TTY_PATH" 2>/dev/null || true
+  TTY_RAW=1
   while true; do
     status=0 key=""
     IFS= read -rsN1 key <"$TTY_PATH" || status=$?
-    (( status == 0 )) || break
+    if (( status != 0 )); then
+      rc=1
+      break
+    fi
     case $key in
       $'\n' | $'\r')
+        rc=0
         break
         ;;
-      t | T)
+      t | T | $'\x14' | е | Е | т | Т | τ | Τ)
         if [[ $TINY_AVAILABLE == yes ]]; then
           REBOOT_CHOICE="tiny"
+          rc=0
+          break
+        fi
+        ;;
+      q | Q | n | N)
+        rc=1
+        break
+        ;;
+      $'\e')
+        rest=""
+        IFS= read -rsN2 -t 0.05 rest <"$TTY_PATH" || true
+        if [[ -z $rest ]]; then
+          rc=1
           break
         fi
         ;;
     esac
   done
   stty sane <"$TTY_PATH" 2>/dev/null || true
-  return 0
+  TTY_RAW=0
+  return "$rc"
 }
 
 # Cut to width columns, not characters: a CJK character takes two.
@@ -1324,10 +1393,15 @@ if (( finish_render_status != 0 )); then
   } >"$TTY_PATH" 2>/dev/null || true
 fi
 
-if reboot_prompt; then
+while reboot_prompt; do
   if [[ $REBOOT_CHOICE == tiny ]]; then
     render_starting_tiny >"$TTY_PATH" 2>/dev/null || true
-    arm_tiny_mode || true
+    if ! arm_tiny_mode; then
+      TINY_LUKS_KEY=""
+      TINY_AVAILABLE=no
+      render_tiny_failed >"$TTY_PATH" 2>/dev/null || true
+      continue
+    fi
     TINY_LUKS_KEY=""
   fi
   if [[ ${OMARCHY_UI_AUTO_REBOOT:-} == "no" ]]; then
@@ -1335,6 +1409,7 @@ if reboot_prompt; then
   fi
   printf '%s' "$CLEAR" >"$TTY_PATH" 2>/dev/null || true
   reboot_now
-fi
+  break
+done
 
 exit 0

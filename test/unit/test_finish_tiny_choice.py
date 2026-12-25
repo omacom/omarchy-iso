@@ -1,13 +1,15 @@
 """Finish screen Tiny-mode shortcut and arming.
 
 On the last screen of an install, Return reboots into the full desktop while
-pressing T silently arms Tiny mode (~/.local/state/omarchy/tiny) before
-rebooting — without adding any extra indicator to the finish screen. Because
-release_target unmounts the target and closes LUKS before the finish screen
-invites the user to remove the install medium, the dashboard probes the target
-home layout and unlock secret beforehand (using the staged recovery key on
-TPM2-enrolled installs, where the bare passphrase slot was retired) and only
-reopens LUKS if T is pressed.
+pressing T (or its Cyrillic/Greek keycap or Ctrl+T on non-Latin layouts)
+silently arms Tiny mode (~/.local/state/omarchy/tiny) and enables
+omarchy-sleep-lock.service before rebooting — without adding any extra
+indicator to the finish screen. Because release_target unmounts the target and
+closes LUKS before the finish screen invites the user to remove the install
+medium, the dashboard probes the target home layout and unlock secret
+beforehand (using the staged recovery key on TPM2-enrolled installs, where the
+bare passphrase slot was retired) and only reopens LUKS (with DM_DISABLE_UDEV=1
+and --disable-external-tokens) if T is pressed.
 """
 
 import fcntl
@@ -16,7 +18,7 @@ import os
 import pty
 import re
 import select
-import stat
+import signal
 import struct
 import subprocess
 import tempfile
@@ -59,12 +61,16 @@ INSTALLER_I18N={SHARE / 'i18n.sh'} \\
   source {self.dir / 'defs.sh'} {self.dir / 'install.log'} {self.dir / 'state.json'} -- true
 TINY_AVAILABLE={tiny_available}
 FINISH_TOP_ROW=2
-reboot_prompt
-echo "CHOICE-$REBOOT_CHOICE"
+if reboot_prompt; then
+  echo "RESULT-OK-$REBOOT_CHOICE"
+else
+  echo "RESULT-DECLINED-$REBOOT_CHOICE"
+fi
 """
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            os.environ["LANG"] = "C.UTF-8"
             os.execvp("bash", ["bash", "-c", script])
         seen = b""
         try:
@@ -72,9 +78,9 @@ echo "CHOICE-$REBOOT_CHOICE"
             for key in keys:
                 time.sleep(0.15)
                 os.write(fd, key)
-            seen = self.read_until(fd, b"CHOICE-", seen)
+            seen = self.read_until(fd, b"RESULT-", seen)
             deadline = time.monotonic() + 5
-            while not re.search(rb"CHOICE-\w+\r?\n", seen) and time.monotonic() < deadline:
+            while not re.search(rb"RESULT-\w+-\w+\r?\n", seen) and time.monotonic() < deadline:
                 seen = self.read_until(fd, b"\n", seen)
         finally:
             try:
@@ -83,7 +89,8 @@ echo "CHOICE-$REBOOT_CHOICE"
                 pass
             os.waitpid(pid, 0)
             os.close(fd)
-        return re.search(rb"CHOICE-(\w+)", seen).group(1).decode(), seen
+        m = re.search(rb"RESULT-(\w+)-(\w+)", seen)
+        return m.group(1).decode(), m.group(2).decode(), seen
 
     def read_until(self, fd, marker, seen=b"", seconds=10):
         deadline = time.monotonic() + seconds
@@ -98,26 +105,86 @@ echo "CHOICE-$REBOOT_CHOICE"
         return seen
 
     def test_return_reboots_into_full_mode_with_no_tiny_indicator(self):
-        choice, seen = self.run_prompt([b"\n"])
-        self.assertEqual(choice, "full")
+        status, choice, seen = self.run_prompt([b"\n"])
+        self.assertEqual((status, choice), ("OK", "full"))
         self.assertIn(b"\x1b[30;42m  Reboot Now  \x1b[0m", seen)
         self.assertNotIn(b"Tiny", seen)
 
     def test_raw_return_reboots_into_full_mode(self):
-        self.assertEqual(self.run_prompt([b"\r"])[0], "full")
+        self.assertEqual(self.run_prompt([b"\r"])[:2], ("OK", "full"))
 
     def test_lowercase_t_starts_in_tiny_mode(self):
-        self.assertEqual(self.run_prompt([b"t"])[0], "tiny")
+        self.assertEqual(self.run_prompt([b"t"])[:2], ("OK", "tiny"))
 
     def test_uppercase_t_starts_in_tiny_mode(self):
-        self.assertEqual(self.run_prompt([b"T"])[0], "tiny")
+        self.assertEqual(self.run_prompt([b"T"])[:2], ("OK", "tiny"))
 
-    def test_arrows_and_other_keys_are_ignored(self):
-        self.assertEqual(self.run_prompt([DOWN, DOWN_APP, UP, b"x", b" ", b"\x1b", b"\n"])[0], "full")
+    def test_non_latin_t_keys_and_ctrl_t_start_in_tiny_mode(self):
+        for key in (b"\x14", "е".encode("utf-8"), "Е".encode("utf-8"), "т".encode("utf-8"), "τ".encode("utf-8")):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_prompt([key])[:2], ("OK", "tiny"))
+
+    def test_arrows_and_unrelated_keys_do_not_confirm_or_dismiss(self):
+        self.assertEqual(self.run_prompt([DOWN, DOWN_APP, UP, b"x", b" ", b"\n"])[:2], ("OK", "full"))
+
+    def test_escape_q_and_n_dismiss_reboot_prompt(self):
+        for key in (b"\x1b", b"q", b"Q", b"n", b"N"):
+            with self.subTest(key=key):
+                status, choice, _ = self.run_prompt([key])
+                self.assertEqual((status, choice), ("DECLINED", "full"))
+
+    def test_eof_declines_reboot_prompt(self):
+        script = f"""
+set -euo pipefail
+INSTALLER_I18N={SHARE / 'i18n.sh'} \\
+  OMARCHY_DASHBOARD_TTY=/dev/null \\
+  OMARCHY_PATH={self.dir} \\
+  PROGRESS_ICON={PROGRESS_FIXTURE} \\
+  source {self.dir / 'defs.sh'} {self.dir / 'install.log'} {self.dir / 'state.json'} -- true
+TINY_AVAILABLE=yes
+FINISH_TOP_ROW=2
+if reboot_prompt; then
+  echo "CONFIRMED"
+else
+  echo "DECLINED"
+fi
+"""
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DECLINED", res.stdout)
+
+    def test_ctrl_c_restores_canonical_mode_and_echo(self):
+        script = f"""
+set -euo pipefail
+INSTALLER_I18N={SHARE / 'i18n.sh'} \\
+  OMARCHY_DASHBOARD_TTY=/dev/tty \\
+  OMARCHY_PATH={self.dir} \\
+  PROGRESS_ICON={PROGRESS_FIXTURE} \\
+  source {self.dir / 'defs.sh'} {self.dir / 'install.log'} {self.dir / 'state.json'} -- true
+TINY_AVAILABLE=yes
+FINISH_TOP_ROW=2
+reboot_prompt
+"""
+        pid, fd = pty.fork()
+        if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            os.execvp("bash", ["bash", "-c", script])
+        try:
+            self.read_until(fd, b"Reboot Now")
+            time.sleep(0.15)
+            os.write(fd, b"\x03")
+            _, wait_status = os.waitpid(pid, 0)
+            attrs = termios.tcgetattr(fd)
+            lflag = attrs[3]
+            self.assertTrue(bool(lflag & termios.ICANON), "ICANON must be restored after Ctrl+C")
+            self.assertTrue(bool(lflag & termios.ECHO), "ECHO must be restored after Ctrl+C")
+            self.assertEqual(os.waitstatus_to_exitcode(wait_status), 130)
+        finally:
+            os.close(fd)
 
     def test_when_tiny_unavailable_t_is_ignored(self):
-        choice, seen = self.run_prompt([b"t", b"T", b"\n"], tiny_available="no")
-        self.assertEqual(choice, "full")
+        status, choice, seen = self.run_prompt([b"t", b"T", b"\x14", b"\n"], tiny_available="no")
+        self.assertEqual((status, choice), ("OK", "full"))
         self.assertNotIn(b"Tiny", seen)
 
 
@@ -139,11 +206,16 @@ class FinishTinyArmTest(unittest.TestCase):
         self.config = self.box / "user_configuration.json"
         self.config.write_text("{}\n")
 
-        # Installed target tree with omarchy-system-tiny, passwd, and user home.
-        (self.target / "usr/share/omarchy/bin").mkdir(parents=True)
-        tiny_bin = self.target / "usr/share/omarchy/bin/omarchy-system-tiny"
+        # Installed target tree matching omarchy PKGBUILD: real binary in /usr/bin,
+        # absolute symlink in /usr/share/omarchy/bin, plus omarchy-sleep-lock.service.
+        (self.target / "usr/bin").mkdir(parents=True)
+        tiny_bin = self.target / "usr/bin/omarchy-system-tiny"
         tiny_bin.write_text("#!/bin/bash\n")
         tiny_bin.chmod(0o755)
+        (self.target / "usr/share/omarchy/bin").mkdir(parents=True)
+        (self.target / "usr/share/omarchy/bin/omarchy-system-tiny").symlink_to("/usr/bin/omarchy-system-tiny")
+        (self.target / "usr/lib/systemd/user").mkdir(parents=True)
+        (self.target / "usr/lib/systemd/user/omarchy-sleep-lock.service").write_text("[Unit]\n")
         (self.target / "etc").mkdir(parents=True)
         (self.target / "etc/passwd").write_text("dhh:x:1000:1000::/home/dhh:/bin/bash\n")
         (self.target / "home/dhh").mkdir(parents=True)
@@ -156,7 +228,7 @@ class FinishTinyArmTest(unittest.TestCase):
         self._write_stub("findmnt", f'echo "/dev/mapper/root[/@home] btrfs rw,subvol=/@home {self.target}/home"')
         self._write_stub("dmsetup", 'echo "CRYPT-LUKS2-abcdef-root"')
         self._write_stub("cryptsetup", f'''
-echo "cryptsetup $*" >>"{self.box}/calls"
+echo "cryptsetup DM_DISABLE_UDEV=${{DM_DISABLE_UDEV:-}} $*" >>"{self.box}/calls"
 if [[ $1 == status ]]; then
   echo "/dev/mapper/root is active."
   echo "  device:  /dev/nvme0n1p2"
@@ -211,21 +283,25 @@ INSTALLER_I18N={SHARE / 'i18n.sh'} \\
     def test_standard_luks_btrfs_probe_and_arm(self):
         res = self._run_bash("""
 probe_tiny_target
-echo "AVAILABLE=$TINY_AVAILABLE SUBVOL=$TINY_HOME_SUBVOL REL=$TINY_HOME_REL DEV=$TINY_LUKS_DEV"
+echo "AVAILABLE=$TINY_AVAILABLE SLEEP=$TINY_ENABLE_SLEEP_LOCK SUBVOL=$TINY_HOME_SUBVOL REL=$TINY_HOME_REL DEV=$TINY_LUKS_DEV"
 TARGET_RELEASED=yes
 arm_tiny_mode
 echo "RELEASED=$TARGET_RELEASED"
 """)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("AVAILABLE=yes SUBVOL=@home REL=dhh DEV=/dev/nvme0n1p2", res.stdout)
+        self.assertIn("AVAILABLE=yes SLEEP=yes SUBVOL=@home REL=dhh DEV=/dev/nvme0n1p2", res.stdout)
         self.assertIn("RELEASED=yes", res.stdout)
         self.assertEqual((self.box / "luks-key-seen").read_text(), "secret passphrase")
         self.assertTrue((self.backing / "dhh/.local/state/omarchy/tiny").is_file())
+        sleep_link = self.backing / "dhh/.config/systemd/user/graphical-session.target.wants/omarchy-sleep-lock.service"
+        self.assertTrue(sleep_link.is_symlink())
+        self.assertEqual(os.readlink(sleep_link), "/usr/lib/systemd/user/omarchy-sleep-lock.service")
         calls = (self.box / "calls").read_text()
-        self.assertIn("cryptsetup open --disable-external-tokens --key-file - /dev/nvme0n1p2 omarchy-tiny-arm", calls)
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 open --disable-external-tokens --key-file - /dev/nvme0n1p2 omarchy-tiny-arm", calls)
         self.assertIn("mount -t btrfs -o rw,subvol=@home /dev/mapper/omarchy-tiny-arm", calls)
         self.assertIn("chown 1000:1000", calls)
-        self.assertIn("cryptsetup close omarchy-tiny-arm", calls)
+        self.assertIn("chown -h 1000:1000", calls)
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 close omarchy-tiny-arm", calls)
 
     def test_tpm2_install_uses_staged_recovery_key(self):
         (self.target / "var/lib/omarchy").mkdir(parents=True)
@@ -267,11 +343,13 @@ arm_tiny_mode
         self.assertIn("AVAILABLE=yes SUBVOL=@ REL=home/dhh", res.stdout)
         self.assertTrue((self.backing / "home/dhh/.local/state/omarchy/tiny").is_file())
 
-    def test_runtime_without_omarchy_system_tiny_disables_option(self):
-        (self.target / "usr/share/omarchy/bin/omarchy-system-tiny").unlink()
-        # Even an absolute symlink inside the target pointing to a host path must not count.
-        (self.target / "usr/bin").mkdir(parents=True)
+    def test_runtime_without_real_omarchy_system_tiny_disables_option(self):
+        # Neither /usr/bin nor /usr/share/omarchy/bin symlinks pointing outside
+        # $target onto the live ISO may pass as an installed target binary.
+        (self.target / "usr/bin/omarchy-system-tiny").unlink()
         (self.target / "usr/bin/omarchy-system-tiny").symlink_to("/bin/true")
+        (self.target / "usr/share/omarchy/bin/omarchy-system-tiny").unlink()
+        (self.target / "usr/share/omarchy/bin/omarchy-system-tiny").symlink_to("/bin/true")
 
         res = self._run_bash('probe_tiny_target; echo "AVAILABLE=$TINY_AVAILABLE"')
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -286,19 +364,84 @@ arm_tiny_mode
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue((self.target / "home/dhh/.local/state/omarchy/tiny").is_file())
         calls = (self.box / "calls").read_text() if (self.box / "calls").exists() else ""
-        self.assertNotIn("cryptsetup open", calls)
+        self.assertNotIn("cryptsetup DM_DISABLE_UDEV=1 open", calls)
         self.assertNotIn("mount ", calls)
 
-    def test_failed_unmount_downgrades_target_released(self):
+    def test_failed_unmount_fails_arm_without_breaking_medium_free_reboot(self):
         self._write_stub("umount", "exit 1")
         res = self._run_bash("""
 probe_tiny_target
 TARGET_RELEASED=yes
-arm_tiny_mode || true
+if arm_tiny_mode; then
+  echo "ARM=ok"
+else
+  echo "ARM=fail"
+fi
 echo "RELEASED=$TARGET_RELEASED"
 """)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RELEASED=no", res.stdout)
+        self.assertIn("ARM=fail", res.stdout)
+        # Must stay yes so a later reboot_now never starts stop jobs that read a removed USB.
+        self.assertIn("RELEASED=yes", res.stdout)
+
+    def test_failed_arm_in_driver_prompts_again_instead_of_silently_rebooting(self):
+        # Run the actual dashboard end-to-end with a failing cryptsetup open:
+        # pressing T must show the failure message and NOT reboot until Return
+        # is explicitly pressed (or dismissed with q).
+        self._write_stub("omarchy-release-install-target", "exit 0")
+        self._write_stub("ttfx", "exit 1")
+        self._write_stub("systemctl", f'echo "systemctl $*" >>"{self.box}/calls"\nexit 0')
+        self._write_stub("cryptsetup", f'''
+if [[ $1 == status ]]; then
+  echo "/dev/mapper/root is active."
+  echo "  device:  /dev/nvme0n1p2"
+  exit 0
+fi
+exit 1
+''')
+        pid, fd = pty.fork()
+        if pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            os.environ.update({
+                "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "INSTALLER_I18N": str(SHARE / "i18n.sh"),
+                "OMARCHY_DASHBOARD_TTY": "/dev/tty",
+                "OMARCHY_PATH": str(self.box),
+                "PROGRESS_ICON": str(PROGRESS_FIXTURE),
+                "OMARCHY_INSTALL_CREDS": str(self.creds),
+                "OMARCHY_INSTALL_CONFIG": str(self.config),
+                "OMARCHY_TINY_MOUNT_DIR": str(self.mount_dir),
+            })
+            os.execvp(str(DASHBOARD), [str(DASHBOARD), str(self.box / "install.log"), str(self.box / "state.json"), "--", "true"])
+        seen = b""
+        try:
+            deadline = time.monotonic() + 10
+            while b"Reboot Now" not in seen and time.monotonic() < deadline:
+                r, _, _ = select.select([fd], [], [], 0.2)
+                if r:
+                    seen += os.read(fd, 4096)
+            self.assertIn(b"Reboot Now", seen)
+            time.sleep(0.15)
+            os.write(fd, b"t")
+            deadline = time.monotonic() + 5
+            while b"Could not enable Tiny mode" not in seen and time.monotonic() < deadline:
+                r, _, _ = select.select([fd], [], [], 0.2)
+                if r:
+                    seen += os.read(fd, 4096)
+            self.assertIn(b"Could not enable Tiny mode", seen)
+            # Dismiss with q: systemctl reboot must never have been called.
+            time.sleep(0.15)
+            os.write(fd, b"q")
+            _, wait_status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+        finally:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+            os.close(fd)
+        calls = (self.box / "calls").read_text() if (self.box / "calls").exists() else ""
+        self.assertNotIn("systemctl reboot", calls)
 
     def test_write_tiny_marker_rejects_symlinks(self):
         outside = self.box / "outside"

@@ -98,6 +98,7 @@
   "finish.titleWithTime": "Omarchy nainstalováno za %1",
   "finish.reboot": "Restartovat",
   "finish.startingTiny": "Spouštění v režimu Tiny...",
+  "finish.tinyFailed": "Režim Tiny se nepodařilo zapnout. Stiskněte Enter pro běžný restart.",
   "finish.removeMedium": "Nyní můžete vyjmout instalační médium",
   "finish.keepMedium": "Nechte instalační médium připojené až do dokončení restartu",
   "finish.fallback": "Instalace dokončena",

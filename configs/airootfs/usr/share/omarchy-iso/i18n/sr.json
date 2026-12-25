@@ -98,6 +98,7 @@
   "finish.titleWithTime": "Omarchy је инсталиран за %1",
   "finish.reboot": "Поново покрени",
   "finish.startingTiny": "Покретање у Tiny режиму...",
+  "finish.tinyFailed": "Није могуће укључити Tiny режим. Притисните Enter за нормалан рестарт.",
   "finish.removeMedium": "Сада можете уклонити инсталациони медијум",
   "finish.keepMedium": "Оставите инсталациони медијум док се поновно покретање не заврши",
   "finish.fallback": "Инсталација је завршена",

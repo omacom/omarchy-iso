@@ -98,6 +98,7 @@
   "finish.titleWithTime": "Zainstalowano Omarchy w %1",
   "finish.reboot": "Uruchom ponownie",
   "finish.startingTiny": "Uruchamianie w trybie Tiny...",
+  "finish.tinyFailed": "Nie udało się włączyć trybu Tiny. Naciśnij Enter, aby uruchomić ponownie.",
   "finish.removeMedium": "Możesz teraz wyjąć nośnik instalacyjny",
   "finish.keepMedium": "Pozostaw nośnik instalacyjny do zakończenia ponownego uruchomienia",
   "finish.fallback": "Instalacja zakończona",

@@ -189,8 +189,7 @@ LOGO_HEIGHT="$(logo_height)"
 (( LOGO_HEIGHT > 0 )) || LOGO_HEIGHT=1
 CONTENT_WIDTH="$LOGO_WIDTH"
 LAST_PM=10
-# Wordmark, blank, title, blank, medium-removal note, blank, Reboot Now button
-# (and, when Tiny is offered, a blank row and the Tiny hint underneath).
+# Wordmark, blank, title, blank, medium-removal note, blank, Reboot Now button.
 FINISH_HEIGHT=$((LOGO_HEIGHT + 6))
 FINISH_TOP_ROW=2
 
@@ -546,36 +545,16 @@ install_duration() {
   return 0
 }
 
-# Draw the finish screen's reboot choices centered on $TTY_PATH: choice 0 is
-# the "Reboot Now" button, and choice 1 (when Tiny is available) is the subdued
-# Tiny-mode option beneath it, mirroring the welcome screen.
-finish_choices() {
-  local selected=${1:-0} cols label pad tiny_text tiny_pad
+# Draw the finish screen's centered "Reboot Now" button on $TTY_PATH.
+finish_button() {
+  local cols label pad
   cols="$(term_cols)"
   label="$(t finish.reboot)"
   # Two spaces of padding either side, matching the button width.
   pad=$(( (cols - $(display_width "$label") - 4) / 2 ))
   (( pad < 0 )) && pad=0
-  if (( selected == 0 )); then
-    printf '%s%d;1H%s%*s\033[30;42m  %s  %s' \
-      "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" "$pad" '' "$label" "$RESET"
-  else
-    printf '%s%d;1H%s%*s\033[90m  %s  %s' \
-      "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" "$pad" '' "$label" "$RESET"
-  fi
-
-  if [[ $TINY_AVAILABLE == yes ]]; then
-    tiny_text="$(t finish.tiny)"
-    tiny_pad=$(( (cols - $(display_width "$tiny_text")) / 2 ))
-    (( tiny_pad < 0 )) && tiny_pad=0
-    if (( selected == 1 )); then
-      printf '%s%d;1H%s%*s%s%s%s' \
-        "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 7))" "$CLEAR_LINE" "$tiny_pad" '' "$RESET" "$tiny_text" "$RESET"
-    else
-      printf '%s%d;1H%s%*s\033[90m%s%s' \
-        "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 7))" "$CLEAR_LINE" "$tiny_pad" '' "$tiny_text" "$RESET"
-    fi
-  fi
+  printf '%s%d;1H%s%*s\033[30;42m  %s  %s' \
+    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" "$pad" '' "$label" "$RESET"
 }
 
 render_starting_tiny() {
@@ -584,10 +563,8 @@ render_starting_tiny() {
   text="$(t finish.startingTiny)"
   pad=$(( (cols - $(display_width "$text")) / 2 ))
   (( pad < 0 )) && pad=0
-  printf '%s%d;1H%s%s%d;1H%s%s%d;1H%*s%s%s%s' \
+  printf '%s%d;1H%s%*s%s%s%s' \
     "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" "$CLEAR_LINE" \
-    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 7))" "$CLEAR_LINE" \
-    "$CSI" "$((FINISH_TOP_ROW + LOGO_HEIGHT + 5))" \
     "$pad" '' "$DIM" "$text" "$RESET"
 }
 
@@ -603,12 +580,6 @@ render_finish() {
   # columns narrower aligns the animation with the title and fallback logo.
   effect_canvas_width="$(term_cols)"
   (( effect_canvas_width > 2 )) && effect_canvas_width=$((effect_canvas_width - 2))
-
-  if [[ $TINY_AVAILABLE == yes ]]; then
-    FINISH_HEIGHT=$((LOGO_HEIGHT + 8))
-  else
-    FINISH_HEIGHT=$((LOGO_HEIGHT + 6))
-  fi
 
   # Set before anything that can fail, so reboot_prompt still lands on the
   # button row even if the logo or the effect below never renders.
@@ -660,7 +631,7 @@ render_finish() {
   else
     { printf '%s%d;1H' "$CSI" "$FINISH_TOP_ROW"; render_logo; } >"$TTY_PATH"
   fi
-  finish_choices 0 >"$TTY_PATH"
+  finish_button >"$TTY_PATH"
 }
 
 # ── Medium-free reboot ──────────────────────────────────────────────────────
@@ -954,19 +925,16 @@ reboot_now() {
 }
 
 reboot_prompt() {
-  local selected=0 last=0 status key rest
+  local status key
   REBOOT_CHOICE="full"
 
   # Nobody to confirm; the OMARCHY_UI_AUTO_REBOOT check at the call site still
   # applies, so setting both stops on the finish screen without a keyboard.
   interactive || return 0
 
-  [[ $TINY_AVAILABLE == yes ]] && last=1
-  finish_choices "$selected" >"$TTY_PATH"
+  finish_button >"$TTY_PATH"
 
-  # One key at a time, mirroring the welcome screen: Return starts the
-  # highlighted choice (full mode by default), T starts in Tiny mode directly,
-  # and Up/Down move between the two so non-Latin layouts can pick Tiny too.
+  # Return reboots into the full desktop; T silently arms Tiny mode and reboots.
   stty sane <"$TTY_PATH" 2>/dev/null || true
   stty -icanon -echo <"$TTY_PATH" 2>/dev/null || true
   while true; do
@@ -975,24 +943,13 @@ reboot_prompt() {
     (( status == 0 )) || break
     case $key in
       $'\n' | $'\r')
-        (( selected == 1 )) && REBOOT_CHOICE="tiny"
         break
         ;;
       t | T)
-        if (( last )); then
+        if [[ $TINY_AVAILABLE == yes ]]; then
           REBOOT_CHOICE="tiny"
           break
         fi
-        ;;
-      $'\e')
-        rest=""
-        IFS= read -rsN2 -t 0.1 rest <"$TTY_PATH" || true
-        case $rest in
-          '[B' | 'OB') selected=$last ;;
-          '[A' | 'OA') selected=0 ;;
-          *) continue ;;
-        esac
-        finish_choices "$selected" >"$TTY_PATH"
         ;;
     esac
   done

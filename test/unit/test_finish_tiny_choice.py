@@ -1,12 +1,13 @@
-"""Finish screen Tiny-mode choice and arming.
+"""Finish screen Tiny-mode shortcut and arming.
 
-On the last screen of an install, Return reboots into the full desktop while T
-(or Down, then Return) arms Tiny mode (~/.local/state/omarchy/tiny) before
-rebooting. Because release_target unmounts the target and closes LUKS before
-the finish screen invites the user to remove the install medium, the dashboard
-probes the target home layout and unlock secret beforehand (using the staged
-recovery key on TPM2-enrolled installs, where the bare passphrase slot was
-retired) and only reopens LUKS if Tiny is chosen.
+On the last screen of an install, Return reboots into the full desktop while
+pressing T silently arms Tiny mode (~/.local/state/omarchy/tiny) before
+rebooting — without adding any extra indicator to the finish screen. Because
+release_target unmounts the target and closes LUKS before the finish screen
+invites the user to remove the install medium, the dashboard probes the target
+home layout and unlock secret beforehand (using the staged recovery key on
+TPM2-enrolled installs, where the bare passphrase slot was retired) and only
+reopens LUKS if T is pressed.
 """
 
 import fcntl
@@ -96,11 +97,11 @@ echo "CHOICE-$REBOOT_CHOICE"
                 break
         return seen
 
-    def test_return_reboots_into_full_mode(self):
+    def test_return_reboots_into_full_mode_with_no_tiny_indicator(self):
         choice, seen = self.run_prompt([b"\n"])
         self.assertEqual(choice, "full")
         self.assertIn(b"\x1b[30;42m  Reboot Now  \x1b[0m", seen)
-        self.assertIn(b"\x1b[90m...or press T to start in Tiny mode\x1b[0m", seen)
+        self.assertNotIn(b"Tiny", seen)
 
     def test_raw_return_reboots_into_full_mode(self):
         self.assertEqual(self.run_prompt([b"\r"])[0], "full")
@@ -111,26 +112,11 @@ echo "CHOICE-$REBOOT_CHOICE"
     def test_uppercase_t_starts_in_tiny_mode(self):
         self.assertEqual(self.run_prompt([b"T"])[0], "tiny")
 
-    def test_down_then_return_starts_in_tiny_mode(self):
-        choice, seen = self.run_prompt([DOWN, b"\n"])
-        self.assertEqual(choice, "tiny")
-        self.assertIn(b"\x1b[90m  Reboot Now  \x1b[0m", seen)
-        self.assertIn(b"\x1b[0m...or press T to start in Tiny mode\x1b[0m", seen)
+    def test_arrows_and_other_keys_are_ignored(self):
+        self.assertEqual(self.run_prompt([DOWN, DOWN_APP, UP, b"x", b" ", b"\x1b", b"\n"])[0], "full")
 
-    def test_application_cursor_down_then_return_starts_in_tiny_mode(self):
-        self.assertEqual(self.run_prompt([DOWN_APP, b"\n"])[0], "tiny")
-
-    def test_up_returns_highlight_to_full_mode(self):
-        self.assertEqual(self.run_prompt([DOWN, UP, b"\n"])[0], "full")
-
-    def test_down_twice_stays_on_tiny_mode(self):
-        self.assertEqual(self.run_prompt([DOWN, DOWN, b"\n"])[0], "tiny")
-
-    def test_other_keys_are_ignored(self):
-        self.assertEqual(self.run_prompt([b"x", b" ", b"\x1b", b"\n"])[0], "full")
-
-    def test_when_tiny_unavailable_option_is_hidden_and_t_is_ignored(self):
-        choice, seen = self.run_prompt([b"t", b"T", DOWN, b"\n"], tiny_available="no")
+    def test_when_tiny_unavailable_t_is_ignored(self):
+        choice, seen = self.run_prompt([b"t", b"T", b"\n"], tiny_available="no")
         self.assertEqual(choice, "full")
         self.assertNotIn(b"Tiny", seen)
 

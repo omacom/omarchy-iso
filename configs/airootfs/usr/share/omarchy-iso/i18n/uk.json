@@ -97,7 +97,6 @@
   "finish.title": "Omarchy встановлено",
   "finish.titleWithTime": "Omarchy встановлено за %1",
   "finish.reboot": "Перезавантажити",
-  "finish.tiny": "...або натисніть T для запуску в режимі Tiny",
   "finish.startingTiny": "Запуск у режимі Tiny...",
   "finish.removeMedium": "Тепер можна вийняти інсталяційний носій",
   "finish.keepMedium": "Не виймайте інсталяційний носій до завершення перезавантаження",

@@ -97,7 +97,6 @@
   "finish.title": "Az Omarchy telepítve",
   "finish.titleWithTime": "Az Omarchy telepítve, időtartam: %1",
   "finish.reboot": "Újraindítás most",
-  "finish.tiny": "...vagy nyomj T-t a Tiny mód indításához",
   "finish.startingTiny": "Indítás Tiny módban...",
   "finish.removeMedium": "Most már eltávolíthatod a telepítő adathordozót",
   "finish.keepMedium": "Hagyd bent a telepítő adathordozót az újraindítás végéig",

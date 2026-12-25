@@ -97,7 +97,6 @@
   "finish.title": "Omarchy instalado",
   "finish.titleWithTime": "Omarchy instalado em %1",
   "finish.reboot": "Reiniciar agora",
-  "finish.tiny": "...ou pressione T para iniciar no modo Tiny",
   "finish.startingTiny": "Iniciando no modo Tiny...",
   "finish.removeMedium": "Você já pode remover a mídia de instalação",
   "finish.keepMedium": "Deixe a mídia de instalação conectada até a reinicialização terminar",

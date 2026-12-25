@@ -97,7 +97,6 @@
   "finish.title": "Omarchy est installé",
   "finish.titleWithTime": "Omarchy installé en %1",
   "finish.reboot": "Redémarrer",
-  "finish.tiny": "...ou appuyez sur T pour démarrer en mode Tiny",
   "finish.startingTiny": "Démarrage en mode Tiny...",
   "finish.removeMedium": "Vous pouvez maintenant retirer le support d'installation",
   "finish.keepMedium": "Laissez le support d'installation jusqu'à la fin du redémarrage",

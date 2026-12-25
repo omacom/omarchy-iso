@@ -97,7 +97,6 @@
   "finish.title": "Omarchy nainstalováno",
   "finish.titleWithTime": "Omarchy nainstalováno za %1",
   "finish.reboot": "Restartovat",
-  "finish.tiny": "...nebo stiskněte T pro spuštění v režimu Tiny",
   "finish.startingTiny": "Spouštění v režimu Tiny...",
   "finish.removeMedium": "Nyní můžete vyjmout instalační médium",
   "finish.keepMedium": "Nechte instalační médium připojené až do dokončení restartu",

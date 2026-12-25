@@ -97,7 +97,6 @@
   "finish.title": "Omarchy 설치 완료",
   "finish.titleWithTime": "Omarchy 설치 완료 (소요 시간 %1)",
   "finish.reboot": "지금 다시 시작",
-  "finish.tiny": "...또는 T를 눌러 Tiny 모드로 시작",
   "finish.startingTiny": "Tiny 모드로 시작하는 중...",
   "finish.removeMedium": "이제 설치 미디어를 제거해도 됩니다",
   "finish.keepMedium": "다시 시작이 끝날 때까지 설치 미디어를 그대로 두세요",

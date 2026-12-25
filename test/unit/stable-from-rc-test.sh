@@ -147,7 +147,7 @@ pass "--stable-from-rc refuses a flag that changes what goes into the build, in 
 check=$(sed -n '/^OMARCHY_INSTALL_CHANNEL=/,/^fi$/p' "$ROOT/builder/build-iso.sh")
 [[ -n $check ]] || fail "build-iso.sh checks the install channel"
 builder_accepts() { # builder_accepts <build channel> <install channel>
-  (OMARCHY_MIRROR=$1 OMARCHY_INSTALL_CHANNEL=$2 eval "$check") 2>/dev/null
+  (OMARCHY_MIRROR=$1 OMARCHY_INSTALL_CHANNEL=$2 eval "$check")
 }
 for pair in "rc stable" "rc rc" "stable stable" "edge edge"; do
   # shellcheck disable=SC2086
@@ -155,9 +155,11 @@ for pair in "rc stable" "rc rc" "stable stable" "edge edge"; do
 done
 for pair in "edge stable" "stable rc" "rc edge" "edge rc"; do
   # shellcheck disable=SC2086
-  if builder_accepts $pair; then
+  if builder_accepts $pair 2>"$work/builder-err"; then
     fail "build-iso.sh refuses $pair"
   fi
+  grep -Fq "only rc can be installed onto stable" "$work/builder-err" ||
+    fail "build-iso.sh refused $pair for the wrong reason" "$(cat "$work/builder-err")"
 done
 installed=$(unset OMARCHY_INSTALL_CHANNEL; export OMARCHY_MIRROR=edge; eval "$check"; echo "${OMARCHY_INSTALL_CHANNEL:?}")
 [[ $installed == edge ]] || fail "build-iso.sh installs the build channel when none is named" "$installed"

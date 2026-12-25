@@ -44,6 +44,21 @@ def dashboard_defs() -> str:
     return "\n".join(lines) + "\n"
 
 
+def wait_exit(testcase: unittest.TestCase, pid: int, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, wait_status = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            return os.waitstatus_to_exitcode(wait_status)
+        time.sleep(0.05)
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, 0)
+    testcase.fail(f"process {pid} did not exit within {timeout} s")
+
+
 class FinishTinyPromptTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -173,12 +188,12 @@ reboot_prompt
             self.read_until(fd, b"Reboot Now")
             time.sleep(0.15)
             os.write(fd, b"\x03")
-            _, wait_status = os.waitpid(pid, 0)
+            exit_code = wait_exit(self, pid)
             attrs = termios.tcgetattr(fd)
             lflag = attrs[3]
             self.assertTrue(bool(lflag & termios.ICANON), "ICANON must be restored after Ctrl+C")
             self.assertTrue(bool(lflag & termios.ECHO), "ECHO must be restored after Ctrl+C")
-            self.assertEqual(os.waitstatus_to_exitcode(wait_status), 130)
+            self.assertEqual(exit_code, 130)
         finally:
             os.close(fd)
 
@@ -383,6 +398,8 @@ echo "RELEASED=$TARGET_RELEASED"
         self.assertIn("ARM=fail", res.stdout)
         # Must stay yes so a later reboot_now never starts stop jobs that read a removed USB.
         self.assertIn("RELEASED=yes", res.stdout)
+        # And the marker must be rolled back while still mounted so a normal reboot stays full.
+        self.assertFalse((self.mount_dir / "dhh/.local/state/omarchy/tiny").exists())
 
     def test_failed_arm_in_driver_prompts_again_instead_of_silently_rebooting(self):
         # Run the actual dashboard end-to-end with a failing cryptsetup open:
@@ -432,8 +449,7 @@ exit 1
             # Dismiss with q: systemctl reboot must never have been called.
             time.sleep(0.15)
             os.write(fd, b"q")
-            _, wait_status = os.waitpid(pid, 0)
-            self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+            self.assertEqual(wait_exit(self, pid), 0)
         finally:
             try:
                 os.kill(pid, 9)

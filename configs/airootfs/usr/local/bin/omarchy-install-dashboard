@@ -756,11 +756,8 @@ ensure_owned_dir() {
 
 write_tiny_marker() {
   local user_home=$1 uid=$2 gid=$3 marker want_link
-  ensure_owned_dir "$user_home" "$uid" "$gid" .local state omarchy || return 1
-  marker="$user_home/.local/state/omarchy/tiny"
-  [[ ! -L $marker ]] && : >"$marker" && chown "$uid:$gid" "$marker" || return 1
-
-  # Tiny skips first-run autostart, so enable omarchy-sleep-lock directly.
+  # Tiny skips first-run autostart, so enable omarchy-sleep-lock before writing
+  # the tiny marker (a failure here must not leave Tiny armed).
   if [[ $TINY_ENABLE_SLEEP_LOCK == yes ]]; then
     ensure_owned_dir "$user_home" "$uid" "$gid" .config systemd user graphical-session.target.wants || return 1
     want_link="$user_home/.config/systemd/user/graphical-session.target.wants/omarchy-sleep-lock.service"
@@ -768,6 +765,9 @@ write_tiny_marker() {
       ln -s /usr/lib/systemd/user/omarchy-sleep-lock.service "$want_link" && chown -h "$uid:$gid" "$want_link" || return 1
     fi
   fi
+  ensure_owned_dir "$user_home" "$uid" "$gid" .local state omarchy || return 1
+  marker="$user_home/.local/state/omarchy/tiny"
+  [[ ! -L $marker ]] && : >"$marker" && chown "$uid:$gid" "$marker" || return 1
 }
 
 arm_tiny_mode() {
@@ -803,9 +803,16 @@ arm_tiny_mode() {
   fi
 
   # Keep TARGET_RELEASED=yes on cleanup failure so reboot_now never starts stop
-  # jobs that read an already-removed install medium.
+  # jobs that read an already-removed install medium. If unmount fails, remove
+  # the marker while the filesystem is still mounted so a normal reboot won't
+  # enter Tiny after reporting failure.
   sync
-  (( mounted )) && { umount "$mount_dir" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not unmount $mount_dir"; rc=1; }; }
+  if (( mounted )) && ! umount "$mount_dir" >>"$LOG_FILE" 2>&1; then
+    dashboard_log "tiny: could not unmount $mount_dir"
+    rm -f "$user_home/.local/state/omarchy/tiny" 2>/dev/null || true
+    sync
+    rc=1
+  fi
   rmdir "$mount_dir" 2>/dev/null || true
   (( opened )) && { DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not close mapper $mapper"; rc=1; }; }
   sync
@@ -832,7 +839,7 @@ warm_reboot_path() {
   local binary path dep
   local -a binaries=(systemctl ttfx timeout stty ${OMARCHY_KMSCON:+kmscon})
   if [[ $TINY_AVAILABLE == yes ]]; then
-    binaries+=(mount umount mkdir chown ln rmdir sync)
+    binaries+=(mount umount mkdir chown ln rm rmdir sync)
     [[ -n $TINY_LUKS_DEV ]] && binaries+=(cryptsetup)
   fi
   # Everything the post-note window still execs: the note goes up inside

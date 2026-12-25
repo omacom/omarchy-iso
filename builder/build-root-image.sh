@@ -1063,20 +1063,15 @@ mkfs_root_epoch() {
   printf '%s\n' "$epoch"
 }
 
-# Boot-image pacman hooks that must not run while the image is built: there is
-# no kernel in the image and no ESP to deploy to. Point HookDir at a private
-# directory in $work rather than mutating /etc/pacman.d/hooks globally, so
-# concurrent pacstrap runs (like mkarchiso) are unaffected and a crash leaves
-# no stale masks behind. Keep in step with DEFERRED_BOOT_HOOKS in
-# configs/airootfs/usr/share/omarchy-iso/orchestrator/phases_impl.py; the last
-# two are the image's alone, which is where omarchy-splashd and
-# omarchy-settings are installed.
+# Keep the shared hooks in step with DEFERRED_BOOT_HOOKS in phases_impl.py.
+# The last three are image-only. The Apple hook sees the builder's device tree.
 deferred_boot_hooks=(
   60-mkinitcpio-remove.hook
   60-limine-mkinitcpio-remove-pre.hook
   80-limine-efi-deploy.hook
   90-limine-mkinitcpio-remove-post.hook
   90-mkinitcpio-install.hook
+  90-mkinitcpio-apple-install.hook
   90-omarchy-boot-splash.hook
   91-omarchy-initcpio-rebuild.hook
 )
@@ -1161,6 +1156,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
+# A private HookDir keeps masks out of concurrent mkarchiso runs and out of global config after a crash.
 mkdir -p "$work/hooks" "$stage_parent"
 for hook in "${deferred_boot_hooks[@]}"; do
   ln -s /dev/null "$work/hooks/$hook"

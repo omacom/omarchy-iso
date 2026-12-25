@@ -433,9 +433,8 @@ fi
 if [[ -f /preset.json ]]; then
   cp /preset.json "$build_cache_dir/airootfs/usr/share/omarchy-iso/preset.json"
 fi
-# The OEM's own bundle (--oem-config, --oem-script), as builder/oem-bundle.py
-# checked and laid it out: the installer hands its branding and agreement to
-# first-boot setup and runs its scripts in the new system.
+# The OEM's own bundle (--oem-config), as builder/oem-bundle.py checked and laid
+# it out: the installer hands its agreement to first-boot setup.
 rm -rf "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 if [[ -d /oem ]]; then
   cp -R /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"

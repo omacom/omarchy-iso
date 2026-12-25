@@ -394,7 +394,6 @@ install_progress() {
     "DEV ONLY: RTX Spark debug SSH")    lo=988 hi=990  tau=2   ;;
     "Configuring Tailscale")      lo=990 hi=992  tau=2   ;;
     "Configuring DNS resolver")   lo=992 hi=994  tau=2   ;;
-    "Running OEM setup")          lo=994 hi=996  tau=60  ;;
     "Validating boot setup")      lo=996 hi=998  tau=5   ;;
     "Creating factory snapshot")  lo=998 hi=1000 tau=5   ;;
     *)

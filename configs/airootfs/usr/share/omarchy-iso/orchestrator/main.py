@@ -44,8 +44,6 @@ def build_phases(ctx: InstallContext):
         configure_dev_ssh,
         DEV_SSH_SCRIPT,
         configure_tailscale,
-        oem_scripts,
-        run_oem_setup,
         validate_boot,
         create_factory_snapshot,
         should_enroll_tpm2_disk_unlock,
@@ -70,10 +68,6 @@ def build_phases(ctx: InstallContext):
         *([("DEV ONLY: RTX Spark debug SSH", configure_dev_ssh)] if DEV_SSH_SCRIPT.exists() else []),
         *([("Configuring Tailscale", configure_tailscale)] if ctx.tailscale_authkey_path is not None else []),
         ("Configuring DNS resolver",   configure_dns_resolver),
-        # Listed only where an OEM ISO's build was given scripts. Last before
-        # the checks, so they run in the finished system and it is still
-        # validated, and snapshotted, with what they did to it.
-        *([("Running OEM setup", run_oem_setup)] if oem_scripts(ctx) else []),
         ("Validating boot setup",      validate_boot),
         ("Creating factory snapshot",  create_factory_snapshot),
         # Enrolled after @factory so the factory snapshot never carries this

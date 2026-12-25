@@ -1,5 +1,6 @@
 """Unit tests for automatic TPM2+PIN disk-unlock enrollment on normal ISO installs."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -65,16 +66,11 @@ def _seed_tpm2_target(
     *,
     with_nosplash_console: bool = True,
     with_boot_img: bool = True,
-    with_hw_gate: bool = False,
     kver: str = "7.3.6-omarchy",
 ):
     tool = target / "usr" / "bin" / "omarchy-luks-tpm2"
     tool.parent.mkdir(parents=True, exist_ok=True)
     tool.write_text("#!/bin/bash\n")
-
-    if with_hw_gate:
-        hw_gate = target / "usr" / "bin" / "omarchy-hw-tpm2"
-        hw_gate.write_text("#!/bin/bash\n")
 
     plymouth = target / "usr" / "share" / "omarchy" / "default" / "splash" / "plymouth"
     plymouth.parent.mkdir(parents=True, exist_ok=True)
@@ -368,73 +364,60 @@ class Tpm2DiskUnlockPhaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "target"
-            _seed_tpm2_target(target, with_hw_gate=True)
-            tpmrm_dir, tpm_dir = _seed_tpm_sysfs(root, "tpm_tis")
+            _seed_tpm2_target(target)
+            (target / "usr/bin/omarchy-hw-tpm2").touch()
             ctx = _make_ctx(target)
+            cmd = [
+                "arch-chroot", str(target), "env", "OMARCHY_PATH=/usr/share/omarchy",
+                "/usr/bin/omarchy-hw-tpm2", "--auto",
+            ]
+            for code, stderr, reason in (
+                (1, "\n  tpm2: spec revision 1.16 < 1.38 (IFX)\nsecond line\n", "tpm2: spec revision 1.16 < 1.38 (IFX)"),
+                (2, "   \n", "exit 2"),
+            ):
+                result = subprocess.CompletedProcess(cmd, code, "", stderr)
+                with self.subTest(code=code), \
+                     mock.patch.object(phases_impl, "_has_tpm2_device", return_value=True), \
+                     mock.patch.object(phases_impl, "_deployed_initramfs_supports_tpm2") as inspect, \
+                     mock.patch.object(phases_impl, "_join_luks_keyslot_enroll") as join, \
+                     mock.patch.object(phases_impl, "info") as info, \
+                     mock.patch.object(phases_impl.subprocess, "run", return_value=result) as run:
+                    phases_impl.enroll_tpm2_disk_unlock(ctx)
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], cmd)
+                    self.assertTrue(run.call_args.kwargs["capture_output"])
+                    self.assertTrue(run.call_args.kwargs["text"])
+                    self.assertFalse(run.call_args.kwargs["check"])
+                    inspect.assert_not_called()
+                    join.assert_not_called()
+                    info.assert_called_once_with(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
 
-            calls = []
-            messages = []
-
-            def fake_run(cmd, **kwargs):
-                calls.append((cmd, kwargs))
-                return subprocess.CompletedProcess(
-                    cmd,
-                    1,
-                    "",
-                    "\n  tpm2: spec revision 1.16 < 1.38 (IFX)\nsecond line\n",
-                )
-
-            with mock.patch.object(phases_impl, "TPM2_SYSFS_DIR", tpmrm_dir), \
-                 mock.patch.object(phases_impl, "TPM2_CHIP_SYSFS_DIR", tpm_dir), \
-                 mock.patch.object(phases_impl, "TPM2_DEV_DIR", root / "empty"), \
-                 mock.patch.object(phases_impl, "_deployed_initramfs_supports_tpm2", return_value=(True, "")) as initramfs_mock, \
-                 mock.patch.object(phases_impl, "_join_luks_keyslot_enroll") as join_mock, \
-                 mock.patch.object(phases_impl, "info", side_effect=messages.append), \
-                 mock.patch.object(phases_impl.subprocess, "run", side_effect=fake_run):
+    def test_enroll_keeps_passphrase_when_chroot_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            _seed_tpm2_target(target)
+            ctx = _make_ctx(target)
+            gate = target / "usr/bin/omarchy-hw-tpm2"
+            gate.touch()
+            chroot = target / "arch-chroot"
+            chroot.write_text("#!/bin/bash\nprintf 'unreadable \\377\\n' >&2\nexit 1\n")
+            chroot.chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=tmp), \
+                 mock.patch.object(phases_impl, "_has_tpm2_device", return_value=True), \
+                 mock.patch.object(phases_impl, "_deployed_initramfs_supports_tpm2", return_value=(True, "")) as inspect, \
+                 mock.patch.object(phases_impl, "_join_luks_keyslot_enroll"), \
+                 mock.patch.object(phases_impl, "info") as info:
                 phases_impl.enroll_tpm2_disk_unlock(ctx)
-
-            self.assertEqual(len(calls), 1)
-            cmd, kwargs = calls[0]
-            self.assertEqual(
-                cmd,
-                [
-                    "arch-chroot",
-                    str(target),
-                    "env",
-                    "OMARCHY_PATH=/usr/share/omarchy",
-                    "/usr/bin/omarchy-hw-tpm2",
-                    "--auto",
-                ],
-            )
-            self.assertTrue(kwargs.get("capture_output"))
-            self.assertTrue(kwargs.get("text"))
-            self.assertFalse(kwargs.get("check"))
-            initramfs_mock.assert_not_called()
-            join_mock.assert_not_called()
-            self.assertEqual(
-                messages,
-                ["› TPM2+PIN disk unlock skipped (tpm2: spec revision 1.16 < 1.38 (IFX)); keeping passphrase unlock"],
-            )
-
-            # Empty stderr falls back to exit code.
-            messages.clear()
-
-            def fake_run_empty_stderr(cmd, **kwargs):
-                return subprocess.CompletedProcess(cmd, 2, "", "   \n")
-
-            with mock.patch.object(phases_impl, "TPM2_SYSFS_DIR", tpmrm_dir), \
-                 mock.patch.object(phases_impl, "TPM2_CHIP_SYSFS_DIR", tpm_dir), \
-                 mock.patch.object(phases_impl, "TPM2_DEV_DIR", root / "empty"), \
-                 mock.patch.object(phases_impl, "_deployed_initramfs_supports_tpm2", return_value=(True, "")) as initramfs_mock, \
-                 mock.patch.object(phases_impl, "info", side_effect=messages.append), \
-                 mock.patch.object(phases_impl.subprocess, "run", side_effect=fake_run_empty_stderr):
+                info.assert_called_once_with("› TPM2+PIN disk unlock skipped (unreadable \ufffd); keeping passphrase unlock")
+                chroot.unlink()
                 phases_impl.enroll_tpm2_disk_unlock(ctx)
-
-            initramfs_mock.assert_not_called()
-            self.assertEqual(
-                messages,
-                ["› TPM2+PIN disk unlock skipped (exit 2); keeping passphrase unlock"],
-            )
+                inspect.assert_not_called()
+                self.assertIn("could not run omarchy-hw-tpm2", info.call_args.args[0])
+                gate.unlink()
+                info.reset_mock()
+                phases_impl.enroll_tpm2_disk_unlock(ctx)
+                inspect.assert_called_once_with(ctx)
+                self.assertIn("could not run omarchy-luks-tpm2", info.call_args.args[0])
 
     def test_enroll_proceeds_when_target_hw_gate_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -471,7 +454,7 @@ class Tpm2DiskUnlockPhaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "target"
-            _seed_tpm2_target(target, with_hw_gate=False)
+            _seed_tpm2_target(target)
             tpmrm_dir, tpm_dir = _seed_tpm_sysfs(root)
             ctx = _make_ctx(target)
 

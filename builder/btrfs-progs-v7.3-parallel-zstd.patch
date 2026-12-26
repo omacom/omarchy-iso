@@ -72,7 +72,7 @@
  	to_write = round_up(comp_ret, blocksize);
  	memset(source->comp_buf + comp_ret, 0, to_write - comp_ret);
  	inode_flags |= BTRFS_INODE_COMPRESS;
-@@ -1400,6 +1427,430 @@ out:
+@@ -1400,6 +1427,427 @@ out:
  }
  #endif
  
@@ -242,12 +242,9 @@
 +		if (fd >= 0 && open_file != job.file) {
 +			close(fd);
 +			fd = -1;
-+			open_sparse = false;
 +		}
 +		if (fd < 0) {
-+			fd = open(file->path, O_RDONLY | O_CLOEXEC | O_NOATIME);
-+			if (fd < 0 && errno == EPERM)
-+				fd = open(file->path, O_RDONLY | O_CLOEXEC);
++			fd = open(file->path, O_RDONLY | O_CLOEXEC);
 +			open_file = job.file;
 +			open_sparse = false;
 +			/*
@@ -503,7 +500,7 @@
  int btrfs_mkfs_validate_subvols(const char *source_dir, struct list_head *subvols)
  {
  	struct rootdir_subvol *rds;
-@@ -1512,6 +1963,9 @@ static int add_file_items(struct btrfs_t
+@@ -1512,6 +1960,9 @@ static int add_file_items(struct btrfs_t
  	struct btrfs_fs_info *fs_info = trans->fs_info;
  	int ret = -1;
  	ssize_t ret_read;
@@ -513,7 +510,7 @@
  	u32 sectorsize = fs_info->sectorsize;
  	u64 file_pos = 0;
  	char *buf = NULL, *comp_buf = NULL, *wrkmem = NULL;
-@@ -1571,8 +2025,12 @@ static int add_file_items(struct btrfs_t
+@@ -1571,8 +2022,12 @@ static int add_file_items(struct btrfs_t
  #endif
  #if COMPRESSION_ZSTD
  		case BTRFS_COMPRESS_ZSTD:
@@ -528,7 +525,7 @@
  			break;
  #endif
  		default:
-@@ -1659,6 +2117,7 @@ static int add_file_items(struct btrfs_t
+@@ -1659,6 +2114,7 @@ static int add_file_items(struct btrfs_t
  	source.comp_buf = comp_buf;
  	source.wrkmem = wrkmem;
  	source.st_dev = st->st_dev;
@@ -536,7 +533,7 @@
  
  	while (file_pos < st->st_size) {
  		ret = add_file_item_extent(trans, root, btrfs_inode, objectid,
-@@ -2217,6 +2676,11 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
+@@ -2217,6 +2673,11 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
  	g_do_reflink = do_reflink;
  	INIT_LIST_HEAD(&current_path.inode_list);
  
@@ -548,7 +545,7 @@
  	/*
  	 * A reproducible image needs a sorted traversal, which costs extra
  	 * allocation and CPU. A regular mkfs doesn't, so use nftw() there.
-@@ -2225,6 +2689,10 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
+@@ -2225,6 +2686,10 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
  		ret = path_sorted_walk(source_dir, ftw_add_inode);
  	else
  		ret = nftw(source_dir, ftw_add_inode, 32, FTW_PHYS);

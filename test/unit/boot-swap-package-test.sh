@@ -123,11 +123,11 @@ mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs
 cp "$ROOT/bin/omarchy-iso-make" "$work/repo/bin/"
 cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
 printf '#!/bin/bash\nexit 0\n' >"$work/stubs/git"
-printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/podman"
-ln -s podman "$work/stubs/docker"
-cat >"$work/stubs/sudo" <<'STUB'
+printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/docker"
+printf '#!/bin/bash\nexec "$@"\n' >"$work/stubs/sudo"
+cat >"$work/stubs/podman" <<'STUB'
 #!/bin/bash
-[[ $1 == podman && $2 == run ]] || exit 1
+[[ $1 == run ]] || exit 1
 printf '%s\n' "$@" >>"$TEST_PODMAN_LOG"
 STUB
 chmod +x "$work/stubs"/*

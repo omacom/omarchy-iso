@@ -46,9 +46,10 @@ cat >"$work/bin/git" <<'STUB'
 if [[ $1 == submodule ]]; then exit 0; fi
 exec /usr/bin/git "$@"
 STUB
-cat >"$work/bin/sudo" <<'STUB'
+printf '#!/bin/bash\nexec "$@"\n' >"$work/bin/sudo"
+cat >"$work/bin/podman" <<'STUB'
 #!/bin/bash
-printf '%s\0' "$@" >"$PRESET_CAPTURE"
+printf '%s\0' "${0##*/}" "$@" >"$PRESET_CAPTURE"
 exit 99
 STUB
 printf '#!/bin/bash\necho "podman version"\n' >"$work/bin/docker"

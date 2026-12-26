@@ -30,11 +30,11 @@ cat >"$work/stubs/git" <<'STUB'
 #!/bin/bash
 exit 0
 STUB
-printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/podman"
-ln -s podman "$work/stubs/docker"
-cat >"$work/stubs/sudo" <<'STUB'
+printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/docker"
+printf '#!/bin/bash\nexec "$@"\n' >"$work/stubs/sudo"
+cat >"$work/stubs/podman" <<'STUB'
 #!/bin/bash
-[[ $1 == podman && $2 == run ]] || exit 1
+[[ $1 == run ]] || exit 1
 printf '%s\n' "$@" >"$TEST_PODMAN_LOG"
 printf 'fake iso\n' >"$TEST_RELEASE/omarchy-test-x86_64.iso"
 STUB

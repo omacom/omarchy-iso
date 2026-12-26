@@ -121,7 +121,7 @@ check "no pre-baked human users (UID 1000..65533)" awk -F: '$3 >= 1000 && $3 < 6
 check "sshdgenkeys.service masked" test "$(readlink "$WORK/mnt/etc/systemd/system/sshdgenkeys.service" 2>/dev/null || true)" = "/dev/null"
 check "seatd.service drop-in grants ReadWritePaths=/run" grep -qx 'ReadWritePaths=/run' "$WORK/mnt/etc/systemd/system/seatd.service.d/10-omarchy-cloud.conf"
 check "zz-omarchy-cloud.conf present and uses plain module names without '?' suffixes" bash -c '[[ -f "$1/etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf" ]] && ! grep -Eq "^[^#]*\?" "$1/etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf"' _ "$WORK/mnt"
-check "omarchy-cloud-headless drop-in gates startup on cloud-headless marker" grep -qx 'ConditionPathExists=%h/.local/state/omarchy/cloud-headless' "$WORK/mnt/etc/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+check "omarchy-cloud-headless drop-in gates startup on /run headless-uid-%U marker" grep -qx 'ConditionPathExists=/run/omarchy-cloud/headless-uid-%U' "$WORK/mnt/etc/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 check "fallback DHCP networkd unit present" test -f "$WORK/mnt/etc/systemd/network/20-omarchy-cloud-dhcp.network"
 check "/etc/skel foot.ini, keyring, and Virtual-1 monitors.lua seeded" \
   bash -c '[[ -s "$1/etc/skel/.local/state/omarchy/current/theme/foot.ini" && -s "$1/etc/skel/.local/share/keyrings/Default_keyring.keyring" ]] && grep -q "Virtual-1" "$1/etc/skel/.config/hypr/monitors.lua"' _ "$WORK/mnt"

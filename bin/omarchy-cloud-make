@@ -38,21 +38,22 @@ OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --arch) OMARCHY_ARCH="${2:-}"; shift 2 ;;
+  --arch) [[ $# -ge 2 && -n ${2:-} ]] || die "--arch requires x86_64 or aarch64"; OMARCHY_ARCH="$2"; shift 2 ;;
   --edge) OMARCHY_MIRROR=edge; OMARCHY_CLOUD_REF=edge; shift ;;
   --rc)   OMARCHY_MIRROR=rc; OMARCHY_CLOUD_REF=rc; shift ;;
   --local-source)
     [[ $# -ge 3 && -n ${2:-} && -n ${3:-} ]] || die "--local-source requires <omarchy-checkout> <pkgs-checkout>"
     LOCAL_OMARCHY_PATH="$2"; LOCAL_PKGS_PATH="$3"; OMARCHY_MIRROR=edge; OMARCHY_CLOUD_REF=local; shift 3 ;;
   --version)
-    OMARCHY_CLOUD_VERSION="${2:-}"
-    [[ $OMARCHY_CLOUD_VERSION =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --version: ${OMARCHY_CLOUD_VERSION:-<empty>}"
+    [[ $# -ge 2 && -n ${2:-} ]] || die "--version requires a value"
+    OMARCHY_CLOUD_VERSION="$2"
+    [[ $OMARCHY_CLOUD_VERSION =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --version: $OMARCHY_CLOUD_VERSION"
     shift 2 ;;
-  --disk-size) [[ -n ${2:-} ]] || die "--disk-size requires a size"; OMARCHY_CLOUD_DISK_SIZE="$2"; shift 2 ;;
-  --fs) OMARCHY_CLOUD_FS="${2:-}"; shift 2 ;;
-  --kernel) [[ -n ${2:-} ]] || die "--kernel requires a package name"; OMARCHY_CLOUD_KERNEL="$2"; shift 2 ;;
-  --package-dir) [[ -n ${2:-} ]] || die "--package-dir requires a directory"; PACKAGE_DIR="$2"; shift 2 ;;
-  --output-dir) [[ -n ${2:-} ]] || die "--output-dir requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
+  --disk-size) [[ $# -ge 2 && -n ${2:-} ]] || die "--disk-size requires a size"; OMARCHY_CLOUD_DISK_SIZE="$2"; shift 2 ;;
+  --fs) [[ $# -ge 2 && -n ${2:-} ]] || die "--fs requires ext4 or btrfs"; OMARCHY_CLOUD_FS="$2"; shift 2 ;;
+  --kernel) [[ $# -ge 2 && -n ${2:-} ]] || die "--kernel requires a package name"; OMARCHY_CLOUD_KERNEL="$2"; shift 2 ;;
+  --package-dir) [[ $# -ge 2 && -n ${2:-} ]] || die "--package-dir requires a directory"; PACKAGE_DIR="$2"; shift 2 ;;
+  --output-dir) [[ $# -ge 2 && -n ${2:-} ]] || die "--output-dir requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
   --no-cache) NO_CACHE=1; shift ;;
   --dry-run) DRY_RUN=1; shift ;;
   -h|--help) usage; exit 0 ;;

@@ -119,7 +119,7 @@ assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{D
 assert_grep "seatd drop-in grants ReadWritePaths=/run for /run/seatd.sock" '^ReadWritePaths=/run$' "$CLOUD_CFG/systemd/seatd.service.d/10-omarchy-cloud.conf"
 assert_grep "builder installs seatd ReadWritePaths=/run drop-in" 'systemd/seatd\.service\.d/10-omarchy-cloud\.conf' "$BUILD_SH"
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
-assert_grep "cloud-headless drop-in gates startup on single-owner cloud-headless marker" '^ConditionPathExists=%h/\.local/state/omarchy/cloud-headless$' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+assert_grep "cloud-headless drop-in gates startup on /run single-owner headless-uid-%U marker" '^ConditionPathExists=/run/omarchy-cloud/headless-uid-%U$' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 assert_not_grep "zz-omarchy-cloud.conf omits '?' module suffixes that leak into initramfs MODULES.conf" '^[^#]*\?' "$CLOUD_CFG/mkinitcpio/zz-omarchy-cloud.conf"
 assert_grep "fallback DHCP networkd unit matches non-virtual Ethernet with higher RouteMetric" '^Kind=!\*$' "$CLOUD_CFG/network/20-omarchy-cloud-dhcp.network"
 assert_grep "fallback DHCP networkd unit sets higher RouteMetric=2048 so cloud-init routes win" '^RouteMetric=2048$' "$CLOUD_CFG/network/20-omarchy-cloud-dhcp.network"
@@ -160,14 +160,16 @@ assert_not_grep "cloud.packages excludes hardware & heavy desktop bloat" \
 echo "=== 3. Runtime helper functional tests ==="
 uid_now=$(id -u); gid_now=$(id -g)
 
-# 3a. omarchy-cloud-setup (default + custom + partial .config/hypr + symlink & keyring preservation)
+# 3a. omarchy-cloud-setup (custom->omarchy handover, symlinked .config/hypr & theme dir, keyring preservation)
 if (( uid_now >= 1000 && uid_now < 65534 )); then
   CLOUD_ROOT="$WORK_DIR/cloud-root"
   mkdir -p "$CLOUD_ROOT/etc/skel/.config/hypr" "$CLOUD_ROOT/etc/skel/.local/state/omarchy/current/theme" \
     "$CLOUD_ROOT/usr/share/omarchy/themes/tokyo-night" "$CLOUD_ROOT/var/lib/cloud/data" \
     "$CLOUD_ROOT/home/omarchy" "$CLOUD_ROOT/home/customdev" "$CLOUD_ROOT/home/partialdev/.config/hypr" \
     "$CLOUD_ROOT/home/symdev/.config/hypr" "$CLOUD_ROOT/home/symdev/.local/share/keyrings" \
-    "$CLOUD_ROOT/home/symancestordev" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local"
+    "$CLOUD_ROOT/home/symhyprdev/.config" "$CLOUD_ROOT/home/symhyprdev/.local/state/omarchy/current" \
+    "$CLOUD_ROOT/home/symancestordev" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" \
+    "$WORK_DIR/ext-hypr" "$WORK_DIR/ext-theme"
   cp "$CLOUD_CFG/skel/foot.ini" "$CLOUD_ROOT/etc/skel/.local/state/omarchy/current/theme/foot.ini"
   printf '# bashrc\n' >"$CLOUD_ROOT/etc/skel/.bashrc"
   printf '# hypr\n' >"$CLOUD_ROOT/etc/skel/.config/hypr/hyprland.conf"
@@ -176,21 +178,34 @@ if (( uid_now >= 1000 && uid_now < 65534 )); then
   printf '%s\n' '-- external target' >"$WORK_DIR/ext-mon.lua"
   ln -sfn "$WORK_DIR/ext-mon.lua" "$CLOUD_ROOT/home/symdev/.config/hypr/monitors.lua"
   printf '[keyring]\nsecret=keep-me\n' >"$CLOUD_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring"
+  ln -sfn "$WORK_DIR/ext-hypr" "$CLOUD_ROOT/home/symhyprdev/.config/hypr"
+  ln -sfn "$WORK_DIR/ext-theme" "$CLOUD_ROOT/home/symhyprdev/.local/state/omarchy/current/theme"
   ln -sfn "$WORK_DIR/ext-config" "$CLOUD_ROOT/home/symancestordev/.config"
   ln -sfn "$WORK_DIR/ext-local" "$CLOUD_ROOT/home/symancestordev/.local"
   printf 'iid-001\n' >"$CLOUD_ROOT/var/lib/cloud/data/instance-id"
+  # Pass 1: customdev (UID 1001) exists before omarchy -> customdev owns headless slot in /run.
   cat >"$CLOUD_ROOT/etc/passwd" <<EOF
 root:x:0:0:root:/root:/bin/bash
-omarchy:x:${uid_now}:${gid_now}::/home/omarchy:/bin/bash
-customdev:x:${uid_now}:${gid_now}::/home/customdev:/bin/bash
-partialdev:x:${uid_now}:${gid_now}::/home/partialdev:/bin/bash
-symdev:x:${uid_now}:${gid_now}::/home/symdev:/bin/bash
-symancestordev:x:${uid_now}:${gid_now}::/home/symancestordev:/bin/bash
+customdev:x:1001:${gid_now}::/home/customdev:/bin/bash
+partialdev:x:1002:${gid_now}::/home/partialdev:/bin/bash
+symdev:x:1003:${gid_now}::/home/symdev:/bin/bash
+symhyprdev:x:1004:${gid_now}::/home/symhyprdev:/bin/bash
+symancestordev:x:1005:${gid_now}::/home/symancestordev:/bin/bash
 EOF
   OMARCHY_CLOUD_ROOT="$CLOUD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-setup"
+  if [[ -f "$CLOUD_ROOT/run/omarchy-cloud/headless-uid-1001" && -f "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
+     [[ -f "$CLOUD_ROOT/home/symhyprdev/.local/state/omarchy/cloud" ]] &&
+     [[ -z $(find "$WORK_DIR/ext-hypr" "$WORK_DIR/ext-theme" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
+    pass "omarchy-cloud-setup skips symlinked .config/hypr and theme dirs without aborting and arms first owner in /run"
+  else
+    fail "omarchy-cloud-setup pass 1 (symlinked subdirs / initial owner) failed"
+  fi
+  # Pass 2: omarchy (UID 1006) added later -> hands over /run headless slot & linger from customdev to omarchy.
+  printf 'omarchy:x:1006:%s::/home/omarchy:/bin/bash\n' "$gid_now" >>"$CLOUD_ROOT/etc/passwd"
+  OMARCHY_CLOUD_ROOT="$CLOUD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-setup"
   if [[ -s "$CLOUD_ROOT/home/customdev/.bashrc" ]] &&
-     [[ -f "$CLOUD_ROOT/home/omarchy/.local/state/omarchy/cloud-headless" && -f "$CLOUD_ROOT/var/lib/systemd/linger/omarchy" ]] &&
-     [[ ! -e "$CLOUD_ROOT/home/customdev/.local/state/omarchy/cloud-headless" && ! -e "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
+     [[ -f "$CLOUD_ROOT/run/omarchy-cloud/headless-uid-1006" && -f "$CLOUD_ROOT/var/lib/systemd/linger/omarchy" ]] &&
+     [[ ! -e "$CLOUD_ROOT/run/omarchy-cloud/headless-uid-1001" && ! -e "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
      [[ -f "$CLOUD_ROOT/home/customdev/.local/state/omarchy/cloud" ]] &&
      [[ -s "$CLOUD_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
      [[ -s "$CLOUD_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
@@ -200,10 +215,10 @@ EOF
      ! grep -q 'Virtual-1' "$WORK_DIR/ext-mon.lua" &&
      grep -qx 'secret=keep-me' "$CLOUD_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring" &&
      [[ $(<"$CLOUD_ROOT/home/symdev/.local/share/keyrings/default") == "Default_keyring" ]] &&
-     [[ -z $(find "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
-    pass "omarchy-cloud-setup provisions users safely and arms headless display/linger for single primary owner"
+     [[ -z $(find "$WORK_DIR/ext-hypr" "$WORK_DIR/ext-theme" "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
+    pass "omarchy-cloud-setup hands over /run headless slot and linger when omarchy is added after custom user"
   else
-    fail "omarchy-cloud-setup fake-root verification failed"
+    fail "omarchy-cloud-setup pass 2 handover verification failed"
   fi
 else
   skip "omarchy-cloud-setup fake-root test skipped for non-human UID $uid_now"
@@ -296,6 +311,12 @@ mkdir -p "$BAD_PKG_DIR"
 printf 'good' >"$BAD_PKG_DIR/good-1-aarch64.pkg.tar.zst"
 printf 'rogue' >"$BAD_PKG_DIR/rogue-1-aarch64.pkg.tar.zst"
 (cd "$BAD_PKG_DIR" && sha256sum good-1-aarch64.pkg.tar.zst >SHA256SUMS)
+assert_fails_with "omarchy-cloud-make diagnoses bare --arch" \
+  '--arch requires x86_64 or aarch64' \
+  "$MAKE_BIN" --arch
+assert_fails_with "omarchy-cloud-make diagnoses bare --fs" \
+  '--fs requires ext4 or btrfs' \
+  "$MAKE_BIN" --fs
 assert_fails_with "omarchy-cloud-make rejects invalid OMARCHY_ARCH env override" \
   'must be x86_64 or aarch64' \
   env OMARCHY_ARCH=bogus "$MAKE_BIN" --dry-run

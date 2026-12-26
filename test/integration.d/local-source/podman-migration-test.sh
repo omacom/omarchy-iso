@@ -34,9 +34,12 @@ omarchy-pkg-drop podman-docker
 omarchy-pkg-add docker
 # ONCE must block migration even when it has not created any containers yet.
 omarchy-pkg-add once-bin
-if bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh" >/tmp/once-preflight.log 2>&1; then
-  echo 'ONCE incorrectly passed Podman migration' >&2; exit 1
-fi
+# Fresh installs mark the shipped migrations done. Queue just this transfer
+# as an upgrade would, and let the real runner retry it after system repairs.
+transfer="$HOME/.local/state/omarchy/migrations/docker-transfer"
+bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh"
+omarchy-migrate >/tmp/once-preflight.log 2>&1
+[[ -f $transfer ]] || { echo 'ONCE incorrectly completed Podman transfer' >&2; exit 1; }
 grep -q 'ONCE is installed' /tmp/once-preflight.log
 [[ $(pacman -Qq docker) == "docker" ]]
 pacman -Q once-bin
@@ -105,9 +108,8 @@ sudo docker inspect project-worker --format '{{json .HostConfig}}' >/tmp/source-
 # Both must be reported while all ordinary source workloads stay running.
 sudo docker create --name review-required --privileged docker.io/library/alpine:3 sleep infinity
 sudo docker create --name device-required --device /dev/null docker.io/library/alpine:3 sleep infinity
-if bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh" >/tmp/preflight.log 2>&1; then
-  echo 'Unsupported container incorrectly passed migration' >&2; exit 1
-fi
+omarchy-migrate >/tmp/preflight.log 2>&1
+[[ -f $transfer ]] || { echo 'Unsupported container incorrectly completed transfer' >&2; exit 1; }
 cat /tmp/preflight.log
 grep -q review-required /tmp/preflight.log
 grep -q device-required /tmp/preflight.log
@@ -152,7 +154,8 @@ printf 'INTERRUPTED BATCH AND SOURCE RESTART SAFEGUARDS VERIFIED\n'
 # Match sudo-run upgrades, which do not pass the graphical session variables.
 sudo -u "$USER" -H env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS \
   OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" CONTAINER_HOST=unix:///tmp/do-not-contact-podman.sock \
-  bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh"
+  omarchy-migrate
+[[ ! -e $transfer ]] || { echo 'Eligible transfer remained pending' >&2; exit 1; }
 pacman -Q podman-docker omarchy-test-docker-client
 installed=$(pacman -Qq)
 if grep -Fxq docker <<<"$installed"; then
@@ -191,7 +194,7 @@ done
 [[ $(podman exec postgres16 psql -U postgres -Atc 'SELECT value FROM migration_proof') == "preserved" ]]
 podman stop postgres16
 # Retrying after Docker removal must preserve both destinations and their data.
-bash -euo pipefail "$OMARCHY_PATH/migrations/1788886195.sh"
+omarchy-migrate-docker
 sudo test -d /var/lib/docker
 printf 'LIVE MIGRATION VERIFIED\n'
 GUEST

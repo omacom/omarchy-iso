@@ -133,6 +133,8 @@ if command -v udevadm >/dev/null 2>&1; then
   else
     fail "udevadm verify failed on cloud udev rules"
   fi
+else
+  skip "udevadm not installed"
 fi
 
 for pkg in \
@@ -388,7 +390,8 @@ else
   fail "omarchy-cloud-seal modified external system symlink target"
 fi
 
-# Verify clear_free_space fails closed when mountpoint cannot be trimmed or zero-filled.
+# Verify clear_free_space fails closed when mountpoint cannot be trimmed or zero-filled,
+# and also fails closed when removing the zero-fill file fails after ENOSPC.
 SEAL_RO_MP="$WORK_DIR/seal-ro-mp" MOCK_MP="$WORK_DIR/mock-mp"
 mkdir -p "$SEAL_RO_MP"/{etc,var/lib/omarchy/image} "$MOCK_MP"
 printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_RO_MP/etc/passwd"
@@ -411,6 +414,53 @@ chmod +x "$MOCK_MP/mountpoint" "$MOCK_MP/fstrim" "$MOCK_MP/dd"
 assert_fails_with "omarchy-cloud-seal fails closed when freed disk blocks on a mountpoint cannot be cleared" \
   'freed disk blocks could not be cleared' \
   env PATH="$MOCK_MP:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_RO_MP"
+
+SEAL_RMFAIL_MP="$WORK_DIR/seal-rmfail-mp" MOCK_RMFAIL="$WORK_DIR/mock-rmfail"
+mkdir -p "$SEAL_RMFAIL_MP"/{etc,var/lib/omarchy/image} "$MOCK_RMFAIL"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_RMFAIL_MP/etc/passwd"
+printf 'abcd\n' >"$SEAL_RMFAIL_MP/etc/machine-id"
+REAL_RM=$(command -v rm)
+cat >"$MOCK_RMFAIL/mountpoint" <<EOF
+#!/bin/bash
+[[ "\$*" == *"$SEAL_RMFAIL_MP" ]] && exit 0
+exit 1
+EOF
+cat >"$MOCK_RMFAIL/fstrim" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat >"$MOCK_RMFAIL/dd" <<'EOF'
+#!/bin/bash
+echo "dd: error writing: No space left on device" >&2
+exit 1
+EOF
+cat >"$MOCK_RMFAIL/rm" <<EOF
+#!/bin/bash
+if [[ "\$*" == *".omarchy-cloud-seal-zero."* ]]; then
+  echo "rm: cannot remove: Input/output error" >&2
+  exit 1
+fi
+exec "$REAL_RM" "\$@"
+EOF
+chmod +x "$MOCK_RMFAIL/mountpoint" "$MOCK_RMFAIL/fstrim" "$MOCK_RMFAIL/dd" "$MOCK_RMFAIL/rm"
+assert_fails_with "omarchy-cloud-seal fails closed if removing zero-fill file fails after ENOSPC" \
+  'failed removing zero-fill file' \
+  env PATH="$MOCK_RMFAIL:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_RMFAIL_MP"
+
+# Verify unreadable credential directories fail closed instead of silently skipping secrets.
+if (( uid_now != 0 )); then
+  SEAL_NOPERM="$WORK_DIR/seal-noperm"
+  mkdir -p "$SEAL_NOPERM"/{etc,home/locked/.aws}
+  printf 'locked:x:1003:1003::/home/locked:/bin/bash\n' >"$SEAL_NOPERM/etc/passwd"
+  printf 'secret\n' >"$SEAL_NOPERM/home/locked/.aws/credentials"
+  chmod 0000 "$SEAL_NOPERM/home/locked/.aws"
+  assert_fails_with "omarchy-cloud-seal fails closed on unreadable credential directory" \
+    'cannot inspect credential directory .*\.aws' \
+    "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOPERM" --keep-users
+  chmod 0700 "$SEAL_NOPERM/home/locked/.aws"
+else
+  skip "unreadable credential directory test skipped when running as root"
+fi
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
 NET_ROOT="$WORK_DIR/net-root" SYS_NET="$WORK_DIR/sys-net"
@@ -457,6 +507,8 @@ RAW_ARM="$WORK_DIR/omarchy-cloud-2026.12.16-aarch64.raw"
 truncate -s $((2 * 1024 * 1024)) "$RAW_X86" "$RAW_ARM"
 if command -v sfdisk >/dev/null 2>&1; then
   printf 'label: gpt\nstart=2048, size=1024, type=U\n' | sfdisk --quiet "$RAW_X86" >/dev/null
+else
+  skip "sfdisk not installed — skipping GPT fixture creation"
 fi
 RAW_X86_SHA=$(sha256sum "$RAW_X86" | awk '{print $1}')
 printf 'arch=x86_64\nversion=2026.12.16\nchannel=stable\ncommit=deadbeef\nsha256=%s\n' "$RAW_X86_SHA" >"$RAW_X86.buildinfo"
@@ -506,6 +558,8 @@ if command -v sfdisk >/dev/null 2>&1; then
   else
     fail "GCP disk.raw GPT verification failed"
   fi
+else
+  skip "sfdisk not installed — skipping GCP disk.raw GPT verification"
 fi
 cp "$RAW_X86" "$WORK_DIR/bad.raw"
 printf 'sha256=0000000000000000000000000000000000000000000000000000000000000000\n' >"$WORK_DIR/bad.raw.buildinfo"

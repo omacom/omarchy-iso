@@ -161,14 +161,41 @@ safe_mkdir_confined() {
   run_cmd mkdir -p "$resolved"
 }
 
+CREDENTIAL_REL_PATHS=(
+  .gnupg .git-credentials .netrc
+  .aws/credentials .aws/login .aws/sso .aws/cli
+  .docker/config.json
+  .pi/agent/auth.json .claude/.credentials.json .codex/auth.json
+  .config/gh/hosts.yml .config/gcloud
+  .config/google-chrome .config/chromium
+  .bash_history .zsh_history
+)
+
+CREDENTIAL_PARENT_DIRS=(
+  .ssh .local .local/share .local/share/keyrings
+  .aws .docker .pi .pi/agent .claude .codex .config .config/gh
+)
+
 scrub_home_credentials() {
-  local home="$1" resolved_home ssh_dir ssh_entry rel
+  local home="$1" resolved_home ssh_dir ssh_entry rel pdir
   [[ -e $home || -L $home ]] || return 0
   if ! resolved_home=$(resolve_confined "$ROOT_BASE" "$home"); then
     refuse_escape "$ROOT_BASE" "$home"
     return 0
   fi
   [[ -d $resolved_home ]] || return 0
+  if [[ ! -r $resolved_home || ! -x $resolved_home ]]; then
+    echo "Error: cannot inspect home directory $resolved_home (insufficient permissions)" >&2
+    SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    return 0
+  fi
+  for pdir in "${CREDENTIAL_PARENT_DIRS[@]}"; do
+    if [[ -d "$resolved_home/$pdir" && ! -L "$resolved_home/$pdir" ]] &&
+       [[ ! -r "$resolved_home/$pdir" || ! -x "$resolved_home/$pdir" ]]; then
+      echo "Error: cannot inspect credential directory $resolved_home/$pdir (check ownership/permissions)" >&2
+      SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    fi
+  done
   if [[ -e "$resolved_home/.ssh" || -L "$resolved_home/.ssh" ]]; then
     if ! ssh_dir=$(resolve_confined "$resolved_home" "$resolved_home/.ssh") || [[ $ssh_dir == "$resolved_home" ]]; then
       refuse_escape "$resolved_home" "$resolved_home/.ssh"
@@ -192,30 +219,61 @@ scrub_home_credentials() {
   fi
   safe_clear_cred_dir_confined "$resolved_home" "$resolved_home/.local/share/keyrings"
   safe_clear_dir_confined "$resolved_home" "$resolved_home/.cache"
-  for rel in \
-    .gnupg .git-credentials .netrc \
-    .aws/credentials .aws/login .aws/sso .aws/cli \
-    .docker/config.json \
-    .pi/agent/auth.json .claude/.credentials.json .codex/auth.json \
-    .config/gh/hosts.yml .config/gcloud \
-    .config/google-chrome .config/chromium \
-    .bash_history .zsh_history; do
+  for rel in "${CREDENTIAL_REL_PATHS[@]}"; do
     safe_rm_confined "$resolved_home" "$resolved_home/$rel"
+  done
+}
+
+# Read-only root post-check after unprivileged --scrub-home: fails closed if
+# any credential file/dir remained behind (e.g. inside a root-owned 0700 dir).
+verify_home_credentials_absent() {
+  local home="$1" keep_auth="${2:-0}" rel entry
+  [[ -d $home && ! -L $home ]] || return 0
+  if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]]; then
+    for entry in "$home/.ssh"/* "$home/.ssh"/.*; do
+      [[ -e $entry || -L $entry ]] || continue
+      case "${entry##*/}" in
+      .|..) continue ;;
+      authorized_keys) (( keep_auth == 1 )) && continue ;;
+      esac
+      echo "Error: credential remained after unprivileged scrub (check ownership/permissions): $entry" >&2
+      SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    done
+  fi
+  if [[ -d "$home/.local/share/keyrings" && ! -L "$home/.local/share/keyrings" ]]; then
+    for entry in "$home/.local/share/keyrings"/* "$home/.local/share/keyrings"/.*; do
+      [[ -e $entry || -L $entry ]] || continue
+      case "${entry##*/}" in .|..) continue ;; esac
+      echo "Error: keyring entry remained after unprivileged scrub (check ownership/permissions): $entry" >&2
+      SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    done
+  fi
+  for rel in "${CREDENTIAL_REL_PATHS[@]}"; do
+    if [[ -e "$home/$rel" || -L "$home/$rel" ]]; then
+      echo "Error: credential remained after unprivileged scrub (check ownership/permissions): $home/$rel" >&2
+      SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    fi
   done
 }
 
 # Clear freed disk blocks on a mounted filesystem via fstrim, falling back to
 # zero-filling remaining free space when discard is unsupported. Fails closed
-# if freed blocks cannot be cleared.
+# if fstrim, zero-fill, temp file removal, or sync fails.
 clear_free_space() {
-  local mp="$1" zero_file dd_err="" dd_rc=0
+  local mp="$1" zero_file dd_err="" dd_rc=0 sync1_rc=0 rm_rc=0 sync2_rc=0
   if (( DRY_RUN == 1 )); then
     printf '[dry-run] fstrim %q (fallback: zero-fill free space on %q)\n' "$mp" "$mp"
     return 0
   fi
-  sync
+  if ! sync; then
+    echo "Error: sync failed before clearing freed blocks on $mp" >&2
+    return 1
+  fi
   if command -v fstrim >/dev/null 2>&1 && fstrim "$mp" >/dev/null 2>&1; then
-    sync
+    if ! sync; then
+      echo "Error: sync failed after fstrim on $mp" >&2
+      return 1
+    fi
     return 0
   fi
   zero_file="${mp%/}/.omarchy-cloud-seal-zero.$$"
@@ -229,12 +287,23 @@ clear_free_space() {
   fi
   SEAL_TEMP_ZERO="$zero_file"
   dd_err=$(LC_ALL=C dd if=/dev/zero of="$zero_file" bs=1M status=none 2>&1) || dd_rc=$?
-  sync
-  rm -f -- "$zero_file"
-  SEAL_TEMP_ZERO=""
-  sync
+  sync || sync1_rc=$?
+  if rm -f -- "$zero_file"; then
+    SEAL_TEMP_ZERO=""
+  else
+    rm_rc=$?
+  fi
+  sync || sync2_rc=$?
   if (( dd_rc != 0 )) && [[ $dd_err != *"No space left on device"* ]]; then
     echo "Error: failed zero-filling freed blocks on $mp: $dd_err" >&2
+    return 1
+  fi
+  if (( rm_rc != 0 )); then
+    echo "Error: failed removing zero-fill file $zero_file on $mp" >&2
+    return 1
+  fi
+  if (( sync1_rc != 0 || sync2_rc != 0 )); then
+    echo "Error: sync failed while clearing freed blocks on $mp" >&2
     return 1
   fi
 }
@@ -334,6 +403,7 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
         run_cmd runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN"
       else
         runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+        verify_home_credentials_absent "$u_home" 0
       fi
     fi
     run_cmd userdel -r "$u"
@@ -382,6 +452,7 @@ if [[ -r "${ROOT}/etc/passwd" ]]; then
           run_cmd runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN"
         else
           runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+          verify_home_credentials_absent "$homedir" "$KEEP_AUTH_KEYS"
         fi
       fi
     else

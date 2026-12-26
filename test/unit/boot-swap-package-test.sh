@@ -123,19 +123,21 @@ mkdir -p "$work/repo/bin" "$work/repo/configs" "$work/repo/release" "$work/stubs
 cp "$ROOT/bin/omarchy-iso-make" "$work/repo/bin/"
 cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
 printf '#!/bin/bash\nexit 0\n' >"$work/stubs/git"
-cat >"$work/stubs/docker" <<'STUB'
+printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/docker"
+printf '#!/bin/bash\nexec "$@"\n' >"$work/stubs/sudo"
+cat >"$work/stubs/podman" <<'STUB'
 #!/bin/bash
-[[ $1 == run ]] && printf '%s\n' "$@" >>"$TEST_DOCKER_LOG"
-exit 0
+[[ $1 == run ]] || exit 1
+printf '%s\n' "$@" >>"$TEST_PODMAN_LOG"
 STUB
 chmod +x "$work/stubs"/*
-export TEST_DOCKER_LOG="$work/docker.log"
+export TEST_PODMAN_LOG="$work/podman.log"
 unset OMARCHY_ISO_BOOT_LOADER
 rehearsal_packages() {
-  : >"$TEST_DOCKER_LOG"
+  : >"$TEST_PODMAN_LOG"
   (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" \
     "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1 || true
-  sed -n 's/^OMARCHY_LOCAL_PACKAGES=//p' "$TEST_DOCKER_LOG"
+  sed -n 's/^OMARCHY_LOCAL_PACKAGES=//p' "$TEST_PODMAN_LOG"
 }
 [[ $(rehearsal_packages) == "omarchy-settings omarchy" ]] || fail "a rehearsal without omarchy-boot-systemd: $(rehearsal_packages)"
 mkdir -p "$work/pkgs/pkgbuilds/omarchy-boot-systemd"
@@ -145,12 +147,12 @@ mkdir -p "$work/pkgs/pkgbuilds/omarchy-boot-systemd"
   fail "a rehearsal does not build omarchy-boot-systemd with omarchy: $(rehearsal_packages)"
 echo "ok - a systemd-boot rehearsal builds omarchy-boot-systemd with the omarchy it is released with"
 
-: >"$TEST_DOCKER_LOG"
+: >"$TEST_PODMAN_LOG"
 (cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=systemd-boot \
   "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal) >/dev/null 2>&1 || true
-[[ $(sed -n 's/^OMARCHY_ISO_BOOT_LOADER=//p' "$TEST_DOCKER_LOG") == "systemd-boot" ]] ||
+[[ $(sed -n 's/^OMARCHY_ISO_BOOT_LOADER=//p' "$TEST_PODMAN_LOG") == "systemd-boot" ]] ||
   fail "omarchy-iso-make did not forward OMARCHY_ISO_BOOT_LOADER into the container"
-: >"$TEST_DOCKER_LOG"
+: >"$TEST_PODMAN_LOG"
 invalid_err=""
 if invalid_err=$(cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" OMARCHY_ISO_BOOT_LOADER=sd-boot \
   "$work/repo/bin/omarchy-iso-make" --no-boot-offer --local-source "$work/omarchy" "$work/pkgs" --rehearsal 2>&1); then
@@ -158,6 +160,6 @@ if invalid_err=$(cd "$work/repo" && PATH="$work/stubs:$PATH" HOME="$work/home" O
 fi
 [[ $invalid_err == *"OMARCHY_ISO_BOOT_LOADER must be 'limine' or 'systemd-boot' (got 'sd-boot')"* ]] ||
   fail "omarchy-iso-make did not report invalid OMARCHY_ISO_BOOT_LOADER" "$invalid_err"
-[[ ! -s $TEST_DOCKER_LOG ]] ||
-  fail "omarchy-iso-make invoked docker despite invalid OMARCHY_ISO_BOOT_LOADER" "$(cat "$TEST_DOCKER_LOG")"
+[[ ! -s $TEST_PODMAN_LOG ]] ||
+  fail "omarchy-iso-make invoked Podman despite invalid OMARCHY_ISO_BOOT_LOADER" "$(cat "$TEST_PODMAN_LOG")"
 echo "ok - omarchy-iso-make forwards OMARCHY_ISO_BOOT_LOADER and rejects invalid values"

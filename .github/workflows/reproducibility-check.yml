@@ -156,7 +156,7 @@ jobs:
           args=(--arch "$ARCH" --no-cache --no-boot-offer)
           [[ $CHANNEL != rc ]] || args+=(--rc)
           [[ $FAST != true ]] || args+=(--fast)
-          ./bin/omarchy-iso-make "${args[@]}"
+          ./builder/run-ci.sh "${args[@]}"
 
           hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs.after"
           if ! diff -u "repro-sha/${ARCH}-${SLOT}.dbs" "repro-sha/${ARCH}-${SLOT}.dbs.after"; then

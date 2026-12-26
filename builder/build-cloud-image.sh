@@ -360,7 +360,7 @@ install -d -m 0755 "$mount_root/var/lib/omarchy/image"
 printf 'format=1\nplatform=%s\nprofile=cloud\n' "$image_target_platform" >"$mount_root/var/lib/omarchy/image/target"
 if [[ -f "$mount_root/usr/share/omarchy/install/helpers/image-target.sh" ]] &&
    grep -q 'omarchy_image_is_cloud' "$mount_root/usr/share/omarchy/install/helpers/image-target.sh" &&
-   [[ -x "$mount_root/usr/share/omarchy/bin/omarchy-apply-system" ]]; then
+   arch-chroot "$mount_root" test -x /usr/share/omarchy/bin/omarchy-apply-system; then
   arch-chroot "$mount_root" env OMARCHY_MIRROR="$OMARCHY_MIRROR" \
     /usr/share/omarchy/bin/omarchy-apply-system --defer-provisioning --first-install
   stop_image_gpg_agents

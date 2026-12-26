@@ -206,6 +206,7 @@ for fmt in "${FORMATS[@]}"; do
 
   mv -f "$tmp" "$out"
   CURRENT_TMP=""
+  (( SIGN == 0 )) && rm -f "$out.sig"
   sum=$(sha256sum "$out"); sum=${sum%% *}
   printf '%s  %s\n' "$sum" "${out##*/}" >"$out.sha256"
   ARTIFACTS+=("$out")

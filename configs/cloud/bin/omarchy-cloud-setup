@@ -21,7 +21,7 @@ no_symlink_under() {
 }
 
 ensure_user_dir() {
-  local base="$1" target="$2" uid="$3" gid="$4" cur="$1" rel part
+  local base="$1" target="$2" cur="$1" rel part
   no_symlink_under "$base" "$target" || return 1
   rel="${target#"$base"}"; rel="${rel#/}"
   local -a parts=()
@@ -29,73 +29,53 @@ ensure_user_dir() {
   for part in "${parts[@]}"; do
     [[ -n $part ]] || continue
     cur="$cur/$part"
-    if [[ ! -d $cur ]]; then
-      if (( EUID == 0 )); then
-        install -d -m 0755 -o "$uid" -g "$gid" "$cur"
-      else
-        install -d -m 0755 "$cur"
-      fi
-    fi
+    [[ -d $cur ]] || install -d -m 0755 "$cur"
   done
 }
 
 seed_file() {
-  local src="$1" dst="$2" uid="$3" gid="$4" mode="$5" home="$6"
+  local src="$1" dst="$2" mode="$3" home="$4"
   [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
   no_symlink_under "$home" "$dst" || return 0
-  ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
-  if (( EUID == 0 )); then
-    install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
-  else
-    install -m "$mode" "$src" "$dst"
-  fi
+  ensure_user_dir "$home" "$(dirname -- "$dst")" || return 0
+  install -m "$mode" "$src" "$dst"
 }
 
 seed_dir_merge() {
-  local src="$1" dst="$2" uid="$3" gid="$4" home="$5" entry target
+  local src="$1" dst="$2" home="$3" entry target
   [[ -d $src ]] || return 0
   no_symlink_under "$home" "$dst" || return 0
   if [[ ! -e $dst && ! -L $dst ]]; then
-    ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
-    if (( EUID == 0 )); then
-      cp -a "$src" "$dst"
-      chown -Rh "$uid:$gid" "$dst"
-    else
-      cp -RP --no-preserve=ownership "$src" "$dst"
-    fi
+    ensure_user_dir "$home" "$(dirname -- "$dst")" || return 0
+    cp -RP --no-preserve=ownership "$src" "$dst"
     return 0
   fi
   [[ -d $dst && ! -L $dst ]] || return 0
   while IFS= read -r -d '' entry; do
     target="$dst/${entry##*/}"
     if [[ -d $entry && ! -L $entry ]]; then
-      seed_dir_merge "$entry" "$target" "$uid" "$gid" "$home"
+      seed_dir_merge "$entry" "$target" "$home"
     elif [[ ! -e $target && ! -L $target ]]; then
-      if (( EUID == 0 )); then
-        cp -a "$entry" "$target"
-        chown -h "$uid:$gid" "$target"
-      else
-        cp -RP --no-preserve=ownership "$entry" "$target"
-      fi
+      cp -RP --no-preserve=ownership "$entry" "$target"
     fi
   done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
 }
 
 provision_user_home() {
-  local target_home="$1" uid="$2" gid="$3" skel_dir="$4" theme_dir="$5" do_theme_init="$6"
+  local target_home="$1" uid="$2" skel_dir="$3" theme_dir="$4" do_theme_init="$5" is_headless_owner="$6"
   local rc entry mon kr_dir kr_file kr_def default_theme rt_dir rt_tmp
 
   # 2. Seed missing shell & Cloud configs from /etc/skel without clobbering user files.
   for rc in .bashrc .bash_profile .bash_logout; do
-    seed_file "$skel_dir/$rc" "$target_home/$rc" "$uid" "$gid" 0644 "$target_home"
+    seed_file "$skel_dir/$rc" "$target_home/$rc" 0644 "$target_home"
   done
   if [[ -d "$skel_dir/.config" ]] && no_symlink_under "$target_home" "$target_home/.config"; then
     for entry in "$skel_dir/.config"/*; do
       [[ -e $entry ]] || continue
       if [[ -d $entry ]]; then
-        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" "$target_home"
+        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$target_home"
       elif [[ -f $entry ]]; then
-        seed_file "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" 0644 "$target_home"
+        seed_file "$entry" "$target_home/.config/${entry##*/}" 0644 "$target_home"
       fi
     done
   fi
@@ -109,20 +89,17 @@ provision_user_home() {
 hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
 hl.env("GDK_SCALE", "1")
 MONITORS
-    if (( EUID == 0 )); then chown "$uid:$gid" "$mon"; fi
     chmod 0644 "$mon"
     printf 'monitors_updated=1\n'
   fi
 
-  # 3. Arm Cloud state marker.
+  # 3. Arm Cloud state marker (and single-owner headless display marker when selected).
   if no_symlink_under "$target_home" "$target_home/.local/state/omarchy/cloud"; then
-    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy" "$uid" "$gid"
-    if [[ ! -e $target_home/.local/state/omarchy/cloud ]]; then
-      if (( EUID == 0 )); then
-        install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/cloud"
-      else
-        install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud"
-      fi
+    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy"
+    [[ -e $target_home/.local/state/omarchy/cloud ]] || install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud"
+    if (( is_headless_owner == 1 )) && [[ ! -e $target_home/.local/state/omarchy/cloud-headless && ! -L $target_home/.local/state/omarchy/cloud-headless ]]; then
+      install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud-headless"
+      printf 'headless_armed=1\n'
     fi
   fi
 
@@ -155,12 +132,11 @@ MONITORS
     if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then printf 'theme_initialized=1\n'; fi
   fi
   seed_file "$skel_dir/.local/state/omarchy/current/theme/foot.ini" \
-    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644 "$target_home"
+    "$target_home/.local/state/omarchy/current/theme/foot.ini" 0644 "$target_home"
   if no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
      [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "$theme_dir" ]]; then
-    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
+    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current"
     ln -sfn "/usr/share/omarchy/themes/tokyo-night" "$target_home/.config/omarchy/current/theme"
-    if (( EUID == 0 )); then chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"; fi
   fi
 
   # 5. Seed unlocked passwordless GNOME keyring (preserving any existing keyring file).
@@ -169,20 +145,14 @@ MONITORS
     kr_file="$kr_dir/Default_keyring.keyring"
     kr_def="$kr_dir/default"
     if [[ ( ! -e $kr_file && ! -L $kr_file ) || ( ! -e $kr_def && ! -L $kr_def ) ]]; then
-      ensure_user_dir "$target_home" "$target_home/.local/share" "$uid" "$gid"
-      if (( EUID == 0 )); then
-        install -d -m 0700 -o "$uid" -g "$gid" "$kr_dir"
-      else
-        install -d -m 0700 "$kr_dir"
-      fi
+      ensure_user_dir "$target_home" "$target_home/.local/share"
+      install -d -m 0700 "$kr_dir"
       if [[ ! -e $kr_file && ! -L $kr_file ]]; then
         (umask 0077; printf '[keyring]\ndisplay-name=Default keyring\nctime=%s\nmtime=0\nlock-on-idle=false\nlock-after=false\n' "$(date +%s)" >"$kr_file")
-        if (( EUID == 0 )); then chown "$uid:$gid" "$kr_file"; fi
         chmod 0600 "$kr_file"
       fi
       if [[ ! -e $kr_def && ! -L $kr_def ]]; then
         (umask 0077; printf 'Default_keyring' >"$kr_def")
-        if (( EUID == 0 )); then chown "$uid:$gid" "$kr_def"; fi
         chmod 0600 "$kr_def"
       fi
     fi
@@ -208,17 +178,36 @@ if [[ -z $ROOT ]] && ! command -v runuser >/dev/null 2>&1; then
   exit 1
 fi
 
-errors=0
-
-while IFS=: read -r username _ uid gid _ homedir shell; do
+# Collect eligible human users and select ONE primary headless display owner
+# (preferring 'omarchy', otherwise the lowest-UID eligible user) so multiple
+# cloud-init users never compete for the single vkms card and seatd seat.
+eligible_users=()
+headless_user=""
+headless_uid=65535
+while IFS=: read -r username _ uid _ _ homedir shell; do
   [[ $uid =~ ^[0-9]+$ ]] || continue
   (( uid >= 1000 && uid < 65534 )) || continue
   case "$shell" in */nologin|*/false|"") continue ;; esac
-
   target_home="${ROOT}${homedir}"
   [[ ! -L $target_home && -d $target_home ]] || continue
+  eligible_users+=("${username}:${uid}:${homedir}")
+  if [[ $username == omarchy ]]; then
+    headless_user="omarchy"
+  elif [[ $headless_user != omarchy ]] && (( uid < headless_uid )); then
+    headless_user="$username"
+    headless_uid=$uid
+  fi
+done <"${ROOT}/etc/passwd"
 
-  user_ok=1 groups_changed=0 monitors_updated=0 theme_initialized=0
+errors=0
+
+for entry in "${eligible_users[@]+"${eligible_users[@]}"}"; do
+  IFS=: read -r username uid homedir <<<"$entry"
+  target_home="${ROOT}${homedir}"
+  is_headless_owner=0
+  [[ $username == "$headless_user" ]] && is_headless_owner=1
+
+  user_ok=1 groups_changed=0 monitors_updated=0 theme_initialized=0 headless_armed=0
 
   # 1. Ensure DRM/seat group memberships (matches omarchy cloud.sh: seat video render).
   if [[ -z $ROOT ]]; then
@@ -241,14 +230,14 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   prov_out=""
   if [[ -z $ROOT ]]; then
     if prov_out=$(runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --provision-user \
-        "$homedir" "$uid" "$gid" "$SKEL_DIR" "/usr/share/omarchy/themes/tokyo-night" 1); then
+        "$homedir" "$uid" "$SKEL_DIR" "/usr/share/omarchy/themes/tokyo-night" 1 "$is_headless_owner"); then
       :
     else
       echo "ERROR: failed provisioning home for $username" >&2
       user_ok=0
     fi
   else
-    if prov_out=$(provision_user_home "$target_home" "$uid" "$gid" "$SKEL_DIR" "${ROOT}/usr/share/omarchy/themes/tokyo-night" 0); then
+    if prov_out=$(provision_user_home "$target_home" "$uid" "$SKEL_DIR" "${ROOT}/usr/share/omarchy/themes/tokyo-night" 0 "$is_headless_owner"); then
       :
     else
       echo "ERROR: failed provisioning home for $username under $ROOT" >&2
@@ -257,43 +246,47 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
   fi
   if grep -qx 'monitors_updated=1' <<<"$prov_out"; then monitors_updated=1; fi
   if grep -qx 'theme_initialized=1' <<<"$prov_out"; then theme_initialized=1; fi
+  if grep -qx 'headless_armed=1' <<<"$prov_out"; then headless_armed=1; fi
 
-  # 6. Enable linger and ensure user@<uid>.service is active with fresh groups/config.
-  if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
-    if [[ -z $ROOT ]] && command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-      loginctl enable-linger "$username" || { echo "ERROR: enable-linger failed for $username" >&2; user_ok=0; }
-    else
-      touch "${LINGER_DIR}/${username}"
-    fi
-  fi
-  [[ -f "${LINGER_DIR}/${username}" ]] || user_ok=0
-
-  if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    was_active=0
-    if systemctl is-active --quiet "user@${uid}.service"; then
-      was_active=1
-    else
-      systemctl start "user@${uid}.service" || { echo "ERROR: failed to start user@${uid}.service" >&2; user_ok=0; }
-    fi
-    if systemctl is-active --quiet "user@${uid}.service"; then
-      need_restart=0
-      (( was_active == 1 && (groups_changed == 1 || monitors_updated == 1 || theme_initialized == 1) )) && need_restart=1
-      if (( need_restart == 0 )); then
-        mgr_pid=$(systemctl show -p MainPID --value "user@${uid}.service" 2>/dev/null || true)
-        if [[ $mgr_pid =~ ^[1-9][0-9]*$ && -r "/proc/${mgr_pid}/status" ]]; then
-          pg=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
-          for grp in seat video render; do
-            rg=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
-            [[ -n $rg && $pg != *" ${rg} "* ]] && { need_restart=1; break; }
-          done
-        fi
+  # 6. Enable linger and ensure user@<uid>.service is active ONLY for the primary
+  # headless display owner so secondary accounts do not compete for seatd/vkms.
+  if (( is_headless_owner == 1 )); then
+    if [[ ! -f "${LINGER_DIR}/${username}" ]]; then
+      if [[ -z $ROOT ]] && command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        loginctl enable-linger "$username" || { echo "ERROR: enable-linger failed for $username" >&2; user_ok=0; }
+      else
+        touch "${LINGER_DIR}/${username}"
       fi
-      (( need_restart == 1 )) && { systemctl restart "user@${uid}.service" || user_ok=0; }
     fi
-    systemctl is-active --quiet "user@${uid}.service" || user_ok=0
+    [[ -f "${LINGER_DIR}/${username}" ]] || user_ok=0
+
+    if [[ -z $ROOT ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      was_active=0
+      if systemctl is-active --quiet "user@${uid}.service"; then
+        was_active=1
+      else
+        systemctl start "user@${uid}.service" || { echo "ERROR: failed to start user@${uid}.service" >&2; user_ok=0; }
+      fi
+      if systemctl is-active --quiet "user@${uid}.service"; then
+        need_restart=0
+        (( was_active == 1 && (groups_changed == 1 || monitors_updated == 1 || theme_initialized == 1 || headless_armed == 1) )) && need_restart=1
+        if (( need_restart == 0 )); then
+          mgr_pid=$(systemctl show -p MainPID --value "user@${uid}.service" 2>/dev/null || true)
+          if [[ $mgr_pid =~ ^[1-9][0-9]*$ && -r "/proc/${mgr_pid}/status" ]]; then
+            pg=" $(awk '/^Groups:/ { $1=""; print; exit }' "/proc/${mgr_pid}/status" 2>/dev/null || true) "
+            for grp in seat video render; do
+              rg=$(getent group "$grp" 2>/dev/null | cut -d: -f3 || true)
+              [[ -n $rg && $pg != *" ${rg} "* ]] && { need_restart=1; break; }
+            done
+          fi
+        fi
+        (( need_restart == 1 )) && { systemctl restart "user@${uid}.service" || user_ok=0; }
+      fi
+      systemctl is-active --quiet "user@${uid}.service" || user_ok=0
+    fi
   fi
 
   (( user_ok == 1 )) || errors=$((errors + 1))
-done <"${ROOT}/etc/passwd"
+done
 
 (( errors == 0 )) || { echo "ERROR: omarchy-cloud-setup failed for $errors user(s)" >&2; exit 1; }

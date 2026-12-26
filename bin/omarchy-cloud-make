@@ -38,7 +38,7 @@ OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --arch) OMARCHY_ARCH="${2:-}"; [[ $OMARCHY_ARCH =~ ^(x86_64|aarch64)$ ]] || die "--arch must be x86_64 or aarch64"; shift 2 ;;
+  --arch) OMARCHY_ARCH="${2:-}"; shift 2 ;;
   --edge) OMARCHY_MIRROR=edge; OMARCHY_CLOUD_REF=edge; shift ;;
   --rc)   OMARCHY_MIRROR=rc; OMARCHY_CLOUD_REF=rc; shift ;;
   --local-source)
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     [[ $OMARCHY_CLOUD_VERSION =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --version: ${OMARCHY_CLOUD_VERSION:-<empty>}"
     shift 2 ;;
   --disk-size) [[ -n ${2:-} ]] || die "--disk-size requires a size"; OMARCHY_CLOUD_DISK_SIZE="$2"; shift 2 ;;
-  --fs) OMARCHY_CLOUD_FS="${2:-}"; [[ $OMARCHY_CLOUD_FS =~ ^(ext4|btrfs)$ ]] || die "--fs must be ext4 or btrfs"; shift 2 ;;
+  --fs) OMARCHY_CLOUD_FS="${2:-}"; shift 2 ;;
   --kernel) [[ -n ${2:-} ]] || die "--kernel requires a package name"; OMARCHY_CLOUD_KERNEL="$2"; shift 2 ;;
   --package-dir) [[ -n ${2:-} ]] || die "--package-dir requires a directory"; PACKAGE_DIR="$2"; shift 2 ;;
   --output-dir) [[ -n ${2:-} ]] || die "--output-dir requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
@@ -60,6 +60,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+[[ $OMARCHY_ARCH =~ ^(x86_64|aarch64)$ ]] || die "--arch / OMARCHY_ARCH must be x86_64 or aarch64 (got '$OMARCHY_ARCH')"
+[[ $OMARCHY_CLOUD_FS =~ ^(ext4|btrfs)$ ]] || die "--fs / OMARCHY_CLOUD_FS must be ext4 or btrfs (got '$OMARCHY_CLOUD_FS')"
 [[ $OMARCHY_MIRROR =~ ^(stable|rc|edge)$ ]] || die "OMARCHY_MIRROR must be stable, rc, or edge"
 [[ -z $OMARCHY_CLOUD_REF ]] && OMARCHY_CLOUD_REF="$OMARCHY_MIRROR"
 

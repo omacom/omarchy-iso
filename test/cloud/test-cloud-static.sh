@@ -99,6 +99,7 @@ CLOUD_CFG="$REPO_ROOT/configs/cloud"
 
 assert_grep "builder truncates /etc/machine-id to 0 bytes" ': >"[$]mount_root/etc/machine-id"' "$BUILD_SH"
 assert_grep "builder locks root and verifies /etc/shadow" 'passwd -l root' "$BUILD_SH"
+assert_grep "builder checks omarchy-apply-system inside target chroot" 'arch-chroot "[$]mount_root" test -x /usr/share/omarchy/bin/omarchy-apply-system' "$BUILD_SH"
 assert_grep "builder runs omarchy-apply-system --defer-provisioning" 'omarchy-apply-system --defer-provisioning' "$BUILD_SH"
 assert_grep "builder stamps /etc/.updated and /var/.updated" '"[$]mount_root/etc/\.updated" "[$]mount_root/var/\.updated"' "$BUILD_SH"
 assert_grep "builder installs UEFI fallbacks BOOTX64.EFI & BOOTAA64.EFI" 'BOOTX64\.EFI' "$BUILD_SH"
@@ -116,6 +117,9 @@ assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{D
 assert_grep "seatd drop-in grants ReadWritePaths=/run for /run/seatd.sock" '^ReadWritePaths=/run$' "$CLOUD_CFG/systemd/seatd.service.d/10-omarchy-cloud.conf"
 assert_grep "builder installs seatd ReadWritePaths=/run drop-in" 'systemd/seatd\.service\.d/10-omarchy-cloud\.conf' "$BUILD_SH"
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+assert_grep "cloud-headless drop-in gates startup on single-owner cloud-headless marker" '^ConditionPathExists=%h/\.local/state/omarchy/cloud-headless$' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+assert_not_grep "zz-omarchy-cloud.conf omits '?' module suffixes that leak into initramfs MODULES.conf" '^[^#]*\?' "$CLOUD_CFG/mkinitcpio/zz-omarchy-cloud.conf"
+assert_grep "network-fallback releases lock and checks active networkd before reloading" 'systemctl is-active --quiet systemd-networkd\.service' "$CLOUD_CFG/bin/omarchy-cloud-network-fallback"
 assert_grep "omarchy-cloud-setup drops privileges via runuser on live home provisioning" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --provision-user' "$CLOUD_CFG/bin/omarchy-cloud-setup"
 if jq -e '.files[] | select(.path == "docs/cloud-images.md")' "$REPO_ROOT/.greptile/files.json" >/dev/null 2>&1; then
   pass ".greptile/files.json indexes docs/cloud-images.md"
@@ -182,18 +186,19 @@ symancestordev:x:${uid_now}:${gid_now}::/home/symancestordev:/bin/bash
 EOF
   OMARCHY_CLOUD_ROOT="$CLOUD_ROOT" "$CLOUD_CFG/bin/omarchy-cloud-setup"
   if [[ -s "$CLOUD_ROOT/home/customdev/.bashrc" ]] &&
+     [[ -f "$CLOUD_ROOT/home/omarchy/.local/state/omarchy/cloud-headless" && -f "$CLOUD_ROOT/var/lib/systemd/linger/omarchy" ]] &&
+     [[ ! -e "$CLOUD_ROOT/home/customdev/.local/state/omarchy/cloud-headless" && ! -e "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
      [[ -f "$CLOUD_ROOT/home/customdev/.local/state/omarchy/cloud" ]] &&
      [[ -s "$CLOUD_ROOT/home/customdev/.local/state/omarchy/current/theme/foot.ini" ]] &&
      [[ -s "$CLOUD_ROOT/home/customdev/.local/share/keyrings/Default_keyring.keyring" ]] &&
      grep -q 'output = "Virtual-1", mode = "1920x1080@60"' "$CLOUD_ROOT/home/customdev/.config/hypr/monitors.lua" &&
-     [[ -f "$CLOUD_ROOT/var/lib/systemd/linger/customdev" ]] &&
      grep -qx '# custom user hypr' "$CLOUD_ROOT/home/partialdev/.config/hypr/hyprland.conf" &&
      grep -q 'output = "Virtual-1"' "$CLOUD_ROOT/home/partialdev/.config/hypr/monitors.lua" &&
      ! grep -q 'Virtual-1' "$WORK_DIR/ext-mon.lua" &&
      grep -qx 'secret=keep-me' "$CLOUD_ROOT/home/symdev/.local/share/keyrings/Default_keyring.keyring" &&
      [[ $(<"$CLOUD_ROOT/home/symdev/.local/share/keyrings/default") == "Default_keyring" ]] &&
      [[ -z $(find "$WORK_DIR/ext-config" "$WORK_DIR/ext-local" -mindepth 1 -print -quit) ]]; then
-    pass "omarchy-cloud-setup provisions custom/partial users safely without clobbering user files, keyrings, or symlinks"
+    pass "omarchy-cloud-setup provisions users safely and arms headless display/linger for single primary owner"
   else
     fail "omarchy-cloud-setup fake-root verification failed"
   fi
@@ -311,6 +316,12 @@ mkdir -p "$BAD_PKG_DIR"
 printf 'good' >"$BAD_PKG_DIR/good-1-aarch64.pkg.tar.zst"
 printf 'rogue' >"$BAD_PKG_DIR/rogue-1-aarch64.pkg.tar.zst"
 (cd "$BAD_PKG_DIR" && sha256sum good-1-aarch64.pkg.tar.zst >SHA256SUMS)
+assert_fails_with "omarchy-cloud-make rejects invalid OMARCHY_ARCH env override" \
+  'must be x86_64 or aarch64' \
+  env OMARCHY_ARCH=bogus "$MAKE_BIN" --dry-run
+assert_fails_with "omarchy-cloud-make rejects invalid OMARCHY_CLOUD_FS env override" \
+  'must be ext4 or btrfs' \
+  env OMARCHY_CLOUD_FS=bad "$MAKE_BIN" --dry-run
 assert_fails_with "omarchy-cloud-make rejects unlisted archives in --package-dir" \
   'unlisted package archive .*rogue-1-aarch64\.pkg\.tar\.zst' \
   "$MAKE_BIN" --dry-run --arch aarch64 --package-dir "$BAD_PKG_DIR"
@@ -321,6 +332,13 @@ OUT_DIR="$WORK_DIR/exports"
 "$EXPORT_BIN" --formats gcp,raw.zst --compression-level 08 --output-dir "$OUT_DIR" "$RAW_X86" >/dev/null
 GCP_TAR="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64-gcp.tar.gz"
 ZST_IMG="$OUT_DIR/omarchy-cloud-2026.12.16-x86_64.raw.zst"
+printf 'stale-sig\n' >"$ZST_IMG.sig"
+"$EXPORT_BIN" --formats raw.zst --fast --output-dir "$OUT_DIR" "$RAW_X86" >/dev/null
+if [[ ! -e "$ZST_IMG.sig" ]]; then
+  pass "omarchy-cloud-export removes stale .sig when replacing an artifact without --sign"
+else
+  fail "stale .sig left behind after unsigned re-export"
+fi
 if (cd "$OUT_DIR" && sha256sum -c "$(basename "$GCP_TAR").sha256" "$(basename "$ZST_IMG").sha256" >/dev/null); then
   pass "omarchy-cloud-export gcp + raw.zst checksums verified"
 else
@@ -347,9 +365,11 @@ assert_fails_with "omarchy-cloud-export rejects mismatched checksum" \
 BOOT_BIN="$REPO_ROOT/test/cloud/test-cloud-boot.sh"
 boot_x86=$("$BOOT_BIN" --dry-run --storage nvme --vga virtio "$RAW_X86")
 boot_arm=$("$BOOT_BIN" --dry-run --storage scsi --vga none --memory 04096 "$RAW_ARM")
+boot_arm_gpu=$("$BOOT_BIN" --dry-run --vga virtio "$RAW_ARM")
 if grep -q "qemu-system-x86_64" <<<"$boot_x86" && grep -q -- "-device virtio-vga" <<<"$boot_x86" &&
-   grep -q "qemu-system-aarch64" <<<"$boot_arm" && grep -q -- "-vga none" <<<"$boot_arm"; then
-  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio, aarch64 scsi+-vga none, octal-safe)"
+   grep -q "qemu-system-aarch64" <<<"$boot_arm" && grep -q -- "-vga none" <<<"$boot_arm" &&
+   grep -q -- "-device virtio-gpu-pci" <<<"$boot_arm_gpu"; then
+  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio-vga, aarch64 scsi+-vga none & virtio-gpu-pci, octal-safe)"
 else
   fail "test-cloud-boot.sh --dry-run"
 fi

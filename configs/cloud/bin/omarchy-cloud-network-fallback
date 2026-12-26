@@ -68,13 +68,20 @@ EOF
 mkdir -p "$RUNTIME_DIR"
 
 if [[ -n $HOTPLUG_IFACE ]]; then
+  wrote=0
   exec 9>"$LOCK_FILE"; flock 9
-  has_ci_network && { rm -f "$FALLBACK_FILE"; exit 0; }
-  [[ -f $FALLBACK_FILE ]] && exit 0
-  if is_eligible "$HOTPLUG_IFACE"; then
+  if has_ci_network; then
+    rm -f "$FALLBACK_FILE"
+  elif [[ ! -f $FALLBACK_FILE ]] && is_eligible "$HOTPLUG_IFACE"; then
     chosen=$(find_primary || printf '%s\n' "$HOTPLUG_IFACE")
     write_fallback "$chosen"
-    [[ -z $ROOT && -d /run/systemd/system ]] && command -v networkctl >/dev/null 2>&1 && { networkctl reload >/dev/null 2>&1 || true; }
+    wrote=1
+  fi
+  exec 9>&-
+  if (( wrote == 1 )) && [[ -z $ROOT && -d /run/systemd/system ]] &&
+     command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd.service &&
+     command -v networkctl >/dev/null 2>&1; then
+    networkctl reload >/dev/null 2>&1 || true
   fi
   exit 0
 fi

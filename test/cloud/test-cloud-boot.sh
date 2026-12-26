@@ -6,6 +6,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+
 usage() {
   cat <<'EOF'
 Usage: test-cloud-boot.sh [OPTIONS] <image.raw|image.qcow2>
@@ -104,14 +107,11 @@ SEED_ISO="$WORK/cidata.iso"
 SERIAL_OUT="${SERIAL_LOG:-$WORK/serial.log}"
 IMG_FMT="raw"; [[ $IMAGE == *.qcow2 ]] && IMG_FMT="qcow2"
 
-find_firmware() {
-  local candidates=()
-  if [[ $ARCH == x86_64 ]]; then
-    candidates=(/usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd)
-  else
-    candidates=(/usr/share/edk2/aarch64/QEMU_CODE.fd /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd)
-  fi
-  for f in "${candidates[@]}"; do [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }; done
+find_x86_firmware() {
+  local f
+  for f in /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+    [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }
+  done
   return 1
 }
 
@@ -129,7 +129,11 @@ else
   [[ -r /dev/kvm && -w /dev/kvm && $(uname -m) == aarch64 ]] && QEMU_ARGS+=(-accel kvm)
 fi
 if [[ $VGA_MODE == virtio ]]; then
-  QEMU_ARGS+=(-device "virtio-vga")
+  if [[ $ARCH == aarch64 ]]; then
+    QEMU_ARGS+=(-device "virtio-gpu-pci")
+  else
+    QEMU_ARGS+=(-device "virtio-vga")
+  fi
 else
   QEMU_ARGS+=(-vga none)
 fi
@@ -153,8 +157,16 @@ EOF
 fi
 
 require_cmd "$QEMU_BIN"; require_cmd qemu-img; require_cmd ssh-keygen; require_cmd ssh; require_cmd jq
-FW_CODE=$(find_firmware) || die "UEFI firmware not found for $ARCH"
-QEMU_ARGS+=(-drive "if=pflash,format=raw,readonly=on,file=$FW_CODE")
+if [[ $ARCH == x86_64 ]]; then
+  FW_CODE=$(find_x86_firmware) || die "UEFI firmware not found for $ARCH"
+  QEMU_ARGS+=(-drive "if=pflash,format=raw,readonly=on,file=$FW_CODE")
+else
+  # shellcheck source=../../bin/lib/aarch64-firmware.sh
+  source "$REPO_ROOT/bin/lib/aarch64-firmware.sh"
+  aarch64_uefi_firmware || die "UEFI firmware pair not found for $ARCH"
+  cp "$AARCH64_UEFI_VARS" "$WORK/efivars.fd"
+  QEMU_ARGS+=(-drive "if=pflash,format=raw,readonly=on,file=$AARCH64_UEFI_CODE" -drive "if=pflash,format=raw,file=$WORK/efivars.fd")
+fi
 
 # Create resized copy-on-write overlay and NoCloud seed ISO.
 BASE_BYTES=$(qemu-img info --output=json "$IMAGE" | jq -r '.["virtual-size"]')

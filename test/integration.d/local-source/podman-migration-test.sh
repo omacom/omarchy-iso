@@ -2,7 +2,8 @@
 
 # Real legacy Docker fixtures in a disposable ISO guest. Never run this script
 # directly on a development desktop: the harness owns the guest and its disk.
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/base-test.sh"
+# shellcheck source=../base-test.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/../base-test.sh"
 base_image_ready || { echo "Run this through ./test/integration" >&2; exit 1; }
 start_vm_from_base
 wait_for_ssh "$BOOT_TIMEOUT"

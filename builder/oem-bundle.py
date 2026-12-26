@@ -1,43 +1,33 @@
 #!/usr/bin/python
 """Check an OEM's bundle and lay it out for the ISO build.
 
-Usage: oem-bundle.py <output-dir> [--config oem.json] [--script setup.sh]...
+Usage: oem-bundle.py <output-dir> --config oem.json
 
-The config names what first-boot setup shows a machine's owner:
+The config names the agreement first-boot setup asks a machine's owner to accept:
 
     {
       "name": "Acme Computers",
-      "logo": "logo.txt",
-      "tagline": "Acme Book 14, powered by Omarchy",
-      "color": "#ff9e64",
       "eula": {"title": "Acme Computers License Agreement", "file": "eula.txt"}
     }
 
-Only the name is required, and paths are relative to the config. The scripts
-run as root in the installed system, in the order given.
+Only the title is optional, and paths are relative to the config.
 
-Setup is drawn on the Linux console, in a 512-glyph font and sixteen colours,
-so the logo is text and everything is checked here against what that console
-can draw: a mistake stops the build, not a machine's first boot. The logo
-heads setup's opening screen and its agreement; a logo in braille dots has
-them added to the font there, in glyphs the text beside it leaves free. The output
-is what the installer reads from /usr/share/omarchy-iso/oem: oem.json (name,
-tagline, color, eula_title), logo.txt, eula.txt and scripts/NN-name.
+Setup can be drawn on the Linux console, in a 512-glyph font, so the text is
+checked here against what that console can draw: a mistake stops the build, not
+a machine's first boot. The output is what the installer reads from
+/usr/share/omarchy-iso/oem: oem.json (name, eula_title) and eula.txt.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
-import subprocess
 import sys
 import unicodedata
 from pathlib import Path
 
 # The column setup is laid out in, which is the Omarchy logo's width.
 COLUMN = 81
-LOGO_MAX_ROWS = 12
 NAME_MAX = 60
 
 # Every character the console font draws: Terminus (ter-v16b and ter-v32b, the
@@ -61,20 +51,7 @@ CONSOLE_TEXT = {
     for codepoint in range(int(first, 16), int(last or first, 16) + 1)
 }
 
-# What a logo is drawn with: ASCII, that font's blocks and lines, and braille
-# dots, which the runtime's console-font.py draws into the font for the screens
-# that show the logo.
-BRAILLE = set(map(chr, range(0x2800, 0x2900)))
-LOGO_CHARACTERS = set(map(chr, range(0x20, 0x7F))) | set("▀▄█░▒▓─│┌┐└┘├┤┬┴┼") | BRAILLE
-
-# A logo's dot patterns take glyphs from the font, so they and the characters
-# of the text shown with them share what setup's own strings leave: 512 glyphs
-# less ASCII, what setup draws its screens with, and one language's catalog,
-# which is under 70 characters more in any language the console draws.
-LOGO_DOTS_MAX = 128
-DOTS_AND_TEXT_MAX = 256
-
-CONFIG_KEYS = {"name", "logo", "tagline", "color", "eula"}
+CONFIG_KEYS = {"name", "eula"}
 EULA_KEYS = {"title", "file"}
 
 
@@ -116,32 +93,6 @@ def read_text(path: Path, what: str) -> str:
         raise BundleError(f"{path}: {what} must be UTF-8 text ({error.reason} at byte {error.start})") from error
 
 
-def check_logo(path: Path) -> str:
-    # A blank braille cell is a space, as chafa writes one.
-    text = read_text(path, "the logo").replace("\r\n", "\n").replace("\u2800", " ")
-    rows = [row.rstrip() for row in text.split("\n")]
-    while rows and not rows[-1]:
-        rows.pop()
-    while rows and not rows[0]:
-        rows.pop(0)
-    if not rows:
-        raise BundleError(f"{path}: the logo is empty")
-    for number, row in enumerate(rows, 1):
-        for char in row:
-            if char not in LOGO_CHARACTERS:
-                raise BundleError(
-                    f"{path}: row {number} has {describe(char)}. The setup console draws a logo from ASCII, "
-                    "the characters ▀ ▄ █ ░ ▒ ▓ ─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ and braille dots"
-                )
-        if len(row) > COLUMN:
-            raise BundleError(f"{path}: row {number} is {len(row)} columns wide; the logo fits in {COLUMN}")
-    if len(rows) > LOGO_MAX_ROWS:
-        raise BundleError(f"{path}: the logo is {len(rows)} rows tall; the limit is {LOGO_MAX_ROWS}")
-    if (dots := len(BRAILLE.intersection("".join(rows)))) > LOGO_DOTS_MAX:
-        raise BundleError(f"{path}: the logo uses {dots} different dot patterns; the console font has room for {LOGO_DOTS_MAX}")
-    return "\n".join(rows) + "\n"
-
-
 def check_eula(path: Path) -> str:
     text = read_text(path, "the agreement").replace("\r\n", "\n").replace("\r", "\n")
     rows = [row.rstrip() for row in text.expandtabs(4).split("\n")]
@@ -177,84 +128,38 @@ def check_config(path: Path) -> tuple[dict, dict[str, str]]:
     if (name := one_line(config, "name", where, NAME_MAX)) is None:
         raise BundleError(f"{where}: \"name\" is required")
     staged["name"] = name
-    if (tagline := one_line(config, "tagline", where, COLUMN)) is not None:
-        staged["tagline"] = tagline
 
-    if "color" in config:
-        color = config["color"]
-        if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
-            raise BundleError(f"{where}: \"color\" must be a colour like #ff9e64")
-        staged["color"] = color.lower()
-
-    if "logo" in config:
-        if not isinstance(config["logo"], str) or not config["logo"]:
-            raise BundleError(f"{where}: \"logo\" must be the path of a text file")
-        files["logo.txt"] = check_logo(path.parent / config["logo"])
-
-    if "eula" in config:
-        eula = config["eula"]
-        if not isinstance(eula, dict):
-            raise BundleError(f"{where}: \"eula\" must be an object with a \"file\" and an optional \"title\"")
-        if unknown := sorted(set(eula) - EULA_KEYS):
-            raise BundleError(f"{where}: unknown key \"{unknown[0]}\" in \"eula\"; it takes {', '.join(sorted(EULA_KEYS))}")
-        if not isinstance(eula.get("file"), str) or not eula["file"]:
-            raise BundleError(f"{where}: \"eula\" needs a \"file\", the path of the agreement's text")
-        if (title := one_line(eula, "title", f"{where} eula", COLUMN)) is not None:
-            staged["eula_title"] = title
-        files["eula.txt"] = check_eula(path.parent / eula["file"])
-
-    dots = BRAILLE.intersection(files.get("logo.txt", ""))
-    text = {char for char in "".join([*staged.values(), files.get("eula.txt", "")]) if ord(char) > 0x7E}
-    if dots and len(dots) + len(text) > DOTS_AND_TEXT_MAX:
-        raise BundleError(
-            f"{where}: the logo's {len(dots)} dot patterns and the {len(text)} characters beyond ASCII in the text "
-            f"shown with it do not fit the console font together; the limit is {DOTS_AND_TEXT_MAX}"
-        )
+    if "eula" not in config:
+        raise BundleError(f"{where}: \"eula\" is required")
+    eula = config["eula"]
+    if not isinstance(eula, dict):
+        raise BundleError(f"{where}: \"eula\" must be an object with a \"file\" and an optional \"title\"")
+    if unknown := sorted(set(eula) - EULA_KEYS):
+        raise BundleError(f"{where}: unknown key \"{unknown[0]}\" in \"eula\"; it takes {', '.join(sorted(EULA_KEYS))}")
+    if not isinstance(eula.get("file"), str) or not eula["file"]:
+        raise BundleError(f"{where}: \"eula\" needs a \"file\", the path of the agreement's text")
+    if (title := one_line(eula, "title", f"{where} eula", COLUMN)) is not None:
+        staged["eula_title"] = title
+    files["eula.txt"] = check_eula(path.parent / eula["file"])
 
     return staged, files
 
 
-def check_script(path: Path) -> bytes:
-    if not path.is_file():
-        raise BundleError(f"OEM script not found at {path}")
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", path.name):
-        raise BundleError(f"{path}: a script's name may have letters, digits, dots, dashes and underscores")
-    result = subprocess.run(["bash", "-n", "--", str(path)], capture_output=True, text=True)
-    if result.returncode != 0:
-        raise BundleError(f"{path}: not a bash script that parses:\n{result.stderr.strip()}")
-    return path.read_bytes()
-
-
-def stage(output: Path, config: Path | None, scripts: list[Path]) -> None:
-    if config is None and not scripts:
-        raise BundleError("an OEM bundle needs a config, a script, or both")
-    if len(scripts) > 99:
-        raise BundleError("an OEM bundle takes at most 99 scripts")
-
-    staged, files = check_config(config) if config else ({}, {})
-    bodies = [(script.name, check_script(script)) for script in scripts]
-
+def stage(output: Path, config: Path) -> None:
+    staged, files = check_config(config)
     output.mkdir(parents=True, exist_ok=True)
-    if staged:
-        # Characters as themselves, never \u escapes: first-boot setup keeps a
-        # font glyph for each character it finds in this file.
-        (output / "oem.json").write_text(json.dumps(staged, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    (output / "oem.json").write_text(json.dumps(staged, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
     for name, text in files.items():
         (output / name).write_text(text, encoding="utf-8")
-    if bodies:
-        (output / "scripts").mkdir()
-        for order, (name, body) in enumerate(bodies, 1):
-            (output / "scripts" / f"{order:02d}-{name}").write_bytes(body)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check an OEM's bundle and lay it out for the ISO build.")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--script", type=Path, action="append", default=[])
+    parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
     try:
-        stage(args.output, args.config, args.script)
+        stage(args.output, args.config)
     except BundleError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

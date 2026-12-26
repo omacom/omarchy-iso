@@ -97,6 +97,8 @@
   "finish.title": "Omarchy er installert",
   "finish.titleWithTime": "Omarchy installert på %1",
   "finish.reboot": "Start på nytt nå",
+  "finish.startingTiny": "Starter i Tiny-modus...",
+  "finish.tinyFailed": "Kunne ikke slå på Tiny-modus. Trykk Enter for å starte på nytt vanlig.",
   "finish.removeMedium": "Du kan nå fjerne installasjonsmediet",
   "finish.keepMedium": "La installasjonsmediet stå i til omstarten er ferdig",
   "finish.fallback": "Installasjonen er ferdig",

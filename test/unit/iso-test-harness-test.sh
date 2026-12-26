@@ -236,7 +236,7 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
 (
   take drive_provision_owner drive_oem_agreement wait_for_screen wait_for_screen_any
   KEYBOARD_LABEL="English (US)" GUEST_USER=owner GUEST_PASSWORD=secret
-  GREETER_TEXT="Linux by DHH" GREETER_OCR_THRESHOLD=50 OEM_EULA=false
+  OEM_EULA=false
   press() {
     [[ $(sed -n "$(($(<"$work/screen") - 1))p" "$work/screens") != "Let's set your timezone..." ]] ||
       fail "the harness answered the timezone heading, before the picker was up"
@@ -278,12 +278,11 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the older order was answered as: $(tr '\n' ' ' <"$work/actions")"
 
-  # An OEM's greeter carries its own tagline, so it is known by its hint, and
-  # its agreement is the form's last question: the driver reads on, comes back
-  # from Ctrl+C's reboot offer and from declining, and only then accepts.
-  GREETER_TEXT="Start Setup" OEM_EULA=true
+  # An OEM's agreement is the form's last question: the driver reads on, comes
+  # back from Ctrl+C's reboot offer and from declining, and only then accepts.
+  OEM_EULA=true
   agreement="Do you accept this agreement?"
-  drive "Acme Book 14, pouwered by Omarchy Press Return to Start Setup" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
+  drive "Linux by DHH" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
     "Confirm>" "Does this look right?" "$agreement" "Reboot this machine?" "$agreement" \
     "Shut doun this machine? Yes, shut doun No, back to the agreement" "$agreement" "50%" "desktop" "desktop"
   driven_ok
@@ -293,10 +292,10 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
     fail "the OEM's agreement was answered as: $(tr '\n' ' ' <"$work/actions")"
 
   # An ISO whose agreement never comes up was not built with the config named.
-  drive "Press Return to Start Setup" "Select keyboard layout" "Does this look right?" "50%"
+  drive "Linux by DHH" "Select keyboard layout" "Does this look right?" "50%"
   ((driven != 0)) && grep -q "waiting for screen: accept this agreement" "$work/err" ||
     fail "a first boot without the expected agreement passed: $(cat "$work/err")"
-  GREETER_TEXT="Linux by DHH" OEM_EULA=false
+  OEM_EULA=false
 
   # A form that stops on a screen the driver cannot answer fails the run.
   drive "Linux by DHH" "Select keyboard layout" "Passwords didn't match!"

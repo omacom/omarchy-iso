@@ -223,6 +223,12 @@ grep -qF 'ensure_reproducible_mkfs_btrfs' "$ROOT/builder/build-iso.sh" ||
   fail "missing builder/btrfs-progs-v7.3-reproducible-subvol.patch"
 [[ -s "$ROOT/builder/btrfs-progs-v7.3-parallel-zstd.patch" ]] ||
   fail "missing builder/btrfs-progs-v7.3-parallel-zstd.patch"
+grep -qF 'lseek(fd, 0, SEEK_HOLE)' "$ROOT/builder/btrfs-progs-v7.3-parallel-zstd.patch" ||
+  fail "parallel zstd patch must check SEEK_HOLE before pread on non-inline files"
+grep -qF 'fallocate -l 2M' "$ROOT/builder/build-iso.sh" ||
+  fail "mkfs_btrfs_subvol_reproducible must probe fallocate unwritten extents"
+grep -qF 'taskset -c ' "$ROOT/builder/build-iso.sh" ||
+  fail "mkfs_btrfs_subvol_reproducible must compare 1-CPU serial against multi-CPU parallel"
 mkdir -p "$work/uuid-a/var/lib/pacman/local/foo-1.0-1" "$work/uuid-a/var/lib/pacman/local/bar-2.0-1"
 mkdir -p "$work/uuid-b/var/lib/pacman/local/bar-2.0-1" "$work/uuid-b/var/lib/pacman/local/foo-1.0-1"
 mkdir -p "$work/uuid-c/var/lib/pacman/local/foo-1.0-2" "$work/uuid-c/var/lib/pacman/local/bar-2.0-1"

@@ -315,24 +315,36 @@ pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
 
 # Probe whether a mkfs.btrfs binary builds byte-identical --rootdir --subvol
-# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 (requires upstream
-# kdave/btrfs-progs commit c0cf3e3d, not yet in Arch's btrfs-progs 7.3-1).
+# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 across 1-CPU serial
+# and multi-CPU parallel runs, including multi-extent zstd compression and
+# fallocate() unwritten extents.
 mkfs_btrfs_subvol_reproducible() {
-  local bin=$1 d img1 img2 rc=1
-  d=$(mktemp -d /tmp/omarchy-mkfs-btrfs-probe.XXXXXX) || return 1
+  local bin=$1 d img1 img2 img3 first_cpu rc=1
+  first_cpu=$(taskset -cp "$$" 2>/dev/null) || first_cpu=""
+  first_cpu=${first_cpu##*: }
+  first_cpu=${first_cpu%%[-,]*}
+  first_cpu=${first_cpu:-0}
+  d=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-mkfs-btrfs-probe.XXXXXX") || return 1
   [[ -n $d ]] || return 1
-  img1="$d/a.img"
-  img2="$d/b.img"
+  img1="$d/serial.img"
+  img2="$d/parallel1.img"
+  img3="$d/parallel2.img"
   if mkdir -p "$d/root/sub" \
      && printf 'probe\n' >"$d/root/sub/f" \
-     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub" "$d/root" \
-     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+     && printf '%262144s' '' >"$d/root/sub/compressible" \
+     && fallocate -l 2M "$d/root/sub/prealloc" \
+     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub/compressible" "$d/root/sub/prealloc" "$d/root/sub" "$d/root" \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 taskset -c "$first_cpu" "$bin" -q \
        -U 00000000-0000-5000-8000-000000000001 \
        --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img1" >/dev/null 2>&1 \
      && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
        -U 00000000-0000-5000-8000-000000000001 \
        --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img2" >/dev/null 2>&1 \
-     && cmp -s "$img1" "$img2"; then
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
+       -U 00000000-0000-5000-8000-000000000001 \
+       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img3" >/dev/null 2>&1 \
+     && cmp -s "$img1" "$img2" \
+     && cmp -s "$img1" "$img3"; then
     rc=0
   fi
   rm -rf "$d" || return 1

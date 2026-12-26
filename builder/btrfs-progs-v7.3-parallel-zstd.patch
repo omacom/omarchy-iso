@@ -22,7 +22,7 @@
  };
  
  static int do_reflink_write(struct btrfs_fs_info *info,
-@@ -809,6 +812,11 @@ static int do_reflink_write(struct btrfs_fs_info *info,
+@@ -809,6 +812,11 @@ static int do_reflink_write(struct btrfs
  	return 0;
  }
  
@@ -34,7 +34,7 @@
  static s32 read_from_source(const struct btrfs_fs_info *fs_info, const char *path,
  			    int fd, char *buf, u64 filepos, u32 length)
  {
-@@ -855,11 +863,27 @@ static int try_compressed_write(struct btrfs_trans_handle *trans,
+@@ -855,11 +863,27 @@ static int try_compressed_write(struct b
  	u32 to_write;
  	ssize_t comp_ret;
  	int ret;
@@ -62,7 +62,7 @@
  	ret = read_from_source(root->fs_info, source->path_name, source->fd,
  			       source->buf, filepos, length);
  	if (ret < 0)
-@@ -893,6 +917,9 @@ static int try_compressed_write(struct btrfs_trans_handle *trans,
+@@ -893,6 +917,9 @@ static int try_compressed_write(struct b
  	if (comp_ret < 0)
  		return comp_ret;
  
@@ -72,7 +72,7 @@
  	to_write = round_up(comp_ret, blocksize);
  	memset(source->comp_buf + comp_ret, 0, to_write - comp_ret);
  	inode_flags |= BTRFS_INODE_COMPRESS;
-@@ -1400,6 +1427,411 @@ out:
+@@ -1400,6 +1427,430 @@ out:
  }
  #endif
  
@@ -210,7 +210,14 @@
 +	char *in = malloc(BTRFS_MAX_COMPRESSED);
 +	char *out = malloc(BTRFS_MAX_COMPRESSED);
 +	size_t open_file = 0;
++	bool open_sparse = false;
 +	int fd = -1;
++
++	if (!in || !out) {
++		free(in);
++		free(out);
++		return NULL;
++	}
 +
 +	pthread_mutex_lock(&zra.lock);
 +	while (!zra.stop) {
@@ -235,16 +242,28 @@
 +		if (fd >= 0 && open_file != job.file) {
 +			close(fd);
 +			fd = -1;
++			open_sparse = false;
 +		}
 +		if (fd < 0) {
-+			fd = open(file->path, O_RDONLY | O_CLOEXEC);
++			fd = open(file->path, O_RDONLY | O_CLOEXEC | O_NOATIME);
++			if (fd < 0 && errno == EPERM)
++				fd = open(file->path, O_RDONLY | O_CLOEXEC);
 +			open_file = job.file;
++			open_sparse = false;
++			/*
++			 * Leave sparse and fallocate() unwritten-extent files
++			 * to the main thread: pread() populates page-cache zero
++			 * pages that change ext4 SEEK_DATA/SEEK_HOLE results.
++			 */
++			if (fd >= 0 && !is_inline &&
++			    lseek(fd, 0, SEEK_HOLE) != (off_t)file->size)
++				open_sparse = true;
 +		}
-+		if (fd >= 0 && in && out)
++		if (fd >= 0 && !open_sparse)
 +			ret = zra_compress(fd, &job, is_inline, in, out, &data);
 +
 +		pthread_mutex_lock(&zra.lock);
-+		if (ret == -E2BIG && job.pos == 0)
++		if ((ret == -E2BIG && job.pos == 0) || open_sparse)
 +			file->nocompress = true;
 +		/* The slot can't be reused before it is done. */
 +		slot->ret = ret;
@@ -484,7 +503,7 @@
  int btrfs_mkfs_validate_subvols(const char *source_dir, struct list_head *subvols)
  {
  	struct rootdir_subvol *rds;
-@@ -1512,6 +1944,9 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+@@ -1512,6 +1963,9 @@ static int add_file_items(struct btrfs_t
  	struct btrfs_fs_info *fs_info = trans->fs_info;
  	int ret = -1;
  	ssize_t ret_read;
@@ -494,7 +513,7 @@
  	u32 sectorsize = fs_info->sectorsize;
  	u64 file_pos = 0;
  	char *buf = NULL, *comp_buf = NULL, *wrkmem = NULL;
-@@ -1571,8 +2006,12 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+@@ -1571,8 +2025,12 @@ static int add_file_items(struct btrfs_t
  #endif
  #if COMPRESSION_ZSTD
  		case BTRFS_COMPRESS_ZSTD:
@@ -509,7 +528,7 @@
  			break;
  #endif
  		default:
-@@ -1659,6 +2098,7 @@ static int add_file_items(struct btrfs_trans_handle *trans,
+@@ -1659,6 +2117,7 @@ static int add_file_items(struct btrfs_t
  	source.comp_buf = comp_buf;
  	source.wrkmem = wrkmem;
  	source.st_dev = st->st_dev;
@@ -517,7 +536,7 @@
  
  	while (file_pos < st->st_size) {
  		ret = add_file_item_extent(trans, root, btrfs_inode, objectid,
-@@ -2217,6 +2657,11 @@ int btrfs_mkfs_fill_dir(struct btrfs_trans_handle *trans, const char *source_dir
+@@ -2217,6 +2676,11 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
  	g_do_reflink = do_reflink;
  	INIT_LIST_HEAD(&current_path.inode_list);
  
@@ -529,7 +548,7 @@
  	/*
  	 * A reproducible image needs a sorted traversal, which costs extra
  	 * allocation and CPU. A regular mkfs doesn't, so use nftw() there.
-@@ -2225,6 +2670,10 @@ int btrfs_mkfs_fill_dir(struct btrfs_trans_handle *trans, const char *source_dir
+@@ -2225,6 +2689,10 @@ int btrfs_mkfs_fill_dir(struct btrfs_tra
  		ret = path_sorted_walk(source_dir, ftw_add_inode);
  	else
  		ret = nftw(source_dir, ftw_add_inode, 32, FTW_PHYS);

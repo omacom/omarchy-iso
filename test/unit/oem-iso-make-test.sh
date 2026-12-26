@@ -14,7 +14,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # Nothing here may reach a build: these stand in for what one would start with.
 mkdir -p "$work/bin" "$work/tmp" "$work/cwd"
-for tool in docker sudo git; do
+for tool in docker podman sudo git; do
   printf '#!/bin/bash\necho "reached %s" >>"%s/reached"\nexit 99\n' "$tool" "$work" >"$work/bin/$tool"
 done
 chmod +x "$work/bin"/*
@@ -51,11 +51,15 @@ cat >"$work/bin/sudo" <<'STUB'
 printf '%s\0' "$@" >"$PRESET_CAPTURE"
 exit 99
 STUB
-mkdir -p "$work/home"
+printf '#!/bin/bash\necho "podman version"\n' >"$work/bin/docker"
+mkdir -p "$work/home" "$work/repo/bin" "$work/repo/configs" "$work/repo/presets"
+cp "$make" "$work/repo/bin/"
+cp "$ROOT/configs/profiledef.sh" "$work/repo/configs/"
+cp "$ROOT/presets/cn.json" "$work/repo/presets/"
 export PRESET_CAPTURE="$work/preset-args"
-(cd "$ROOT" && HOME="$work/home" bash "$make" --preset cn) >"$work/preset.log" 2>&1 && fail "the stubbed builder unexpectedly succeeded"
+(cd "$work/repo" && HOME="$work/home" bash bin/omarchy-iso-make --preset cn) >"$work/preset.log" 2>&1 && fail "the stubbed builder unexpectedly succeeded"
 [[ -s $PRESET_CAPTURE ]] || fail "the preset did not reach the builder: $(cat "$work/preset.log")"
-python3 - "$PRESET_CAPTURE" "$ROOT/presets/cn.json" <<'PY'
+python3 - "$PRESET_CAPTURE" "$work/repo/presets/cn.json" <<'PY'
 from pathlib import Path
 import sys
 argv = Path(sys.argv[1]).read_bytes().decode().split('\0')

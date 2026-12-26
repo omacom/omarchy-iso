@@ -325,7 +325,7 @@ mkdir -p "$BUILD_RELEASE_PATH"
 OMARCHY_ISO_REF="${OMARCHY_ISO_REF:-quattro}"
 OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
 
-PODMAN_ARGS=(
+CONTAINER_ARGS=(
   --rm
   --privileged
   -e "TZ=UTC"
@@ -360,30 +360,30 @@ PODMAN_ARGS=(
 )
 
 if [[ -n $LOCAL_OMARCHY_PATH ]]; then
-  PODMAN_ARGS+=(
+  CONTAINER_ARGS+=(
     -v "$LOCAL_OMARCHY_PATH:/omarchy-source:ro"
     -v "$LOCAL_PKGS_PATH:/omarchy-pkgs:ro"
   )
 fi
 
 if [[ -n $PACKAGE_DIR ]]; then
-  PODMAN_ARGS+=(-v "$PACKAGE_DIR:/packages:ro")
+  CONTAINER_ARGS+=(-v "$PACKAGE_DIR:/packages:ro")
 fi
 
 if [[ -n $N1X_DEV_SSH_KEY ]]; then
-  PODMAN_ARGS+=(-v "$N1X_DEV_SSH_KEY:/dev-ssh/authorized_keys:ro")
+  CONTAINER_ARGS+=(-v "$N1X_DEV_SSH_KEY:/dev-ssh/authorized_keys:ro")
 fi
 
 if [[ -n $OEM_BUNDLE_DIR ]]; then
-  PODMAN_ARGS+=(-v "$OEM_BUNDLE_DIR:/oem:ro")
+  CONTAINER_ARGS+=(-v "$OEM_BUNDLE_DIR:/oem:ro")
 fi
 
 if [[ -n $PRESET_FILE ]]; then
-  PODMAN_ARGS+=(-v "$PRESET_FILE:/preset.json:ro")
+  CONTAINER_ARGS+=(-v "$PRESET_FILE:/preset.json:ro")
 fi
 
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
-  PODMAN_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
+  CONTAINER_ARGS+=(-e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH")
 fi
 
 # Mount the build cache directories where packages are downloaded. Channels and
@@ -399,18 +399,29 @@ if [[ -z "$NO_CACHE" ]]; then
   fi
   BUILDER_PKG_CACHE_DIR="$HOME/.cache/omarchy/builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}"
   mkdir -p "$OFFLINE_REPO_BUILD_CACHE_DIR" "$BUILDER_PKG_CACHE_DIR"
-  PODMAN_ARGS+=(
+  CONTAINER_ARGS+=(
     -v "$OFFLINE_REPO_BUILD_CACHE_DIR:/var/cache/omarchy-offline-cache"
     -v "$BUILDER_PKG_CACHE_DIR:/var/cache/pacman/pkg"
   )
 else
   # Refresh the pinned builder image when building cold.
-  PODMAN_ARGS+=(--pull=always)
+  CONTAINER_ARGS+=(--pull=always)
 fi
 
-# Building the ISO needs real mount and device privileges. Authenticate in
-# the build terminal while keeping these privileges inside its container.
-sudo podman run "${CONTAINER_PLATFORM_ARGS[@]}" "${PODMAN_ARGS[@]}" "$CONTAINER_IMAGE" /$BUILD_SCRIPT
+# Preserve Docker's socket access (including sudo for non-group members).
+# podman-docker also installs a docker command, but a rootless Podman run
+# cannot mount the loop devices the builder needs.
+if command -v docker >/dev/null && [[ $(docker --version) != *[Pp]odman* ]]; then
+  engine=(docker)
+  docker version &>/dev/null || engine=(sudo docker)
+elif command -v podman >/dev/null; then
+  engine=(sudo podman)
+else
+  echo "Error: install Docker or Podman to build the ISO" >&2
+  exit 1
+fi
+
+"${engine[@]}" run "${CONTAINER_PLATFORM_ARGS[@]}" "${CONTAINER_ARGS[@]}" "$CONTAINER_IMAGE" /$BUILD_SCRIPT
 
 iso_name=omarchy
 [[ ${OMARCHY_OEM_INSTALL:-} == "1" ]] && iso_name=omarchy-oem

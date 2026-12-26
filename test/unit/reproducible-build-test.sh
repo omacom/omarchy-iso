@@ -30,6 +30,8 @@ cat >"$work/stubs/git" <<'STUB'
 #!/bin/bash
 exit 0
 STUB
+printf '#!/bin/bash\necho "podman version"\n' >"$work/stubs/podman"
+ln -s podman "$work/stubs/docker"
 cat >"$work/stubs/sudo" <<'STUB'
 #!/bin/bash
 [[ $1 == podman && $2 == run ]] || exit 1

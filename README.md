@@ -70,7 +70,7 @@ The builder image is pinned by digest in `bin/omarchy-iso-make`; update it throu
 
 Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `omarchy` and `omarchy-settings` from the stable mirror. Pass `--edge` (or `--dev`) for `omarchy-dev` and `omarchy-settings-dev` tracking `quattro` from the edge mirror, `--rc` for the release-candidate channel, or `--fast` for minimal zstd compression (`-fast-<ref>.iso`, never selected by `omarchy-iso-release`).
 
-Local builds require Podman and sudo for the rootful image builder. OEM builds also use Python to assemble the OEM bundle. CI uses `builder/run-ci.sh`: the runner's existing privileged Docker facility exposes the loop devices needed to create the btrfs image, and a disposable bootstrap installs Podman to run the same ISO entrypoint. Container configuration and VFS storage belong to that disposable build environment, and output ownership returns to the runner user.
+Local builds use Docker (with sudo if the socket requires it), or `sudo podman` when Docker is absent or provided by `podman-docker`. OEM builds also use Python to assemble the OEM bundle. CI uses `builder/run-ci.sh`: the runner's existing privileged Docker facility exposes the loop devices needed to create the btrfs image, and a disposable bootstrap installs Podman to run the same ISO entrypoint. Container configuration and VFS storage belong to that disposable build environment, and output ownership returns to the runner user.
 
 For local development, build the ISO from sibling checkouts:
 
@@ -139,12 +139,6 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 - `boot-switch` tests reverting and completing the two-boot Limine to `systemd-boot` migration (`omarchy-boot-switch`) on UEFI, then enables Secure Boot on the migrated machine.
 - `secure-boot` boots under SMM-enforced OVMF (`OVMF_CODE.secboot.4m.fd`), `swtpm` TPM 2.0, and Intel IOMMU to test `omarchy-boot-secure` Setup Mode, User Mode append, unsigned-kernel rejection, `sbctl` untracking, snapshots under Secure Boot, Windows ESP preservation, and teardown.
 - `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and checks that a failed `omarchy-root-image-verify.service` halts pre-flight with "re-flash" and leaves a disk containing an existing filesystem byte-for-byte unchanged (runs standalone with `OMARCHY_INTEGRATION_ISO`).
-
-The `podman-migration` scenario installs Docker only inside its disposable guest and creates legacy Redis/PostgreSQL data plus a custom UID-1000 worker with a private named volume, resource limits, capability restrictions and no-new-privileges. Privileged/device container definitions must stop preflight before any ordinary workload changes. The scenario checks volume metadata, writable layers, health checks, rootless confinement, migration retries and running/stopped state after reboot:
-
-```bash
-./test/integration release/omarchy.iso podman-migration --no-preview
-```
 
 ### Upgrade testing
 

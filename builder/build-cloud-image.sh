@@ -517,6 +517,7 @@ fi
 (umask 022; touch -m -d "@$SOURCE_DATE_EPOCH" "$mount_root/usr/lib/clock-epoch")
 cutoff=$SOURCE_DATE_EPOCH; (( build_start_epoch > cutoff )) && cutoff=$build_start_epoch
 find "$mount_root" -xdev -depth -newermt "@$cutoff" -exec touch -h -m -d "@$SOURCE_DATE_EPOCH" {} +
+find "$mount_root/boot" -xdev -depth -newermt "@$cutoff" -exec touch -m -d "@$SOURCE_DATE_EPOCH" {} +
 usr_mtime_nsec=$(stat -c '%Y000000000' "$mount_root/usr")
 for stamp in "$mount_root/etc/.updated" "$mount_root/var/.updated"; do
   printf 'TIMESTAMP_NSEC=%s\n' "$usr_mtime_nsec" >"$stamp"

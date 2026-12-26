@@ -7523,6 +7523,31 @@ def should_enroll_tpm2_disk_unlock(ctx: InstallContext) -> bool:
     return _has_tpm2_device()
 
 
+def _first_nonempty_line(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    if not output:
+        return ""
+    for line in output.splitlines():
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+
+def _run_tpm2_tool(
+    ctx: InstallContext, tool: Path, *args: str, payload: bytes | None = None
+) -> subprocess.CompletedProcess | None:
+    cmd = ["arch-chroot", str(ctx.target), "env", "OMARCHY_PATH=/usr/share/omarchy", f"/usr/bin/{tool.name}", *args]
+    try:
+        if payload is None:
+            return capture(cmd)
+        return subprocess.run(cmd, input=payload, capture_output=True, check=False)
+    except OSError as exc:
+        info(f"› TPM2+PIN disk unlock skipped (could not run {tool.name}: {exc}); keeping passphrase unlock")
+        return None
+
+
 def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
     """Enroll automatic hardware-bound TPM2+PIN LUKS2 unlock and stage the
     first-login recovery key for normal (non-deferred) installs on TPM2
@@ -7539,6 +7564,16 @@ def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
         info("› target runtime has no omarchy-luks-tpm2; keeping passphrase unlock")
         return
 
+    hw_gate = ctx.target / "usr" / "bin" / "omarchy-hw-tpm2"
+    if hw_gate.is_file() or hw_gate.is_symlink():
+        gate = _run_tpm2_tool(ctx, hw_gate, "--auto")
+        if gate is None:
+            return
+        if gate.returncode != 0:
+            reason = _first_nonempty_line(gate.stderr) or f"exit {gate.returncode}"
+            info(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
+            return
+
     try:
         ok, reason = _deployed_initramfs_supports_tpm2(ctx)
     except OSError as exc:
@@ -7554,25 +7589,15 @@ def enroll_tpm2_disk_unlock(ctx: InstallContext) -> None:
         return
 
     payload = f"{password}\0{password}\0".encode("utf-8")
-    res = subprocess.run(
-        [
-            "arch-chroot",
-            str(ctx.target),
-            "env",
-            "OMARCHY_PATH=/usr/share/omarchy",
-            "/usr/bin/omarchy-luks-tpm2",
-            "enroll",
-            "--stage-for",
-            ctx.username,
-        ],
-        input=payload,
-        capture_output=True,
-        check=False,
-    )
+    res = _run_tpm2_tool(ctx, tool, "enroll", "--stage-for", ctx.username, payload=payload)
+    if res is None:
+        return
     if res.returncode == 0:
         info("› enrolled hardware-bound TPM2+PIN disk unlock and staged recovery key")
     else:
-        info(f"› TPM2+PIN disk unlock skipped (exit {res.returncode}); keeping passphrase unlock")
+        detail = _first_nonempty_line(res.stderr)
+        reason = f"exit {res.returncode}: {detail}" if detail else f"exit {res.returncode}"
+        info(f"› TPM2+PIN disk unlock skipped ({reason}); keeping passphrase unlock")
 
 
 def _findmnt_value(path: Path, column: str) -> str | None:

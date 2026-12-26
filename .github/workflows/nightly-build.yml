@@ -234,7 +234,7 @@ jobs:
               echo "Server = https://arm-mirror.omarchy.org/\$arch/\$repo" >/etc/pacman.d/mirrorlist
               pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinuxarm >/dev/null 2>&1
               for attempt in 1 2 3; do
-                pacman -Syu --noconfirm --needed mkinitcpio dosfstools e2fsprogs gptfdisk >/dev/null && break
+                pacman -Syu --noconfirm --needed mkinitcpio jq dosfstools e2fsprogs gptfdisk >/dev/null && break
                 [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
                 sleep 15
               done
@@ -254,7 +254,7 @@ jobs:
                 fi
                 sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
                 for attempt in 1 2 3; do
-                  pacman -Syu --noconfirm --needed mkinitcpio dosfstools e2fsprogs gptfdisk >/dev/null && break
+                  pacman -Syu --noconfirm --needed mkinitcpio jq dosfstools e2fsprogs gptfdisk >/dev/null && break
                   [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
                   sleep 15
                 done

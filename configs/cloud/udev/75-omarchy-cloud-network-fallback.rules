@@ -1,0 +1,4 @@
+# If no cloud-init network config or runtime DHCP fallback exists yet when an
+# Ethernet interface appears late via hotplug, generate a single-NIC fallback
+# profile scoped strictly to that first interface (never a wildcard).
+ACTION=="add", SUBSYSTEM=="net", ATTR{type}=="1", ENV{INTERFACE}!="lo", ENV{INTERFACE}!="docker*", ENV{INTERFACE}!="br-*", ENV{INTERFACE}!="veth*", ENV{INTERFACE}!="virbr*", ENV{INTERFACE}!="tailscale*", ENV{INTERFACE}!="wg*", ENV{INTERFACE}!="tun*", ENV{INTERFACE}!="tap*", RUN+="/usr/local/bin/omarchy-cloud-network-fallback --hotplug-interface %k"

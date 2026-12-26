@@ -27,6 +27,18 @@
       ]
     },
     {
+      "path": "docs/cloud-images.md",
+      "description": "Omarchy Cloud UEFI GPT images (x86_64 & aarch64): deterministic builder, cloud-init/vkms/gliff runtime, multi-cloud export, and verification suite.",
+      "scope": [
+        "bin/omarchy-cloud-*",
+        "builder/build-cloud-image.sh",
+        "builder/cloud.packages",
+        "configs/cloud/**",
+        "test/cloud/**",
+        "test/unit/cloud-static-test.sh"
+      ]
+    },
+    {
       "path": "docs/n1x.md",
       "description": "NVIDIA RTX Spark aarch64 platform: kernel, GPU, console=tty0 acpi=nospcr, boot menus, dev-SSH image boundaries, and per-model hardware behavior.",
       "scope": [

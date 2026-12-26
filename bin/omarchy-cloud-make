@@ -1,0 +1,191 @@
+#!/bin/bash
+# Build a deterministic UEFI GPT Omarchy Cloud disk image (disk.raw)
+# for x86_64 or aarch64 alongside .sha256 and .buildinfo sidecars.
+
+set -euo pipefail
+
+usage() {
+  cat <<USAGE
+Usage: $(basename "$0") [options]
+
+Options:
+  --arch x86_64|aarch64        Target architecture (default: x86_64)
+  --edge                       Build from edge channel (omarchy-dev)
+  --rc                         Build from release-candidate channel
+  --local-source OMARCHY PKGS  Build Omarchy packages from local checkouts (implies edge)
+  --version VERSION            Explicit version string (default: YYYY.MM.DD[-channel])
+  --disk-size SIZE             Raw disk size, >= 6G, 1 MiB aligned (default: 12G)
+  --fs ext4|btrfs              Root filesystem type (default: ext4)
+  --kernel PKG                 Override kernel (default: linux-lts on x86_64, linux-omarchy on aarch64)
+  --package-dir DIR            Optional aarch64 package override directory with SHA256SUMS
+  --output-dir DIR             Output directory (default: release/)
+  --no-cache                   Disable persistent package cache and pull fresh container
+  --dry-run                    Validate arguments and print build plan without Docker
+  -h, --help                   Show this help message
+USAGE
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+NO_CACHE="" DRY_RUN="" LOCAL_OMARCHY_PATH="" LOCAL_PKGS_PATH="" PACKAGE_DIR="" OUTPUT_DIR=""
+OMARCHY_ARCH="${OMARCHY_ARCH:-x86_64}"
+OMARCHY_MIRROR="${OMARCHY_MIRROR:-stable}"
+OMARCHY_CLOUD_REF=""
+OMARCHY_CLOUD_VERSION=""
+OMARCHY_CLOUD_DISK_SIZE="${OMARCHY_CLOUD_DISK_SIZE:-12G}"
+OMARCHY_CLOUD_FS="${OMARCHY_CLOUD_FS:-ext4}"
+OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --arch) OMARCHY_ARCH="${2:-}"; shift 2 ;;
+  --edge) OMARCHY_MIRROR=edge; OMARCHY_CLOUD_REF=edge; shift ;;
+  --rc)   OMARCHY_MIRROR=rc; OMARCHY_CLOUD_REF=rc; shift ;;
+  --local-source)
+    [[ $# -ge 3 && -n ${2:-} && -n ${3:-} ]] || die "--local-source requires <omarchy-checkout> <pkgs-checkout>"
+    LOCAL_OMARCHY_PATH="$2"; LOCAL_PKGS_PATH="$3"; OMARCHY_MIRROR=edge; OMARCHY_CLOUD_REF=local; shift 3 ;;
+  --version)
+    OMARCHY_CLOUD_VERSION="${2:-}"
+    [[ $OMARCHY_CLOUD_VERSION =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid --version: ${OMARCHY_CLOUD_VERSION:-<empty>}"
+    shift 2 ;;
+  --disk-size) [[ -n ${2:-} ]] || die "--disk-size requires a size"; OMARCHY_CLOUD_DISK_SIZE="$2"; shift 2 ;;
+  --fs) OMARCHY_CLOUD_FS="${2:-}"; shift 2 ;;
+  --kernel) [[ -n ${2:-} ]] || die "--kernel requires a package name"; OMARCHY_CLOUD_KERNEL="$2"; shift 2 ;;
+  --package-dir) [[ -n ${2:-} ]] || die "--package-dir requires a directory"; PACKAGE_DIR="$2"; shift 2 ;;
+  --output-dir) [[ -n ${2:-} ]] || die "--output-dir requires a directory"; OUTPUT_DIR="$2"; shift 2 ;;
+  --no-cache) NO_CACHE=1; shift ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+[[ $OMARCHY_ARCH =~ ^(x86_64|aarch64)$ ]] || die "--arch / OMARCHY_ARCH must be x86_64 or aarch64 (got '$OMARCHY_ARCH')"
+[[ $OMARCHY_CLOUD_FS =~ ^(ext4|btrfs)$ ]] || die "--fs / OMARCHY_CLOUD_FS must be ext4 or btrfs (got '$OMARCHY_CLOUD_FS')"
+[[ $OMARCHY_MIRROR =~ ^(stable|rc|edge)$ ]] || die "OMARCHY_MIRROR must be stable, rc, or edge"
+[[ -z $OMARCHY_CLOUD_REF ]] && OMARCHY_CLOUD_REF="$OMARCHY_MIRROR"
+
+if [[ $OMARCHY_CLOUD_DISK_SIZE =~ ^([0-9]+)([GgMm])$ ]]; then
+  num=$((10#${BASH_REMATCH[1]})) unit="${BASH_REMATCH[2]}"
+  [[ $unit == [Gg] ]] && DISK_SIZE_MIB=$((num * 1024)) || DISK_SIZE_MIB=$num
+else
+  die "--disk-size must be <N>G or <N>M (got '$OMARCHY_CLOUD_DISK_SIZE')"
+fi
+(( DISK_SIZE_MIB >= 6144 )) || die "--disk-size must be at least 6G / 6144M"
+
+if [[ -z $OMARCHY_CLOUD_KERNEL ]]; then
+  [[ $OMARCHY_ARCH == aarch64 ]] && OMARCHY_CLOUD_KERNEL="linux-omarchy" || OMARCHY_CLOUD_KERNEL="linux-lts"
+fi
+
+if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+  [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH must be a non-negative integer"
+else
+  SOURCE_DATE_EPOCH=$(date -u +%s)
+fi
+
+if [[ -z $OMARCHY_CLOUD_VERSION ]]; then
+  build_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y.%m.%d)
+  [[ $OMARCHY_CLOUD_REF == stable ]] && OMARCHY_CLOUD_VERSION="$build_date" || OMARCHY_CLOUD_VERSION="${build_date}-${OMARCHY_CLOUD_REF}"
+fi
+
+if [[ -n $LOCAL_OMARCHY_PATH ]]; then
+  [[ -d $LOCAL_OMARCHY_PATH ]] || die "Omarchy checkout not found: $LOCAL_OMARCHY_PATH"
+  [[ -d $LOCAL_PKGS_PATH ]] || die "pkgs checkout not found: $LOCAL_PKGS_PATH"
+  LOCAL_OMARCHY_PATH=$(realpath "$LOCAL_OMARCHY_PATH")
+  LOCAL_PKGS_PATH=$(realpath "$LOCAL_PKGS_PATH")
+fi
+
+# Pinned container images matching bin/omarchy-iso-make.
+CONTAINER_IMAGE=docker.io/archlinux/archlinux@sha256:a1cd6a460b8c8d2c9e9482d7853b7acab4888f448a7914fdc676ce037ff0a5dc
+CONTAINER_PLATFORM_ARGS=()
+if [[ $OMARCHY_ARCH == aarch64 ]]; then
+  if [[ -n $PACKAGE_DIR ]]; then
+    [[ -d $PACKAGE_DIR && -f $PACKAGE_DIR/SHA256SUMS ]] || die "--package-dir must exist and contain SHA256SUMS"
+    PACKAGE_DIR=$(realpath "$PACKAGE_DIR")
+    (cd "$PACKAGE_DIR" && sha256sum --check --strict --quiet SHA256SUMS) || die "SHA256SUMS verification failed in $PACKAGE_DIR"
+    declare -A verified_pkgs=()
+    while IFS= read -r line; do
+      [[ -z $line || $line == \#* ]] && continue
+      [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]][[:space:]\*]([^/]+)$ ]] && verified_pkgs["${BASH_REMATCH[2]}"]=1
+    done <"$PACKAGE_DIR/SHA256SUMS"
+    shopt -s nullglob
+    for archive in "$PACKAGE_DIR"/*.pkg.tar.*; do
+      [[ $archive != *.sig ]] || continue
+      [[ -n ${verified_pkgs[${archive##*/}]:-} ]] || die "unlisted package archive in $PACKAGE_DIR: ${archive##*/}"
+    done
+    shopt -u nullglob
+  fi
+  CONTAINER_IMAGE=ghcr.io/menci/archlinuxarm@sha256:3e1074c407fc1a57c2a2117af6920c96a7cc906fa6f1f2da8a4a7fd3aa2c2f4e
+  CONTAINER_PLATFORM_ARGS=(--platform linux/arm64)
+elif [[ -n $PACKAGE_DIR ]]; then
+  die "--package-dir is only valid with --arch aarch64"
+fi
+
+BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
+BUILD_RELEASE_PATH="${OUTPUT_DIR:-$BUILD_ROOT/release}"
+OMARCHY_ISO_COMMIT=$(git -C "$BUILD_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")
+IMAGE_PATH="${BUILD_RELEASE_PATH%/}/omarchy-cloud-${OMARCHY_CLOUD_VERSION}-${OMARCHY_ARCH}.raw"
+
+if [[ -n $DRY_RUN ]]; then
+  cat <<PLAN
+Omarchy Cloud build plan (dry-run):
+  arch:      $OMARCHY_ARCH  channel: $OMARCHY_MIRROR  version: $OMARCHY_CLOUD_VERSION
+  kernel:    $OMARCHY_CLOUD_KERNEL  fs: $OMARCHY_CLOUD_FS  disk: $OMARCHY_CLOUD_DISK_SIZE (${DISK_SIZE_MIB} MiB)
+  output:    $IMAGE_PATH (.sha256, .buildinfo)
+PLAN
+  exit 0
+fi
+
+mkdir -p "$BUILD_RELEASE_PATH"
+BUILD_RELEASE_PATH=$(realpath "$BUILD_RELEASE_PATH")
+IMAGE_PATH="$BUILD_RELEASE_PATH/omarchy-cloud-${OMARCHY_CLOUD_VERSION}-${OMARCHY_ARCH}.raw"
+
+DOCKER_ARGS=(
+  --rm --privileged
+  -e "TZ=UTC" -e "LC_ALL=C.UTF-8"
+  -e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+  -e "OMARCHY_ARCH=$OMARCHY_ARCH" -e "OMARCHY_MIRROR=$OMARCHY_MIRROR"
+  -e "OMARCHY_CLOUD_REF=$OMARCHY_CLOUD_REF" -e "OMARCHY_CLOUD_VERSION=$OMARCHY_CLOUD_VERSION"
+  -e "OMARCHY_CLOUD_DISK_SIZE=$OMARCHY_CLOUD_DISK_SIZE" -e "OMARCHY_CLOUD_DISK_SIZE_MIB=$DISK_SIZE_MIB"
+  -e "OMARCHY_CLOUD_FS=$OMARCHY_CLOUD_FS" -e "OMARCHY_CLOUD_KERNEL=$OMARCHY_CLOUD_KERNEL"
+  -e "OMARCHY_ISO_COMMIT=$OMARCHY_ISO_COMMIT"
+  -e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"
+  -e "OMARCHY_SETTINGS_PACKAGE=${OMARCHY_SETTINGS_PACKAGE:-}"
+  -e "OMARCHY_LOCAL_PACKAGES=${OMARCHY_LOCAL_PACKAGES:-}"
+  -e "HOST_UID=$(id -u)" -e "HOST_GID=$(id -g)"
+  -v "$BUILD_RELEASE_PATH/:/out/"
+  -v "$BUILD_ROOT/builder:/builder:ro"
+  -v "$BUILD_ROOT/configs:/configs:ro"
+)
+
+if [[ -n $LOCAL_OMARCHY_PATH ]]; then
+  DOCKER_ARGS+=(
+    -e "OMARCHY_LOCAL_OMARCHY_COMMIT=$(git -C "$LOCAL_OMARCHY_PATH" rev-parse HEAD 2>/dev/null || echo unknown)"
+    -e "OMARCHY_LOCAL_PKGS_COMMIT=$(git -C "$LOCAL_PKGS_PATH" rev-parse HEAD 2>/dev/null || echo unknown)"
+    -v "$LOCAL_OMARCHY_PATH:/omarchy-source:ro"
+    -v "$LOCAL_PKGS_PATH:/omarchy-pkgs:ro"
+  )
+fi
+[[ -n $PACKAGE_DIR ]] && DOCKER_ARGS+=(-v "$PACKAGE_DIR:/packages:ro")
+
+if [[ -z $NO_CACHE ]]; then
+  BUILDER_CACHE="$HOME/.cache/omarchy/cloud_builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}"
+  TARGET_CACHE="$HOME/.cache/omarchy/cloud_target_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}"
+  mkdir -p "$BUILDER_CACHE" "$TARGET_CACHE"
+  DOCKER_ARGS+=(-v "$BUILDER_CACHE:/var/cache/pacman/pkg" -v "$TARGET_CACHE:/var/cache/omarchy-cloud-target-pkg")
+else
+  DOCKER_ARGS+=(--pull=always)
+fi
+
+DOCKER=(docker)
+docker version &>/dev/null || DOCKER=(sudo docker)
+
+HOST_ARCH=$(uname -m)
+if [[ $OMARCHY_ARCH == aarch64 && $HOST_ARCH != aarch64 && $HOST_ARCH != arm64 ]]; then
+  "${DOCKER[@]}" run --rm "${CONTAINER_PLATFORM_ARGS[@]}" "$CONTAINER_IMAGE" /usr/bin/true >/dev/null 2>&1 ||
+    die "cannot execute linux/arm64 container on $HOST_ARCH (install/register qemu-user-static + binfmt_misc)"
+fi
+
+"${DOCKER[@]}" run "${CONTAINER_PLATFORM_ARGS[@]}" "${DOCKER_ARGS[@]}" "$CONTAINER_IMAGE" /builder/build-cloud-image.sh
+
+echo "Built: $IMAGE_PATH (+ .sha256, .buildinfo)"

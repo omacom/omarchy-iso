@@ -1,0 +1,14 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy-boot-systemd
+Target = omarchy
+Target = omarchy-dev
+Target = omarchy-settings
+Target = omarchy-settings-dev
+
+[Action]
+Description = Preserving Omarchy Cloud boot and monitor defaults...
+When = PostTransaction
+Exec = /usr/local/bin/omarchy-cloud-boot-guard

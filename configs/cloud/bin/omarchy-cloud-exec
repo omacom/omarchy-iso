@@ -1,0 +1,71 @@
+#!/bin/bash
+# Pin AQ_DRM_DEVICES to the vkms DRM card, export OMARCHY_CLOUD=1 and Cloud
+# runtime markers, and ensure the default Omarchy theme is initialized before
+# launching Hyprland.
+
+set -euo pipefail
+
+resolve_vkms_card() {
+  local link card driver
+  if [[ -L /dev/dri/vkms && -c /dev/dri/vkms ]]; then
+    link=$(readlink -f /dev/dri/vkms 2>/dev/null || true)
+    [[ -c $link ]] && { printf '%s\n' "$link"; return 0; }
+  fi
+  for card in /sys/class/drm/card[0-9]*; do
+    [[ -e $card ]] || continue
+    [[ ${card##*/} == *-* ]] && continue
+    driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)" 2>/dev/null || true)
+    if [[ $driver == "vkms" && -c "/dev/dri/${card##*/}" ]]; then
+      printf '/dev/dri/%s\n' "${card##*/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ -z ${AQ_DRM_DEVICES:-} || ${AQ_DRM_DEVICES:-} == "/dev/dri/vkms" ]]; then
+  vkms_card=""
+  for _ in $(seq 1 20); do
+    vkms_card=$(resolve_vkms_card || true)
+    [[ -n $vkms_card ]] && break
+    sleep 0.25
+  done
+  [[ -n $vkms_card ]] && export AQ_DRM_DEVICES="$vkms_card"
+fi
+
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export OMARCHY_CLOUD=1
+export OMARCHY_CLOUD_OUTPUT="${OMARCHY_CLOUD_OUTPUT:-Virtual-1}"
+# Compatibility shim for runtimes predating standalone cloud.lua (omarchy#23428):
+# fall back to Tiny markers so Hyprland stays headless instead of launching full desktop autostart.
+legacy_tiny=0
+if [[ ! -f "$OMARCHY_PATH/default/hypr/cloud.lua" && -f "$OMARCHY_PATH/default/hypr/tiny.lua" ]]; then
+  export OMARCHY_TINY=1
+  legacy_tiny=1
+fi
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -d $runtime_dir || -w $(dirname -- "$runtime_dir") ]]; then
+  mkdir -p "$runtime_dir" 2>/dev/null || true
+  if [[ -d $runtime_dir && -w $runtime_dir ]]; then
+    export XDG_RUNTIME_DIR="$runtime_dir"
+    touch "$runtime_dir/omarchy-cloud" "$runtime_dir/omarchy-cloud-headless" 2>/dev/null || true
+    (( legacy_tiny == 1 )) && touch "$runtime_dir/omarchy-tiny" "$runtime_dir/omarchy-tiny-headless" 2>/dev/null || true
+  fi
+fi
+
+if [[ -n ${HOME:-} && ! -s "$HOME/.local/state/omarchy/current/theme.name" && -x "$OMARCHY_PATH/bin/omarchy-theme-set" ]]; then
+  default_theme=""
+  [[ -x "$OMARCHY_PATH/bin/omarchy-theme-default" ]] && default_theme=$("$OMARCHY_PATH/bin/omarchy-theme-default" 2>/dev/null || true)
+  default_theme="${default_theme:-tokyo-night}"
+  (
+    mkdir -p "$HOME/.local/state/omarchy" 2>/dev/null || exit 0
+    exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock" || exit 0
+    flock 7 || exit 0
+    [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
+    OMARCHY_THEME_HEADLESS=1 PATH="${OMARCHY_PATH}/bin:${PATH}" \
+      "$OMARCHY_PATH/bin/omarchy-theme-set" "$default_theme" 7>&- >/dev/null 2>&1 || true
+  ) || true
+fi
+
+(( $# > 0 )) || { echo "Usage: omarchy-cloud-exec <command> [args...]" >&2; exit 1; }
+exec "$@"

@@ -141,7 +141,7 @@ else
 fi
 
 for pkg in \
-  cloud-init cloud-guest-utils dhcpcd tailscale gliff hyprland seatd openssh \
+  cloud-init cloud-guest-utils dhcpcd tailscale gliff quickshell hyprland seatd openssh \
   omarchy-tiny-background omarchy-tiny-status omarchy-tiny-launcher omarchy-hyprland-titlebars \
   gnome-keyring libsecret xdg-desktop-portal-hyprland xdg-desktop-portal-gtk \
   hyprland-guiutils hyprland-preview-share-picker hyprpicker qt6-wayland qt6-imageformats \
@@ -154,7 +154,7 @@ done
 dup_pkgs=$(grep -hv '^[[:space:]]*#\|^[[:space:]]*$' "$PKG_LIST" | sort | uniq -d || true)
 if [[ -z $dup_pkgs ]]; then pass "cloud.packages has no duplicate entries"; else fail "duplicate packages: $dup_pkgs"; fi
 assert_not_grep "cloud.packages excludes hardware & heavy desktop bloat" \
-  '^[[:space:]]*(linux-firmware|libreoffice|cups|bluez|brightnessctl|ddcutil|networkmanager|plymouth|greetd|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|quickshell|sway|gvfs-|udisks2|omarchy-local-ai)' \
+  '^[[:space:]]*(linux-firmware|libreoffice|cups|bluez|brightnessctl|ddcutil|networkmanager|plymouth|greetd|obsidian|localsend|superwhisper-bin|fcitx5|alsa-utils|wireplumber|sway|gvfs-|udisks2|omarchy-local-ai)' \
   "$PKG_LIST"
 
 echo "=== 3. Runtime helper functional tests ==="
@@ -246,19 +246,19 @@ p2=$!
 wait "$p1" && wait "$p2"
 cloud_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$RACE_RT" OMARCHY_PATH="$RACE_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
 if [[ $(wc -l <"$RACE_LOG" | tr -d ' ') == "1" && $(<"$RACE_HOME/.local/state/omarchy/current/theme.name") == "tokyo-night" &&
-      -f "$RACE_RT/omarchy-cloud" && -f "$RACE_RT/omarchy-cloud-headless" && ! -e "$RACE_RT/omarchy-tiny" && $cloud_env == "1:" ]]; then
-  pass "omarchy-cloud-exec serializes concurrent theme init via FD 7 and runs pure Cloud mode when cloud.lua exists"
+      -f "$RACE_RT/omarchy-cloud" && -f "$RACE_RT/omarchy-cloud-headless" && -f "$RACE_RT/omarchy-tiny" && $cloud_env == "1:1" ]]; then
+  pass "omarchy-cloud-exec serializes concurrent theme init via FD 7 and defaults Cloud to Tiny mode"
 else
-  fail "omarchy-cloud-exec native cloud.lua mode check failed (env=$cloud_env)"
+  fail "omarchy-cloud-exec Cloud+Tiny default check failed (env=$cloud_env)"
 fi
-LEGACY_RT="$WORK_DIR/legacy-rt" LEGACY_OM="$WORK_DIR/legacy-om"
-mkdir -p "$LEGACY_RT" "$LEGACY_OM/default/hypr"
-touch "$LEGACY_OM/default/hypr/tiny.lua"
-legacy_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$LEGACY_RT" OMARCHY_PATH="$LEGACY_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
-if [[ $legacy_env == "1:1" && -f "$LEGACY_RT/omarchy-cloud" && -f "$LEGACY_RT/omarchy-tiny" ]]; then
-  pass "omarchy-cloud-exec activates legacy OMARCHY_TINY=1 fallback when runtime lacks cloud.lua"
+FULL_RT="$WORK_DIR/full-rt"
+mkdir -p "$FULL_RT" "$RACE_HOME/.local/state/omarchy"
+touch "$RACE_HOME/.local/state/omarchy/cloud-full"
+full_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$FULL_RT" OMARCHY_PATH="$RACE_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
+if [[ $full_env == "1:" && -f "$FULL_RT/omarchy-cloud" && -f "$FULL_RT/omarchy-cloud-headless" && ! -e "$FULL_RT/omarchy-tiny" ]]; then
+  pass "omarchy-cloud-exec switches Cloud to Full (Quickshell) mode when cloud-full exists"
 else
-  fail "omarchy-cloud-exec legacy fallback failed (env=$legacy_env)"
+  fail "omarchy-cloud-exec Cloud+Full check failed (env=$full_env)"
 fi
 
 # 3c. omarchy-cloud-boot-guard (NoExtract + Virtual-1 monitors.lua preservation)

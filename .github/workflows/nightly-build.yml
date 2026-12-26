@@ -224,30 +224,29 @@ jobs:
             awk -F= '$1 == "kernel_version" { sub(/^[^=]*=/, ""); print; exit }' "$buildinfo"
           } >cloud-packages.txt
           cat cloud-packages.txt
-          sudo chmod 0666 /dev/kvm
+          # Run read-only loop-mount + lsinitcpio hygiene inspection in a
+          # minimal Arch container (only signed repo packages), then run export
+          # and KVM boot verification unprivileged with only /dev/kvm.
           if [[ ${{ matrix.arch }} == aarch64 ]]; then
             arm_image=$(sed -n 's/^ *CONTAINER_IMAGE=\(ghcr\.io\/menci\/archlinuxarm@sha256:[0-9a-f]*\)$/\1/p' bin/omarchy-iso-make)
-            docker run --rm --privileged --device /dev/kvm -v "$PWD:/w" -w /w "$arm_image" bash -euo pipefail -c '
+            docker run --rm --privileged -v "$PWD:/w" -w /w "$arm_image" bash -euo pipefail -c '
               sed -i "/^\[options\]/a DisableSandboxFilesystem" /etc/pacman.conf
               echo "Server = https://arm-mirror.omarchy.org/\$arch/\$repo" >/etc/pacman.d/mirrorlist
               pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinuxarm >/dev/null 2>&1
               for attempt in 1 2 3; do
-                pacman -Syu --noconfirm --needed qemu-system-aarch64 qemu-img mkinitcpio dosfstools e2fsprogs gptfdisk zstd libarchive jq openssh python curl >/dev/null && break
-                [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
+                pacman -Syu --noconfirm --needed mkinitcpio dosfstools e2fsprogs gptfdisk >/dev/null && break
+                [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
                 sleep 15
               done
-              arch_mirror=https://mirror.omarchy.org/extra/os/x86_64
-              read -r file sum < <(curl -fsSL --retry 3 "$arch_mirror/extra.db" | bsdtar -xOf - "edk2-aarch64-*/desc" |
-                awk "/%FILENAME%/{getline; f=\$0} /%SHA256SUM%/{getline; s=\$0} END{print f, s}")
-              curl -fsSL --retry 3 -o "/tmp/$file" "$arch_mirror/$file"
-              echo "$sum  /tmp/$file" | sha256sum -c - >/dev/null
-              pacman -U --noconfirm "/tmp/$file" >/dev/null
               ./test/cloud/test-cloud-inspect.sh release/*.raw | tee cloud-verify.txt
+            '
+            sudo chmod 0666 /dev/kvm
+            ./test/arm64-container bash -euo pipefail -c '
               ./bin/omarchy-cloud-export --formats qcow2,raw.zst --fast release/*.raw
               ./test/cloud/test-cloud-boot.sh --arch aarch64 --no-reboot --serial-log cloud-serial.log release/*.qcow2 | tee -a cloud-verify.txt
             '
           else
-            docker run --rm --privileged --device /dev/kvm -v "$PWD:/w" -w /w \
+            docker run --rm --privileged -v "$PWD:/w" -w /w \
               ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
                 if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
                   printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
@@ -255,11 +254,25 @@ jobs:
                 fi
                 sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
                 for attempt in 1 2 3; do
-                  pacman -Syu --noconfirm --needed qemu-system-x86 qemu-img edk2-ovmf mkinitcpio dosfstools e2fsprogs gptfdisk zstd libarchive jq openssh python >/dev/null && break
+                  pacman -Syu --noconfirm --needed mkinitcpio dosfstools e2fsprogs gptfdisk >/dev/null && break
+                  [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
+                  sleep 15
+                done
+                ./test/cloud/test-cloud-inspect.sh release/*.raw | tee cloud-verify.txt
+              '
+            sudo chmod 0666 /dev/kvm
+            docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+              ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+                if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                  printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                  chmod 0755 /usr/local/bin/pacman
+                fi
+                sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+                for attempt in 1 2 3; do
+                  pacman -Syu --noconfirm --needed qemu-system-x86 qemu-img edk2-ovmf zstd libarchive jq openssh python >/dev/null && break
                   [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
                   echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
                 done
-                ./test/cloud/test-cloud-inspect.sh release/*.raw | tee cloud-verify.txt
                 ./bin/omarchy-cloud-export --formats qcow2,raw.zst --fast release/*.raw
                 ./test/cloud/test-cloud-boot.sh --arch x86_64 --no-reboot --serial-log cloud-serial.log release/*.qcow2 | tee -a cloud-verify.txt
               '

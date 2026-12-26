@@ -1692,7 +1692,7 @@ def _start_target_keyring_init(ctx: InstallContext, *, keyrings_dir: Path | None
     touches /mnt/etc/pacman.d/gnupg during arch_install_system.
 
     Joined before any phase that reads or snapshots the target keyring
-    (run_oem_setup, _validate_package_signing, or create_factory_snapshot),
+    (_validate_package_signing or create_factory_snapshot),
     where the finished staged directory atomically replaces
     /mnt/etc/pacman.d/gnupg. When called from prepare_live (keyrings_dir set),
     the unit starts right away on every architecture; if the target later turns
@@ -2549,7 +2549,7 @@ def _run_efi_boot_register(ctx: InstallContext, fn: Callable[[], None], *, defer
     Slow EFI variable stores (e.g. ~3 s for delete/create/BootNext on
     Snapdragon laptops) otherwise stall installing the target while all CPUs
     sit idle. Neither target setup nor finalize_boot (--no-efi-register)
-    touches UEFI NVRAM; run_oem_setup and validate_boot join this thread before
+    touches UEFI NVRAM; validate_boot joins this thread before
     checking boot routes, and main()'s finally joins it on early failure.
     """
     state = getattr(ctx, "state", None)
@@ -3409,10 +3409,14 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
     (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
 
 
-def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
+def _write_pre_mounted_crypttab(ctx: InstallContext, *, luks_options: str | None = None) -> None:
     luks_uuid = _storage_intent(ctx)["luks_uuid"]
+    from .luks_tuning import cmdline_options, crypttab_options
+    if luks_options is None:
+        luks_options = cmdline_options(f"UUID={luks_uuid}")
+    options = crypttab_options(luks_options)
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
-    crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,discard,no-read-workqueue\n")
+    crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,{options}\n")
 
 
 # systemd (257 and later) asks the console for its size with ANSI escape
@@ -3429,10 +3433,12 @@ def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
 CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 
-def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
+def _build_pre_mounted_cmdline(ctx: InstallContext, *, luks_options: str | None = None) -> str:
     storage = _storage_intent(ctx)
+    from .luks_tuning import cmdline_options
+    options = luks_options if luks_options is not None else cmdline_options(f"UUID={storage['luks_uuid']}")
     return (
-        f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
+        f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:{options} "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
         "rootflags=subvol=@ rw rootfstype=btrfs"
     )
@@ -3440,9 +3446,12 @@ def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
 
 def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
-    cmdline = _build_pre_mounted_cmdline(ctx)
+    luks_uuid = _storage_intent(ctx)["luks_uuid"]
+    from .luks_tuning import cmdline_options
+    luks_options = cmdline_options(f"UUID={luks_uuid}")
+    cmdline = _build_pre_mounted_cmdline(ctx, luks_options=luks_options)
 
-    _write_pre_mounted_crypttab(ctx)
+    _write_pre_mounted_crypttab(ctx, luks_options=luks_options)
     _write_limine_defaults(
         ctx,
         cmdline,
@@ -4057,87 +4066,39 @@ def stage_provisioning_state(ctx: InstallContext) -> None:
     _stage_oem_bundle(ctx)
 
 
-# An OEM's bundle, checked when the ISO was built (builder/oem-bundle.py). What
-# first-boot setup shows the owner goes to /etc/omarchy/oem, where the
-# runtime's install/provisioning/oem.sh reads it; the scripts run as root in
-# the new system. Both land before the factory snapshot, so a factory reset
-# returns to the machine as the OEM set it up, agreement included.
+# An OEM's agreement, checked when the ISO was built (builder/oem-bundle.py). It
+# goes to /etc/omarchy/oem, where the runtime's install/provisioning/oem.sh
+# reads it for first-boot setup. It lands before the factory snapshot, so the
+# owner after a factory reset is asked again.
 OEM_TARGET_DIR = "etc/omarchy/oem"
-OEM_SETUP_FILES = ("oem.json", "logo.txt", "eula.txt")
-OEM_SCRIPTS_TARGET_DIR = "var/lib/omarchy/oem-setup"
+OEM_SETUP_FILES = ("oem.json", "eula.txt")
 
 
 def _stage_oem_bundle(ctx: InstallContext) -> None:
-    if ctx.oem_dir is None or not (ctx.oem_dir / "oem.json").is_file():
+    if ctx.oem_dir is None:
         return
+
+    for name in OEM_SETUP_FILES:
+        if not (ctx.oem_dir / name).is_file():
+            raise RuntimeError(f"this ISO's OEM bundle has no {name}, so first boot would not ask for the agreement")
 
     runtime = ctx.target / "usr/share/omarchy/install/provisioning/oem.sh"
     if not runtime.exists():
         raise RuntimeError(
-            "this ISO carries an OEM's branding and agreement, but the installed Omarchy runtime "
-            "does not ship install/provisioning/oem.sh to show them at first boot. "
+            "this ISO carries an OEM's agreement, but the installed Omarchy runtime "
+            "does not ship install/provisioning/oem.sh to show it at first boot. "
             "Update the runtime package this ISO bundles."
         )
 
-    info("› laying down the OEM's branding and agreement for first-boot setup")
+    info("› laying down the OEM's agreement for first-boot setup")
     oem_target = ctx.target / OEM_TARGET_DIR
-    # This bundle and nothing else: a logo or an agreement it does not have
-    # must not come from whatever was there.
+    # This bundle and nothing of whatever was there.
     shutil.rmtree(oem_target, ignore_errors=True)
     oem_target.mkdir(parents=True)
     oem_target.chmod(0o755)
     for name in OEM_SETUP_FILES:
-        source = ctx.oem_dir / name
-        if source.is_file():
-            shutil.copyfile(source, oem_target / name)
-            (oem_target / name).chmod(0o644)
-
-
-def oem_scripts(ctx: InstallContext) -> list[Path]:
-    if ctx.oem_dir is None:
-        return []
-    return sorted(path for path in (ctx.oem_dir / "scripts").glob("*") if path.is_file())
-
-
-def run_oem_setup(ctx: InstallContext) -> None:
-    # A script may install packages (reading the keyring) or inspect UEFI boot entries.
-    _join_target_keyring_init(ctx)
-    _join_efi_boot_register(ctx)
-
-    staged = ctx.target / OEM_SCRIPTS_TARGET_DIR
-    shutil.rmtree(staged, ignore_errors=True)
-    staged.mkdir(parents=True)
-    staged.chmod(0o700)
-    systemd_boot = _boot_loader(ctx) == "systemd-boot"
-    try:
-        for script in oem_scripts(ctx):
-            info(f"› OEM setup: {script.name}")
-            shutil.copyfile(script, staged / script.name)
-            command = ["/bin/bash", f"/{OEM_SCRIPTS_TARGET_DIR}/{script.name}"]
-            try:
-                if systemd_boot:
-                    _run_target_setup_command(ctx, _with_boot_store(ctx, command), private_mounts=True)
-                else:
-                    _run_target_setup_command(ctx, command)
-            except subprocess.CalledProcessError as exc:
-                raise RuntimeError(f"OEM setup script {script.name} exited with status {exc.returncode}") from exc
-    finally:
-        shutil.rmtree(staged, ignore_errors=True)
-
-
-def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
-    """A target command that runs with the boot store mounted, as it is on the
-    booted system. omarchy-boot-systemd's pacman hooks rebuild the boot images
-    into it when a package changes what they are built from (a kernel,
-    firmware, a DKMS module), and fail without it while pacman still exits 0:
-    the machine would ship boot images without the change. finalize_systemd_boot's
-    omarchy-boot-switch install unmounted the store again. Run with
-    private_mounts, so the mount goes with the command's mount namespace."""
-    return [
-        "env", *_systemd_boot_partitions_env(ctx), "/bin/bash", "-c",
-        'mount /var/lib/omarchy/boot || { echo "the boot store at /var/lib/omarchy/boot would not mount" >&2; exit 1; }; exec "$@"',
-        "with-boot-store", *command,
-    ]
+        shutil.copyfile(ctx.oem_dir / name, oem_target / name)
+        (oem_target / name).chmod(0o644)
 
 
 # build-iso.sh bundles the build for the CPU the ISO runs on, and only for a
@@ -4972,24 +4933,30 @@ def _qualcomm_prebuilt_uki(
     recorded_inputs_path = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki-qualcomm.inputs"
     if not uki.is_file() or not recorded_mods_path.is_file() or platform_name != "aarch64-qualcomm":
         return None
+
+    def _skip(reason: str) -> None:
+        info(f"› Qualcomm pre-built UKI skipped ({reason}); building boot images on this machine")
+        return None
+
     if (target / "etc" / "modprobe.d" / "qualcomm-adsp-nofw.conf").exists():
-        return None
+        return _skip("qualcomm-adsp-nofw.conf present")
     if _qualcomm_has_pinned_devicetree(target):
-        return None
+        return _skip("pinned DeviceTree= in uki.conf")
     if not _qualcomm_hwid_matches(target, dt_compatible_path=dt_compatible_path, live_chids=live_chids):
-        return None
+        return _skip("no matching SMBIOS CHID / HWID for board DTB")
 
     if recorded_inputs_path.is_file():
         recorded_inputs = _recorded_initramfs_inputs(recorded_inputs_path)
         if recorded_inputs is None:
-            return None
+            return _skip("unreadable prebuilt-uki-qualcomm.inputs")
         current_inputs = _qualcomm_initramfs_inputs(target)
         diffs = {
             k for k in set(recorded_inputs) | set(current_inputs)
             if recorded_inputs.get(k) != current_inputs.get(k)
         }
-        if diffs - _QUALCOMM_ALLOWED_MODPROBE_DIFFS:
-            return None
+        disallowed_diffs = sorted(diffs - _QUALCOMM_ALLOWED_MODPROBE_DIFFS)
+        if disallowed_diffs:
+            return _skip(f"changed initramfs inputs: {', '.join(disallowed_diffs)}")
 
     # Verify recorded baseline mkinitcpio.conf / drop-in hashes whenever
     # prebuilt-uki.dropins is present, and require a valid non-empty manifest on
@@ -4997,21 +4964,21 @@ def _qualcomm_prebuilt_uki(
     splash_marker = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.splash"
     is_splash = splash_marker.exists() or splash_marker.is_symlink()
     if is_splash and not splash_marker.is_file():
-        return None
+        return _skip("unreadable prebuilt-uki.splash")
     dropins_manifest = target / "var" / "lib" / "omarchy-iso" / "prebuilt-uki.dropins"
     recorded_hashes = _recorded_mkinitcpio_hashes(target)
     if (is_splash or dropins_manifest.is_file()) and recorded_hashes is None:
-        return None
+        return _skip("missing or unreadable prebuilt-uki.dropins")
     if recorded_hashes is not None:
         etc = target / "etc"
         for rel, expected_digest in recorded_hashes.items():
             cand = etc / rel
             if not cand.is_file() or hashlib.sha256(cand.read_bytes()).hexdigest() != expected_digest:
-                return None
+                return _skip(f"baseline config changed: {rel}")
         if is_splash and "mkinitcpio.conf" in recorded_hashes:
             main_text = _strip_shell_comments((etc / "mkinitcpio.conf").read_text(errors="ignore"))
             if "qcom_q6v5_pas" in main_text.replace("-", "_") or re.search(r"\bMODULES\s*\+?=\([^)]*\$", main_text):
-                return None
+                return _skip("mkinitcpio.conf requests qcom_q6v5_pas or dynamic MODULES")
 
     try:
         system_dropins = (
@@ -5028,7 +4995,7 @@ def _qualcomm_prebuilt_uki(
             if recorded_files_path.is_file() else set()
         )
     except (OSError, UnicodeDecodeError):
-        return None
+        return _skip("unreadable prebuilt-uki-qualcomm metadata")
     allowed_literal_files = covered_files | {"/etc/vconsole.conf", "/etc/systemd/system.conf.d/20-mount-events.conf"}
 
     extra_fw_payload: list[tuple[str, bytes]] = []
@@ -5048,7 +5015,7 @@ def _qualcomm_prebuilt_uki(
         ):
             uncommented = _strip_shell_comments(conf.read_text(errors="ignore"))
             if "qcom_q6v5_pas" in uncommented.replace("-", "_"):
-                return None
+                return _skip(f"{conf.name} requests qcom_q6v5_pas")
             continue
         if conf.name in system_dropins:
             text = conf.read_text(errors="ignore")
@@ -5056,7 +5023,7 @@ def _qualcomm_prebuilt_uki(
             try:
                 text = conf.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
-                return None
+                return _skip(f"unreadable drop-in {conf.name}")
         uncommented = _strip_shell_comments(text)
         if conf.name == INITRAMFS_MODULES_CONF and _is_installer_module_filter_dropin(text):
             continue
@@ -5064,18 +5031,18 @@ def _qualcomm_prebuilt_uki(
             from .uki_initrd_append import can_append_initrd
             extra_fw = _qualcomm_qcom_firmware_files(target)
             if extra_fw is None:
-                return None
+                return _skip("unrecognized or oversized qcom-firmware.conf")
             if extra_fw:
                 try:
                     extra_fw_payload = [(arc, path.read_bytes()) for arc, path in extra_fw]
                 except OSError:
-                    return None
+                    return _skip("unreadable qcom-firmware.conf payload")
                 if not can_append_initrd(uki, extra_fw_payload, max_bytes=_QUALCOMM_MAX_UKI_BYTES):
-                    return None
+                    return _skip("qcom-firmware.conf payload cannot be appended to UKI")
             continue
         if conf.name not in system_dropins:
             if "<<" in text or _SHELL_INDIRECTION_RE.search(uncommented):
-                return None
+                return _skip(f"unsupported shell syntax in {conf.name}")
         validated_spans: list[tuple[int, int]] = []
         mod_pattern = (
             r"(?:^|[\s;&|(])MODULES\s*\+?=\(([^)]*)\)"
@@ -5088,12 +5055,12 @@ def _qualcomm_prebuilt_uki(
                 if not tok:
                     continue
                 if not re.fullmatch(r"[A-Za-z0-9_-]+\??", tok):
-                    return None
+                    return _skip(f"unsupported module token {tok} in {conf.name}")
                 optional = tok.endswith("?")
                 mod_name = tok.rstrip("?").replace("-", "_")
                 if mod_name not in covered_mods:
                     if not (optional and _qualcomm_target_kernel_lacks_module(target, mod_name)):
-                        return None
+                        return _skip(f"uncovered module {mod_name} in {conf.name}")
             validated_spans.append(match.span())
         if conf.name in system_dropins:
             continue
@@ -5101,11 +5068,11 @@ def _qualcomm_prebuilt_uki(
             for tok in match.group(1).split():
                 tok = tok.strip("'\"")
                 if tok and tok != "omarchy-quiet-efivars":
-                    return None
+                    return _skip(f"custom hook {tok} in {conf.name}")
             validated_spans.append(match.span())
         for match in re.finditer(r"(?:^|[\s;&|(])BINARIES\+=\(([^)]*)\)", uncommented, re.M | re.S):
             if match.group(1).split():
-                return None
+                return _skip(f"extra BINARIES in {conf.name}")
             validated_spans.append(match.span())
         if "FILES" in uncommented:
             loop_items: list[str] = []
@@ -5114,9 +5081,11 @@ def _qualcomm_prebuilt_uki(
                 loop_items.extend(t.strip("'\"") for t in match.group(1).split() if t.strip("'\""))
                 loop_spans.append(match.span())
             if re.search(r"\bfor\s+firmware\b", _remove_spans(uncommented, loop_spans)):
-                return None
-            if loop_items and not all(item in covered_files for item in loop_items):
-                return None
+                return _skip(f"unsupported firmware loop in {conf.name}")
+            if loop_items:
+                missing_fw = [item for item in loop_items if item not in covered_files]
+                if missing_fw:
+                    return _skip(f"uncovered firmware {', '.join(missing_fw)} in {conf.name}")
             for match in re.finditer(r"(?:^|[\s;&|(])FILES\+=\(([^)]*)\)", uncommented, re.M | re.S):
                 for tok in match.group(1).split():
                     tok = tok.strip("'\"")
@@ -5124,15 +5093,15 @@ def _qualcomm_prebuilt_uki(
                         continue
                     if "$" in tok:
                         if not loop_items or not _QUALCOMM_LOOP_FILE_TOKEN_RE.fullmatch(tok):
-                            return None
+                            return _skip(f"unsupported firmware expansion {tok} in {conf.name}")
                     elif tok not in allowed_literal_files and _normalize_firmware_literal(tok) not in covered_files:
-                        return None
+                        return _skip(f"uncovered file {tok} in {conf.name}")
                 validated_spans.append(match.span())
         # Reject any remaining unvalidated mention of MODULES/HOOKS/FILES/BINARIES
         # (indexed, scalar, direct overwrites, unterminated arrays, etc.).
         remainder = _remove_spans(uncommented, validated_spans)
         if re.search(r"\b(?:MODULES|HOOKS|FILES|BINARIES)\b", remainder):
-            return None
+            return _skip(f"unvalidated initramfs assignment in {conf.name}")
     return uki, extra_fw_payload
 
 
@@ -7035,13 +7004,11 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
     if not (provisioning_dir / "pending").exists():
         raise RuntimeError(f"deferred-provisioning install but {provisioning_dir / 'pending'} is missing")
 
-    # Checked after the OEM's scripts ran: a machine must not ship without the
-    # agreement its ISO carries, or with one the build never checked.
-    if ctx.oem_dir is not None and (ctx.oem_dir / "oem.json").is_file():
+    # A machine must not ship without the agreement its ISO carries, or with
+    # one the build never checked.
+    if ctx.oem_dir is not None:
         for name in OEM_SETUP_FILES:
             bundled, laid_down = ctx.oem_dir / name, ctx.target / OEM_TARGET_DIR / name
-            if not bundled.is_file():
-                continue
             if not laid_down.is_file():
                 raise RuntimeError(f"OEM install but {laid_down} is missing")
             if laid_down.read_bytes() != bundled.read_bytes():

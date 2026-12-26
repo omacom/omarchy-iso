@@ -22,8 +22,8 @@
 #                      no keystrokes, encrypted, and reboots into the first-boot
 #                      setup, which is then driven the way --provision drives it
 #   --oem-config FILE  The config the OEM ISO was built with (omarchy-iso-make
-#                      --oem-config): first boot is then expected to carry its
-#                      branding, and to end on its agreement where it has one
+#                      --oem-config): first boot is then expected to end on
+#                      its agreement
 #   --free-space       Install into the free space of a synthetic Windows-style
 #                      disk (existing ESP + data partition kept, a Windows Boot
 #                      Manager entry in the firmware) and verify the existing
@@ -212,21 +212,12 @@ HTTP_PID=""
 
 mkdir -p "$BASE_DIR" "$RUN_DIR"
 
-# First-boot setup's greeter is known by its tagline. An OEM's config can
-# replace that with words OCR may misread, so there the greeter is known by
-# the hint under it, which is dim and needs a threshold of its own.
-GREETER_TEXT="Linux by DHH"
-GREETER_OCR_THRESHOLD=50
 OEM_BUNDLE=""
 OEM_EULA=false
 if [[ -n $OEM_CONFIG ]]; then
   # Laid out the way the build lays it out, to hold the installed machine to.
   OEM_BUNDLE="$RUN_DIR/oem-bundle"
   python3 "$REPO_DIR/builder/oem-bundle.py" "$OEM_BUNDLE" "--config=$OEM_CONFIG"
-  if grep -q '^  "tagline":' "$OEM_BUNDLE/oem.json"; then
-    GREETER_TEXT="Start Setup"
-    GREETER_OCR_THRESHOLD=80
-  fi
   [[ ! -f $OEM_BUNDLE/eula.txt ]] || OEM_EULA=true
 fi
 
@@ -1060,7 +1051,7 @@ verify_oem_setup() {
 
   ssh_guest "tail -n +1 /etc/omarchy/oem/* /var/lib/omarchy/oem/eula-accepted.json; ls -la /etc/omarchy/oem" >"$report" 2>&1 || true
 
-  for file in oem.json logo.txt eula.txt; do
+  for file in oem.json eula.txt; do
     [[ -f $OEM_BUNDLE/$file ]] || continue
     if [[ $(ssh_guest "cat /etc/omarchy/oem/$file" 2>/dev/null | sha256sum) != "$(sha256sum <"$OEM_BUNDLE/$file")" ]]; then
       echo "The installed system's /etc/omarchy/oem/$file is not what the config lays out; see $report" >&2
@@ -1087,7 +1078,7 @@ drive_provision_owner() {
   log "Driving the deferred-provisioning first-boot setup"
 
   # A greeter (animated logo + tagline) opens first boot; Return begins.
-  OCR_THRESHOLD=$GREETER_OCR_THRESHOLD wait_for_screen "$GREETER_TEXT" 600
+  wait_for_screen "Linux by DHH" 600
   capture_console "success-provision-00-greeter"
   press ret
 
@@ -1248,7 +1239,7 @@ wait_for_install() {
     # Deferred-provisioning installs skip the celebration and reboot on their own
     # (no Reboot Now prompt); the first-boot greeter tagline appearing means the
     # install finished and rebooted into setup.
-    if $PROVISION && grep -qi "$GREETER_TEXT" <<<"$(OCR_THRESHOLD=$GREETER_OCR_THRESHOLD ocr_screen)"; then
+    if $PROVISION && grep -qi "Linux by DHH" <<<"$(ocr_screen)"; then
       log "Install finished and auto-rebooted into first-boot setup."
       capture_console "success-installer-15-autoreboot"
       return 0

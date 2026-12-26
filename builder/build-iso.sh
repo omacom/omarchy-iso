@@ -339,15 +339,12 @@ mkfs_btrfs_subvol_reproducible() {
   return "$rc"
 }
 
-# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d only while
-# the channel's btrfs-progs lacks reproducible --subvol support. Used solely
-# inside this builder container; never shipped in the ISO.
+# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d, for
+# reproducible --subvol support, and the parallel zstd compression no
+# btrfs-progs release has. Used solely inside this builder container; never
+# shipped in the ISO.
 ensure_reproducible_mkfs_btrfs() {
-  if mkfs_btrfs_subvol_reproducible mkfs.btrfs; then
-    export OMARCHY_MKFS_BTRFS=mkfs.btrfs
-    return 0
-  fi
-  echo "Installed mkfs.btrfs lacks reproducible --subvol; building v7.3 + c0cf3e3d for this ISO build"
+  echo "Building mkfs.btrfs v7.3 + c0cf3e3d + parallel zstd for this ISO build"
   pacman --noconfirm -S --needed make pkgconf
   local build_dir tarball_url tarball_sha256
   tarball_url="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"
@@ -362,6 +359,7 @@ ensure_reproducible_mkfs_btrfs() {
     tar -xf btrfs-progs.tar.xz
     cd btrfs-progs-v7.3
     patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-reproducible-subvol.patch
+    patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-parallel-zstd.patch
     # Autoconf probes optional commands (hostname, sh) that are absent in the
     # container; keep those feature probes out of OMARCHY_SWALLOWED_ERRORS.
     unset -f command_not_found_handle
@@ -435,9 +433,8 @@ fi
 if [[ -f /preset.json ]]; then
   cp /preset.json "$build_cache_dir/airootfs/usr/share/omarchy-iso/preset.json"
 fi
-# The OEM's own bundle (--oem-config, --oem-script), as builder/oem-bundle.py
-# checked and laid it out: the installer hands its branding and agreement to
-# first-boot setup and runs its scripts in the new system.
+# The OEM's own bundle (--oem-config), as builder/oem-bundle.py checked and laid
+# it out: the installer hands its agreement to first-boot setup.
 rm -rf "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 if [[ -d /oem ]]; then
   cp -R /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"

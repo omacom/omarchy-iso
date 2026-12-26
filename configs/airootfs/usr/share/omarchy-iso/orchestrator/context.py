@@ -42,9 +42,9 @@ class InstallContext:
     arch_config_path: Path
     omarchy_install: dict[str, Any]
     defer_provisioning: bool = False
-    # An OEM's bundle (omarchy-iso-make --oem-config, --oem-script). Its
-    # branding and agreement are for the owner a deferred install hands the
-    # machine to, so no other install takes it.
+    # An OEM's bundle (omarchy-iso-make --oem-config). Its agreement is
+    # for the owner a deferred install hands the machine to, so no other
+    # install takes it.
     oem_dir: Path | None = None
     region: str = GLOBAL
 

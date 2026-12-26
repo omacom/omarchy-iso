@@ -306,8 +306,13 @@ _run_in_image_overlay() {
   # builder's own root is an overlay, which cannot be an upper layer.
   mount -t tmpfs -o size=6G omarchy-layer "$overlay/rw" || exit 1
   mkdir -p "$overlay/rw/upper" "$overlay/rw/work"
+  # The upper layer is packed as a plain tarball, so it must hold whole files
+  # and nothing overlayfs-specific. With the defaults of Arch's and Omarchy's
+  # kernels (Ubuntu's differ) every new directory is marked opaque, which
+  # write_layer takes for a deletion, and a file with only its mode or owner
+  # changed is stored without its data.
   mount -t overlay omarchy-layer \
-    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off" "$overlay/merged" || exit 1
   "$run" "$overlay/merged" "$overlay/rw/upper" "$@"
 }
 
@@ -510,8 +515,9 @@ _n1x_install_stage() {
   local overlay=$1
   local -a n1x_packages
   trap 'exit 143' TERM INT
+  # These options for the same reason as in _run_in_image_overlay.
   mount -t overlay omarchy-n1x-layer \
-    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work" "$overlay/merged" || exit 1
+    -o "lowerdir=$root,upperdir=$overlay/rw/upper,workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off" "$overlay/merged" || exit 1
   mapfile -t n1x_packages < <(grep -hv '^\s*#\|^\s*$' "$overlay/merged/usr/share/omarchy/install/omarchy-aarch64-n1x.packages")
   ((${#n1x_packages[@]})) || exit 1
   # shellcheck disable=SC2034 # read by install_layer_packages
@@ -729,17 +735,32 @@ qualcomm_initramfs_inputs() {
     \( -type f -o -type l \) -print0 2>/dev/null | LC_ALL=C sort -z)
 }
 
-# Adreno X1 / X2 GPU microcode shared by the Snapdragon display initramfs
-# drop-ins (glymur-display.sh, hamoa-display.sh and board boot scripts), under
-# 600 KiB total.
+# Adreno GPU microcode shared by the Snapdragon display initramfs drop-ins
+# (glymur-display.sh, hamoa-display.sh and board boot scripts), under 700 KiB
+# total. Merged with any additional shared Adreno microcode named by Omarchy's
+# Qualcomm hardware scripts under $root so newly added GPU firmware never drifts
+# out of sync with the pre-built UKI.
 QUALCOMM_ADRENO_FIRMWARE=(
+  qcom/a660_sqe.fw
+  qcom/a660_gmu.bin
   qcom/gen70500_sqe.fw
   qcom/gen70500_gmu.bin
   qcom/gen71500_sqe.fw
   qcom/gen71500_gmu.bin
   qcom/gen80100_sqe.fw
   qcom/gen80100_gmu.bin
+  qcom/gen80100_aqe.fw
 )
+
+# Shared Adreno GPU microcode from QUALCOMM_ADRENO_FIRMWARE plus any matching
+# qcom/(a|gen)<id>_<name>.(fw|bin) entries referenced by Omarchy's Qualcomm
+# hardware scripts under $1. Board-specific blobs (DSP .mbn, Wi-Fi board.bin,
+# audio topologies) are excluded so the shared UKI stays small and board-neutral.
+qualcomm_adreno_firmware() {
+  local root=$1
+  python3 "$BUILDER_DIR/qualcomm/adreno-firmware.py" "$root" \
+    "${QUALCOMM_ADRENO_FIRMWARE[@]+"${QUALCOMM_ADRENO_FIRMWARE[@]}"}"
+}
 
 # Build /var/lib/omarchy-iso/prebuilt-uki-qualcomm.efi in a throwaway overlay
 # of $root with all Snapdragon DTBs (DeviceTreeAuto + HWIDs), the Qualcomm early
@@ -906,12 +927,14 @@ build_qualcomm_uki_in() {
 
 build_qualcomm_prebuilt_uki() {
   local out_dir=${1:-$root/var/lib/omarchy-iso}
-  local -a qcom_modules
+  local -a qcom_modules qcom_firmware
   mapfile -t qcom_modules < <(qualcomm_module_names "$root")
   if ((${#qcom_modules[@]} == 0)); then
     echo "WARNING: no Qualcomm initramfs modules found under $root" >&2
     return 1
   fi
+  mapfile -t qcom_firmware < <(qualcomm_adreno_firmware "$root")
+  local -a QUALCOMM_ADRENO_FIRMWARE=("${qcom_firmware[@]}")
   with_image_overlay build_qualcomm_uki_in "$out_dir"
 }
 
@@ -932,6 +955,28 @@ build_n1x_prebuilt_uki() {
   fi
 }
 
+# Put base first when present so pacman's dependency sort installs base
+# (grep, pacman, systemd) before desktop packages whose scriptlets assume it.
+# Otherwise an alphabetically earlier package (e.g. aether -> webkitgtk-6.0 ->
+# xdg-desktop-portal) pulls in pipewire before systemd and systemd before grep.
+order_pacstrap_packages() {
+  local pkg has_base=0
+  local -a rest=()
+  for pkg in "$@"; do
+    if [[ $pkg == base ]]; then
+      has_base=1
+    else
+      rest+=("$pkg")
+    fi
+  done
+  if (( has_base )); then
+    printf '%s\n' base
+  fi
+  if (( ${#rest[@]} > 0 )); then
+    printf '%s\n' "${rest[@]}"
+  fi
+}
+
 pacman_conf="${1:-}"
 output="${2:-}"
 shift 2 || true
@@ -941,6 +986,7 @@ if [[ -z $pacman_conf || -z $output || ${#packages[@]} -eq 0 ]]; then
   echo "Usage: build-root-image.sh <pacman.conf> <output.sfs> <package>..." >&2
   exit 1
 fi
+mapfile -t packages < <(order_pacstrap_packages "${packages[@]}")
 if [[ ! -r $pacman_conf ]]; then
   echo "ERROR: pacman config not readable: $pacman_conf" >&2
   exit 1

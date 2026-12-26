@@ -40,14 +40,17 @@ run_hook_case() {
 #!/bin/sh
 out=""
 url=""
+speed_time=0
 while [ \$# -gt 0 ]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
+    --speed-time) speed_time="\$2"; shift 2 ;;
     -r|--retry|--retry-delay) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
 done
+[ "\$speed_time" -gt 0 ] || { echo "no timeout for stalled downloads" >&2; exit 1; }
 printf "%s\n" "\$url" >>"$case_dir/downloads.log"
 rel="\${url#http://srv}"
 rel="\${rel#/}"

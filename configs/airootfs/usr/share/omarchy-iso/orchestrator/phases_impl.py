@@ -1703,7 +1703,7 @@ def _start_target_keyring_init(ctx: InstallContext, *, keyrings_dir: Path | None
     touches /mnt/etc/pacman.d/gnupg during arch_install_system.
 
     Joined before any phase that reads or snapshots the target keyring
-    (run_oem_setup, _validate_package_signing, or create_factory_snapshot),
+    (_validate_package_signing or create_factory_snapshot),
     where the finished staged directory atomically replaces
     /mnt/etc/pacman.d/gnupg. When called from prepare_live (keyrings_dir set),
     the unit starts right away on every architecture; if the target later turns
@@ -2560,7 +2560,7 @@ def _run_efi_boot_register(ctx: InstallContext, fn: Callable[[], None], *, defer
     Slow EFI variable stores (e.g. ~3 s for delete/create/BootNext on
     Snapdragon laptops) otherwise stall installing the target while all CPUs
     sit idle. Neither target setup nor finalize_boot (--no-efi-register)
-    touches UEFI NVRAM; run_oem_setup and validate_boot join this thread before
+    touches UEFI NVRAM; validate_boot joins this thread before
     checking boot routes, and main()'s finally joins it on early failure.
     """
     state = getattr(ctx, "state", None)
@@ -3420,10 +3420,14 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
     (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
 
 
-def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
+def _write_pre_mounted_crypttab(ctx: InstallContext, *, luks_options: str | None = None) -> None:
     luks_uuid = _storage_intent(ctx)["luks_uuid"]
+    from .luks_tuning import cmdline_options, crypttab_options
+    if luks_options is None:
+        luks_options = cmdline_options(f"UUID={luks_uuid}")
+    options = crypttab_options(luks_options)
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
-    crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,discard,no-read-workqueue\n")
+    crypttab.write_text(f"omarchy_root  UUID={luks_uuid}  none  luks,{options}\n")
 
 
 # systemd (257 and later) asks the console for its size with ANSI escape
@@ -3440,10 +3444,12 @@ def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
 CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 
-def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
+def _build_pre_mounted_cmdline(ctx: InstallContext, *, luks_options: str | None = None) -> str:
     storage = _storage_intent(ctx)
+    from .luks_tuning import cmdline_options
+    options = luks_options if luks_options is not None else cmdline_options(f"UUID={storage['luks_uuid']}")
     return (
-        f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:allow-discards,no-read-workqueue "
+        f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:{options} "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
         "rootflags=subvol=@ rw rootfstype=btrfs"
     )
@@ -3451,9 +3457,12 @@ def _build_pre_mounted_cmdline(ctx: InstallContext) -> str:
 
 def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
     boot = _boot_intent(ctx)
-    cmdline = _build_pre_mounted_cmdline(ctx)
+    luks_uuid = _storage_intent(ctx)["luks_uuid"]
+    from .luks_tuning import cmdline_options
+    luks_options = cmdline_options(f"UUID={luks_uuid}")
+    cmdline = _build_pre_mounted_cmdline(ctx, luks_options=luks_options)
 
-    _write_pre_mounted_crypttab(ctx)
+    _write_pre_mounted_crypttab(ctx, luks_options=luks_options)
     _write_limine_defaults(
         ctx,
         cmdline,
@@ -4068,87 +4077,39 @@ def stage_provisioning_state(ctx: InstallContext) -> None:
     _stage_oem_bundle(ctx)
 
 
-# An OEM's bundle, checked when the ISO was built (builder/oem-bundle.py). What
-# first-boot setup shows the owner goes to /etc/omarchy/oem, where the
-# runtime's install/provisioning/oem.sh reads it; the scripts run as root in
-# the new system. Both land before the factory snapshot, so a factory reset
-# returns to the machine as the OEM set it up, agreement included.
+# An OEM's agreement, checked when the ISO was built (builder/oem-bundle.py). It
+# goes to /etc/omarchy/oem, where the runtime's install/provisioning/oem.sh
+# reads it for first-boot setup. It lands before the factory snapshot, so the
+# owner after a factory reset is asked again.
 OEM_TARGET_DIR = "etc/omarchy/oem"
-OEM_SETUP_FILES = ("oem.json", "logo.txt", "eula.txt")
-OEM_SCRIPTS_TARGET_DIR = "var/lib/omarchy/oem-setup"
+OEM_SETUP_FILES = ("oem.json", "eula.txt")
 
 
 def _stage_oem_bundle(ctx: InstallContext) -> None:
-    if ctx.oem_dir is None or not (ctx.oem_dir / "oem.json").is_file():
+    if ctx.oem_dir is None:
         return
+
+    for name in OEM_SETUP_FILES:
+        if not (ctx.oem_dir / name).is_file():
+            raise RuntimeError(f"this ISO's OEM bundle has no {name}, so first boot would not ask for the agreement")
 
     runtime = ctx.target / "usr/share/omarchy/install/provisioning/oem.sh"
     if not runtime.exists():
         raise RuntimeError(
-            "this ISO carries an OEM's branding and agreement, but the installed Omarchy runtime "
-            "does not ship install/provisioning/oem.sh to show them at first boot. "
+            "this ISO carries an OEM's agreement, but the installed Omarchy runtime "
+            "does not ship install/provisioning/oem.sh to show it at first boot. "
             "Update the runtime package this ISO bundles."
         )
 
-    info("› laying down the OEM's branding and agreement for first-boot setup")
+    info("› laying down the OEM's agreement for first-boot setup")
     oem_target = ctx.target / OEM_TARGET_DIR
-    # This bundle and nothing else: a logo or an agreement it does not have
-    # must not come from whatever was there.
+    # This bundle and nothing of whatever was there.
     shutil.rmtree(oem_target, ignore_errors=True)
     oem_target.mkdir(parents=True)
     oem_target.chmod(0o755)
     for name in OEM_SETUP_FILES:
-        source = ctx.oem_dir / name
-        if source.is_file():
-            shutil.copyfile(source, oem_target / name)
-            (oem_target / name).chmod(0o644)
-
-
-def oem_scripts(ctx: InstallContext) -> list[Path]:
-    if ctx.oem_dir is None:
-        return []
-    return sorted(path for path in (ctx.oem_dir / "scripts").glob("*") if path.is_file())
-
-
-def run_oem_setup(ctx: InstallContext) -> None:
-    # A script may install packages (reading the keyring) or inspect UEFI boot entries.
-    _join_target_keyring_init(ctx)
-    _join_efi_boot_register(ctx)
-
-    staged = ctx.target / OEM_SCRIPTS_TARGET_DIR
-    shutil.rmtree(staged, ignore_errors=True)
-    staged.mkdir(parents=True)
-    staged.chmod(0o700)
-    systemd_boot = _boot_loader(ctx) == "systemd-boot"
-    try:
-        for script in oem_scripts(ctx):
-            info(f"› OEM setup: {script.name}")
-            shutil.copyfile(script, staged / script.name)
-            command = ["/bin/bash", f"/{OEM_SCRIPTS_TARGET_DIR}/{script.name}"]
-            try:
-                if systemd_boot:
-                    _run_target_setup_command(ctx, _with_boot_store(ctx, command), private_mounts=True)
-                else:
-                    _run_target_setup_command(ctx, command)
-            except subprocess.CalledProcessError as exc:
-                raise RuntimeError(f"OEM setup script {script.name} exited with status {exc.returncode}") from exc
-    finally:
-        shutil.rmtree(staged, ignore_errors=True)
-
-
-def _with_boot_store(ctx: InstallContext, command: list[str]) -> list[str]:
-    """A target command that runs with the boot store mounted, as it is on the
-    booted system. omarchy-boot-systemd's pacman hooks rebuild the boot images
-    into it when a package changes what they are built from (a kernel,
-    firmware, a DKMS module), and fail without it while pacman still exits 0:
-    the machine would ship boot images without the change. finalize_systemd_boot's
-    omarchy-boot-switch install unmounted the store again. Run with
-    private_mounts, so the mount goes with the command's mount namespace."""
-    return [
-        "env", *_systemd_boot_partitions_env(ctx), "/bin/bash", "-c",
-        'mount /var/lib/omarchy/boot || { echo "the boot store at /var/lib/omarchy/boot would not mount" >&2; exit 1; }; exec "$@"',
-        "with-boot-store", *command,
-    ]
+        shutil.copyfile(ctx.oem_dir / name, oem_target / name)
+        (oem_target / name).chmod(0o644)
 
 
 # build-iso.sh bundles the build for the CPU the ISO runs on, and only for a
@@ -7058,13 +7019,11 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
     if not (provisioning_dir / "pending").exists():
         raise RuntimeError(f"deferred-provisioning install but {provisioning_dir / 'pending'} is missing")
 
-    # Checked after the OEM's scripts ran: a machine must not ship without the
-    # agreement its ISO carries, or with one the build never checked.
-    if ctx.oem_dir is not None and (ctx.oem_dir / "oem.json").is_file():
+    # A machine must not ship without the agreement its ISO carries, or with
+    # one the build never checked.
+    if ctx.oem_dir is not None:
         for name in OEM_SETUP_FILES:
             bundled, laid_down = ctx.oem_dir / name, ctx.target / OEM_TARGET_DIR / name
-            if not bundled.is_file():
-                continue
             if not laid_down.is_file():
                 raise RuntimeError(f"OEM install but {laid_down} is missing")
             if laid_down.read_bytes() != bundled.read_bytes():

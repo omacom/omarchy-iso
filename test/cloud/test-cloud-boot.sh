@@ -179,8 +179,10 @@ if command -v cloud-localds >/dev/null 2>&1; then
   cloud-localds "$SEED_ISO" "$WORK/seed/user-data" "$WORK/seed/meta-data"
 elif command -v xorriso >/dev/null 2>&1; then
   xorriso -as genisoimage -quiet -output "$SEED_ISO" -volid cidata -joliet -rock "$WORK/seed/user-data" "$WORK/seed/meta-data"
+elif command -v bsdtar >/dev/null 2>&1; then
+  bsdtar --format iso9660 --options 'iso9660:volume-id=cidata,iso9660:rockridge,iso9660:joliet' -cf "$SEED_ISO" -C "$WORK/seed" user-data meta-data
 else
-  die "cloud-localds or xorriso required to build NoCloud seed ISO"
+  die "cloud-localds, xorriso, or bsdtar required to build NoCloud seed ISO"
 fi
 
 "$QEMU_BIN" "${QEMU_ARGS[@]}" >/dev/null 2>&1 &
@@ -263,6 +265,11 @@ for _ in $(seq 1 30); do
   fi
   sleep 1
 done
+echo "=== verify_cloud timed out — guest diagnostics ===" >&2
+systemctl status seatd.service omarchy-cloud-setup.service --no-pager >&2 || true
+journalctl -b -u seatd.service -u omarchy-cloud-setup.service -n 40 --no-pager >&2 || true
+systemctl --user status omarchy-cloud-headless.service --no-pager >&2 || true
+journalctl --user -b -u omarchy-cloud-headless.service -n 40 --no-pager >&2 || true
 exit 1
 REMOTE
 }
@@ -306,5 +313,8 @@ s.close()
 PYEOF
 for _ in $(seq 1 60); do kill -0 "$QEMU_PID" 2>/dev/null || break; sleep 1; done
 kill -0 "$QEMU_PID" 2>/dev/null && die "guest did not power off on ACPI system_powerdown"
-wait "$QEMU_PID" || true; QEMU_PID=""
+qemu_rc=0
+wait "$QEMU_PID" || qemu_rc=$?
+QEMU_PID=""
+(( qemu_rc == 0 )) || die "QEMU exited with status $qemu_rc during ACPI shutdown"
 pass "ACPI system_powerdown shut guest down cleanly"

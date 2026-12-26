@@ -332,6 +332,7 @@ install_cfg 0644 udev/75-omarchy-cloud-network-fallback.rules                   
 install_cfg 0644 logind.conf.d/90-omarchy-cloud.conf                               etc/systemd/logind.conf.d/90-omarchy-cloud.conf
 install_cfg 0644 sysctl.d/90-omarchy-cloud.conf                                    etc/sysctl.d/90-omarchy-cloud.conf
 install_cfg 0644 ssh/50-omarchy-cloud.conf                                         etc/ssh/sshd_config.d/50-omarchy-cloud.conf
+install_cfg 0644 systemd/seatd.service.d/10-omarchy-cloud.conf                     etc/systemd/system/seatd.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/sshd.service.d/10-omarchy-cloud.conf                      etc/systemd/system/sshd.service.d/10-omarchy-cloud.conf
 install_cfg 0644 profile.d/omarchy-cloud-path.sh                                   etc/profile.d/omarchy-cloud-path.sh
 install_cfg 0644 environment.d/50-omarchy-cloud.conf                               etc/environment.d/50-omarchy-cloud.conf

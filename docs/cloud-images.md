@@ -67,7 +67,7 @@ Uploads to S3 under a unique per-run key, imports the snapshot via `ec2 import-s
   release/omarchy-cloud-<ver>-x86_64-gcp.tar.gz
 ```
 
-Uploads with `--if-generation-match=0 --print-created-message`, registers a Compute Engine image with `UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`, and removes the exact created GCS generation on exit when `--delete-gcs-object` is set.
+Uploads with `--if-generation-match=0 --print-created-message`, registers a Compute Engine image with `UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE` (using channel-scoped default families: `omarchy-cloud-<arch>` for `stable`, `omarchy-cloud-<channel>-<arch>` for `rc`/`edge`), and removes the exact created GCS generation on exit when `--delete-gcs-object` is set. Because the image does not ship the Google guest agent, provision SSH keys on GCE via cloud-init `user-data` or `omarchy:`/`cloudinit:` metadata SSH keys.
 
 ### Azure Gen 2 & UEFI qcow2 clouds
 
@@ -82,7 +82,7 @@ gliff omarchy@<host>
 
 ## Sealing a Layer-2 golden image
 
-Before snapshotting a customized VM into a reusable image, close other interactive shells, clear all per-instance state, and scrub known credential stores. `omarchy-cloud-seal` overwrites scrubbed credential files with zeros before unlinking, drops privileges per user when scrubbing retained homes on live systems (failing closed if any credential directory cannot be inspected or remains behind), and on a live system or mounted `--root` trims (or zero-fills) freed disk blocks on `/` and `/boot` before reporting success (failing closed if freed blocks cannot be cleared). When targeting an unmounted `--root` directory, only file-level zero-shredding and state cleanup run. To remove a temporary build user cleanly (without tripping the `SUDO_USER` self-removal guard or rewriting `.bash_history` on logout), seal via an independent root systemd unit; or pass `--keep-users` with `unset HISTFILE` to acknowledge sealing with retained users:
+Before snapshotting a customized VM into a reusable image, close other interactive shells, clear all per-instance state, and scrub known credential stores. `omarchy-cloud-seal` overwrites scrubbed credential files with zeros before unlinking, drops privileges per user via `setpriv` when scrubbing homes on live systems (failing closed before mutating SSH access if any credential directory cannot be inspected or remains behind), and on a live system or mounted `--root` trims (or zero-fills) freed disk blocks on `/` and `/boot` before reporting success (failing closed if freed blocks cannot be cleared). Note that `fstrim` depends on underlying storage discard semantics and may not guarantee zero-readback on all CoW or cloud block backends — for public distribution, prefer fresh Layer-1 builds over sealing VMs that held sensitive secrets. When targeting an unmounted `--root` directory, only file-level zero-shredding and state cleanup run. To remove a temporary build user cleanly (without tripping the `SUDO_USER` self-removal guard or rewriting `.bash_history` on logout), seal via an independent root systemd unit; or pass `--keep-users` with `unset HISTFILE` to acknowledge sealing with retained users:
 
 ```bash
 # Option A: remove temporary build user and power off cleanly

@@ -116,10 +116,12 @@ assert_grep "cloud-init uses single-line datasource_list (no BIOS-only DigitalOc
 assert_not_grep "BIOS-only DigitalOcean removed from datasource_list" 'DigitalOcean' "$CLOUD_CFG/cloud.cfg.d/99-omarchy.cfg"
 assert_grep "logind enables ACPI HandlePowerKey=poweroff" '^HandlePowerKey=poweroff$' "$CLOUD_CFG/logind.conf.d/90-omarchy-cloud.conf"
 assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{DEVTYPE\}=="drm_minor".*SYMLINK\+="dri/vkms"' "$CLOUD_CFG/udev/70-omarchy-vkms.rules"
+assert_grep "seatd drop-in grants ReadWritePaths=/run for /run/seatd.sock" '^ReadWritePaths=/run$' "$CLOUD_CFG/systemd/seatd.service.d/10-omarchy-cloud.conf"
+assert_grep "builder installs seatd ReadWritePaths=/run drop-in" 'systemd/seatd\.service\.d/10-omarchy-cloud\.conf' "$BUILD_SH"
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 assert_grep "docs Option B runs seal and poweroff inside a single root shell" "sudo sh -c 'omarchy-cloud-seal --keep-users && poweroff'" "$REPO_ROOT/docs/cloud-images.md"
 assert_grep "omarchy-cloud-setup drops privileges via runuser on live home provisioning" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --provision-user' "$CLOUD_CFG/bin/omarchy-cloud-setup"
-assert_grep "omarchy-cloud-seal drops privileges via runuser on live home scrubbing" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --scrub-home' "$CLOUD_CFG/bin/omarchy-cloud-seal"
+assert_grep "omarchy-cloud-seal drops privileges via setpriv (without PAM) on live home scrubbing" 'setpriv --reuid="[$](u_uid|uid)" --regid="[$](u_gid|gid)" --init-groups --no-new-privs -- /bin/bash "[$]SCRIPT_SELF" --scrub-home' "$CLOUD_CFG/bin/omarchy-cloud-seal"
 assert_grep "omarchy-cloud-seal overwrites credential files with shred and clears freed blocks" 'shred -f -n 0 -z -u' "$CLOUD_CFG/bin/omarchy-cloud-seal"
 if jq -e '.files[] | select(.path == "docs/cloud-images.md")' "$REPO_ROOT/.greptile/files.json" >/dev/null 2>&1; then
   pass ".greptile/files.json indexes docs/cloud-images.md"
@@ -244,7 +246,7 @@ fi
 
 # 3c. omarchy-cloud-seal (guards, --root validation, Arch dbus machine-id symlink, intra-home file/dir dotfiles scrub, independent home/system escape refusals)
 SEAL_ROOT="$WORK_DIR/seal-root"
-mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,tmp,var/tmp,var/lib/dbus,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.config,home/omarchy/dotfiles/gh,home/omarchy/dotfiles/keys}
+mkdir -p "$SEAL_ROOT"/{etc/ssh/sshd_config.d,etc/sudoers.d,etc/pacman.d/gnupg,etc/systemd/network,run/systemd/network,tmp,var/tmp,var/lib/dbus,var/lib/tailscale,var/lib/waagent,var/lib/dhcpcd,var/lib/systemd/linger,var/lib/omarchy/image,var/lib/cloud/instances/1,var/log/journal/abc,boot/loader,root/.ssh,root/.local/share/keyrings,root/.aws/sso,home/omarchy/.ssh,home/omarchy/.local/share/keyrings,home/omarchy/.local/state/omarchy/agents/accounts/claude/work,home/omarchy/.local/state/omarchy/browser,home/omarchy/.aws/sso,home/omarchy/.docker,home/omarchy/.pi/agent,home/omarchy/.grok,home/omarchy/.gemini/antigravity-cli,home/omarchy/.config,home/omarchy/dotfiles/gh,home/omarchy/dotfiles/keys}
 ln -sfn "/etc/machine-id" "$SEAL_ROOT/var/lib/dbus/machine-id"
 ln -sfn "../etc" "$SEAL_ROOT/tmp/link-to-etc"
 ln -sfn "/usr" "$SEAL_ROOT/var/tmp/link-to-usr"
@@ -263,7 +265,11 @@ touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/ssh/sshd_config.
   "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" \
   "$SEAL_ROOT/home/omarchy/.git-credentials" "$SEAL_ROOT/home/omarchy/.aws/credentials" \
   "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
-  "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml"
+  "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml" \
+  "$SEAL_ROOT/home/omarchy/.local/state/omarchy/agents/accounts/claude/work/.credentials.json" \
+  "$SEAL_ROOT/home/omarchy/.local/state/omarchy/browser/Cookies" \
+  "$SEAL_ROOT/home/omarchy/.grok/auth.json" \
+  "$SEAL_ROOT/home/omarchy/.gemini/antigravity-cli/antigravity-oauth-token"
 printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\nnohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
 assert_fails_with "omarchy-cloud-seal rejects unacknowledged human users" \
   'human user\(s\) still exist: omarchy nohomeuser' \
@@ -312,6 +318,8 @@ if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L
    [[ ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.docker/config.json" && ! -e "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.local/state/omarchy/agents/accounts" && ! -e "$SEAL_ROOT/home/omarchy/.local/state/omarchy/browser" ]] &&
+   [[ ! -e "$SEAL_ROOT/home/omarchy/.grok" && ! -e "$SEAL_ROOT/home/omarchy/.gemini/antigravity-cli" ]] &&
    [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]] &&
    grep -q 'ssh_host_ed25519_key' "$SHRED_LOG" &&
    grep -q 'dotfiles/keys/id_ed25519' "$SHRED_LOG" &&
@@ -479,19 +487,97 @@ assert_fails_with "omarchy-cloud-seal fails closed on btrfs zero-fill fallback w
   'cannot disable CoW/compression \(chattr \+C\) on btrfs' \
   env PATH="$MOCK_BTRFS:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_BTRFS_MP"
 
-# Verify unreadable credential directories fail closed instead of silently skipping secrets.
+# Verify stat -f failure fails closed instead of bypassing btrfs compression check,
+# and symlinked ${ROOT}/boot escaping --root is refused before mountpoint/clear_free_space.
+SEAL_STATFAIL_MP="$WORK_DIR/seal-statfail-mp" MOCK_STATFAIL="$WORK_DIR/mock-statfail"
+mkdir -p "$SEAL_STATFAIL_MP"/{etc,var/lib/omarchy/image} "$MOCK_STATFAIL"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_STATFAIL_MP/etc/passwd"
+printf 'abcd\n' >"$SEAL_STATFAIL_MP/etc/machine-id"
+cat >"$MOCK_STATFAIL/mountpoint" <<EOF
+#!/bin/bash
+[[ "\$*" == *"$SEAL_STATFAIL_MP" ]] && exit 0
+exit 1
+EOF
+cat >"$MOCK_STATFAIL/fstrim" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat >"$MOCK_STATFAIL/stat" <<EOF
+#!/bin/bash
+if [[ "\$1" == "-f" ]]; then exit 1; fi
+exec "$REAL_STAT" "\$@"
+EOF
+chmod +x "$MOCK_STATFAIL/mountpoint" "$MOCK_STATFAIL/fstrim" "$MOCK_STATFAIL/stat"
+assert_fails_with "omarchy-cloud-seal fails closed if stat -f fails during zero-fill fallback" \
+  'cannot determine filesystem type' \
+  env PATH="$MOCK_STATFAIL:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_STATFAIL_MP"
+
+SEAL_BOOTLINK="$WORK_DIR/seal-bootlink" MOCK_BOOTLINK="$WORK_DIR/mock-bootlink"
+mkdir -p "$SEAL_BOOTLINK"/{etc,var/lib/omarchy/image} "$MOCK_BOOTLINK"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_BOOTLINK/etc/passwd"
+printf 'abcd\n' >"$SEAL_BOOTLINK/etc/machine-id"
+ln -sfn "/boot" "$SEAL_BOOTLINK/boot"
+cat >"$MOCK_BOOTLINK/mountpoint" <<EOF
+#!/bin/bash
+[[ "\$*" == *"$SEAL_BOOTLINK" ]] && exit 0
+exit 1
+EOF
+cat >"$MOCK_BOOTLINK/fstrim" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$MOCK_BOOTLINK/mountpoint" "$MOCK_BOOTLINK/fstrim"
+assert_fails_with "omarchy-cloud-seal refuses symlinked /boot under mounted --root" \
+  'refusing to touch path escaping .*/boot' \
+  env PATH="$MOCK_BOOTLINK:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_BOOTLINK"
+
+# Verify unreadable credential directories (direct, leaf like .gnupg, or symlinked .ssh)
+# fail closed BEFORE removing .ssh/authorized_keys.
 if (( uid_now != 0 )); then
   SEAL_NOPERM="$WORK_DIR/seal-noperm"
-  mkdir -p "$SEAL_NOPERM"/{etc,home/locked/.aws}
+  mkdir -p "$SEAL_NOPERM"/{etc,home/locked/.ssh,home/locked/.aws}
   printf 'locked:x:1003:1003::/home/locked:/bin/bash\n' >"$SEAL_NOPERM/etc/passwd"
+  printf 'ssh-ed25519 AAAA test\n' >"$SEAL_NOPERM/home/locked/.ssh/authorized_keys"
   printf 'secret\n' >"$SEAL_NOPERM/home/locked/.aws/credentials"
   chmod 0000 "$SEAL_NOPERM/home/locked/.aws"
   assert_fails_with "omarchy-cloud-seal fails closed on unreadable credential directory" \
     'cannot inspect credential directory .*\.aws' \
     "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOPERM" --keep-users
+  if [[ -f "$SEAL_NOPERM/home/locked/.ssh/authorized_keys" ]]; then
+    pass "omarchy-cloud-seal preserves authorized_keys when .aws pre-check fails"
+  else
+    fail "omarchy-cloud-seal deleted authorized_keys despite .aws inspection error"
+  fi
   chmod 0700 "$SEAL_NOPERM/home/locked/.aws"
+
+  SEAL_NOGPG="$WORK_DIR/seal-nogpg"
+  mkdir -p "$SEAL_NOGPG"/{etc,home/locked/.ssh,home/locked/.gnupg}
+  printf 'locked:x:1003:1003::/home/locked:/bin/bash\n' >"$SEAL_NOGPG/etc/passwd"
+  printf 'ssh-ed25519 AAAA test\n' >"$SEAL_NOGPG/home/locked/.ssh/authorized_keys"
+  printf 'gpg-secret\n' >"$SEAL_NOGPG/home/locked/.gnupg/secring.gpg"
+  chmod 0000 "$SEAL_NOGPG/home/locked/.gnupg"
+  assert_fails_with "omarchy-cloud-seal fails closed on unreadable .gnupg before cleanup" \
+    'cannot inspect credential directory .*\.gnupg' \
+    "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOGPG" --keep-users
+  if [[ -f "$SEAL_NOGPG/home/locked/.ssh/authorized_keys" ]]; then
+    pass "omarchy-cloud-seal preserves authorized_keys when .gnupg pre-check fails"
+  else
+    fail "omarchy-cloud-seal deleted authorized_keys despite unreadable .gnupg"
+  fi
+  chmod 0700 "$SEAL_NOGPG/home/locked/.gnupg"
+
+  SEAL_LINKSSH="$WORK_DIR/seal-linkssh"
+  mkdir -p "$SEAL_LINKSSH"/{etc,home/locked/real-ssh}
+  printf 'locked:x:1003:1003::/home/locked:/bin/bash\n' >"$SEAL_LINKSSH/etc/passwd"
+  printf 'private-key\n' >"$SEAL_LINKSSH/home/locked/real-ssh/id_ed25519"
+  ln -sfn "real-ssh" "$SEAL_LINKSSH/home/locked/.ssh"
+  chmod 0000 "$SEAL_LINKSSH/home/locked/real-ssh"
+  assert_fails_with "omarchy-cloud-seal fails closed on unreadable symlinked .ssh directory" \
+    'cannot inspect credential directory .*\.ssh' \
+    "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_LINKSSH" --keep-users
+  chmod 0700 "$SEAL_LINKSSH/home/locked/real-ssh"
 else
-  skip "unreadable credential directory test skipped when running as root"
+  skip "unreadable credential directory tests skipped when running as root"
 fi
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
@@ -745,10 +831,16 @@ fi
 # 4d. omarchy-cloud-publish-gcp (--dry-run, duplicate check & mocked created-message generation cleanup)
 GCP_BIN="$REPO_ROOT/bin/omarchy-cloud-publish-gcp"
 gcp_dry=$("$GCP_BIN" --dry-run --bucket test-bucket --public --delete-gcs-object "$GCP_TAR")
-if grep -q "UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE" <<<"$gcp_dry"; then
-  pass "omarchy-cloud-publish-gcp --dry-run"
+if grep -q "UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE" <<<"$gcp_dry" && grep -q -- "--family=omarchy-cloud-x86-64" <<<"$gcp_dry"; then
+  pass "omarchy-cloud-publish-gcp --dry-run (stable family)"
 else
-  fail "gcp dry-run"
+  fail "gcp dry-run (stable)"
+fi
+gcp_edge_dry=$("$GCP_BIN" --dry-run --bucket test-bucket --channel edge "$GCP_TAR")
+if grep -q -- "--family=omarchy-cloud-edge-x86-64" <<<"$gcp_edge_dry"; then
+  pass "omarchy-cloud-publish-gcp separates non-stable channels into channel-scoped image families"
+else
+  fail "gcp dry-run channel-scoped family ($gcp_edge_dry)"
 fi
 MOCK_GCP="$WORK_DIR/mock-gcp" MOCK_GCP_LOG="$WORK_DIR/mock-gcp.log"
 mkdir -p "$MOCK_GCP"

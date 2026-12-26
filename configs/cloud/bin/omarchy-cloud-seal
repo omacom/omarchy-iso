@@ -166,6 +166,9 @@ CREDENTIAL_REL_PATHS=(
   .aws/credentials .aws/login .aws/sso .aws/cli
   .docker/config.json
   .pi/agent/auth.json .claude/.credentials.json .codex/auth.json
+  .grok .gemini/antigravity-cli .gemini/oauth_creds.json
+  .local/state/omarchy/agents/accounts
+  .local/state/omarchy/browser .local/state/omarchy/browser-google-chrome-stable
   .config/gh/hosts.yml .config/gcloud
   .config/google-chrome .config/chromium
   .bash_history .zsh_history
@@ -173,11 +176,27 @@ CREDENTIAL_REL_PATHS=(
 
 CREDENTIAL_PARENT_DIRS=(
   .ssh .local .local/share .local/share/keyrings
-  .aws .docker .pi .pi/agent .claude .codex .config .config/gh
+  .local/state .local/state/omarchy .local/state/omarchy/agents
+  .aws .docker .pi .pi/agent .claude .codex .gemini .config .config/gh
 )
 
+check_inspectable_cred_path() {
+  local resolved_home="$1" target="$1/$2" resolved
+  [[ -e $target || -L $target ]] || return 0
+  if ! resolved=$(resolve_confined "$resolved_home" "$target") || [[ $resolved == "$resolved_home" ]]; then
+    refuse_escape "$resolved_home" "$target"
+    return 1
+  fi
+  if [[ -d $resolved ]] && [[ ! -r $resolved || ! -x $resolved ]]; then
+    echo "Error: cannot inspect credential directory $target (check ownership/permissions)" >&2
+    SEAL_ERRORS=$((SEAL_ERRORS + 1))
+    return 1
+  fi
+  return 0
+}
+
 scrub_home_credentials() {
-  local home="$1" resolved_home ssh_dir ssh_entry rel pdir
+  local home="$1" resolved_home ssh_dir ssh_entry rel pdir pre_errors
   [[ -e $home || -L $home ]] || return 0
   if ! resolved_home=$(resolve_confined "$ROOT_BASE" "$home"); then
     refuse_escape "$ROOT_BASE" "$home"
@@ -189,13 +208,17 @@ scrub_home_credentials() {
     SEAL_ERRORS=$((SEAL_ERRORS + 1))
     return 0
   fi
-  for pdir in "${CREDENTIAL_PARENT_DIRS[@]}"; do
-    if [[ -d "$resolved_home/$pdir" && ! -L "$resolved_home/$pdir" ]] &&
-       [[ ! -r "$resolved_home/$pdir" || ! -x "$resolved_home/$pdir" ]]; then
-      echo "Error: cannot inspect credential directory $resolved_home/$pdir (check ownership/permissions)" >&2
-      SEAL_ERRORS=$((SEAL_ERRORS + 1))
-    fi
+  # Pre-check all credential directories (including symlinked dirs and leaf
+  # stores like .gnupg) BEFORE deleting .ssh/authorized_keys so an unreadable
+  # directory or escaping symlink never locks the operator out.
+  pre_errors=$SEAL_ERRORS
+  for pdir in "${CREDENTIAL_PARENT_DIRS[@]}" .cache; do
+    check_inspectable_cred_path "$resolved_home" "$pdir" || true
   done
+  for rel in "${CREDENTIAL_REL_PATHS[@]}"; do
+    check_inspectable_cred_path "$resolved_home" "$rel" || true
+  done
+  (( SEAL_ERRORS == pre_errors )) || return 0
   if [[ -e "$resolved_home/.ssh" || -L "$resolved_home/.ssh" ]]; then
     if ! ssh_dir=$(resolve_confined "$resolved_home" "$resolved_home/.ssh") || [[ $ssh_dir == "$resolved_home" ]]; then
       refuse_escape "$resolved_home" "$resolved_home/.ssh"
@@ -225,29 +248,28 @@ scrub_home_credentials() {
 }
 
 # Read-only root post-check after unprivileged --scrub-home: fails closed if
-# any credential file/dir remained behind (e.g. inside a root-owned 0700 dir).
+# any credential file/dir remained behind (e.g. inside a root-owned 0700 dir
+# or a symlinked credential directory).
 verify_home_credentials_absent() {
-  local home="$1" keep_auth="${2:-0}" rel entry
+  local home="$1" keep_auth="${2:-0}" dir resolved rel entry
   [[ -d $home && ! -L $home ]] || return 0
-  if [[ -d "$home/.ssh" && ! -L "$home/.ssh" ]]; then
-    for entry in "$home/.ssh"/* "$home/.ssh"/.*; do
+  for dir in .ssh .local/share/keyrings; do
+    [[ -e "$home/$dir" || -L "$home/$dir" ]] || continue
+    if ! resolved=$(resolve_confined "$home" "$home/$dir") || [[ $resolved == "$home" ]]; then
+      refuse_escape "$home" "$home/$dir"
+      continue
+    fi
+    [[ -d $resolved ]] || continue
+    for entry in "$resolved"/* "$resolved"/.*; do
       [[ -e $entry || -L $entry ]] || continue
       case "${entry##*/}" in
       .|..) continue ;;
-      authorized_keys) (( keep_auth == 1 )) && continue ;;
+      authorized_keys) [[ $dir == .ssh ]] && (( keep_auth == 1 )) && continue ;;
       esac
       echo "Error: credential remained after unprivileged scrub (check ownership/permissions): $entry" >&2
       SEAL_ERRORS=$((SEAL_ERRORS + 1))
     done
-  fi
-  if [[ -d "$home/.local/share/keyrings" && ! -L "$home/.local/share/keyrings" ]]; then
-    for entry in "$home/.local/share/keyrings"/* "$home/.local/share/keyrings"/.*; do
-      [[ -e $entry || -L $entry ]] || continue
-      case "${entry##*/}" in .|..) continue ;; esac
-      echo "Error: keyring entry remained after unprivileged scrub (check ownership/permissions): $entry" >&2
-      SEAL_ERRORS=$((SEAL_ERRORS + 1))
-    done
-  fi
+  done
   for rel in "${CREDENTIAL_REL_PATHS[@]}"; do
     if [[ -e "$home/$rel" || -L "$home/$rel" ]]; then
       echo "Error: credential remained after unprivileged scrub (check ownership/permissions): $home/$rel" >&2
@@ -284,8 +306,13 @@ clear_free_space() {
   fi
   SEAL_TEMP_ZERO="$zero_file"
   # On btrfs (often mounted with compress=zstd:3), chattr +C is required so zero
-  # writes are uncompressed and overwrite raw extents; fail closed if unavailable.
-  fs_type=$(stat -f -c '%T' "$mp" 2>/dev/null || true)
+  # writes are uncompressed and overwrite raw extents; fail closed if unavailable
+  # or if filesystem type cannot be determined.
+  if ! fs_type=$(stat -f -c '%T' "$mp" 2>/dev/null) || [[ -z $fs_type ]]; then
+    if rm -f -- "$zero_file"; then SEAL_TEMP_ZERO=""; fi
+    echo "Error: cannot determine filesystem type for $mp; refusing to bypass btrfs compression check" >&2
+    return 1
+  fi
   if [[ $fs_type == "btrfs" ]]; then
     if ! command -v chattr >/dev/null 2>&1 || ! chattr +C "$zero_file" 2>/dev/null; then
       if rm -f -- "$zero_file"; then SEAL_TEMP_ZERO=""; fi
@@ -315,8 +342,9 @@ clear_free_space() {
   fi
 }
 
-# Internal unprivileged entrypoint used on live systems via runuser -u "$username"
-# so home-directory scrubbing executes strictly under that user's UID/GID.
+# Internal unprivileged entrypoint used on live systems via setpriv
+# so home-directory scrubbing executes strictly under that user's UID/GID
+# without opening a PAM session (which would respawn user@<uid>.service).
 if [[ ${1:-} == "--scrub-home" ]]; then
   (( $# == 4 )) || { echo "Error: --scrub-home requires 3 arguments" >&2; exit 1; }
   ROOT_BASE="/"
@@ -382,7 +410,7 @@ ROOT_BASE="${ROOT:-/}"
 SEAL_ERRORS=0
 
 if (( HAS_ROOT == 0 && DRY_RUN == 0 )) && (( ${#retained_users[@]} > 0 || ${#REMOVE_USERS[@]} > 0 )); then
-  command -v runuser >/dev/null 2>&1 || { echo "Error: runuser is required for live user home scrubbing" >&2; exit 1; }
+  command -v setpriv >/dev/null 2>&1 || { echo "Error: setpriv is required for live user home scrubbing" >&2; exit 1; }
 fi
 
 # 1. Stop services that would rewrite cleared state on shutdown.
@@ -398,6 +426,7 @@ fi
 for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   if id "$u" >/dev/null 2>&1; then
     u_uid=$(id -u "$u")
+    u_gid=$(id -g "$u")
     u_home=$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)
     if [[ -d /run/systemd/system ]]; then
       command -v loginctl >/dev/null 2>&1 && { run_cmd loginctl disable-linger "$u" || true; run_cmd loginctl terminate-user "$u" || true; }
@@ -410,9 +439,9 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
     prev_errors=$SEAL_ERRORS
     if [[ -n $u_home && -d $u_home && ! -L $u_home ]]; then
       if (( DRY_RUN == 1 )); then
-        run_cmd runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN"
+        run_cmd setpriv --reuid="$u_uid" --regid="$u_gid" --init-groups --no-new-privs -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN"
       else
-        runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+        setpriv --reuid="$u_uid" --regid="$u_gid" --init-groups --no-new-privs -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
         verify_home_credentials_absent "$u_home" 0
       fi
     fi
@@ -444,12 +473,13 @@ safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/sudoers.d/90-cloud-init-users"
 
 # 4. Scrub known credential stores for /root and retained users.
 # On live systems, stop user managers / non-invoking user sessions and run each
-# retained user's scrub under that user's own UID/GID via runuser so symlink
-# races inside user homes can never delete protected system files as root.
+# retained user's scrub under that user's own UID/GID via setpriv (without PAM)
+# so symlink races inside user homes can never delete protected system files as
+# root and pam_systemd cannot respawn user@<uid>.service.
 scrub_home_credentials "${ROOT}/root"
 if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r username _ uid _ _ homedir _; do
-    [[ $uid =~ ^[0-9]+$ ]] || continue
+  while IFS=: read -r username _ uid gid _ homedir _; do
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || continue
     (( uid >= 1000 && uid < 65534 )) || continue
     if (( HAS_ROOT == 0 )); then
       if [[ -d /run/systemd/system ]]; then
@@ -463,9 +493,9 @@ if [[ -r "${ROOT}/etc/passwd" ]]; then
       fi
       if [[ -e $homedir || -L $homedir ]]; then
         if (( DRY_RUN == 1 )); then
-          run_cmd runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN"
+          run_cmd setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN"
         else
-          runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+          setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
           verify_home_credentials_absent "$homedir" "$KEEP_AUTH_KEYS"
         fi
       fi
@@ -530,13 +560,16 @@ fi
 # credentials cannot persist in unallocated blocks of raw/cloud snapshots.
 if (( HAS_ROOT == 0 )); then
   clear_free_space "/" || { echo "Error: freed disk blocks could not be cleared on /; image is NOT cleanly sealed." >&2; exit 1; }
-  if mountpoint -q /boot 2>/dev/null; then
+  if [[ ! -L /boot ]] && mountpoint -q /boot 2>/dev/null; then
     clear_free_space "/boot" || { echo "Error: freed disk blocks could not be cleared on /boot; image is NOT cleanly sealed." >&2; exit 1; }
   fi
 elif mountpoint -q "$ROOT" 2>/dev/null; then
   clear_free_space "$ROOT" || { echo "Error: freed disk blocks could not be cleared on $ROOT; image is NOT cleanly sealed." >&2; exit 1; }
-  if mountpoint -q "${ROOT}/boot" 2>/dev/null; then
-    clear_free_space "${ROOT}/boot" || { echo "Error: freed disk blocks could not be cleared on ${ROOT}/boot; image is NOT cleanly sealed." >&2; exit 1; }
+  if [[ -L "${ROOT}/boot" ]]; then
+    refuse_escape "$ROOT_BASE" "${ROOT}/boot"
+    exit 1
+  elif boot_mp=$(resolve_confined "$ROOT_BASE" "${ROOT}/boot") && mountpoint -q "$boot_mp" 2>/dev/null; then
+    clear_free_space "$boot_mp" || { echo "Error: freed disk blocks could not be cleared on $boot_mp; image is NOT cleanly sealed." >&2; exit 1; }
   fi
 fi
 

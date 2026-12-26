@@ -320,18 +320,16 @@ wait "$image_write_gcc_pid"
 # least 2 CPUs are available (matching zra_start()'s worker threshold), also
 # pin a 1-CPU serial baseline and compare it against two parallel runs.
 mkfs_btrfs_subvol_reproducible() {
-  local bin=$1 d cpus first_cpu="" rc=1
+  local bin=$1 d affinity first_cpu rc=1
   local -a args=(
     -q -U 00000000-0000-5000-8000-000000000001
     --shrink --subvol rw:sub --compress zstd:1
   )
-  cpus=$(nproc) || return 1
-  if (( cpus >= 2 )); then
-    first_cpu=$(taskset -cp "$$" 2>/dev/null) || return 1
-    first_cpu=${first_cpu##*: }
-    first_cpu=${first_cpu%%[-,]*}
-    [[ $first_cpu =~ ^[0-9]+$ ]] || return 1
-  fi
+  # Match zra_start()'s sched_getaffinity() check rather than quota-capped nproc.
+  affinity=$(taskset -cp "$$" 2>/dev/null) || return 1
+  affinity=${affinity##*: }
+  [[ $affinity =~ ^[0-9]+([-,][0-9]+)*$ ]] || return 1
+  first_cpu=${affinity%%[-,]*}
   d=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-mkfs-btrfs-probe.XXXXXX") || return 1
   [[ -n $d ]] || return 1
   if mkdir -p "$d/root/sub" \
@@ -339,7 +337,7 @@ mkfs_btrfs_subvol_reproducible() {
      && printf '%262144s' '' >"$d/root/sub/compressible" \
      && fallocate -l 2M "$d/root/sub/prealloc" \
      && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub/compressible" "$d/root/sub/prealloc" "$d/root/sub" "$d/root"; then
-    if (( cpus >= 2 )); then
+    if [[ $affinity == *[-,]* ]]; then
       if SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 taskset -c "$first_cpu" "$bin" --rootdir "$d/root" "${args[@]}" "$d/serial.img" >/dev/null 2>&1 \
          && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel1.img" >/dev/null 2>&1 \
          && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel2.img" >/dev/null 2>&1 \
@@ -348,7 +346,7 @@ mkfs_btrfs_subvol_reproducible() {
         rc=0
       fi
     else
-      echo "Note: only $cpus CPU available; parallel zstd is inactive (requires >=2 CPUs), probing serial reproducibility only" >&2
+      echo "Note: CPU affinity is single-CPU ($affinity); parallel zstd is inactive, probing serial reproducibility only" >&2
       if SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/serial1.img" >/dev/null 2>&1 \
          && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/serial2.img" >/dev/null 2>&1 \
          && cmp -s "$d/serial1.img" "$d/serial2.img"; then

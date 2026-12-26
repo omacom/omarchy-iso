@@ -1,0 +1,202 @@
+#!/bin/bash
+#
+# Extract and immutably publish the HTTP netboot tree from an x86_64 release
+# ISO to https://iso.omarchy.org/netboot/<version>/. Both direct iPXE clients
+# and netboot.xyz can boot that tree without repacking the initramfs.
+
+set -euo pipefail
+
+if (( $# < 1 || $# > 2 )); then
+  echo "Usage: omarchy-iso-upload-netboot <release/omarchy-<version>-x86.iso> [version]" >&2
+  exit 1
+fi
+
+iso=$1
+version=${2:-}
+base_url=${NETBOOT_BASE_URL:-https://iso.omarchy.org/netboot}
+base_url=${base_url%/}
+
+if [[ ! -f $iso ]]; then
+  echo "Error: ISO not found: $iso" >&2
+  exit 1
+fi
+
+iso_name=${iso##*/}
+if [[ $iso_name == omarchy-oem-* || $iso_name == *-devssh-* ]]; then
+  echo "Refused: OEM and dev-SSH ISOs are never published ($iso_name)." >&2
+  exit 1
+fi
+
+if [[ -z $version ]]; then
+  if [[ $iso_name =~ ^omarchy-([0-9][0-9A-Za-z._-]*)-x86\.iso$ ]]; then
+    version=${BASH_REMATCH[1]}
+  else
+    echo "Refused: expected omarchy-<version>-x86.iso (got $iso_name); pass an explicit version only for x86_64 release ISOs." >&2
+    exit 1
+  fi
+elif [[ $iso_name != *-x86.iso ]]; then
+  echo "Refused: netboot publishing supports x86_64 release ISOs only ($iso_name)." >&2
+  exit 1
+fi
+
+if [[ ! $version =~ ^[0-9][0-9A-Za-z._-]*$ || $version == *..* ]]; then
+  echo "Error: invalid version: $version" >&2
+  exit 1
+fi
+
+if [[ ! -f ~/.config/rclone/rclone.conf ]]; then
+  echo "You must first configure rclone with the R2 credentials: omarchy-iso-rclone-config" >&2
+  exit 1
+fi
+
+# Stage next to the ISO (or in TMPDIR when set) so extracting ~5 GiB never
+# fills a small /tmp tmpfs.
+stage_parent=${TMPDIR:-}
+if [[ -z $stage_parent ]]; then
+  iso_dir=$(dirname -- "$iso")
+  if [[ -w $iso_dir ]]; then
+    stage_parent=$iso_dir
+  fi
+fi
+stage=$(mktemp -d -p "${stage_parent:-/tmp}" .omarchy-netboot.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+
+# Inspect the ISO archive list once so optional kernels (linux-t2) are checked
+# cleanly and required entries fail fast before extraction.
+iso_listing=$stage/.listing
+bsdtar -tf "$iso" >"$iso_listing"
+
+has_entry() {
+  grep -Fxq "$1" "$iso_listing"
+}
+
+sums_rel="arch/x86_64/omarchy-root.sfs.sha256"
+if ! has_entry "$sums_rel"; then
+  echo "Error: $iso is missing $sums_rel" >&2
+  exit 1
+fi
+
+bsdtar -xf "$iso" -C "$stage" "$sums_rel"
+sums_file="$stage/$sums_rel"
+if [[ ! -s $sums_file ]]; then
+  echo "Error: $sums_rel is empty" >&2
+  exit 1
+fi
+
+extract=(
+  "arch/boot/x86_64/vmlinuz-linux-omarchy"
+  "arch/boot/x86_64/initramfs-linux-omarchy.img"
+  "arch/x86_64/airootfs.sfs"
+  "arch/x86_64/airootfs.sha512"
+)
+
+has_t2=0
+if has_entry "arch/boot/x86_64/vmlinuz-linux-t2" || has_entry "arch/boot/x86_64/initramfs-linux-t2.img"; then
+  has_t2=1
+  extract+=(
+    "arch/boot/x86_64/vmlinuz-linux-t2"
+    "arch/boot/x86_64/initramfs-linux-t2.img"
+  )
+fi
+
+found_root=0
+while IFS=' ' read -r sum name; do
+  [[ -n $sum ]] || continue
+  name=${name#\*}
+  case "$name" in
+    "" | */* | .* | *..* | *[[:space:]]*)
+      echo "Refused: unsafe filename '$name' in $sums_rel" >&2
+      exit 1
+      ;;
+  esac
+  [[ $name == omarchy-root.sfs ]] && found_root=1
+  extract+=("arch/x86_64/$name")
+done <"$sums_file"
+
+if (( !found_root )); then
+  echo "Error: omarchy-root.sfs not listed in $sums_rel" >&2
+  exit 1
+fi
+
+for rel in "${extract[@]}"; do
+  if ! has_entry "$rel"; then
+    echo "Error: $iso is missing required netboot entry $rel" >&2
+    exit 1
+  fi
+done
+
+bsdtar -xf "$iso" -C "$stage" "${extract[@]}"
+rm -f "$iso_listing"
+chmod -R u+w "$stage"
+
+# Verify embedded checksums before publishing a single byte.
+(
+  cd "$stage/arch/x86_64"
+  sha512sum --check --strict --quiet airootfs.sha512
+  sha256sum --check --strict --quiet omarchy-root.sfs.sha256
+)
+
+{
+  printf '#!ipxe\n'
+  printf 'set base %s/%s\n' "$base_url" "$version"
+  printf 'set kernel linux-omarchy\n'
+  if (( has_t2 )); then
+    printf 'set apple Apple Inc.\n'
+    printf 'iseq ${manufacturer} ${apple} && set kernel linux-t2 ||\n'
+  fi
+  printf 'kernel ${base}/arch/boot/x86_64/vmlinuz-${kernel} initrd=initramfs-${kernel}.img archisobasedir=arch archiso_http_srv=${base}/ ip=dhcp BOOTIF=01-${netX/mac:hexhyp} initramfs_options=size=90%% initramfs_async=0 quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0 disablehooks=plymouth plymouth.enable=0 xe.enable_panel_replay=0 intel_idle.states_off=0x3fc\n'
+  printf 'initrd ${base}/arch/boot/x86_64/initramfs-${kernel}.img\n'
+  printf 'boot\n'
+} >"$stage/boot.ipxe"
+
+[[ -n ${RCLONE_S3_UPLOAD_CONCURRENCY:-} ]] || unset RCLONE_S3_UPLOAD_CONCURRENCY
+[[ -n ${RCLONE_S3_CHUNK_SIZE:-} ]] || unset RCLONE_S3_CHUNK_SIZE
+
+remote="Omarchy:omarchy/netboot/$version/"
+existing=$(rclone lsf "$remote" --recursive --files-only 2>"$stage/.rclone-error") || {
+  status=$?
+  # A fresh local remote has no version directory yet.
+  if (( status != 3 )); then
+    cat "$stage/.rclone-error" >&2
+    exit 1
+  fi
+}
+rm -f "$stage/.rclone-error"
+
+# Once boot.ipxe exists, even adding a new object changes a published tree.
+if grep -Fxq 'boot.ipxe' <<<"$existing"; then
+  if ! rclone check "$stage" "$remote"; then
+    echo "Refused: iso.omarchy.org already has a different netboot/$version tree." >&2
+    echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
+    exit 1
+  fi
+  echo "Netboot tree already published: $base_url/$version/boot.ipxe"
+  exit 0
+fi
+
+# Before resuming a partial upload, check that all its objects match this ISO.
+if [[ -n $existing ]] && ! rclone check "$remote" "$stage" --one-way; then
+  echo "Refused: iso.omarchy.org already has a different partial netboot/$version tree." >&2
+  echo "Resume with the original ISO or publish under a new version." >&2
+  exit 1
+fi
+
+# Upload arch/ first and boot.ipxe last so an interrupted upload never leaves a
+# live boot.ipxe pointing at missing images.
+if ! RCLONE_S3_UPLOAD_CONCURRENCY="${RCLONE_S3_UPLOAD_CONCURRENCY:-16}" \
+  RCLONE_S3_CHUNK_SIZE="${RCLONE_S3_CHUNK_SIZE:-64M}" \
+  rclone copy "$stage/arch/" "${remote}arch/" -P --checksum --immutable --no-traverse; then
+  echo "Refused: iso.omarchy.org already has netboot/$version/arch with other bytes, or the upload failed." >&2
+  echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
+  exit 1
+fi
+
+if ! rclone copy "$stage" "$remote" -P --files-from <(printf 'boot.ipxe\n') --checksum --immutable --no-traverse; then
+  echo "Refused: iso.omarchy.org already has netboot/$version/boot.ipxe with other bytes, or the upload failed." >&2
+  echo "A published netboot tree never changes. Release a re-spin under a new version." >&2
+  exit 1
+fi
+
+echo "Published netboot tree for $version:"
+echo "  iPXE: $base_url/$version/boot.ipxe"
+echo "  HTTP: $base_url/$version/"

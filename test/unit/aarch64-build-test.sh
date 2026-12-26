@@ -108,6 +108,45 @@ for platform in x86_64 aarch64; do
 done
 
 # --- GRUB templating -----------------------------------------------------------
+# Boot the Install entry of a filled-in x86_64 config on a machine whose
+# firmware gives this maker and model, and print the kernel, every
+# initcall_blacklist= argument and the initramfs GRUB would load. The kernel
+# choice and the entry are plain enough for bash to run, with GRUB's own
+# commands standing in. A model of - is one the firmware does not give.
+boot_install_entry() { # config, maker, model
+  local config=$1 maker=$2 model=$3 script
+  mkdir -p "$fixture/medium/arch/boot/x86_64"
+  touch "$fixture/medium/arch/boot/x86_64/vmlinuz-linux-t2"
+  script=$(
+    sed -n '/^set live_kernel=/,/^}$/p' "$config" | sed "s|-f '/arch/|-f '$fixture/medium/arch/|"
+    sed -n '/^menuentry "Install" /,/^}$/p' "$config" | sed '1d;$d'
+  )
+  # shellcheck disable=SC2034,SC2329 # used by the config under test
+  (
+    archiso_img_dev_uuid=x iso_path=/omarchy.iso
+    insmod() { [[ $1 == smbios ]]; }
+    smbios() { # --type 1 --get-string offset --set variable
+      local value
+      case "$1 $2 $3 $4 $5" in
+        '--type 1 --get-string 4 --set') value=$maker ;;
+        '--type 1 --get-string 5 --set') value=$model ;;
+        *) return 1 ;;
+      esac
+      [[ $value != - ]] && printf -v "$6" '%s' "$value"
+    }
+    linux() {
+      local arg spi=
+      for arg in "${@:2}"; do
+        [[ $arg == initcall_blacklist=* ]] && spi+=" $arg"
+      done
+      echo "linux $1$spi"
+    }
+    initrd() { echo "initrd $1"; }
+    set() { printf -v "${1%%=*}" '%s' "${1#*=}"; }
+    eval "$script"
+  )
+}
+
 for cfg in grub.cfg loopback.cfg; do
   src="$ROOT/configs/grub/$cfg"
   grep -Fqx 'set live_kernel=%KERNEL%' "$src" || fail "$cfg does not template the kernel"
@@ -143,6 +182,7 @@ for cfg in grub.cfg loopback.cfg; do
       # path here; without the hook an arm64 boot from its stick can't find
       # the ISO and drops to a shell.
       grep -Eq 'live_kernel|linux-t2|sys_vendor' "$fixture/$platform-$cfg" && fail "the aarch64 $cfg still chooses a Mac kernel"
+      grep -Eiq 'macbook|initcall_blacklist' "$fixture/$platform-$cfg" && fail "MacBook boot options leaked into the aarch64 $cfg"
       grep -Eq '^\s*initrd\s' "$fixture/$platform-$cfg" || fail "the aarch64 $cfg loads no initramfs"
       grep -E '^\s*initrd\s' "$fixture/$platform-$cfg" | grep -Ev '^\s*initrd /arch/boot/aarch64/initramfs-linux-omarchy(-qcom)?\.img$' \
         && fail "an aarch64 $cfg entry loads an initramfs Ventoy can't find by name"
@@ -170,6 +210,22 @@ for cfg in grub.cfg loopback.cfg; do
         chosen=$(initrd() { echo "$1"; }; eval "$(sed -n '/^function live_initrd {$/,/^}$/p' "$fixture/$platform-$cfg")"; live_kernel=$kernel; live_initrd)
         [[ $chosen == "/arch/boot/x86_64/initramfs-$kernel.img" ]] || fail "the x86_64 $cfg loads '$chosen' for $kernel"
       done
+      # MacBook8,1 alone boots the default kernel with its SPI controller's
+      # DMA off. Any other Mac, or one whose model the firmware does not give,
+      # boots linux-t2, and a machine Apple did not make is left alone even
+      # if it uses the same model name.
+      while IFS='|' read -r maker model kernel spi; do
+        booted=$(boot_install_entry "$fixture/$platform-$cfg" "$maker" "$model") ||
+          fail "the x86_64 $cfg Install entry does not run for $maker $model"
+        [[ $booted == "linux /arch/boot/x86_64/vmlinuz-$kernel${spi:+ $spi}"$'\n'"initrd /arch/boot/x86_64/initramfs-$kernel.img" ]] ||
+          fail "the x86_64 $cfg boots $maker $model with: $booted"
+      done <<'MACHINES'
+Apple Inc.|MacBook8,1|linux-omarchy|initcall_blacklist=dw_pci_driver_init
+Apple Inc.|MacBookPro16,1|linux-t2|
+Apple Inc.|-|linux-t2|
+LENOVO|MacBook8,1|linux-omarchy|
+LENOVO|20XW|linux-omarchy|
+MACHINES
     fi
     grep -Eq '^%(AARCH64|CIX|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
     # Every platform boots its default at once: the installer asks whether to
@@ -195,6 +251,8 @@ for cfg in grub.cfg loopback.cfg; do
   grep -Fq 'vmlinuz-linux-omarchy-cix ' "$fixture/cix-$cfg" || fail "the --cix $cfg does not boot linux-omarchy-cix"
   grep -E '^\s*initrd\s' "$fixture/cix-$cfg" | grep -Ev '^\s*initrd /arch/boot/aarch64/initramfs-linux-omarchy-cix\.img$' \
     && fail "a --cix $cfg entry loads an unexpected initramfs"
+  grep -Eiq 'live_kernel|linux-t2|sys_vendor|macbook|initcall_blacklist' "$fixture/cix-$cfg" \
+    && fail "Mac boot options leaked into the --cix $cfg"
   grep -Fq 'n1x-recovery' "$fixture/cix-$cfg" && fail "RTX Spark recovery leaked into the --cix $cfg"
   grep -Fq 'omarchy-live.efi' "$fixture/cix-$cfg" && fail "Snapdragon UKI leaked into the --cix $cfg"
 done

@@ -97,6 +97,8 @@
   "finish.title": "Omarchy установлен",
   "finish.titleWithTime": "Omarchy установлен за %1",
   "finish.reboot": "Перезагрузить",
+  "finish.startingTiny": "Запуск в режиме Tiny...",
+  "finish.tinyFailed": "Не удалось включить режим Tiny. Нажмите Enter для обычной перезагрузки.",
   "finish.removeMedium": "Теперь можно извлечь установочный носитель",
   "finish.keepMedium": "Не извлекайте установочный носитель до завершения перезагрузки",
   "finish.fallback": "Установка завершена",

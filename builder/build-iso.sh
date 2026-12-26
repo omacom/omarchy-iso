@@ -315,39 +315,47 @@ pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
 
 # Probe whether a mkfs.btrfs binary builds byte-identical --rootdir --subvol
-# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 (requires upstream
-# kdave/btrfs-progs commit c0cf3e3d, not yet in Arch's btrfs-progs 7.3-1).
+# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1, including
+# multi-extent zstd compression and fallocate() unwritten extents. The first
+# image is built on 1 CPU, where zra_start() starts no workers, and the two
+# parallel ones have to match it.
 mkfs_btrfs_subvol_reproducible() {
-  local bin=$1 d img1 img2 rc=1
-  d=$(mktemp -d /tmp/omarchy-mkfs-btrfs-probe.XXXXXX) || return 1
+  local bin=$1 d affinity rc=1
+  local -a args=(
+    -q -U 00000000-0000-5000-8000-000000000001
+    --shrink --subvol rw:sub --compress zstd:1
+  )
+  # Match zra_start()'s sched_getaffinity() check rather than quota-capped nproc.
+  affinity=$(taskset -cp "$$" 2>/dev/null) || return 1
+  affinity=${affinity##*: }
+  [[ $affinity =~ ^[0-9]+([-,][0-9]+)*$ ]] || return 1
+  if [[ $affinity != *[-,]* ]]; then
+    echo "Note: CPU affinity is single-CPU ($affinity); parallel zstd is inactive, probing serial reproducibility only" >&2
+  fi
+  d=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-mkfs-btrfs-probe.XXXXXX") || return 1
   [[ -n $d ]] || return 1
-  img1="$d/a.img"
-  img2="$d/b.img"
   if mkdir -p "$d/root/sub" \
      && printf 'probe\n' >"$d/root/sub/f" \
-     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub" "$d/root" \
-     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
-       -U 00000000-0000-5000-8000-000000000001 \
-       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img1" >/dev/null 2>&1 \
-     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
-       -U 00000000-0000-5000-8000-000000000001 \
-       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img2" >/dev/null 2>&1 \
-     && cmp -s "$img1" "$img2"; then
+     && printf '%262144s' '' >"$d/root/sub/compressible" \
+     && fallocate -l 2M "$d/root/sub/prealloc" \
+     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub/compressible" "$d/root/sub/prealloc" "$d/root/sub" "$d/root" \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 taskset -c "${affinity%%[-,]*}" "$bin" --rootdir "$d/root" "${args[@]}" "$d/serial.img" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel1.img" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel2.img" >/dev/null 2>&1 \
+     && cmp -s "$d/serial.img" "$d/parallel1.img" \
+     && cmp -s "$d/serial.img" "$d/parallel2.img"; then
     rc=0
   fi
   rm -rf "$d" || return 1
   return "$rc"
 }
 
-# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d only while
-# the channel's btrfs-progs lacks reproducible --subvol support. Used solely
-# inside this builder container; never shipped in the ISO.
+# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d, for
+# reproducible --subvol support, and the parallel zstd compression no
+# btrfs-progs release has. Used solely inside this builder container; never
+# shipped in the ISO.
 ensure_reproducible_mkfs_btrfs() {
-  if mkfs_btrfs_subvol_reproducible mkfs.btrfs; then
-    export OMARCHY_MKFS_BTRFS=mkfs.btrfs
-    return 0
-  fi
-  echo "Installed mkfs.btrfs lacks reproducible --subvol; building v7.3 + c0cf3e3d for this ISO build"
+  echo "Building mkfs.btrfs v7.3 + c0cf3e3d + parallel zstd for this ISO build"
   pacman --noconfirm -S --needed make pkgconf
   local build_dir tarball_url tarball_sha256
   tarball_url="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"
@@ -362,6 +370,7 @@ ensure_reproducible_mkfs_btrfs() {
     tar -xf btrfs-progs.tar.xz
     cd btrfs-progs-v7.3
     patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-reproducible-subvol.patch
+    patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-parallel-zstd.patch
     # Autoconf probes optional commands (hostname, sh) that are absent in the
     # container; keep those feature probes out of OMARCHY_SWALLOWED_ERRORS.
     unset -f command_not_found_handle
@@ -435,9 +444,8 @@ fi
 if [[ -f /preset.json ]]; then
   cp /preset.json "$build_cache_dir/airootfs/usr/share/omarchy-iso/preset.json"
 fi
-# The OEM's own bundle (--oem-config, --oem-script), as builder/oem-bundle.py
-# checked and laid it out: the installer hands its branding and agreement to
-# first-boot setup and runs its scripts in the new system.
+# The OEM's own bundle (--oem-config), as builder/oem-bundle.py checked and laid
+# it out: the installer hands its agreement to first-boot setup.
 rm -rf "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 if [[ -d /oem ]]; then
   cp -R /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"

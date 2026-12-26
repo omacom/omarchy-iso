@@ -589,8 +589,8 @@ def _mounted_windows_esp(saved: dict) -> bool:
 def start_windows_esp_publication(ctx) -> None:
     """Before omarchy-boot-switch install writes to Windows' ESP: check it is
     still that ESP and that neither EFI/systemd nor loader appeared since, arm
-    the rollback, and remount it read-write (leaving it writable for later
-    steps such as OEM setup hooks)."""
+    the rollback, and remount it read-write (leaving it writable
+    afterwards)."""
     saved = ctx.state["windows_esp_mount"]
     if not _mounted_windows_esp(saved):
         raise RuntimeError(f"{saved['mount']} isn't Windows' ESP {saved['device']} any more")

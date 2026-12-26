@@ -34,6 +34,21 @@ chainloaded() {
   [[ -s $1 ]] && ! grep -qF "rdinit=/vtoy/vtoy" "$1" && ! grep -qaF "cannot load image" "$2"
 }
 
+# The installer excludes the Ventoy USB stick and still offers the target disk.
+ventoy_excludes_stick() {
+  ssh_live_root bash -s <<'EOF'
+set -euo pipefail
+source /usr/share/omarchy-iso/disk-partitioning.sh
+eval "$(awk '/^get_root_disk\(\) \{/,/^\}/' /root/configurator)"
+boot_disk=$(get_root_disk /dev/mapper/ventoy)
+[[ $boot_disk == /dev/* && $boot_disk != /dev/vda ]]
+grep -qxF "$boot_disk" <<<"$(install_disk_candidates "")"
+disks=$(install_disk_candidates "$boot_disk")
+grep -qxF /dev/vda <<<"$disks"
+! grep -qxF "$boot_disk" <<<"$disks"
+EOF
+}
+
 boot_from_ventoy() {
   local mode="$1" disk="$RUN_DIR/scratch-$1.qcow2" started_us
   local smbios=("${LIVE_CIDATA_SMBIOS[@]}") cmdline="$RUN_DIR/cmdline-$1.txt"
@@ -73,6 +88,8 @@ boot_from_ventoy() {
     log "Live medium ($mode mode): $(ssh_live_root "findmnt -no SOURCE /run/archiso/bootmnt" 2>/dev/null)"
     check "the live system found the ISO at /dev/mapper/ventoy ($mode mode)" \
       ssh_live_root '[ "$(findmnt -no SOURCE /run/archiso/bootmnt)" = /dev/mapper/ventoy ]'
+    check "the installer excludes the Ventoy stick and keeps the target disk ($mode mode)" \
+      ventoy_excludes_stick
     # Ventoy's own GRUB adds rdinit=/vtoy/vtoy to the kernel's command line;
     # the ISO's GRUB, which normal mode chainloads, does not. A stick whose
     # ventoy_x64.efi cannot load falls back to Ventoy's GRUB with "cannot

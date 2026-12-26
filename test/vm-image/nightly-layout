@@ -42,10 +42,10 @@ iso_commit=${ISO_COMMIT:-$(git -C "$here" rev-parse HEAD)}
 fail() { echo "nightly-layout: $*" >&2; exit 1; }
 
 case $channel in
-  edge | stable) iso_only= cloud_arch= ;;
-  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} cloud_arch= ;;
-  cloud-edge) iso_only= cloud_arch=x86_64 ;;
-  cloud-edge-aarch64) iso_only= cloud_arch=aarch64 ;;
+  edge | stable) iso_only='' cloud_arch='' ;;
+  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} cloud_arch='' ;;
+  cloud-edge) iso_only='' cloud_arch=x86_64 ;;
+  cloud-edge-aarch64) iso_only='' cloud_arch=aarch64 ;;
   *) fail "'$channel' is not a channel" ;;
 esac
 if [[ -n $cloud_arch ]]; then

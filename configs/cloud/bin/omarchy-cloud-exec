@@ -36,11 +36,13 @@ fi
 export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
 export OMARCHY_CLOUD=1
 export OMARCHY_CLOUD_OUTPUT="${OMARCHY_CLOUD_OUTPUT:-Virtual-1}"
-# Cloud defaults to Tiny (lean Hyprland without Quickshell) unless ~/.local/state/omarchy/cloud-full
-# exists or OMARCHY_TINY=0 is explicitly requested.
+# Cloud defaults to Tiny (lean Hyprland without Quickshell). Full mode (Quickshell)
+# requires a Cloud-aware runtime (cloud.lua, omarchy#23428) so idle-lock cannot
+# lock out passwordless Cloud users.
 state_dir="${XDG_STATE_HOME:-${HOME:-}/.local/state}/omarchy"
 cloud_tiny=1
-if [[ ${OMARCHY_TINY:-} == "0" ]] || [[ ${OMARCHY_TINY:-} != "1" && -n ${HOME:-} && -f "$state_dir/cloud-full" ]]; then
+if [[ -f "$OMARCHY_PATH/default/hypr/cloud.lua" ]] &&
+   { [[ ${OMARCHY_TINY:-} == "0" ]] || [[ ${OMARCHY_TINY:-} != "1" && -n ${HOME:-} && -f "$state_dir/cloud-full" ]]; }; then
   cloud_tiny=0
 fi
 if (( cloud_tiny == 1 )); then

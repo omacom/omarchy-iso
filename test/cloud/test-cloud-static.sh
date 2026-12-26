@@ -256,9 +256,18 @@ mkdir -p "$FULL_RT" "$RACE_HOME/.local/state/omarchy"
 touch "$RACE_HOME/.local/state/omarchy/cloud-full"
 full_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$FULL_RT" OMARCHY_PATH="$RACE_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
 if [[ $full_env == "1:" && -f "$FULL_RT/omarchy-cloud" && -f "$FULL_RT/omarchy-cloud-headless" && ! -e "$FULL_RT/omarchy-tiny" ]]; then
-  pass "omarchy-cloud-exec switches Cloud to Full (Quickshell) mode when cloud-full exists"
+  pass "omarchy-cloud-exec switches Cloud to Full (Quickshell) mode when cloud.lua and cloud-full exist"
 else
   fail "omarchy-cloud-exec Cloud+Full check failed (env=$full_env)"
+fi
+LEGACY_RT="$WORK_DIR/legacy-rt" LEGACY_OM="$WORK_DIR/legacy-om"
+mkdir -p "$LEGACY_RT" "$LEGACY_OM/default/hypr"
+touch "$LEGACY_OM/default/hypr/tiny.lua"
+legacy_env=$(env -u OMARCHY_TINY HOME="$RACE_HOME" XDG_RUNTIME_DIR="$LEGACY_RT" OMARCHY_PATH="$LEGACY_OM" "$CLOUD_CFG/bin/omarchy-cloud-exec" bash -c 'printf "%s:%s\n" "${OMARCHY_CLOUD:-}" "${OMARCHY_TINY:-}"')
+if [[ $legacy_env == "1:1" && -f "$LEGACY_RT/omarchy-cloud" && -f "$LEGACY_RT/omarchy-tiny" ]]; then
+  pass "omarchy-cloud-exec keeps legacy runtimes without cloud.lua safely in Tiny mode even with cloud-full"
+else
+  fail "omarchy-cloud-exec legacy Cloud+Tiny safety check failed (env=$legacy_env)"
 fi
 
 # 3c. omarchy-cloud-boot-guard (NoExtract + Virtual-1 monitors.lua preservation)

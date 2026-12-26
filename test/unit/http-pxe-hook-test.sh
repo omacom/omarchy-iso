@@ -94,6 +94,8 @@ STUB
     archisosearchfilename=/boot/fake.uuid
     archiso_http_srv=\"$srv_url\"
     archiso_mount_handler() {
+      grep -Fq \"x-initrd.mount,bind $case_dir/run/archiso/httpspace $case_dir/run/archiso/bootmnt\" \"$case_dir/mount.log\" ||
+        { echo 'bootmnt is not bound to httpspace before handoff' >&2; exit 1; }
       printf \"copytoram=%s search=%s newroot=%s\n\" \"\$copytoram\" \"\$archisosearchfilename\" \"\$1\" >\"$case_dir/handler.log\"
     }
     . \"$case_dir/hook.sh\"

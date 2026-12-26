@@ -257,21 +257,22 @@ verify_home_credentials_absent() {
 }
 
 # Clear freed disk blocks on a mounted filesystem via fstrim, falling back to
-# zero-filling remaining free space when discard is unsupported. Fails closed
-# if fstrim, zero-fill, temp file removal, or sync fails.
+# zero-filling remaining free space when discard is unsupported. Uses fsync /
+# syncfs (sync -f) rather than bare sync(2) so writeback I/O errors are never
+# swallowed, and requires chattr +C on btrfs when falling back from fstrim.
 clear_free_space() {
-  local mp="$1" zero_file dd_err="" dd_rc=0 sync1_rc=0 rm_rc=0 sync2_rc=0
+  local mp="$1" zero_file fs_type dd_err="" dd_rc=0 sync1_rc=0 rm_rc=0 sync2_rc=0
   if (( DRY_RUN == 1 )); then
     printf '[dry-run] fstrim %q (fallback: zero-fill free space on %q)\n' "$mp" "$mp"
     return 0
   fi
-  if ! sync; then
-    echo "Error: sync failed before clearing freed blocks on $mp" >&2
+  if ! sync -f "$mp"; then
+    echo "Error: syncfs failed before clearing freed blocks on $mp" >&2
     return 1
   fi
   if command -v fstrim >/dev/null 2>&1 && fstrim "$mp" >/dev/null 2>&1; then
-    if ! sync; then
-      echo "Error: sync failed after fstrim on $mp" >&2
+    if ! sync -f "$mp"; then
+      echo "Error: syncfs failed after fstrim on $mp" >&2
       return 1
     fi
     return 0
@@ -281,19 +282,25 @@ clear_free_space() {
     echo "Error: cannot clear freed disk blocks on $mp (fstrim unavailable and unable to create zero-fill file)" >&2
     return 1
   fi
-  # Disable CoW/compression on btrfs so zero writes overwrite physical blocks.
-  if command -v chattr >/dev/null 2>&1; then
-    chattr +C "$zero_file" 2>/dev/null || true
-  fi
   SEAL_TEMP_ZERO="$zero_file"
-  dd_err=$(LC_ALL=C dd if=/dev/zero of="$zero_file" bs=1M status=none 2>&1) || dd_rc=$?
-  sync || sync1_rc=$?
+  # On btrfs (often mounted with compress=zstd:3), chattr +C is required so zero
+  # writes are uncompressed and overwrite raw extents; fail closed if unavailable.
+  fs_type=$(stat -f -c '%T' "$mp" 2>/dev/null || true)
+  if [[ $fs_type == "btrfs" ]]; then
+    if ! command -v chattr >/dev/null 2>&1 || ! chattr +C "$zero_file" 2>/dev/null; then
+      if rm -f -- "$zero_file"; then SEAL_TEMP_ZERO=""; fi
+      echo "Error: cannot disable CoW/compression (chattr +C) on btrfs $mp after fstrim failed; cannot guarantee freed extents are cleared" >&2
+      return 1
+    fi
+  fi
+  dd_err=$(LC_ALL=C dd if=/dev/zero of="$zero_file" bs=1M conv=fsync status=none 2>&1) || dd_rc=$?
+  sync -f "$mp" || sync1_rc=$?
   if rm -f -- "$zero_file"; then
     SEAL_TEMP_ZERO=""
   else
     rm_rc=$?
   fi
-  sync || sync2_rc=$?
+  sync -f "$mp" || sync2_rc=$?
   if (( dd_rc != 0 )) && [[ $dd_err != *"No space left on device"* ]]; then
     echo "Error: failed zero-filling freed blocks on $mp: $dd_err" >&2
     return 1
@@ -303,7 +310,7 @@ clear_free_space() {
     return 1
   fi
   if (( sync1_rc != 0 || sync2_rc != 0 )); then
-    echo "Error: sync failed while clearing freed blocks on $mp" >&2
+    echo "Error: syncfs failed while clearing freed blocks on $mp" >&2
     return 1
   fi
 }
@@ -386,6 +393,8 @@ if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 && [[ -d /run/sys
 fi
 
 # 2. Remove requested temporary build users (shredding credentials before userdel).
+# If credential scrubbing fails for a user, refuse to delete the account and abort
+# before stripping sudoers/SSH so the operator retains login access to fix it.
 for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   if id "$u" >/dev/null 2>&1; then
     u_uid=$(id -u "$u")
@@ -398,6 +407,7 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
     if (( DRY_RUN == 0 )) && command -v pgrep >/dev/null 2>&1; then
       for _ in $(seq 1 20); do pgrep -u "$u_uid" >/dev/null 2>&1 || break; sleep 0.25; done
     fi
+    prev_errors=$SEAL_ERRORS
     if [[ -n $u_home && -d $u_home && ! -L $u_home ]]; then
       if (( DRY_RUN == 1 )); then
         run_cmd runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN"
@@ -405,6 +415,10 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
         runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
         verify_home_credentials_absent "$u_home" 0
       fi
+    fi
+    if (( SEAL_ERRORS > prev_errors )); then
+      echo "Error: refusing to delete user '$u' because credential scrub failed; fix permissions and re-run omarchy-cloud-seal." >&2
+      exit 1
     fi
     run_cmd userdel -r "$u"
   fi

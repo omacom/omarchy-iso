@@ -447,6 +447,38 @@ assert_fails_with "omarchy-cloud-seal fails closed if removing zero-fill file fa
   'failed removing zero-fill file' \
   env PATH="$MOCK_RMFAIL:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_RMFAIL_MP"
 
+# Verify btrfs zero-fill fallback fails closed when chattr +C fails.
+SEAL_BTRFS_MP="$WORK_DIR/seal-btrfs-mp" MOCK_BTRFS="$WORK_DIR/mock-btrfs"
+mkdir -p "$SEAL_BTRFS_MP"/{etc,var/lib/omarchy/image} "$MOCK_BTRFS"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_BTRFS_MP/etc/passwd"
+printf 'abcd\n' >"$SEAL_BTRFS_MP/etc/machine-id"
+REAL_STAT=$(command -v stat)
+cat >"$MOCK_BTRFS/mountpoint" <<EOF
+#!/bin/bash
+[[ "\$*" == *"$SEAL_BTRFS_MP" ]] && exit 0
+exit 1
+EOF
+cat >"$MOCK_BTRFS/fstrim" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat >"$MOCK_BTRFS/stat" <<EOF
+#!/bin/bash
+if [[ "\$1" == "-f" && "\$2" == "-c" && "\$3" == "%T" ]]; then
+  echo btrfs
+  exit 0
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+cat >"$MOCK_BTRFS/chattr" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+chmod +x "$MOCK_BTRFS/mountpoint" "$MOCK_BTRFS/fstrim" "$MOCK_BTRFS/stat" "$MOCK_BTRFS/chattr"
+assert_fails_with "omarchy-cloud-seal fails closed on btrfs zero-fill fallback when chattr +C fails" \
+  'cannot disable CoW/compression \(chattr \+C\) on btrfs' \
+  env PATH="$MOCK_BTRFS:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_BTRFS_MP"
+
 # Verify unreadable credential directories fail closed instead of silently skipping secrets.
 if (( uid_now != 0 )); then
   SEAL_NOPERM="$WORK_DIR/seal-noperm"

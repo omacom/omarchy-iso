@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the fast, VM-free Omarchy Cloud static, shellcheck, hygiene,
-# exporter, and mocked publisher contract suite as part of ./test/all.
+# and exporter contract suite as part of ./test/all.
 
 set -euo pipefail
 

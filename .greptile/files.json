@@ -28,7 +28,7 @@
     },
     {
       "path": "docs/cloud-images.md",
-      "description": "Omarchy Cloud UEFI GPT images (x86_64 & aarch64): deterministic builder, cloud-init/vkms/gliff runtime, multi-cloud export, AWS/GCP publishers, Layer-2 sealing, and verification suite.",
+      "description": "Omarchy Cloud UEFI GPT images (x86_64 & aarch64): deterministic builder, cloud-init/vkms/gliff runtime, multi-cloud export, and verification suite.",
       "scope": [
         "bin/omarchy-cloud-*",
         "builder/build-cloud-image.sh",

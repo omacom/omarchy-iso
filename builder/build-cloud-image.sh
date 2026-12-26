@@ -338,7 +338,6 @@ install_cfg 0644 profile.d/omarchy-cloud-path.sh                                
 install_cfg 0644 environment.d/50-omarchy-cloud.conf                               etc/environment.d/50-omarchy-cloud.conf
 install_cfg 0755 bin/omarchy-cloud-exec                                            usr/local/bin/omarchy-cloud-exec
 install_cfg 0755 bin/omarchy-cloud-setup                                           usr/local/bin/omarchy-cloud-setup
-install_cfg 0755 bin/omarchy-cloud-seal                                            usr/local/bin/omarchy-cloud-seal
 install_cfg 0755 bin/omarchy-cloud-network-fallback                                usr/local/bin/omarchy-cloud-network-fallback
 install_cfg 0755 bin/omarchy-cloud-boot-guard                                      usr/local/bin/omarchy-cloud-boot-guard
 install_cfg 0644 systemd/omarchy-cloud-network-fallback.service                    etc/systemd/system/omarchy-cloud-network-fallback.service

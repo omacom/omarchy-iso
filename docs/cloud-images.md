@@ -43,35 +43,12 @@ Emits `release/omarchy-cloud-<ver>-<arch>.raw`, `.sha256`, and `.buildinfo`.
 
 Pass `--sign` to sign emitted artifacts with `bin/omarchy-iso-sign`.
 
-## Publishing
+## Importing into clouds & hypervisors
 
-### AWS EC2
-
-```bash
-./bin/omarchy-cloud-publish-aws \
-  --region us-east-2 \
-  --s3-bucket my-omarchy-imports \
-  --copy-regions eu-north-1,eu-central-1 \
-  release/omarchy-cloud-<ver>-x86_64.raw
-```
-
-Uploads to S3 under a unique per-run key, imports the snapshot via `ec2 import-snapshot` (requires the AWS `vmimport` IAM service role in the target account), registers a UEFI/ENA/IMDSv2 AMI, optionally copies to additional Regions, and removes the staged S3 object (including its exact object version in versioned buckets) on exit. If `register-image` fails, the orphaned snapshot is deleted; once an AMI is registered, its backing snapshot is retained and any later copy/promotion failure lists already-created AMIs for manual recovery. Add `--public` for public launch permission or `--encrypted` for encrypted private AMIs.
-
-### Google Compute Engine (GCP)
-
-```bash
-./bin/omarchy-cloud-publish-gcp \
-  --bucket my-omarchy-images \
-  --project my-gcp-project \
-  --delete-gcs-object \
-  release/omarchy-cloud-<ver>-x86_64-gcp.tar.gz
-```
-
-Uploads with `--if-generation-match=0 --print-created-message`, registers a Compute Engine image with `UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE` (using channel-scoped default families: `omarchy-cloud-<arch>` for `stable`, `omarchy-cloud-<channel>-<arch>` for `rc`/`edge`), and removes the exact created GCS generation on exit when `--delete-gcs-object` is set. Because the image does not ship the Google guest agent, provision SSH keys on GCE via cloud-init `user-data` or `omarchy:`/`cloudinit:` metadata SSH keys.
-
-### Azure Gen 2 & UEFI qcow2 clouds
-
-Upload `<stem>.vhd` to a Page Blob and create an Azure Gallery Image (`--hyper-v-generation V2`, `--security-type Standard`). For OpenStack/OVH/Proxmox/Hetzner ARM64, import `<stem>.qcow2` or `<stem>.raw.zst` with UEFI firmware (`OVMF`, Secure Boot disabled).
+- **OpenStack, OVH, Proxmox OVMF, Hetzner ARM64, QEMU/KVM**: import `<stem>.qcow2` or `<stem>.raw.zst` with UEFI firmware (`OVMF`, Secure Boot disabled).
+- **AWS EC2**: upload `<stem>.raw` to S3, import as a snapshot, and register an AMI with `--boot-mode uefi --ena-support --imds-support v2.0`.
+- **Google Compute Engine**: upload `<stem>-gcp.tar.gz` to GCS and create an image with `--guest-os-features=UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`. Because the image does not ship the Google guest agent, provision SSH keys on GCE via cloud-init `user-data` or `omarchy:`/`cloudinit:` metadata SSH keys.
+- **Azure Gen 2**: upload `<stem>.vhd` to a Page Blob and create an Azure Gallery Image (`--hyper-v-generation V2`, `--security-type Standard`).
 
 ## Connecting with gliff
 
@@ -80,22 +57,10 @@ ssh omarchy@<host> 'cloud-init status --wait && systemctl --user is-active omarc
 gliff omarchy@<host>
 ```
 
-## Sealing a Layer-2 golden image
-
-Before snapshotting a customized VM into a reusable image, close other interactive shells, clear all per-instance state, and scrub known credential stores. `omarchy-cloud-seal` overwrites scrubbed credential files with zeros before unlinking, drops privileges per user via `setpriv` when scrubbing homes on live systems (failing closed before mutating SSH access if any credential directory cannot be inspected or remains behind), and on a live system or mounted `--root` trims (or zero-fills) freed disk blocks on `/` and `/boot` before reporting success (failing closed if freed blocks cannot be cleared). Note that `fstrim` depends on underlying storage discard semantics and may not guarantee zero-readback on all CoW or cloud block backends — for public distribution, prefer fresh Layer-1 builds over sealing VMs that held sensitive secrets. When targeting an unmounted `--root` directory, only file-level zero-shredding and state cleanup run. To remove a temporary build user cleanly (without tripping the `SUDO_USER` self-removal guard or rewriting `.bash_history` on logout), seal via an independent root systemd unit; or pass `--keep-users` with `unset HISTFILE` to acknowledge sealing with retained users:
-
-```bash
-# Option A: remove temporary build user and power off cleanly
-sudo systemd-run --collect --unit=omarchy-seal /bin/sh -c 'omarchy-cloud-seal --remove-user <build-user> && poweroff'
-
-# Option B: seal while keeping existing human users (single root shell, since seal removes cloud-init sudoers)
-unset HISTFILE && sudo sh -c 'omarchy-cloud-seal --keep-users && poweroff'
-```
-
 ## Verification suite
 
 ```bash
-# Static checks, ShellCheck, udevadm verify, fake-root & mocked publisher tests (no root/KVM needed)
+# Static checks, ShellCheck, udevadm verify, fake-root & export tests (no root/KVM needed)
 ./test/unit/cloud-static-test.sh
 
 # Full static + image inspection + QEMU UEFI NoCloud boot verification

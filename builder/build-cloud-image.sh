@@ -341,7 +341,6 @@ install_cfg 0755 bin/omarchy-cloud-setup                                        
 install_cfg 0755 bin/omarchy-cloud-boot-guard                                      usr/local/bin/omarchy-cloud-boot-guard
 install_cfg 0644 systemd/omarchy-cloud-setup.service                               etc/systemd/system/omarchy-cloud-setup.service
 install_cfg 0644 systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf
-install_cfg 0644 systemd/cloud-config.service.d/10-omarchy-cloud.conf              etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/cloud-final.service.d/10-omarchy-cloud.conf               etc/systemd/system/cloud-final.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf etc/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf
 install_cfg 0644 pacman/hooks/95-omarchy-cloud-boot-guard.hook                     etc/pacman.d/hooks/95-omarchy-cloud-boot-guard.hook
@@ -472,6 +471,10 @@ for req_mod in "${required_cloud_modules[@]}"; do
     missing_modules+=("$req_mod (missing from kernel $image_kver)")
   fi
 done
+for req_mod in virtiofs vmw_vsock_virtio_transport; do
+  mod_file=$(arch-chroot "$mount_root" modinfo -k "$image_kver" -F filename "$req_mod" 2>/dev/null | head -n1 || true)
+  [[ $mod_file == "(builtin)" || $mod_file == /* ]] || missing_modules+=("$req_mod (missing from kernel $image_kver)")
+done
 (( ${#missing_modules[@]} == 0 )) || die "missing required cloud kernel drivers: ${missing_modules[*]}"
 
 # Install UEFI systemd-boot + removable fallback and boot entry.
@@ -483,7 +486,7 @@ efi_fallback_path="$mount_root/boot/EFI/BOOT/$efi_fallback_name"
 kernel_cmdline="root=PARTUUID=${root_partuuid} rw rootfstype=${OMARCHY_CLOUD_FS} console=tty0 ${serial_consoles} omarchy.cloud"
 mkdir -p "$mount_root/etc/kernel" "$mount_root/boot/loader/entries"
 printf '%s\n' "$kernel_cmdline" >"$mount_root/etc/kernel/cmdline"
-printf 'default omarchy-cloud.conf\ntimeout 1\nconsole-mode max\neditor no\n' >"$mount_root/boot/loader/loader.conf"
+printf 'default omarchy-cloud.conf\ntimeout 0\nconsole-mode max\neditor no\n' >"$mount_root/boot/loader/loader.conf"
 printf 'title   Omarchy Cloud\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
   "$image_pkgbase" "$image_pkgbase" "$kernel_cmdline" >"$mount_root/boot/loader/entries/omarchy-cloud.conf"
 

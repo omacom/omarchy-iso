@@ -98,6 +98,14 @@ if [[ -s $initrd_img ]] && command -v lsinitcpio >/dev/null 2>&1; then
       fail "missing cloud driver: $mod"
     fi
   done
+  for mod in virtiofs vmw_vsock_virtio_transport; do
+    if grep -Eq "(^|/)(${mod}|${mod//_/-})\.ko" "$WORK/mnt/usr/lib/modules/$kver/modules.builtin" 2>/dev/null ||
+       [[ -n $(find "$WORK/mnt/usr/lib/modules/$kver/kernel" \( -name "${mod}.ko*" -o -name "${mod//_/-}.ko*" \) -print -quit 2>/dev/null) ]]; then
+      pass "local-VM kernel driver available: $mod"
+    else
+      fail "missing local-VM kernel driver: $mod"
+    fi
+  done
 fi
 
 # 3. Hygiene, accounts, keyring deferral, Cloud & services

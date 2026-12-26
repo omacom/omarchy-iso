@@ -453,25 +453,9 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   fi
 done
 
-# 3. Clean cloud-init state, logs, seeds, and generated network/SSH/sudo configs.
-if (( HAS_ROOT == 0 )) && command -v cloud-init >/dev/null 2>&1; then
-  run_cmd cloud-init clean --logs --seed --configs all
-else
-  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud"
-  safe_rm_confined "$ROOT_BASE" "${ROOT}/run/cloud-init"
-  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init.log"
-  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init-output.log"
-  safe_mkdir_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud" || true
-fi
-safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.network"
-safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.netdev"
-safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.network"
-safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.netdev"
-safe_rm_confined "$ROOT_BASE" "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
-safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
-safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/sudoers.d/90-cloud-init-users"
-
-# 4. Scrub known credential stores for /root and retained users.
+# 3. Scrub known credential stores for /root and retained users BEFORE removing
+# cloud-init sudoers so any inspection/confinement failure leaves the operator
+# with both SSH login and sudo access intact to fix permissions and retry.
 # On live systems, stop user managers / non-invoking user sessions and run each
 # retained user's scrub under that user's own UID/GID via setpriv (without PAM)
 # so symlink races inside user homes can never delete protected system files as
@@ -504,6 +488,28 @@ if [[ -r "${ROOT}/etc/passwd" ]]; then
     fi
   done <"${ROOT}/etc/passwd"
 fi
+if (( SEAL_ERRORS > 0 )); then
+  echo "Error: omarchy-cloud-seal encountered $SEAL_ERRORS error(s) during credential scrub; aborting before removing cloud-init sudoers or system state." >&2
+  exit 1
+fi
+
+# 4. Clean cloud-init state, logs, seeds, and generated network/SSH/sudo configs.
+if (( HAS_ROOT == 0 )) && command -v cloud-init >/dev/null 2>&1; then
+  run_cmd cloud-init clean --logs --seed --configs all
+else
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/run/cloud-init"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init.log"
+  safe_rm_confined "$ROOT_BASE" "${ROOT}/var/log/cloud-init-output.log"
+  safe_mkdir_confined "$ROOT_BASE" "${ROOT}/var/lib/cloud" || true
+fi
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.network"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/systemd/network" "10-cloud-init-*.netdev"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.network"
+safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/run/systemd/network" "10-cloud-init-*.netdev"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/run/systemd/network/20-cloud-dhcp.network"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
+safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/sudoers.d/90-cloud-init-users"
 
 # 5. Clear SSH host keys, Tailscale/waagent/dhcpcd/linger state, journals, random seeds, tmp.
 safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/ssh" "ssh_host_*"

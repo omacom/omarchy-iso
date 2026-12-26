@@ -535,18 +535,19 @@ assert_fails_with "omarchy-cloud-seal refuses symlinked /boot under mounted --ro
 # fail closed BEFORE removing .ssh/authorized_keys.
 if (( uid_now != 0 )); then
   SEAL_NOPERM="$WORK_DIR/seal-noperm"
-  mkdir -p "$SEAL_NOPERM"/{etc,home/locked/.ssh,home/locked/.aws}
+  mkdir -p "$SEAL_NOPERM"/{etc/sudoers.d,home/locked/.ssh,home/locked/.aws}
   printf 'locked:x:1003:1003::/home/locked:/bin/bash\n' >"$SEAL_NOPERM/etc/passwd"
+  printf 'locked ALL=(ALL) NOPASSWD:ALL\n' >"$SEAL_NOPERM/etc/sudoers.d/90-cloud-init-users"
   printf 'ssh-ed25519 AAAA test\n' >"$SEAL_NOPERM/home/locked/.ssh/authorized_keys"
   printf 'secret\n' >"$SEAL_NOPERM/home/locked/.aws/credentials"
   chmod 0000 "$SEAL_NOPERM/home/locked/.aws"
   assert_fails_with "omarchy-cloud-seal fails closed on unreadable credential directory" \
     'cannot inspect credential directory .*\.aws' \
     "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOPERM" --keep-users
-  if [[ -f "$SEAL_NOPERM/home/locked/.ssh/authorized_keys" ]]; then
-    pass "omarchy-cloud-seal preserves authorized_keys when .aws pre-check fails"
+  if [[ -f "$SEAL_NOPERM/home/locked/.ssh/authorized_keys" && -f "$SEAL_NOPERM/etc/sudoers.d/90-cloud-init-users" ]]; then
+    pass "omarchy-cloud-seal preserves authorized_keys and cloud-init sudoers when .aws pre-check fails"
   else
-    fail "omarchy-cloud-seal deleted authorized_keys despite .aws inspection error"
+    fail "omarchy-cloud-seal deleted authorized_keys or sudoers despite .aws inspection error"
   fi
   chmod 0700 "$SEAL_NOPERM/home/locked/.aws"
 
@@ -842,6 +843,12 @@ if grep -q -- "--family=omarchy-cloud-edge-x86-64" <<<"$gcp_edge_dry"; then
 else
   fail "gcp dry-run channel-scoped family ($gcp_edge_dry)"
 fi
+GCP_BARE_DIR="$WORK_DIR/gcp-bare"
+mkdir -p "$GCP_BARE_DIR"
+cp "$GCP_TAR" "$GCP_TAR.sha256" "$GCP_BARE_DIR/"
+assert_fails_with "omarchy-cloud-publish-gcp refuses ambiguous bare tarball without .buildinfo, --channel, or --family" \
+  'could not determine release channel' \
+  "$GCP_BIN" --dry-run --bucket test-bucket "$GCP_BARE_DIR/$(basename "$GCP_TAR")"
 MOCK_GCP="$WORK_DIR/mock-gcp" MOCK_GCP_LOG="$WORK_DIR/mock-gcp.log"
 mkdir -p "$MOCK_GCP"
 cat >"$MOCK_GCP/gcloud" <<'MOCK'

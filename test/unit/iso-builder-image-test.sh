@@ -114,6 +114,12 @@ grep -qxF 'OMARCHY_ISO_REF=quattro' "$TEST_RUN_LOG" ||
 printf 'ok - --quattro builds from the quattro ref\n'
 
 ln -s podman "$work/stubs/docker"
+run_builder || fail "symlinked Podman launch failed"
+assert_pinned_run
+assert_rootful_podman
+rm "$work/stubs/docker"
+
+cp "$work/stubs/podman" "$work/stubs/docker"
 TEST_CLIENT=podman run_builder || fail "podman-docker launch failed"
 assert_pinned_run
 assert_rootful_podman

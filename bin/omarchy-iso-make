@@ -408,10 +408,9 @@ else
   CONTAINER_ARGS+=(--pull=always)
 fi
 
-# Preserve Docker's socket access (including sudo for non-group members).
-# podman-docker also installs a docker command, but a rootless Podman run
-# cannot mount the loop devices the builder needs.
-if command -v docker >/dev/null && [[ $(docker --version) != *[Pp]odman* ]]; then
+# A docker symlink makes Podman print "docker version". Check the executable
+# as well as the podman-docker wrapper so both use rootful Podman.
+if docker_path=$(command -v docker) && [[ ! $docker_path -ef $(command -v podman) && $(docker --version) != *[Pp]odman* ]]; then
   engine=(docker)
   docker version &>/dev/null || engine=(sudo docker)
 elif command -v podman >/dev/null; then

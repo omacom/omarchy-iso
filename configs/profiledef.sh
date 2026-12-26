@@ -33,12 +33,23 @@ airootfs_image_type="squashfs"
 # same options build the aarch64 image too.
 airootfs_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == "1" ]] && airootfs_zstd_level=1
-airootfs_image_tool_options=(
-  '-comp' 'zstd'
-  '-Xcompression-level' "$airootfs_zstd_level"
-  '-b' '1M'
-  '-action' 'uncompressed@subpathname(var/cache/omarchy/mirror/offline)'
-)
+# Jetson AGX Thor: the L4T kernel has SQUASHFS_XZ and no
+# SQUASHFS_ZSTD, so the Thor image stores the live root (and the root image,
+# builder/build-root-image.sh) as xz; every other build keeps zstd.
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  airootfs_image_tool_options=(
+    '-comp' 'xz'
+    '-b' '1M'
+    '-action' 'uncompressed@subpathname(var/cache/omarchy/mirror/offline)'
+  )
+else
+  airootfs_image_tool_options=(
+    '-comp' 'zstd'
+    '-Xcompression-level' "$airootfs_zstd_level"
+    '-b' '1M'
+    '-action' 'uncompressed@subpathname(var/cache/omarchy/mirror/offline)'
+  )
+fi
 bootstrap_tarball_compression=('zstd' '-c' '-T0' '--auto-threads=logical' '--long' '-19')
 file_permissions=(
   ["/etc/shadow"]="0:0:400"

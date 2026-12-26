@@ -890,8 +890,11 @@ def arch_install_system(ctx: InstallContext) -> None:
                 # use the target kernel instead of the live ISO's kernel.
                 # The root image carries the default kernel's headers, so this
                 # is a pacman run only for a kernel the image does not hold (linux-t2).
+                # Jetson AGX Thor: raytone-thor-linux ships no headers package.
                 missing_headers = arch.target_missing_packages(
-                    installer.target, [f"{kernel}-headers" for kernel in config.kernels])
+                    installer.target,
+                    [f"{kernel}-headers" for kernel in config.kernels
+                     if kernel not in _KERNELS_WITHOUT_HEADERS])
                 if missing_headers:
                     with _time_step(f"STEP.kernel_headers ({' '.join(missing_headers)})"):
                         installer.add_additional_packages(missing_headers)
@@ -3975,10 +3978,22 @@ def _prune_xpadneo_for_other_kernels(ctx: InstallContext) -> None:
 
 
 def run_system_finalizer(ctx: InstallContext) -> None:
+    # Jetson AGX Thor: the port layer runs upstream's system setup with its
+    # hash-gated overrides (raytone-omarchy-apply-system). A Thor target without
+    # it would silently fall back to the upstream setup and miss the Thor
+    # hardware units and overrides, so fail before running anything.
+    apply_system = "/usr/bin/omarchy-apply-system"
+    if hw_platform() == "aarch64-thor":
+        if not (ctx.target / "usr/bin/raytone-omarchy-apply-system").is_file():
+            raise RuntimeError(
+                "Jetson AGX Thor target has no /usr/bin/raytone-omarchy-apply-system; "
+                "install from a --thor bundle whose raytone-thor-omarchy ships it (verified with 0.1.0-20)"
+            )
+        apply_system = "/usr/bin/raytone-omarchy-apply-system"
     if ctx.defer_provisioning:
-        cmd = ["/usr/bin/omarchy-apply-system", "--defer-provisioning", "--first-install"]
+        cmd = [apply_system, "--defer-provisioning", "--first-install"]
     else:
-        cmd = ["/usr/bin/omarchy-apply-system", "--install-user", ctx.username, "--first-install"]
+        cmd = [apply_system, "--install-user", ctx.username, "--first-install"]
 
     # When the target carries an older aarch64 runtime that cannot skip its own
     # keyring rebuild via OMARCHY_KEYRING_MANAGED_BY_ISO=1, stop any tmpfs unit
@@ -7078,11 +7093,18 @@ def _kernel_directories(ctx: InstallContext) -> list[tuple[Path, str]]:
     return found
 
 
+# Jetson AGX Thor: the L4T kernel (raytone-thor-linux) has no
+# separate headers package, so the installer does not request or require one.
+_KERNELS_WITHOUT_HEADERS = {"raytone-thor-linux"}
+
+
 def _validate_kernel_headers(ctx: InstallContext) -> None:
     kernels = _kernel_directories(ctx)
     if not kernels:
         raise RuntimeError("no installed kernel found in target")
     for directory, name in kernels:
+        if name in _KERNELS_WITHOUT_HEADERS:
+            continue
         release = directory.name
         header_release = directory / "build/include/config/kernel.release"
         if not header_release.is_file():

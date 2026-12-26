@@ -278,6 +278,10 @@ def _default_kernel(pci_devices: Path = Path("/sys/bus/pci/devices"), platform_k
     # An aarch64 image boots and installs one kernel and nothing else boots;
     # the configurator's detect_kernel makes the same choice.
     platform_kernel = iso_kernel() if platform_kernel is None else platform_kernel
+    # Jetson AGX Thor: on a Jetson AGX Thor the target kernel is the port's L4T
+    # kernel, not the image's base kernel.
+    if platform.machine() == "aarch64" and hw_platform() == "aarch64-thor":
+        return "raytone-thor-linux"
     if platform_kernel:
         return platform_kernel
     for device in pci_devices.glob("*"):

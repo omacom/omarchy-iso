@@ -15,6 +15,15 @@ failures='^error: command (failed to execute correctly|terminated by signal)|^(=
 # omacom/omarchy-pkgs makes the group there). The installer's
 # post-install/pacman.sh sets it again.
 known=": vercmp: command not found$|^install: invalid group 'cups'$"
+# Jetson AGX Thor: the L4T kernel has no cdrom
+# (CONFIG_BLK_DEV_SR), dm_snapshot or dm_integrity module. mkinitcpio's archiso
+# hook asks for cdrom and dm-snapshot and the encrypt hook for dm-integrity
+# unconditionally and prints "ERROR: module not found" while still building a
+# usable image (the live USB boot path uses none of the three). Tolerate
+# exactly those three on --thor builds.
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  known+="|^==> ERROR: module not found: '(cdrom|dm_snapshot|dm_integrity)'$"
+fi
 
 : "${OMARCHY_SWALLOWED_ERRORS:?}"
 log=$(mktemp /tmp/omarchy-pacstrap.XXXXXX) || exit 1

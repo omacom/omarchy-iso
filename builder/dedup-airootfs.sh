@@ -61,17 +61,38 @@ work=$(mktemp -d /tmp/omarchy-dedup.XXXXXX)
 sfs_loop=""
 img_loop=""
 cleanup() {
+  local rc=$?
   set +e
-  mountpoint -q "$work/image" && umount "$work/image"
-  [[ -n $img_loop ]] && losetup -d "$img_loop"
-  mountpoint -q "$work/sfs" && umount "$work/sfs"
-  [[ -n $sfs_loop ]] && losetup -d "$sfs_loop"
-  rmdir "$work/image" "$work/sfs" "$work"
+  local ok=1
+  if mountpoint -q "$work/image"; then umount "$work/image" || ok=0; fi
+  [[ -n $img_loop ]] && { losetup -d "$img_loop" || ok=0; }
+  if mountpoint -q "$work/sfs"; then umount "$work/sfs" || ok=0; fi
+  [[ -n $sfs_loop ]] && { losetup -d "$sfs_loop" || ok=0; }
+  if (( ok )) && ! mountpoint -q "$work/image" && ! mountpoint -q "$work/sfs"; then
+    rm -rf "$work"
+  else
+    echo "WARNING: dedup-airootfs: could not unmount or detach everything under $work; keeping it" >&2
+  fi
+  return "$rc"
 }
 trap cleanup EXIT
 mkdir -p "$work/sfs" "$work/image"
+# A build for a kernel without SQUASHFS_ZSTD (the Jetson AGX Thor L4T kernel)
+# cannot mount a zstd sfs here; extract the one file needed in userspace. The
+# content and the rest of the dedup logic are unchanged.
 sfs_loop=$(attach_ro_loop "$sfs")
-mount -t squashfs -o ro,threads=multi "$sfs_loop" "$work/sfs" 2>/dev/null || mount -t squashfs -o ro "$sfs_loop" "$work/sfs"
+if mount -t squashfs -o ro,threads=multi "$sfs_loop" "$work/sfs" 2>/dev/null ||
+   mount -t squashfs -o ro "$sfs_loop" "$work/sfs" 2>/dev/null; then
+  :
+else
+  # The kernel cannot mount this squashfs (the L4T kernel has no
+  # SQUASHFS_ZSTD). On a failed detach keep sfs_loop set so cleanup retries
+  # and reports it.
+  if losetup -d "$sfs_loop"; then
+    sfs_loop=""
+  fi
+  unsquashfs -f -d "$work/sfs" "$sfs" omarchy-root.img
+fi
 img_loop=$(attach_ro_loop "$work/sfs/omarchy-root.img")
 btrfs_threads=$(nproc)
 (( btrfs_threads > 64 )) && btrfs_threads=64

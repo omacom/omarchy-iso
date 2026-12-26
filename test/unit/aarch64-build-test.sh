@@ -29,7 +29,8 @@ bash -n "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
   "$ROOT/builder/archiso-aarch64-mkinitcpio.sh" "$ROOT/builder/archiso-aarch64-grub-modules.sh" \
   "$ROOT/builder/node-release.sh" "$ROOT/builder/arm64-kernel-image.sh" \
   "$ROOT/builder/radxa/live-display-install" \
-  "$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh" "$ROOT/configs/airootfs/root/.automated_script.sh"
+  "$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh" "$ROOT/configs/airootfs/root/.automated_script.sh" \
+  "$ROOT/builder/thor/omarchy-hw-platform" "$ROOT/builder/thor/fix-initcpio-l4t-modules.sh"
 
 grep -Eq '^ *CONTAINER_IMAGE=ghcr\.io/menci/archlinuxarm@sha256:[0-9a-f]{64}$' "$ROOT/bin/omarchy-iso-make" || fail "aarch64 container is not pinned by digest on ghcr.io"
 grep -Eq 'requires? (--package-dir DIR|the package bundle)' "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
@@ -53,6 +54,7 @@ grep -Fq 'sha256sum --check --strict --quiet SHA256SUMS' "$ROOT/bin/omarchy-iso-
 grep -Fq -- '-v "$PACKAGE_DIR:/packages:ro"' "$ROOT/bin/omarchy-iso-make" || fail "bundle is not mounted read-only at /packages"
 grep -Fq '/var/cache/pacman/pkg:/var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" && fail "host pacman cache would leak into builds"
 grep -Fq 'builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}' "$ROOT/bin/omarchy-iso-make" || fail "builder package cache is not isolated by channel and arch"
+grep -Fq 'OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}${THOR:+_thor}/airootfs/var/cache/omarchy"' "$ROOT/bin/omarchy-iso-make" || fail "the Thor build shares its offline cache with the other aarch64 builds"
 grep -Fq 'aarch64 builds use the stable, rc or edge channel' "$ROOT/builder/build-iso.sh" || fail "an aarch64 build accepts a channel it has no config for"
 grep -Fq 'OMARCHY_KERNEL=linux-omarchy' "$ROOT/bin/omarchy-iso-make" || fail "an aarch64 image does not boot linux-omarchy"
 grep -Fq -- '--kernel' "$ROOT/bin/omarchy-iso-make" && fail "an aarch64 build still offers a choice of kernel"
@@ -150,6 +152,8 @@ for cfg in grub.cfg loopback.cfg; do
         grep -Fq 'initrd /arch/boot/aarch64/initramfs-linux-omarchy-qcom.img' "$fixture/$platform-$cfg" \
           || fail "the aarch64 $cfg Snapdragon entry does not load its literal Qualcomm initramfs for Ventoy"
       fi
+      grep -Eq 'raytone-thor-linux|archlinux-thor|NVIDIA Jetson AGX Thor' "$fixture/$platform-$cfg" \
+        && fail "Thor kernel entries leaked into plain aarch64 $cfg"
     else
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" && fail "recovery entry leaked into the $platform $cfg"
       grep -Fq 'orion' "$fixture/$platform-$cfg" && fail "Orion boot logic leaked into the $platform $cfg"
@@ -199,6 +203,43 @@ for cfg in grub.cfg loopback.cfg; do
   grep -Fq 'omarchy-live.efi' "$fixture/cix-$cfg" && fail "Snapdragon UKI leaked into the --cix $cfg"
 done
 
+# The --thor image keeps the Thor kernel entries, shows the boot menu for a few
+# seconds and offers both the generic Install entry and a forced L4T entry.
+for cfg in grub.cfg loopback.cfg; do
+  src="$ROOT/configs/grub/$cfg"
+  cp "$src" "$fixture/thor-$cfg"
+  ( export OMARCHY_THOR=1; configure_grub_platform "$fixture/thor-$cfg" aarch64 )
+  sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
+    -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
+    -e 's|%INSTALL_DIR%|arch|g' -e 's|%ARCH%|aarch64|g' -e 's|%ARCHISO_UUID%|x|g' "$fixture/thor-$cfg"
+  grep -Eo '%[A-Z_]+%' "$fixture/thor-$cfg" && fail "$cfg (--thor) keeps an unfilled placeholder"
+  if command -v grub-script-check >/dev/null; then
+    grub-script-check "$fixture/thor-$cfg" || fail "$cfg (--thor) is not valid GRUB script"
+  fi
+  grep -Fq "regexp 'NVIDIA Jetson AGX Thor'" "$fixture/thor-$cfg" || fail "$cfg (--thor) does not match the measured Thor SMBIOS string"
+  grep -Fq "menuentry \"Install\" " "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the generic Install entry"
+  grep -Fq 'vmlinuz-linux-omarchy ' "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the generic linux-omarchy fallback"
+  grep -Fq "menuentry \"Install (Jetson AGX Thor L4T kernel)\"" "$fixture/thor-$cfg" \
+    || fail "$cfg (--thor) has no forced L4T kernel entry"
+  grep -Fq -- "--id 'archlinux-thor'" "$fixture/thor-$cfg" || fail "$cfg (--thor) forced entry has the wrong id"
+  grep -Fq 'vmlinuz-raytone-thor-linux ' "$fixture/thor-$cfg" || fail "$cfg (--thor) forced entry does not boot raytone-thor-linux"
+  grep -Fq 'initrd /arch/boot/aarch64/initramfs-raytone-thor-linux.img' "$fixture/thor-$cfg" \
+    || fail "$cfg (--thor) forced entry does not load the L4T initramfs"
+  grep -Fq -- "--id 'archlinux-console'" "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the console entry"
+  grep -Fqx 'timeout=5' "$fixture/thor-$cfg" || fail "$cfg (--thor) does not show the boot menu for 5 s"
+  grep -Fqx 'timeout_style=menu' "$fixture/thor-$cfg" || fail "$cfg (--thor) keeps the boot menu hidden"
+  # Every Thor entry blacklists the PSEQ RTC: its driver registers rtc0 about
+  # 12 s into boot and sets the clock from the unset RTC (1970).
+  while IFS= read -r thor_line; do
+    [[ $thor_line == *'module_blacklist=nvvrs-pseq-rtc,nvvrs_pseq_rtc'* ]] \
+      || fail "$cfg (--thor) Thor kernel entry does not blacklist the PSEQ RTC"
+  done < <(grep -F 'vmlinuz-raytone-thor-linux ' "$fixture/thor-$cfg")
+done
+[[ -f "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" ]] \
+  || fail "the live root does not ship the PSEQ RTC blacklist"
+grep -qx 'blacklist nvvrs-pseq-rtc' "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" \
+  || fail "the live PSEQ RTC blacklist does not name nvvrs-pseq-rtc"
+
 # --- arm64 archiso patch still applies to the pinned submodule ---------------
 if have_archiso; then
   cp "$ROOT/archiso/archiso/mkarchiso" "$fixture/mkarchiso"
@@ -232,6 +273,37 @@ result=$(filter_aarch64_packages linux-omarchy-cix linux-omarchy linux-omarchy-h
 result=$(filter_aarch64_packages linux-omarchy linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support 2>/dev/null | paste -sd' ')
 [[ $result == "linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support" ]] \
   || fail "plain aarch64 manifest filter dropped linux-omarchy packages: $result"
+
+# Jetson AGX Thor: a --thor image swaps linux-firmware for the splits without
+# linux-firmware-nvidia, while the NVIDIA platform lists keep naming it.
+expected_splits="linux-firmware-amd linux-firmware-amdgpu linux-firmware-atheros linux-firmware-broadcom linux-firmware-cirrus linux-firmware-intel linux-firmware-mediatek linux-firmware-other linux-firmware-radeon linux-firmware-realtek linux-firmware-ti linux-firmware-whence"
+splits_file=$(grep -Ev '^[[:space:]]*(#|$)' "$ROOT/builder/thor/linux-firmware-splits" | paste -sd' ')
+[[ $splits_file == "$expected_splits" ]] || fail "builder/thor/linux-firmware-splits changed: $splits_file"
+result=$(filter_aarch64_packages linux-omarchy linux-firmware 2>/dev/null | paste -sd' ')
+[[ $result == "linux-firmware" ]] || fail "plain aarch64 manifest filter changed linux-firmware: $result"
+result=$(OMARCHY_THOR=1 filter_aarch64_packages linux-omarchy linux-firmware linux-firmware-nvidia 2>/dev/null | paste -sd' ')
+[[ $result == "$expected_splits linux-firmware-nvidia" ]] || fail "Thor manifest filter produced: $result"
+result=$(filter_aarch64_packages raytone-thor-linux linux linux-headers linux-firmware linux-omarchy-nvidia-open 2>/dev/null | paste -sd' ')
+[[ $result == "raytone-thor-linux $expected_splits" ]] || fail "Thor kernel manifest filter produced: $result"
+grep -Fq -- "install -Dm0644 /builder/thor/linux-firmware-splits" "$ROOT/builder/build-iso.sh" \
+  || fail "the --thor build does not stage the linux-firmware splits marker"
+grep -Fq 'FIRMWARE_SPLITS_FILE = Path("/usr/share/omarchy-iso/linux-firmware-splits")' \
+  "$ROOT/configs/airootfs/usr/share/omarchy-iso/orchestrator/archinstall_adapter.py" \
+  || fail "the installer does not read the linux-firmware splits marker"
+
+# --thor stores the live root and the Try layer as xz squashfs (the L4T kernel
+# has SQUASHFS_XZ and no SQUASHFS_ZSTD); every other image keeps zstd.
+image_opts_block=$(sed -n '/^airootfs_zstd_level=19$/,/^fi$/p' "$ROOT/configs/profiledef.sh")
+[[ -n $image_opts_block ]] || fail "profiledef has no airootfs image options block"
+thor_image_opts=$(OMARCHY_THOR=1 OMARCHY_FAST_COMPRESSION=0; eval "$image_opts_block"; printf '%s' "${airootfs_image_tool_options[*]}")
+[[ $thor_image_opts == "-comp xz -b 1M"* ]] || fail "the --thor live root is not xz squashfs: $thor_image_opts"
+[[ $thor_image_opts == *zstd* ]] && fail "the --thor live root still mentions zstd: $thor_image_opts"
+plain_image_opts=$(OMARCHY_FAST_COMPRESSION=0; eval "$image_opts_block"; printf '%s' "${airootfs_image_tool_options[*]}")
+[[ $plain_image_opts == "-comp zstd -Xcompression-level 19"* ]] || fail "the plain live root changed compression: $plain_image_opts"
+grep -Fq 'mksquashfs "$work/sfs" "$output" -comp xz' "$ROOT/builder/build-root-image.sh" \
+  || fail "the --thor root image is not built as xz squashfs"
+grep -Fq 'try_sfs_comp_opts=(-comp xz)' "$ROOT/builder/build-try-layer.sh" \
+  || fail "the --thor Try layer is not built as xz squashfs"
 
 grep -Fq -- '-e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"' "$ROOT/bin/omarchy-iso-make" \
   || fail "the Omarchy package pair cannot be overridden for a --local-source build"
@@ -339,6 +411,10 @@ make_refuses 'cannot be combined' --snapdragon --cix
 make_refuses 'Unknown option: --kernel' --arch aarch64 --edge --kernel linux-aarch64
 make_refuses 'only valid with --arch aarch64' --package-dir /tmp
 make_refuses 'Unknown option: --platform' --arch aarch64 --platform n1x --edge
+make_refuses '--thor builds an aarch64 image' --thor --arch x86_64
+make_refuses '--thor cannot be combined' --arch aarch64 --thor --cix
+make_refuses '--thor cannot be combined' --arch aarch64 --thor --snapdragon
+make_refuses '--local-source is not supported' --arch aarch64 --thor --local-source /nonexistent /nonexistent
 
 # The live UKI that carries the Snapdragon laptops' device trees, since their
 # firmware provides none. Only the Snapdragon image builds one, and only it

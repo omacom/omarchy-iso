@@ -45,10 +45,10 @@ Pass `--sign` to sign emitted artifacts with `bin/omarchy-iso-sign`.
 
 ## Importing into clouds & hypervisors
 
-- **OpenStack, OVH, Proxmox OVMF, Hetzner ARM64, QEMU/KVM**: import `<stem>.qcow2` or `<stem>.raw.zst` with UEFI firmware (`OVMF`, Secure Boot disabled).
-- **AWS EC2**: upload `<stem>.raw` to S3, import as a snapshot, and register an AMI with `--boot-mode uefi --ena-support --imds-support v2.0`.
-- **Google Compute Engine**: upload `<stem>-gcp.tar.gz` to GCS and create an image with `--guest-os-features=UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`. Because the image does not ship the Google guest agent, provision SSH keys on GCE via cloud-init `user-data` or `omarchy:`/`cloudinit:` metadata SSH keys.
-- **Azure Gen 2**: upload `<stem>.vhd` to a Page Blob and create an Azure Gallery Image (`--hyper-v-generation V2`, `--security-type Standard`).
+- **OpenStack, OVH, Proxmox OVMF, Hetzner ARM64, QEMU/KVM**: import `<stem>.qcow2`, or decompress `<stem>.raw.zst` (`zstd -d`) to `<stem>.raw` first, and boot with UEFI firmware (`OVMF` / `AAVMF`, Secure Boot disabled).
+- **AWS EC2**: upload `<stem>.raw` to S3, import as a snapshot, and register an AMI with `--architecture x86_64` (or `arm64`), `--virtualization-type hvm`, `--root-device-name /dev/xvda` mapped to the imported EBS snapshot, `--boot-mode uefi`, `--ena-support`, and `--imds-support v2.0`.
+- **Google Compute Engine**: upload `<stem>-gcp.tar.gz` to GCS and create an image with `--architecture=X86_64` (or `ARM64`) and `--guest-os-features=UEFI_COMPATIBLE,GVNIC,VIRTIO_SCSI_MULTIQUEUE`. Because the image does not ship the Google guest agent, provision SSH keys on GCE via cloud-init `user-data` or `omarchy:`/`cloudinit:` metadata SSH keys.
+- **Azure Gen 2**: upload `<stem>.vhd` to a Page Blob and create an Azure Gallery Image (`--architecture x64` or `Arm64`, `--hyper-v-generation V2`, `--security-type Standard`).
 
 ## Connecting with gliff
 

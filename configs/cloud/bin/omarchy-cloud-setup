@@ -5,11 +5,7 @@
 
 set -euo pipefail
 
-ROOT="${OMARCHY_CLOUD_ROOT:-}"
-LINGER_DIR="${ROOT}/var/lib/systemd/linger"
-SKEL_DIR="${ROOT}/etc/skel"
-
-mkdir -p "$LINGER_DIR"
+SCRIPT_SELF=$(realpath -- "${BASH_SOURCE[0]}")
 
 no_symlink_under() {
   local base="$1" target="$2" cur="$1" rel part
@@ -33,7 +29,13 @@ ensure_user_dir() {
   for part in "${parts[@]}"; do
     [[ -n $part ]] || continue
     cur="$cur/$part"
-    [[ -d $cur ]] || install -d -m 0755 -o "$uid" -g "$gid" "$cur"
+    if [[ ! -d $cur ]]; then
+      if (( EUID == 0 )); then
+        install -d -m 0755 -o "$uid" -g "$gid" "$cur"
+      else
+        install -d -m 0755 "$cur"
+      fi
+    fi
   done
 }
 
@@ -42,7 +44,11 @@ seed_file() {
   [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
   no_symlink_under "$home" "$dst" || return 0
   ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
-  install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
+  if (( EUID == 0 )); then
+    install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
+  else
+    install -m "$mode" "$src" "$dst"
+  fi
 }
 
 seed_dir_merge() {
@@ -51,8 +57,12 @@ seed_dir_merge() {
   no_symlink_under "$home" "$dst" || return 0
   if [[ ! -e $dst && ! -L $dst ]]; then
     ensure_user_dir "$home" "$(dirname -- "$dst")" "$uid" "$gid" || return 0
-    cp -a "$src" "$dst"
-    chown -Rh "$uid:$gid" "$dst"
+    if (( EUID == 0 )); then
+      cp -a "$src" "$dst"
+      chown -Rh "$uid:$gid" "$dst"
+    else
+      cp -RP --no-preserve=ownership "$src" "$dst"
+    fi
     return 0
   fi
   [[ -d $dst && ! -L $dst ]] || return 0
@@ -61,11 +71,142 @@ seed_dir_merge() {
     if [[ -d $entry && ! -L $entry ]]; then
       seed_dir_merge "$entry" "$target" "$uid" "$gid" "$home"
     elif [[ ! -e $target && ! -L $target ]]; then
-      cp -a "$entry" "$target"
-      chown -h "$uid:$gid" "$target"
+      if (( EUID == 0 )); then
+        cp -a "$entry" "$target"
+        chown -h "$uid:$gid" "$target"
+      else
+        cp -RP --no-preserve=ownership "$entry" "$target"
+      fi
     fi
   done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
 }
+
+provision_user_home() {
+  local target_home="$1" uid="$2" gid="$3" skel_dir="$4" theme_dir="$5" do_theme_init="$6"
+  local rc entry mon kr_dir kr_file kr_def default_theme rt_dir rt_tmp
+
+  # 2. Seed missing shell & Cloud configs from /etc/skel without clobbering user files.
+  for rc in .bashrc .bash_profile .bash_logout; do
+    seed_file "$skel_dir/$rc" "$target_home/$rc" "$uid" "$gid" 0644 "$target_home"
+  done
+  if [[ -d "$skel_dir/.config" ]] && no_symlink_under "$target_home" "$target_home/.config"; then
+    for entry in "$skel_dir/.config"/*; do
+      [[ -e $entry ]] || continue
+      if [[ -d $entry ]]; then
+        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" "$target_home"
+      elif [[ -f $entry ]]; then
+        seed_file "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" 0644 "$target_home"
+      fi
+    done
+  fi
+
+  # Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
+  mon="$target_home/.config/hypr/monitors.lua"
+  if no_symlink_under "$target_home" "$mon" && [[ -f $mon ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mon"; then
+    cat >>"$mon" <<'MONITORS'
+
+-- Omarchy Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
+hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
+hl.env("GDK_SCALE", "1")
+MONITORS
+    if (( EUID == 0 )); then chown "$uid:$gid" "$mon"; fi
+    chmod 0644 "$mon"
+    printf 'monitors_updated=1\n'
+  fi
+
+  # 3. Arm Cloud state marker.
+  if no_symlink_under "$target_home" "$target_home/.local/state/omarchy/cloud"; then
+    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy" "$uid" "$gid"
+    if [[ ! -e $target_home/.local/state/omarchy/cloud ]]; then
+      if (( EUID == 0 )); then
+        install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/cloud"
+      else
+        install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud"
+      fi
+    fi
+  fi
+
+  # 4. Initialize real stock Omarchy theme (Tokyo Night) under a shared FD-7 lock.
+  if (( do_theme_init == 1 )) && [[ ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]]; then
+    default_theme=""
+    [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]] && default_theme=$(OMARCHY_PATH=/usr/share/omarchy /usr/share/omarchy/bin/omarchy-theme-default 2>/dev/null || true)
+    default_theme="${default_theme:-tokyo-night}"
+    rt_dir="" rt_tmp=""
+    if [[ -d "/run/user/$uid" && $(stat -c '%u' "/run/user/$uid" 2>/dev/null || true) == "$uid" ]]; then
+      rt_dir="/run/user/$uid"
+    else
+      rt_tmp=$(mktemp -d)
+      chmod 0700 "$rt_tmp"
+      rt_dir="$rt_tmp"
+    fi
+    (
+      export HOME="$target_home" XDG_RUNTIME_DIR="$rt_dir"
+      export XDG_CONFIG_HOME="$target_home/.config" XDG_STATE_HOME="$target_home/.local/state"
+      export XDG_CACHE_HOME="$target_home/.cache" XDG_DATA_HOME="$target_home/.local/share"
+      export OMARCHY_PATH=/usr/share/omarchy OMARCHY_THEME_HEADLESS=1
+      export PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin"
+      mkdir -p "$HOME/.local/state/omarchy"
+      exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"
+      flock 7
+      [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0
+      /usr/share/omarchy/bin/omarchy-theme-set "$default_theme" 7>&- </dev/null >/dev/null 2>&1
+    ) || true
+    if [[ -n $rt_tmp ]]; then rm -rf "$rt_tmp"; fi
+    if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then printf 'theme_initialized=1\n'; fi
+  fi
+  seed_file "$skel_dir/.local/state/omarchy/current/theme/foot.ini" \
+    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644 "$target_home"
+  if no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
+     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "$theme_dir" ]]; then
+    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
+    ln -sfn "/usr/share/omarchy/themes/tokyo-night" "$target_home/.config/omarchy/current/theme"
+    if (( EUID == 0 )); then chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"; fi
+  fi
+
+  # 5. Seed unlocked passwordless GNOME keyring (preserving any existing keyring file).
+  if no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
+    kr_dir="$target_home/.local/share/keyrings"
+    kr_file="$kr_dir/Default_keyring.keyring"
+    kr_def="$kr_dir/default"
+    if [[ ( ! -e $kr_file && ! -L $kr_file ) || ( ! -e $kr_def && ! -L $kr_def ) ]]; then
+      ensure_user_dir "$target_home" "$target_home/.local/share" "$uid" "$gid"
+      if (( EUID == 0 )); then
+        install -d -m 0700 -o "$uid" -g "$gid" "$kr_dir"
+      else
+        install -d -m 0700 "$kr_dir"
+      fi
+      if [[ ! -e $kr_file && ! -L $kr_file ]]; then
+        (umask 0077; printf '[keyring]\ndisplay-name=Default keyring\nctime=%s\nmtime=0\nlock-on-idle=false\nlock-after=false\n' "$(date +%s)" >"$kr_file")
+        if (( EUID == 0 )); then chown "$uid:$gid" "$kr_file"; fi
+        chmod 0600 "$kr_file"
+      fi
+      if [[ ! -e $kr_def && ! -L $kr_def ]]; then
+        (umask 0077; printf 'Default_keyring' >"$kr_def")
+        if (( EUID == 0 )); then chown "$uid:$gid" "$kr_def"; fi
+        chmod 0600 "$kr_def"
+      fi
+    fi
+  fi
+}
+
+# Internal unprivileged entrypoint used on live systems via runuser -u "$username"
+# so all writes inside a user's home execute under that user's kernel credentials.
+if [[ ${1:-} == "--provision-user" ]]; then
+  (( $# == 7 )) || { echo "ERROR: --provision-user requires 6 arguments" >&2; exit 1; }
+  provision_user_home "$2" "$3" "$4" "$5" "$6" "$7"
+  exit 0
+fi
+
+ROOT="${OMARCHY_CLOUD_ROOT:-}"
+LINGER_DIR="${ROOT}/var/lib/systemd/linger"
+SKEL_DIR="${ROOT}/etc/skel"
+
+mkdir -p "$LINGER_DIR"
+
+if [[ -z $ROOT ]] && ! command -v runuser >/dev/null 2>&1; then
+  echo "ERROR: runuser is required for live user home provisioning" >&2
+  exit 1
+fi
 
 errors=0
 
@@ -95,88 +236,27 @@ while IFS=: read -r username _ uid gid _ homedir shell; do
     done
   fi
 
-  # 2. Seed missing shell & Cloud configs from /etc/skel without clobbering user files.
-  for rc in .bashrc .bash_profile .bash_logout; do
-    seed_file "$SKEL_DIR/$rc" "$target_home/$rc" "$uid" "$gid" 0644 "$target_home"
-  done
-  if [[ -d "$SKEL_DIR/.config" ]] && no_symlink_under "$target_home" "$target_home/.config"; then
-    for entry in "$SKEL_DIR/.config"/*; do
-      [[ -e $entry ]] || continue
-      if [[ -d $entry ]]; then
-        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" "$target_home"
-      elif [[ -f $entry ]]; then
-        seed_file "$entry" "$target_home/.config/${entry##*/}" "$uid" "$gid" 0644 "$target_home"
-      fi
-    done
-  fi
-
-  # Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
-  mon="$target_home/.config/hypr/monitors.lua"
-  if no_symlink_under "$target_home" "$mon" && [[ -f $mon ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mon"; then
-    cat >>"$mon" <<'MONITORS'
-
--- Omarchy Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
-hl.monitor({ output = "Virtual-1", mode = "1920x1080@60", position = "0x0", scale = 1 })
-hl.env("GDK_SCALE", "1")
-MONITORS
-    chown "$uid:$gid" "$mon" && chmod 0644 "$mon"
-    monitors_updated=1
-  fi
-
-  # 3. Arm Cloud state marker.
-  if no_symlink_under "$target_home" "$target_home/.local/state/omarchy/cloud"; then
-    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy" "$uid" "$gid"
-    [[ -e $target_home/.local/state/omarchy/cloud ]] || install -m 0644 -o "$uid" -g "$gid" /dev/null "$target_home/.local/state/omarchy/cloud"
-  fi
-
-  # 4. Initialize real stock Omarchy theme (Tokyo Night) under a shared FD-7 lock.
-  if [[ -z $ROOT && ! -s "$target_home/.local/state/omarchy/current/theme.name" && -x /usr/share/omarchy/bin/omarchy-theme-set ]] && command -v runuser >/dev/null 2>&1; then
-    default_theme=""
-    [[ -x /usr/share/omarchy/bin/omarchy-theme-default ]] && default_theme=$(OMARCHY_PATH=/usr/share/omarchy /usr/share/omarchy/bin/omarchy-theme-default 2>/dev/null || true)
-    default_theme="${default_theme:-tokyo-night}"
-    rt_dir="" rt_tmp=""
-    if [[ -d "/run/user/$uid" && $(stat -c '%u' "/run/user/$uid" 2>/dev/null || true) == "$uid" ]]; then
-      rt_dir="/run/user/$uid"
+  # 2-5. Provision user home: on live systems drop privileges to $username via runuser
+  # so symlink races inside user-owned directories can never affect protected system files.
+  prov_out=""
+  if [[ -z $ROOT ]]; then
+    if prov_out=$(runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --provision-user \
+        "$homedir" "$uid" "$gid" "$SKEL_DIR" "/usr/share/omarchy/themes/tokyo-night" 1); then
+      :
     else
-      rt_tmp=$(mktemp -d); chown "$uid:$gid" "$rt_tmp"; chmod 0700 "$rt_tmp"; rt_dir="$rt_tmp"
+      echo "ERROR: failed provisioning home for $username" >&2
+      user_ok=0
     fi
-    runuser -u "$username" -- env \
-      HOME="$homedir" USER="$username" XDG_RUNTIME_DIR="$rt_dir" \
-      XDG_CONFIG_HOME="$homedir/.config" XDG_STATE_HOME="$homedir/.local/state" \
-      XDG_CACHE_HOME="$homedir/.cache" XDG_DATA_HOME="$homedir/.local/share" \
-      OMARCHY_PATH=/usr/share/omarchy OMARCHY_THEME_HEADLESS=1 \
-      PATH="/usr/share/omarchy/bin:/usr/local/bin:/usr/bin" \
-      bash -c 'set -e; mkdir -p "$HOME/.local/state/omarchy"; exec 7>"$HOME/.local/state/omarchy/cloud-theme-init.lock"; flock 7; [[ -s "$HOME/.local/state/omarchy/current/theme.name" ]] && exit 0; /usr/share/omarchy/bin/omarchy-theme-set "$1" 7>&-' _ "$default_theme" </dev/null >/dev/null 2>&1 || true
-    [[ -n $rt_tmp ]] && rm -rf "$rt_tmp"
-    [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]] && theme_initialized=1
-  fi
-  seed_file "$SKEL_DIR/.local/state/omarchy/current/theme/foot.ini" \
-    "$target_home/.local/state/omarchy/current/theme/foot.ini" "$uid" "$gid" 0644 "$target_home"
-  if no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
-     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "${ROOT}/usr/share/omarchy/themes/tokyo-night" ]]; then
-    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current" "$uid" "$gid"
-    ln -sfn "/usr/share/omarchy/themes/tokyo-night" "$target_home/.config/omarchy/current/theme"
-    chown -h "$uid:$gid" "$target_home/.config/omarchy/current/theme"
-  fi
-
-  # 5. Seed unlocked passwordless GNOME keyring (preserving any existing keyring file).
-  if no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
-    kr_dir="$target_home/.local/share/keyrings"
-    kr_file="$kr_dir/Default_keyring.keyring"
-    kr_def="$kr_dir/default"
-    if [[ ( ! -e $kr_file && ! -L $kr_file ) || ( ! -e $kr_def && ! -L $kr_def ) ]]; then
-      ensure_user_dir "$target_home" "$target_home/.local/share" "$uid" "$gid"
-      install -d -m 0700 -o "$uid" -g "$gid" "$kr_dir"
-      if [[ ! -e $kr_file && ! -L $kr_file ]]; then
-        printf '[keyring]\ndisplay-name=Default keyring\nctime=%s\nmtime=0\nlock-on-idle=false\nlock-after=false\n' "$(date +%s)" >"$kr_file"
-        chown "$uid:$gid" "$kr_file" && chmod 0600 "$kr_file"
-      fi
-      if [[ ! -e $kr_def && ! -L $kr_def ]]; then
-        printf 'Default_keyring' >"$kr_def"
-        chown "$uid:$gid" "$kr_def" && chmod 0600 "$kr_def"
-      fi
+  else
+    if prov_out=$(provision_user_home "$target_home" "$uid" "$gid" "$SKEL_DIR" "${ROOT}/usr/share/omarchy/themes/tokyo-night" 0); then
+      :
+    else
+      echo "ERROR: failed provisioning home for $username under $ROOT" >&2
+      user_ok=0
     fi
   fi
+  if grep -qx 'monitors_updated=1' <<<"$prov_out"; then monitors_updated=1; fi
+  if grep -qx 'theme_initialized=1' <<<"$prov_out"; then theme_initialized=1; fi
 
   # 6. Enable linger and ensure user@<uid>.service is active with fresh groups/config.
   if [[ ! -f "${LINGER_DIR}/${username}" ]]; then

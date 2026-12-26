@@ -31,6 +31,17 @@ assert_not_grep() {
   if ! grep -Eq "$pat" "$@"; then pass "$desc"; else fail "$desc (unexpected match for '$pat')"; fi
 }
 
+assert_fails_with() {
+  local desc="$1" pat="$2"; shift 2
+  local out="" rc=0
+  out=$("$@" 2>&1) || rc=$?
+  if (( rc != 0 )) && grep -Eq -- "$pat" <<<"$out"; then
+    pass "$desc"
+  else
+    fail "$desc (rc=$rc, expected '$pat', got: $out)"
+  fi
+}
+
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-cloud-static.XXXXXX")
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -107,6 +118,14 @@ assert_grep "logind enables ACPI HandlePowerKey=poweroff" '^HandlePowerKey=power
 assert_grep "vkms udev rule uses ENV{DEVTYPE} and creates /dev/dri/vkms" 'ENV\{DEVTYPE\}=="drm_minor".*SYMLINK\+="dri/vkms"' "$CLOUD_CFG/udev/70-omarchy-vkms.rules"
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 assert_grep "docs Option B runs seal and poweroff inside a single root shell" "sudo sh -c 'omarchy-cloud-seal --keep-users && poweroff'" "$REPO_ROOT/docs/cloud-images.md"
+assert_grep "omarchy-cloud-setup drops privileges via runuser on live home provisioning" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --provision-user' "$CLOUD_CFG/bin/omarchy-cloud-setup"
+assert_grep "omarchy-cloud-seal drops privileges via runuser on live home scrubbing" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --scrub-home' "$CLOUD_CFG/bin/omarchy-cloud-seal"
+assert_grep "omarchy-cloud-seal overwrites credential files with shred and clears freed blocks" 'shred -f -n 0 -z -u' "$CLOUD_CFG/bin/omarchy-cloud-seal"
+if jq -e '.files[] | select(.path == "docs/cloud-images.md")' "$REPO_ROOT/.greptile/files.json" >/dev/null 2>&1; then
+  pass ".greptile/files.json indexes docs/cloud-images.md"
+else
+  fail ".greptile/files.json missing docs/cloud-images.md entry"
+fi
 
 if command -v udevadm >/dev/null 2>&1; then
   if udevadm verify "$CLOUD_CFG/udev/70-omarchy-vkms.rules" "$CLOUD_CFG/udev/75-omarchy-cloud-network-fallback.rules" >/dev/null 2>&1; then
@@ -244,24 +263,40 @@ touch "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" "$SEAL_ROOT/etc/ssh/sshd_config.
   "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" "$SEAL_ROOT/home/omarchy/.docker/config.json" \
   "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml"
 printf 'omarchy:x:1000:1000::/home/omarchy:/bin/bash\nnohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_ROOT/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --remove-user omarchy --dry-run >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --keep-users --dry-run >/dev/null 2>&1 &&
-   ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$WORK_DIR/nonexistent-root" --dry-run >/dev/null 2>&1; then
-  pass "omarchy-cloud-seal rejects unacknowledged users, --root /, nonexistent --root, and --root+--remove-user"
-else
-  fail "omarchy-cloud-seal did not enforce user-retention / --root guards"
-fi
+assert_fails_with "omarchy-cloud-seal rejects unacknowledged human users" \
+  'human user\(s\) still exist: omarchy nohomeuser' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT"
+assert_fails_with "omarchy-cloud-seal rejects --root combined with --remove-user" \
+  '--remove-user cannot be combined with --root' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --remove-user omarchy
+assert_fails_with "omarchy-cloud-seal rejects --root / with --remove-user" \
+  '--root cannot target the live root filesystem' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --remove-user omarchy --dry-run
+assert_fails_with "omarchy-cloud-seal rejects --root / with --keep-users" \
+  '--root cannot target the live root filesystem' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root / --keep-users --dry-run
+assert_fails_with "omarchy-cloud-seal rejects nonexistent --root directory" \
+  '--root directory not found:' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$WORK_DIR/nonexistent-root" --dry-run
 SEAL_NOHOME="$WORK_DIR/seal-nohome"
 mkdir -p "$SEAL_NOHOME/etc"
 printf 'nohomeuser:x:1001:1001::/nonexistent:/bin/bash\n' >"$SEAL_NOHOME/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOHOME" --dry-run >/dev/null 2>&1; then
-  pass "omarchy-cloud-seal refuses retained human user even without a home directory"
-else
-  fail "omarchy-cloud-seal missed retained human user without home directory"
-fi
-"$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
+assert_fails_with "omarchy-cloud-seal refuses retained human user even without a home directory" \
+  'human user\(s\) still exist: nohomeuser' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_NOHOME" --dry-run
+
+# Verify omarchy-cloud-seal invokes shred on credential files (including ssh_host_*, private keys, and tailscale state).
+MOCK_SHRED="$WORK_DIR/mock-shred" SHRED_LOG="$WORK_DIR/shred.log"
+mkdir -p "$MOCK_SHRED"
+REAL_SHRED=$(command -v shred)
+cat >"$MOCK_SHRED/shred" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$SHRED_LOG"
+exec "$REAL_SHRED" "\$@"
+EOF
+chmod +x "$MOCK_SHRED/shred"
+: >"$SHRED_LOG"
+PATH="$MOCK_SHRED:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_ROOT" --keep-users >/dev/null 2>&1
 if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L "$SEAL_ROOT/var/lib/dbus/machine-id" ]] &&
    [[ ! -L "$SEAL_ROOT/tmp/link-to-etc" && ! -L "$SEAL_ROOT/var/tmp/link-to-usr" && -f "$SEAL_ROOT/etc/passwd" ]] &&
    [[ ! -e "$SEAL_ROOT/etc/ssh/ssh_host_ed25519_key" && ! -e "$SEAL_ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf" ]] &&
@@ -275,30 +310,37 @@ if [[ -f "$SEAL_ROOT/etc/machine-id" && ! -s "$SEAL_ROOT/etc/machine-id" && ! -L
    [[ ! -e "$SEAL_ROOT/home/omarchy/.local/share/keyrings/Default_keyring.keyring" && ! -e "$SEAL_ROOT/home/omarchy/.aws/sso/cache.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.docker/config.json" && ! -e "$SEAL_ROOT/home/omarchy/.pi/agent/auth.json" ]] &&
    [[ ! -e "$SEAL_ROOT/home/omarchy/.git-credentials" && ! -e "$SEAL_ROOT/home/omarchy/.aws/credentials" && ! -e "$SEAL_ROOT/home/omarchy/dotfiles/gh/hosts.yml" ]] &&
-   [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]]; then
-  pass "omarchy-cloud-seal scrubs Arch dbus machine-id symlink, sudoers/cloud-init/dhcpcd/journal, and intra-home file/dir dotfiles symlinks"
+   [[ -f "$SEAL_ROOT/var/lib/omarchy/image/pacman-keyring" && -f "$SEAL_ROOT/var/lib/omarchy/image/target" ]] &&
+   grep -q 'ssh_host_ed25519_key' "$SHRED_LOG" &&
+   grep -q 'dotfiles/keys/id_ed25519' "$SHRED_LOG" &&
+   grep -q 'tailscaled\.state' "$SHRED_LOG"; then
+  pass "omarchy-cloud-seal shreds credentials/tailscale/host keys, scrubs Arch dbus machine-id symlink, sudoers/cloud-init/dhcpcd/journal, and intra-home dotfiles symlinks"
 else
-  fail "omarchy-cloud-seal left stale state or missed intra-home dotfiles symlink"
+  fail "omarchy-cloud-seal left stale state, missed intra-home dotfiles symlink, or skipped shred"
 fi
 SEAL_FILE_ESC="$WORK_DIR/seal-file-escape" SEAL_FILE_EXT="$WORK_DIR/seal-file-external"
 mkdir -p "$SEAL_FILE_ESC"/{etc,home/symuser/.ssh} "$SEAL_FILE_EXT"
 printf 'keep-ssh\n' >"$SEAL_FILE_EXT/secret_key"
 ln -sfn "$SEAL_FILE_EXT/secret_key" "$SEAL_FILE_ESC/home/symuser/.ssh/id_ed25519"
 printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_FILE_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_FILE_ESC" --keep-users >/dev/null 2>&1 &&
-   [[ -f "$SEAL_FILE_EXT/secret_key" ]]; then
-  pass "omarchy-cloud-seal independently refuses escaping home file symlinks with non-zero exit"
+assert_fails_with "omarchy-cloud-seal independently refuses escaping home file symlinks with explicit confinement error" \
+  'refusing to touch path escaping .*id_ed25519' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_FILE_ESC" --keep-users
+if [[ -f "$SEAL_FILE_EXT/secret_key" ]]; then
+  pass "omarchy-cloud-seal left external file symlink target untouched"
 else
-  fail "omarchy-cloud-seal did not refuse escaping home file symlink or modified external file"
+  fail "omarchy-cloud-seal modified external file symlink target"
 fi
 SEAL_SELF_ESC="$WORK_DIR/seal-self-escape"
 mkdir -p "$SEAL_SELF_ESC"/{etc,home/symuser/.ssh}
 printf 'keep-home-file\n' >"$SEAL_SELF_ESC/home/symuser/important.txt"
 ln -sfn ".." "$SEAL_SELF_ESC/home/symuser/.ssh/self"
 printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_SELF_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SELF_ESC" --keep-users >/dev/null 2>&1 &&
-   [[ -f "$SEAL_SELF_ESC/home/symuser/important.txt" ]]; then
-  pass "omarchy-cloud-seal refuses credential symlink targeting home directory itself"
+assert_fails_with "omarchy-cloud-seal refuses credential symlink targeting home directory itself" \
+  'refusing to touch path escaping .*\.ssh/self' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SELF_ESC" --keep-users
+if [[ -f "$SEAL_SELF_ESC/home/symuser/important.txt" ]]; then
+  pass "omarchy-cloud-seal preserved home files when credential symlink targets home directory"
 else
   fail "omarchy-cloud-seal followed symlink targeting home directory"
 fi
@@ -308,9 +350,11 @@ for self_dir in .cache .ssh .local/share/keyrings; do
   printf 'keep-home-file\n' >"$SEAL_DSELF/home/symuser/important.txt"
   ln -sfn "$SEAL_DSELF/home/symuser" "$SEAL_DSELF/home/symuser/$self_dir"
   printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_DSELF/etc/passwd"
-  if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DSELF" --keep-users >/dev/null 2>&1 &&
-     [[ -f "$SEAL_DSELF/home/symuser/important.txt" ]]; then
-    pass "omarchy-cloud-seal refuses $self_dir symlink resolving to home directory itself"
+  assert_fails_with "omarchy-cloud-seal refuses $self_dir symlink resolving to home directory itself" \
+    "refusing to touch path escaping .*${self_dir}" \
+    "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DSELF" --keep-users
+  if [[ -f "$SEAL_DSELF/home/symuser/important.txt" ]]; then
+    pass "omarchy-cloud-seal preserved home files for $self_dir self-symlink"
   else
     fail "omarchy-cloud-seal cleared home directory via $self_dir self-symlink"
   fi
@@ -322,23 +366,51 @@ printf 'keep-cache\n' >"$SEAL_DIR_EXT/cache/file"
 ln -sfn "$SEAL_DIR_EXT/aws" "$SEAL_DIR_ESC/home/symuser/.aws"
 ln -sfn "$SEAL_DIR_EXT/cache" "$SEAL_DIR_ESC/home/symuser/.cache"
 printf 'symuser:x:1002:1002::/home/symuser:/bin/bash\n' >"$SEAL_DIR_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DIR_ESC" --keep-users >/dev/null 2>&1 &&
-   [[ -f "$SEAL_DIR_EXT/aws/credentials" && -f "$SEAL_DIR_EXT/cache/file" ]]; then
-  pass "omarchy-cloud-seal independently refuses escaping home directory symlinks with non-zero exit"
+assert_fails_with "omarchy-cloud-seal independently refuses escaping home directory symlinks" \
+  'refusing to touch path escaping .*\.cache' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_DIR_ESC" --keep-users
+if [[ -f "$SEAL_DIR_EXT/aws/credentials" && -f "$SEAL_DIR_EXT/cache/file" ]]; then
+  pass "omarchy-cloud-seal preserved external directory symlink targets"
 else
-  fail "omarchy-cloud-seal did not refuse escaping home directory symlinks or modified external files"
+  fail "omarchy-cloud-seal modified external directory symlink targets"
 fi
 SEAL_SYS_ESC="$WORK_DIR/seal-sys-escape" SEAL_SYS_EXT="$WORK_DIR/seal-sys-external"
 mkdir -p "$SEAL_SYS_ESC/etc" "$SEAL_SYS_EXT/etc-ssh"
 printf 'keep-host-key\n' >"$SEAL_SYS_EXT/etc-ssh/ssh_host_ed25519_key"
 ln -sfn "$SEAL_SYS_EXT/etc-ssh" "$SEAL_SYS_ESC/etc/ssh"
 printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_SYS_ESC/etc/passwd"
-if ! "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SYS_ESC" >/dev/null 2>&1 &&
-   [[ -f "$SEAL_SYS_EXT/etc-ssh/ssh_host_ed25519_key" ]]; then
-  pass "omarchy-cloud-seal independently refuses escaping system symlinks under --root with non-zero exit"
+assert_fails_with "omarchy-cloud-seal independently refuses escaping system symlinks under --root" \
+  'refusing to touch path escaping .*etc/ssh' \
+  "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_SYS_ESC"
+if [[ -f "$SEAL_SYS_EXT/etc-ssh/ssh_host_ed25519_key" ]]; then
+  pass "omarchy-cloud-seal preserved external system symlink target"
 else
-  fail "omarchy-cloud-seal did not refuse escaping system symlinks or modified external files"
+  fail "omarchy-cloud-seal modified external system symlink target"
 fi
+
+# Verify clear_free_space fails closed when mountpoint cannot be trimmed or zero-filled.
+SEAL_RO_MP="$WORK_DIR/seal-ro-mp" MOCK_MP="$WORK_DIR/mock-mp"
+mkdir -p "$SEAL_RO_MP"/{etc,var/lib/omarchy/image} "$MOCK_MP"
+printf 'root:x:0:0:root:/root:/bin/bash\n' >"$SEAL_RO_MP/etc/passwd"
+printf 'abcd\n' >"$SEAL_RO_MP/etc/machine-id"
+cat >"$MOCK_MP/mountpoint" <<EOF
+#!/bin/bash
+[[ "\$*" == *"$SEAL_RO_MP" ]] && exit 0
+exit 1
+EOF
+cat >"$MOCK_MP/fstrim" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+cat >"$MOCK_MP/dd" <<'EOF'
+#!/bin/bash
+echo "dd: error writing: Read-only file system" >&2
+exit 1
+EOF
+chmod +x "$MOCK_MP/mountpoint" "$MOCK_MP/fstrim" "$MOCK_MP/dd"
+assert_fails_with "omarchy-cloud-seal fails closed when freed disk blocks on a mountpoint cannot be cleared" \
+  'freed disk blocks could not be cleared' \
+  env PATH="$MOCK_MP:$PATH" "$CLOUD_CFG/bin/omarchy-cloud-seal" --root "$SEAL_RO_MP"
 
 # 3d. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
 NET_ROOT="$WORK_DIR/net-root" SYS_NET="$WORK_DIR/sys-net"
@@ -411,11 +483,9 @@ mkdir -p "$BAD_PKG_DIR"
 printf 'good' >"$BAD_PKG_DIR/good-1-aarch64.pkg.tar.zst"
 printf 'rogue' >"$BAD_PKG_DIR/rogue-1-aarch64.pkg.tar.zst"
 (cd "$BAD_PKG_DIR" && sha256sum good-1-aarch64.pkg.tar.zst >SHA256SUMS)
-if "$MAKE_BIN" --dry-run --arch aarch64 --package-dir "$BAD_PKG_DIR" >/dev/null 2>&1; then
-  fail "omarchy-cloud-make accepted unlisted archive in --package-dir"
-else
-  pass "omarchy-cloud-make rejects unlisted archives in --package-dir"
-fi
+assert_fails_with "omarchy-cloud-make rejects unlisted archives in --package-dir" \
+  'unlisted package archive .*rogue-1-aarch64\.pkg\.tar\.zst' \
+  "$MAKE_BIN" --dry-run --arch aarch64 --package-dir "$BAD_PKG_DIR"
 
 # 4b. omarchy-cloud-export real gcp + raw.zst + GPT relocation + checksum rejection
 EXPORT_BIN="$REPO_ROOT/bin/omarchy-cloud-export"
@@ -439,26 +509,20 @@ if command -v sfdisk >/dev/null 2>&1; then
 fi
 cp "$RAW_X86" "$WORK_DIR/bad.raw"
 printf 'sha256=0000000000000000000000000000000000000000000000000000000000000000\n' >"$WORK_DIR/bad.raw.buildinfo"
-if ! "$EXPORT_BIN" --formats raw.zst --fast "$WORK_DIR/bad.raw" >/dev/null 2>&1; then
-  pass "omarchy-cloud-export rejects mismatched checksum"
-else
-  fail "export accepted mismatched checksum"
-fi
+assert_fails_with "omarchy-cloud-export rejects mismatched checksum" \
+  'checksum mismatch for ' \
+  "$EXPORT_BIN" --formats raw.zst --fast "$WORK_DIR/bad.raw"
 
 # 4c. omarchy-cloud-publish-aws (--dry-run, flag guards, mocked S3/import/cleanup)
 AWS_BIN="$REPO_ROOT/bin/omarchy-cloud-publish-aws"
 aws_dry=$("$AWS_BIN" --dry-run --region us-east-2 --s3-bucket test-bucket --copy-regions eu-north-1 --public "$RAW_X86")
 if grep -q "boot=uefi, ena=true, imds=v2.0" <<<"$aws_dry"; then pass "omarchy-cloud-publish-aws --dry-run"; else fail "aws dry-run"; fi
-if ! "$AWS_BIN" --dry-run --region us-east-2 --s3-bucket test-bucket --public --encrypted "$RAW_X86" >/dev/null 2>&1; then
-  pass "omarchy-cloud-publish-aws rejects --public --encrypted"
-else
-  fail "accepted --public --encrypted"
-fi
-if ! "$AWS_BIN" --dry-run --region us-east-2 --s3-bucket test-bucket --encrypted --kms-key-arn arn:aws:kms:us-east-2:123456789012:key/test --copy-regions eu-north-1 "$RAW_X86" >/dev/null 2>&1; then
-  pass "omarchy-cloud-publish-aws rejects --kms-key-arn with --copy-regions"
-else
-  fail "accepted kms + copy-regions"
-fi
+assert_fails_with "omarchy-cloud-publish-aws rejects --public --encrypted" \
+  '--public cannot be combined with --encrypted' \
+  "$AWS_BIN" --dry-run --region us-east-2 --s3-bucket test-bucket --public --encrypted "$RAW_X86"
+assert_fails_with "omarchy-cloud-publish-aws rejects --kms-key-arn with --copy-regions" \
+  '--kms-key-arn cannot be combined with --copy-regions' \
+  "$AWS_BIN" --dry-run --region us-east-2 --s3-bucket test-bucket --encrypted --kms-key-arn arn:aws:kms:us-east-2:123456789012:key/test --copy-regions eu-north-1 "$RAW_X86"
 
 MOCK_AWS="$WORK_DIR/mock-aws" MOCK_AWS_LOG="$WORK_DIR/mock-aws.log"
 mkdir -p "$MOCK_AWS"
@@ -495,11 +559,13 @@ MOCK
 chmod +x "$MOCK_AWS/aws"
 
 : >"$MOCK_AWS_LOG"
-if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=dup "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
-   ! grep -q "s3 cp" "$MOCK_AWS_LOG"; then
-  pass "omarchy-cloud-publish-aws rejects duplicate AMI before upload"
+assert_fails_with "omarchy-cloud-publish-aws rejects duplicate AMI before upload" \
+  "already exists in us-east-2 \\(ami-existing\\)" \
+  env PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=dup "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86"
+if ! grep -q "s3 cp" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws skips S3 upload on duplicate AMI"
 else
-  fail "dup AMI check"
+  fail "dup AMI uploaded to S3"
 fi
 
 : >"$MOCK_AWS_LOG"
@@ -521,21 +587,25 @@ else
 fi
 
 : >"$MOCK_AWS_LOG"
-if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollfail OMARCHY_AWS_POLL_INTERVAL=0 \
-     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
-   grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
-  pass "omarchy-cloud-publish-aws aborts after repeated import-snapshot poll errors and cancels task"
+assert_fails_with "omarchy-cloud-publish-aws aborts after repeated import-snapshot poll errors" \
+  'repeated errors polling import-snapshot task import-snap-123' \
+  env PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollfail OMARCHY_AWS_POLL_INTERVAL=0 \
+  "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86"
+if grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws cancels import task after repeated poll errors"
 else
-  fail "aws persistent poll failure check"
+  fail "aws persistent poll failure did not cancel task"
 fi
 
 : >"$MOCK_AWS_LOG"
-if ! PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollweird OMARCHY_AWS_POLL_INTERVAL=0 \
-     "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86" >/dev/null 2>&1 &&
-   grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
-  pass "omarchy-cloud-publish-aws aborts after repeated unexpected import-snapshot statuses and cancels task"
+assert_fails_with "omarchy-cloud-publish-aws aborts after repeated unexpected import-snapshot statuses" \
+  "unexpected import-snapshot status 'None' for import-snap-123" \
+  env PATH="$MOCK_AWS:$PATH" MOCK_AWS_LOG="$MOCK_AWS_LOG" MOCK_MODE=pollweird OMARCHY_AWS_POLL_INTERVAL=0 \
+  "$AWS_BIN" --region us-east-2 --s3-bucket test-bucket "$RAW_X86"
+if grep -q "cancel-import-task --import-task-id import-snap-123" "$MOCK_AWS_LOG"; then
+  pass "omarchy-cloud-publish-aws cancels import task after repeated unexpected statuses"
 else
-  fail "aws unexpected status poll check"
+  fail "aws unexpected status poll did not cancel task"
 fi
 
 : >"$MOCK_AWS_LOG"
@@ -611,11 +681,13 @@ esac
 MOCK
 chmod +x "$MOCK_GCP/gcloud"
 : >"$MOCK_GCP_LOG"
-if ! PATH="$MOCK_GCP:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" MOCK_GCP_MODE=dup "$GCP_BIN" --bucket test-bucket "$GCP_TAR" >/dev/null 2>&1 &&
-   ! grep -q "storage cp" "$MOCK_GCP_LOG"; then
-  pass "omarchy-cloud-publish-gcp rejects duplicate image before uploading"
+assert_fails_with "omarchy-cloud-publish-gcp rejects duplicate image before uploading" \
+  "GCP image '.*' already exists" \
+  env PATH="$MOCK_GCP:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" MOCK_GCP_MODE=dup "$GCP_BIN" --bucket test-bucket "$GCP_TAR"
+if ! grep -q "storage cp" "$MOCK_GCP_LOG"; then
+  pass "omarchy-cloud-publish-gcp skips GCS upload on duplicate image"
 else
-  fail "gcp duplicate check"
+  fail "gcp duplicate uploaded to GCS"
 fi
 : >"$MOCK_GCP_LOG"
 if ! PATH="$MOCK_GCP:$PATH" MOCK_GCP_LOG="$MOCK_GCP_LOG" "$GCP_BIN" --bucket test-bucket --delete-gcs-object "$GCP_TAR" >/dev/null 2>&1 &&
@@ -632,12 +704,14 @@ BOOT_BIN="$REPO_ROOT/test/cloud/test-cloud-boot.sh"
 boot_x86=$("$BOOT_BIN" --dry-run --storage nvme --vga virtio "$RAW_X86")
 boot_arm=$("$BOOT_BIN" --dry-run --storage scsi --vga none --memory 04096 "$RAW_ARM")
 if grep -q "qemu-system-x86_64" <<<"$boot_x86" && grep -q -- "-device virtio-vga" <<<"$boot_x86" &&
-   grep -q "qemu-system-aarch64" <<<"$boot_arm" && grep -q -- "-vga none" <<<"$boot_arm" &&
-   ! "$BOOT_BIN" --dry-run --cpus 0 "$RAW_X86" >/dev/null 2>&1; then
-  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio, aarch64 scsi+-vga none, octal-safe & range validation)"
+   grep -q "qemu-system-aarch64" <<<"$boot_arm" && grep -q -- "-vga none" <<<"$boot_arm"; then
+  pass "test-cloud-boot.sh --dry-run (x86_64 nvme+virtio, aarch64 scsi+-vga none, octal-safe)"
 else
   fail "test-cloud-boot.sh --dry-run"
 fi
+assert_fails_with "test-cloud-boot.sh rejects out-of-range --cpus 0" \
+  'numeric option out of valid range' \
+  "$BOOT_BIN" --dry-run --cpus 0 "$RAW_X86"
 
 echo "=== Summary: $PASS_COUNT passed, $FAIL_COUNT failed, $SKIP_COUNT skipped ==="
 (( FAIL_COUNT == 0 ))

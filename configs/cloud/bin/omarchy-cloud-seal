@@ -5,67 +5,27 @@
 
 set -euo pipefail
 
+SCRIPT_SELF=$(realpath -- "${BASH_SOURCE[0]}")
+SEAL_TEMP_ZERO=""
+cleanup_temp_zero() {
+  if [[ -n $SEAL_TEMP_ZERO ]]; then
+    rm -f "$SEAL_TEMP_ZERO" 2>/dev/null || true
+  fi
+}
+trap cleanup_temp_zero EXIT
+
 usage() {
   cat <<'EOF'
 Usage: omarchy-cloud-seal [--remove-user USER]... [--keep-users] [--keep-authorized-keys] [--root DIR] [--dry-run]
 
-Clears per-instance identity and scrubs known credential stores (SSH keys,
-populated GNOME keyrings, GPG, git/AWS/Docker/gh/gcloud/agent tokens, browser
-profiles, histories, caches, Tailscale/waagent/cloud-init state, pacman keyring,
-machine-id). Prefer --remove-user <build-user> from an independent root context;
+Clears per-instance identity, overwrites and removes known credential stores
+(SSH keys, populated GNOME keyrings, GPG, git/AWS/Docker/gh/gcloud/agent tokens,
+browser profiles, histories, caches, Tailscale/waagent/cloud-init state, pacman
+keyring, machine-id), and trims/zero-fills freed disk blocks before reporting
+success. Prefer --remove-user <build-user> from an independent root context;
 pass --keep-users to explicitly acknowledge sealing with retained human users.
 EOF
 }
-
-REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" ROOT_RAW="" HAS_ROOT=0 DRY_RUN=0
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-  --remove-user) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }; REMOVE_USERS+=("$2"); shift 2 ;;
-  --keep-users) KEEP_USERS=1; shift ;;
-  --keep-authorized-keys) KEEP_AUTH_KEYS=1; shift ;;
-  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT_RAW="$2"; HAS_ROOT=1; shift 2 ;;
-  --dry-run) DRY_RUN=1; shift ;;
-  -h|--help) usage; exit 0 ;;
-  *) echo "Error: unknown option: $1" >&2; usage >&2; exit 1 ;;
-  esac
-done
-
-if (( HAS_ROOT == 1 )); then
-  [[ -d $ROOT_RAW ]] || { echo "Error: --root directory not found: $ROOT_RAW" >&2; exit 1; }
-  ROOT=$(cd -- "$ROOT_RAW" && pwd -P)
-  [[ $ROOT != "/" ]] || { echo "Error: --root cannot target the live root filesystem '/'" >&2; exit 1; }
-  [[ -f "${ROOT}/etc/passwd" ]] || { echo "Error: --root does not look like a Linux rootfs (missing ${ROOT}/etc/passwd)" >&2; exit 1; }
-fi
-
-(( HAS_ROOT == 1 || EUID == 0 || DRY_RUN == 1 )) || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
-if (( HAS_ROOT == 1 && ${#REMOVE_USERS[@]} > 0 )); then
-  echo "Error: --remove-user cannot be combined with --root" >&2
-  exit 1
-fi
-if (( HAS_ROOT == 0 )) && [[ -n ${SUDO_USER:-} ]]; then
-  for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
-    [[ $u != "$SUDO_USER" ]] || { echo "Error: cannot --remove-user '$u' from a sudo session owned by '$u'" >&2; exit 1; }
-  done
-fi
-
-# Verify no human users remain unacknowledged before mutating the system.
-retained_users=()
-if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r username _ uid _ _ _; do
-    [[ $uid =~ ^[0-9]+$ ]] || continue
-    (( uid >= 1000 && uid < 65534 )) || continue
-    skip=0
-    for ru in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
-      [[ $ru == "$username" ]] && { skip=1; break; }
-    done
-    (( skip == 0 )) && retained_users+=("$username")
-  done <"${ROOT}/etc/passwd"
-fi
-if (( ${#retained_users[@]} > 0 && KEEP_USERS == 0 )); then
-  echo "Error: human user(s) still exist: ${retained_users[*]}." >&2
-  echo "Pass --remove-user <user> to delete temporary build users, or --keep-users to acknowledge sealing with retained users (known credential stores will be scrubbed)." >&2
-  exit 1
-fi
 
 run_cmd() {
   if (( DRY_RUN == 1 )); then
@@ -74,9 +34,6 @@ run_cmd() {
     "$@"
   fi
 }
-
-ROOT_BASE="${ROOT:-/}"
-SEAL_ERRORS=0
 
 path_within() {
   local base="$1" path="$2"
@@ -95,6 +52,30 @@ refuse_escape() {
   SEAL_ERRORS=$((SEAL_ERRORS + 1))
 }
 
+# Zero-overwrite regular files before unlinking so private keys/tokens are not
+# left recoverable in freed ext4 blocks on subsequent raw/cloud snapshots.
+secure_rm_target() {
+  local target="$1"
+  [[ -e $target || -L $target ]] || return 0
+  if (( DRY_RUN == 1 )); then
+    printf '[dry-run] shred+rm %q\n' "$target"
+    return 0
+  fi
+  if [[ -L $target ]]; then
+    rm -f -- "$target"
+    return 0
+  fi
+  command -v shred >/dev/null 2>&1 || { echo "Error: shred is required to erase credential files" >&2; exit 1; }
+  if [[ -f $target ]]; then
+    shred -f -n 0 -z -u -- "$target"
+  elif [[ -d $target ]]; then
+    find "$target" -xdev -type f -exec shred -f -n 0 -z -u -- {} +
+    rm -rf -- "$target"
+  else
+    rm -rf -- "$target"
+  fi
+}
+
 safe_rm_confined() {
   local base="$1" target="$2" resolved
   [[ -e $target || -L $target ]] || return 0
@@ -102,8 +83,8 @@ safe_rm_confined() {
     refuse_escape "$base" "$target"
     return 0
   fi
-  run_cmd rm -rf "$resolved"
-  [[ -L $target && $target != "$resolved" ]] && run_cmd rm -f "$target"
+  secure_rm_target "$resolved"
+  [[ -L $target && $target != "$resolved" ]] && run_cmd rm -f -- "$target"
   return 0
 }
 
@@ -115,11 +96,11 @@ safe_unlink_confined() {
     refuse_escape "$base" "$target"
     return 0
   fi
-  run_cmd rm -f "${resolved_parent}/$(basename -- "$target")"
+  run_cmd rm -f -- "${resolved_parent}/$(basename -- "$target")"
 }
 
 # Clear entries inside a confined directory without following entry symlinks
-# (safe for /tmp, /var/tmp, caches, and system state dirs).
+# (safe for /tmp, /var/tmp, caches, and non-credential system state dirs).
 safe_clear_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
@@ -131,12 +112,13 @@ safe_clear_dir_confined() {
   for entry in "$resolved"/* "$resolved"/.*; do
     [[ -e $entry || -L $entry ]] || continue
     case "${entry##*/}" in .|..) continue ;; esac
-    run_cmd rm -rf "$entry"
+    run_cmd rm -rf -- "$entry"
   done
 }
 
-# Clear entries inside a confined credential directory, resolving intra-home
-# symlinks to scrub their targets while refusing any symlink escaping $base.
+# Clear entries inside a confined credential directory, overwriting regular
+# files before unlinking and resolving intra-home symlinks while refusing any
+# symlink escaping $base.
 safe_clear_cred_dir_confined() {
   local base="$1" dir="$2" resolved entry
   [[ -e $dir || -L $dir ]] || return 0
@@ -201,7 +183,7 @@ scrub_home_credentials() {
         esac
         if (( KEEP_AUTH_KEYS == 1 )) && [[ -n $auth_keys_real && -L $ssh_entry ]] &&
            [[ $(realpath -m -- "$ssh_entry" 2>/dev/null || true) == "$auth_keys_real" ]]; then
-          run_cmd rm -f "$ssh_entry"
+          run_cmd rm -f -- "$ssh_entry"
           continue
         fi
         safe_rm_confined "$resolved_home" "$ssh_entry"
@@ -222,6 +204,111 @@ scrub_home_credentials() {
   done
 }
 
+# Clear freed disk blocks on a mounted filesystem via fstrim, falling back to
+# zero-filling remaining free space when discard is unsupported. Fails closed
+# if freed blocks cannot be cleared.
+clear_free_space() {
+  local mp="$1" zero_file dd_err="" dd_rc=0
+  if (( DRY_RUN == 1 )); then
+    printf '[dry-run] fstrim %q (fallback: zero-fill free space on %q)\n' "$mp" "$mp"
+    return 0
+  fi
+  sync
+  if command -v fstrim >/dev/null 2>&1 && fstrim "$mp" >/dev/null 2>&1; then
+    sync
+    return 0
+  fi
+  zero_file="${mp%/}/.omarchy-cloud-seal-zero.$$"
+  if ! touch "$zero_file" 2>/dev/null; then
+    echo "Error: cannot clear freed disk blocks on $mp (fstrim unavailable and unable to create zero-fill file)" >&2
+    return 1
+  fi
+  # Disable CoW/compression on btrfs so zero writes overwrite physical blocks.
+  if command -v chattr >/dev/null 2>&1; then
+    chattr +C "$zero_file" 2>/dev/null || true
+  fi
+  SEAL_TEMP_ZERO="$zero_file"
+  dd_err=$(LC_ALL=C dd if=/dev/zero of="$zero_file" bs=1M status=none 2>&1) || dd_rc=$?
+  sync
+  rm -f -- "$zero_file"
+  SEAL_TEMP_ZERO=""
+  sync
+  if (( dd_rc != 0 )) && [[ $dd_err != *"No space left on device"* ]]; then
+    echo "Error: failed zero-filling freed blocks on $mp: $dd_err" >&2
+    return 1
+  fi
+}
+
+# Internal unprivileged entrypoint used on live systems via runuser -u "$username"
+# so home-directory scrubbing executes strictly under that user's UID/GID.
+if [[ ${1:-} == "--scrub-home" ]]; then
+  (( $# == 4 )) || { echo "Error: --scrub-home requires 3 arguments" >&2; exit 1; }
+  ROOT_BASE="/"
+  KEEP_AUTH_KEYS="$3"
+  DRY_RUN="$4"
+  SEAL_ERRORS=0
+  scrub_home_credentials "$2"
+  (( SEAL_ERRORS == 0 )) || exit 1
+  exit 0
+fi
+
+REMOVE_USERS=() KEEP_USERS=0 KEEP_AUTH_KEYS=0 ROOT="" ROOT_RAW="" HAS_ROOT=0 DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --remove-user) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --remove-user requires a username" >&2; exit 1; }; REMOVE_USERS+=("$2"); shift 2 ;;
+  --keep-users) KEEP_USERS=1; shift ;;
+  --keep-authorized-keys) KEEP_AUTH_KEYS=1; shift ;;
+  --root) [[ $# -ge 2 && -n ${2:-} ]] || { echo "Error: --root requires a directory" >&2; exit 1; }; ROOT_RAW="$2"; HAS_ROOT=1; shift 2 ;;
+  --dry-run) DRY_RUN=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "Error: unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if (( HAS_ROOT == 1 )); then
+  [[ -d $ROOT_RAW ]] || { echo "Error: --root directory not found: $ROOT_RAW" >&2; exit 1; }
+  ROOT=$(cd -- "$ROOT_RAW" && pwd -P)
+  [[ $ROOT != "/" ]] || { echo "Error: --root cannot target the live root filesystem '/'" >&2; exit 1; }
+  [[ -f "${ROOT}/etc/passwd" ]] || { echo "Error: --root does not look like a Linux rootfs (missing ${ROOT}/etc/passwd)" >&2; exit 1; }
+fi
+
+(( HAS_ROOT == 1 || EUID == 0 || DRY_RUN == 1 )) || { echo "Error: omarchy-cloud-seal must be run as root" >&2; exit 1; }
+if (( HAS_ROOT == 1 && ${#REMOVE_USERS[@]} > 0 )); then
+  echo "Error: --remove-user cannot be combined with --root" >&2
+  exit 1
+fi
+if (( HAS_ROOT == 0 )) && [[ -n ${SUDO_USER:-} ]]; then
+  for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
+    [[ $u != "$SUDO_USER" ]] || { echo "Error: cannot --remove-user '$u' from a sudo session owned by '$u'" >&2; exit 1; }
+  done
+fi
+
+# Verify no human users remain unacknowledged before mutating the system.
+retained_users=()
+if [[ -r "${ROOT}/etc/passwd" ]]; then
+  while IFS=: read -r username _ uid _ _ _; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    (( uid >= 1000 && uid < 65534 )) || continue
+    skip=0
+    for ru in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
+      [[ $ru == "$username" ]] && { skip=1; break; }
+    done
+    (( skip == 0 )) && retained_users+=("$username")
+  done <"${ROOT}/etc/passwd"
+fi
+if (( ${#retained_users[@]} > 0 && KEEP_USERS == 0 )); then
+  echo "Error: human user(s) still exist: ${retained_users[*]}." >&2
+  echo "Pass --remove-user <user> to delete temporary build users, or --keep-users to acknowledge sealing with retained users (known credential stores will be scrubbed)." >&2
+  exit 1
+fi
+
+ROOT_BASE="${ROOT:-/}"
+SEAL_ERRORS=0
+
+if (( HAS_ROOT == 0 && DRY_RUN == 0 )) && (( ${#retained_users[@]} > 0 || ${#REMOVE_USERS[@]} > 0 )); then
+  command -v runuser >/dev/null 2>&1 || { echo "Error: runuser is required for live user home scrubbing" >&2; exit 1; }
+fi
+
 # 1. Stop services that would rewrite cleared state on shutdown.
 if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
   for svc in tailscaled.service systemd-random-seed.service; do
@@ -229,10 +316,11 @@ if (( HAS_ROOT == 0 )) && command -v systemctl >/dev/null 2>&1 && [[ -d /run/sys
   done
 fi
 
-# 2. Remove requested temporary build users.
+# 2. Remove requested temporary build users (shredding credentials before userdel).
 for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
   if id "$u" >/dev/null 2>&1; then
     u_uid=$(id -u "$u")
+    u_home=$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)
     if [[ -d /run/systemd/system ]]; then
       command -v loginctl >/dev/null 2>&1 && { run_cmd loginctl disable-linger "$u" || true; run_cmd loginctl terminate-user "$u" || true; }
       command -v systemctl >/dev/null 2>&1 && { run_cmd systemctl stop "user@${u_uid}.service" || true; }
@@ -240,6 +328,13 @@ for u in "${REMOVE_USERS[@]+"${REMOVE_USERS[@]}"}"; do
     run_cmd rm -f "/var/lib/systemd/linger/$u"
     if (( DRY_RUN == 0 )) && command -v pgrep >/dev/null 2>&1; then
       for _ in $(seq 1 20); do pgrep -u "$u_uid" >/dev/null 2>&1 || break; sleep 0.25; done
+    fi
+    if [[ -n $u_home && -d $u_home && ! -L $u_home ]]; then
+      if (( DRY_RUN == 1 )); then
+        run_cmd runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN"
+      else
+        runuser -u "$u" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$u_home" 0 "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+      fi
     fi
     run_cmd userdel -r "$u"
   fi
@@ -263,19 +358,42 @@ safe_rm_confined "$ROOT_BASE" "${ROOT}/run/systemd/network/20-cloud-dhcp.network
 safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/ssh/sshd_config.d/50-cloud-init.conf"
 safe_rm_confined "$ROOT_BASE" "${ROOT}/etc/sudoers.d/90-cloud-init-users"
 
-# 4. Scrub known credential stores identically for /root and retained users.
+# 4. Scrub known credential stores for /root and retained users.
+# On live systems, stop user managers / non-invoking user sessions and run each
+# retained user's scrub under that user's own UID/GID via runuser so symlink
+# races inside user homes can never delete protected system files as root.
 scrub_home_credentials "${ROOT}/root"
 if [[ -r "${ROOT}/etc/passwd" ]]; then
-  while IFS=: read -r _ _ uid _ _ homedir _; do
+  while IFS=: read -r username _ uid _ _ homedir _; do
     [[ $uid =~ ^[0-9]+$ ]] || continue
     (( uid >= 1000 && uid < 65534 )) || continue
-    scrub_home_credentials "${ROOT}${homedir}"
+    if (( HAS_ROOT == 0 )); then
+      if [[ -d /run/systemd/system ]]; then
+        command -v systemctl >/dev/null 2>&1 && { run_cmd systemctl stop "user@${uid}.service" || true; }
+        if [[ $username != "${SUDO_USER:-}" ]] && command -v loginctl >/dev/null 2>&1; then
+          run_cmd loginctl terminate-user "$username" || true
+          if (( DRY_RUN == 0 )) && command -v pgrep >/dev/null 2>&1; then
+            for _ in $(seq 1 20); do pgrep -u "$uid" >/dev/null 2>&1 || break; sleep 0.25; done
+          fi
+        fi
+      fi
+      if [[ -e $homedir || -L $homedir ]]; then
+        if (( DRY_RUN == 1 )); then
+          run_cmd runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN"
+        else
+          runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --scrub-home "$homedir" "$KEEP_AUTH_KEYS" "$DRY_RUN" || SEAL_ERRORS=$((SEAL_ERRORS + 1))
+        fi
+      fi
+    else
+      scrub_home_credentials "${ROOT}${homedir}"
+    fi
   done <"${ROOT}/etc/passwd"
 fi
 
 # 5. Clear SSH host keys, Tailscale/waagent/dhcpcd/linger state, journals, random seeds, tmp.
 safe_rm_glob_confined "$ROOT_BASE" "${ROOT}/etc/ssh" "ssh_host_*"
-for d in var/lib/tailscale var/lib/waagent var/lib/dhcpcd var/lib/systemd/linger var/log/journal tmp var/tmp; do
+safe_clear_cred_dir_confined "$ROOT_BASE" "${ROOT}/var/lib/tailscale"
+for d in var/lib/waagent var/lib/dhcpcd var/lib/systemd/linger var/log/journal tmp var/tmp; do
   safe_clear_dir_confined "$ROOT_BASE" "${ROOT}/${d}"
 done
 if (( HAS_ROOT == 0 )) && command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
@@ -319,9 +437,24 @@ else
   refuse_escape "$ROOT_BASE" "${ROOT}/etc/machine-id"
 fi
 if (( SEAL_ERRORS > 0 )); then
-  echo "Error: omarchy-cloud-seal refused $SEAL_ERRORS path(s) escaping confinement; image is NOT cleanly sealed." >&2
+  echo "Error: omarchy-cloud-seal encountered $SEAL_ERRORS error(s) (escaping confinement or failed credential scrub); image is NOT cleanly sealed." >&2
   exit 1
 fi
+
+# 8. Clear freed disk blocks (fstrim with zero-fill fallback) so deleted
+# credentials cannot persist in unallocated blocks of raw/cloud snapshots.
+if (( HAS_ROOT == 0 )); then
+  clear_free_space "/" || { echo "Error: freed disk blocks could not be cleared on /; image is NOT cleanly sealed." >&2; exit 1; }
+  if mountpoint -q /boot 2>/dev/null; then
+    clear_free_space "/boot" || { echo "Error: freed disk blocks could not be cleared on /boot; image is NOT cleanly sealed." >&2; exit 1; }
+  fi
+elif mountpoint -q "$ROOT" 2>/dev/null; then
+  clear_free_space "$ROOT" || { echo "Error: freed disk blocks could not be cleared on $ROOT; image is NOT cleanly sealed." >&2; exit 1; }
+  if mountpoint -q "${ROOT}/boot" 2>/dev/null; then
+    clear_free_space "${ROOT}/boot" || { echo "Error: freed disk blocks could not be cleared on ${ROOT}/boot; image is NOT cleanly sealed." >&2; exit 1; }
+  fi
+fi
+
 if (( ${#retained_users[@]} > 0 )); then
   echo "Note: retained user(s) (${retained_users[*]}): known credential stores were scrubbed; review any custom files before sharing." >&2
 fi

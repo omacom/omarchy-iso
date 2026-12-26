@@ -70,6 +70,15 @@ assert_pinned_run() {
   [[ $(cat "$TEST_GIT_LOG") == "submodule update --init --recursive --jobs=8" ]] || fail "submodule setup changed"
 }
 
+assert_rootful_podman() {
+  [[ $(<"$TEST_ENGINE_LOG") == podman ]] || fail "wrong Podman engine"
+  if (( EUID == 0 )); then
+    [[ ! -s $TEST_SUDO_LOG ]] || fail "root must be able to use Podman without sudo"
+  else
+    [[ $(<"$TEST_SUDO_LOG") == "podman run"* ]] || fail "builder selected rootless storage"
+  fi
+}
+
 run_builder || fail "warm builder launch failed"
 assert_pinned_run
 if grep -qxF -- '--pull=always' "$TEST_RUN_LOG"; then fail "warm build pulled unconditionally"; fi
@@ -82,8 +91,8 @@ grep -qxF -- '--pull=always' "$TEST_RUN_LOG" || fail "cold build lost pull behav
 [[ -f $TEST_RELEASE/omarchy-test-x86_64-quattro.iso ]] || fail "cold build did not finish"
 printf 'ok - cold build refreshes pinned image\n'
 
-[[ $(cat "$TEST_SUDO_LOG") == podman\ run* ]] || fail "the pinned image must run under rootful Podman"
-printf 'ok - builder uses sudo Podman with the pinned image\n'
+assert_rootful_podman
+printf 'ok - builder uses rootful Podman with the pinned image\n'
 
 if TEST_RUN_FAIL=1 run_builder; then fail "failed warm Podman launch returned success"; fi
 assert_pinned_run
@@ -107,7 +116,7 @@ printf 'ok - --quattro builds from the quattro ref\n'
 ln -s podman "$work/stubs/docker"
 TEST_CLIENT=podman run_builder || fail "podman-docker launch failed"
 assert_pinned_run
-[[ $(cat "$TEST_SUDO_LOG") == podman\ run* ]] || fail "podman-docker used rootless storage"
+assert_rootful_podman
 
 run_builder || fail "Docker launch failed"
 assert_pinned_run

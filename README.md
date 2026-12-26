@@ -70,7 +70,7 @@ The builder image is pinned by digest in `bin/omarchy-iso-make`; update it throu
 
 Run `./bin/omarchy-iso-make` to build into `./release`. By default it installs `omarchy` and `omarchy-settings` from the stable mirror. Pass `--edge` (or `--dev`) for `omarchy-dev` and `omarchy-settings-dev` tracking `quattro` from the edge mirror, `--rc` for the release-candidate channel, or `--fast` for minimal zstd compression (`-fast-<ref>.iso`, never selected by `omarchy-iso-release`).
 
-Local builds use Docker (with sudo if the socket requires it), or `sudo podman` when Docker is absent or provided by `podman-docker`. OEM builds also use Python to assemble the OEM bundle. CI uses `builder/run-ci.sh`: the runner's existing privileged Docker facility exposes the loop devices needed to create the btrfs image, and a disposable bootstrap installs Podman to run the same ISO entrypoint. Container configuration and VFS storage belong to that disposable build environment, and output ownership returns to the runner user.
+Local builds use Docker (with sudo if the socket requires it), or rootful Podman when Docker is absent or provided by `podman-docker`. The builder runs Podman directly as root and uses `sudo podman` otherwise. OEM builds also use Python to assemble the OEM bundle. CI uses `builder/run-ci.sh`: the runner's existing privileged Docker facility exposes the loop devices needed to create the btrfs image, and a disposable bootstrap installs Podman to run the same ISO entrypoint. Container configuration and VFS storage belong to that disposable build environment, and output ownership returns to the runner user.
 
 For local development, build the ISO from sibling checkouts:
 

@@ -415,7 +415,11 @@ if command -v docker >/dev/null && [[ $(docker --version) != *[Pp]odman* ]]; the
   engine=(docker)
   docker version &>/dev/null || engine=(sudo docker)
 elif command -v podman >/dev/null; then
-  engine=(sudo podman)
+  if (( EUID == 0 )); then
+    engine=(podman)
+  else
+    engine=(sudo podman)
+  fi
 else
   echo "Error: install Docker or Podman to build the ISO" >&2
   exit 1

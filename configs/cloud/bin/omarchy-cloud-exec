@@ -41,9 +41,14 @@ export OMARCHY_CLOUD_OUTPUT="${OMARCHY_CLOUD_OUTPUT:-Virtual-1}"
 # lock out passwordless Cloud users.
 state_dir="${XDG_STATE_HOME:-${HOME:-}/.local/state}/omarchy"
 cloud_tiny=1
-if [[ -f "$OMARCHY_PATH/default/hypr/cloud.lua" ]] &&
-   { [[ ${OMARCHY_TINY:-} == "0" ]] || [[ ${OMARCHY_TINY:-} != "1" && -n ${HOME:-} && -f "$state_dir/cloud-full" ]]; }; then
-  cloud_tiny=0
+if [[ -f "$OMARCHY_PATH/default/hypr/cloud.lua" ]]; then
+  if [[ -n ${HOME:-} && -f "$state_dir/cloud-full" ]]; then
+    cloud_tiny=0
+  elif [[ -n ${HOME:-} && -f "$state_dir/tiny" ]]; then
+    cloud_tiny=1
+  elif [[ ${OMARCHY_TINY:-} == "0" ]]; then
+    cloud_tiny=0
+  fi
 fi
 if (( cloud_tiny == 1 )); then
   export OMARCHY_TINY=1

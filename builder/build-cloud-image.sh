@@ -526,6 +526,8 @@ for stamp in "$mount_root/etc/.updated" "$mount_root/var/.updated"; do
   touch -r "$mount_root/usr" "$stamp"
 done
 
+omarchy_pkg=$(pacman --root "$mount_root" -Q omarchy-dev 2>/dev/null || pacman --root "$mount_root" -Q omarchy 2>/dev/null || true)
+
 fstrim -v "$mount_root" 2>/dev/null || true
 fstrim -v "$mount_root/boot" 2>/dev/null || true
 sync
@@ -559,6 +561,7 @@ printf '%s  %s\n' "$image_sha" "$image_filename" >"${out_image}.sha256"
   printf 'channel=%s\nref=%s\narch=%s\nversion=%s\nkernel=%s\nkernel_version=%s\nfilesystem=%s\ndisk_size=%s\nsource_date_epoch=%s\nsha256=%s\n' \
     "$OMARCHY_MIRROR" "$OMARCHY_CLOUD_REF" "$OMARCHY_ARCH" "$OMARCHY_CLOUD_VERSION" \
     "$image_pkgbase" "$image_kver" "$OMARCHY_CLOUD_FS" "$OMARCHY_CLOUD_DISK_SIZE" "$SOURCE_DATE_EPOCH" "$image_sha"
+  [[ -n ${omarchy_pkg:-} ]] && printf 'omarchy_package=%s\n' "$omarchy_pkg"
   cat "$db_hashes_file"
 } >"${out_image}.buildinfo"
 

@@ -114,12 +114,13 @@ check "sshdgenkeys.service masked" test "$(readlink "$WORK/mnt/etc/systemd/syste
 check "seatd.service drop-in grants ReadWritePaths=/run" grep -qx 'ReadWritePaths=/run' "$WORK/mnt/etc/systemd/system/seatd.service.d/10-omarchy-cloud.conf"
 check "zz-omarchy-cloud.conf present and uses plain module names without '?' suffixes" bash -c '[[ -f "$1/etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf" ]] && ! grep -Eq "^[^#]*\?" "$1/etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf"' _ "$WORK/mnt"
 check "omarchy-cloud-headless drop-in gates startup on cloud-headless marker" grep -qx 'ConditionPathExists=%h/.local/state/omarchy/cloud-headless' "$WORK/mnt/etc/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
+check "fallback DHCP networkd unit present" test -f "$WORK/mnt/etc/systemd/network/20-omarchy-cloud-dhcp.network"
 check "/etc/skel foot.ini, keyring, and Virtual-1 monitors.lua seeded" \
   bash -c '[[ -s "$1/etc/skel/.local/state/omarchy/current/theme/foot.ini" && -s "$1/etc/skel/.local/share/keyrings/Default_keyring.keyring" ]] && grep -q "Virtual-1" "$1/etc/skel/.config/hypr/monitors.lua"' _ "$WORK/mnt"
 check "omarchy-cloud-headless.service enabled for default.target" test -L "$WORK/mnt/etc/systemd/user/default.target.wants/omarchy-cloud-headless.service"
 
 for unit in seatd.service systemd-networkd.service sshd.service tailscaled.service \
-  omarchy-cloud-network-fallback.service omarchy-cloud-setup.service omarchy-provision-hardware.service \
+  omarchy-cloud-setup.service omarchy-provision-hardware.service \
   cloud-init-local.service cloud-config.service cloud-final.service; do
   check "systemd unit enabled: $unit" test -n "$(find "$WORK/mnt/etc/systemd/system" -name "$unit" -type l -print -quit 2>/dev/null)"
 done

@@ -328,7 +328,7 @@ install_cfg 0644 cloud.cfg.d/99-omarchy.cfg                                     
 install_cfg 0644 mkinitcpio/zz-omarchy-cloud.conf                                  etc/mkinitcpio.conf.d/zz-omarchy-cloud.conf
 install_cfg 0644 modules-load.d/vkms.conf                                          etc/modules-load.d/vkms.conf
 install_cfg 0644 udev/70-omarchy-vkms.rules                                        etc/udev/rules.d/70-omarchy-vkms.rules
-install_cfg 0644 udev/75-omarchy-cloud-network-fallback.rules                      etc/udev/rules.d/75-omarchy-cloud-network-fallback.rules
+install_cfg 0644 network/20-omarchy-cloud-dhcp.network                             etc/systemd/network/20-omarchy-cloud-dhcp.network
 install_cfg 0644 logind.conf.d/90-omarchy-cloud.conf                               etc/systemd/logind.conf.d/90-omarchy-cloud.conf
 install_cfg 0644 sysctl.d/90-omarchy-cloud.conf                                    etc/sysctl.d/90-omarchy-cloud.conf
 install_cfg 0644 ssh/50-omarchy-cloud.conf                                         etc/ssh/sshd_config.d/50-omarchy-cloud.conf
@@ -338,9 +338,7 @@ install_cfg 0644 profile.d/omarchy-cloud-path.sh                                
 install_cfg 0644 environment.d/50-omarchy-cloud.conf                               etc/environment.d/50-omarchy-cloud.conf
 install_cfg 0755 bin/omarchy-cloud-exec                                            usr/local/bin/omarchy-cloud-exec
 install_cfg 0755 bin/omarchy-cloud-setup                                           usr/local/bin/omarchy-cloud-setup
-install_cfg 0755 bin/omarchy-cloud-network-fallback                                usr/local/bin/omarchy-cloud-network-fallback
 install_cfg 0755 bin/omarchy-cloud-boot-guard                                      usr/local/bin/omarchy-cloud-boot-guard
-install_cfg 0644 systemd/omarchy-cloud-network-fallback.service                    etc/systemd/system/omarchy-cloud-network-fallback.service
 install_cfg 0644 systemd/omarchy-cloud-setup.service                               etc/systemd/system/omarchy-cloud-setup.service
 install_cfg 0644 systemd/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf etc/systemd/system/omarchy-provision-hardware.service.d/10-omarchy-cloud.conf
 install_cfg 0644 systemd/cloud-config.service.d/10-omarchy-cloud.conf              etc/systemd/system/cloud-config.service.d/10-omarchy-cloud.conf
@@ -413,7 +411,7 @@ enable_required() { unit_exists "$1" || die "mandatory systemd unit missing: $1"
 
 for unit in seatd.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
   sshd.service tailscaled.service qemu-guest-agent.service docker.socket systemd-oomd.service \
-  omarchy-cloud-network-fallback.service omarchy-cloud-setup.service omarchy-provision-hardware.service \
+  omarchy-cloud-setup.service omarchy-provision-hardware.service \
   cloud-init-local.service cloud-config.service cloud-final.service; do
   enable_required "$unit"
 done

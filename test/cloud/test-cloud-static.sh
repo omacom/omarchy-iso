@@ -51,7 +51,6 @@ CLOUD_SCRIPTS=(
   "$REPO_ROOT/builder/build-cloud-image.sh"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-setup"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-exec"
-  "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-network-fallback"
   "$REPO_ROOT/configs/cloud/bin/omarchy-cloud-boot-guard"
   "$REPO_ROOT/configs/cloud/hooks/10-omarchy-cloud-boot-guard"
   "$REPO_ROOT/configs/cloud/profile.d/omarchy-cloud-path.sh"
@@ -119,7 +118,8 @@ assert_grep "builder installs seatd ReadWritePaths=/run drop-in" 'systemd/seatd\
 assert_grep "cloud-headless drop-in pins AQ_DRM_DEVICES=/dev/dri/vkms" 'Environment=AQ_DRM_DEVICES=/dev/dri/vkms' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 assert_grep "cloud-headless drop-in gates startup on single-owner cloud-headless marker" '^ConditionPathExists=%h/\.local/state/omarchy/cloud-headless$' "$CLOUD_CFG/systemd/user/omarchy-cloud-headless.service.d/10-omarchy-cloud.conf"
 assert_not_grep "zz-omarchy-cloud.conf omits '?' module suffixes that leak into initramfs MODULES.conf" '^[^#]*\?' "$CLOUD_CFG/mkinitcpio/zz-omarchy-cloud.conf"
-assert_grep "network-fallback releases lock and checks active networkd before reloading" 'systemctl is-active --quiet systemd-networkd\.service' "$CLOUD_CFG/bin/omarchy-cloud-network-fallback"
+assert_grep "fallback DHCP networkd unit matches non-virtual Ethernet with higher RouteMetric" '^Kind=!\*$' "$CLOUD_CFG/network/20-omarchy-cloud-dhcp.network"
+assert_grep "fallback DHCP networkd unit sets higher RouteMetric=2048 so cloud-init routes win" '^RouteMetric=2048$' "$CLOUD_CFG/network/20-omarchy-cloud-dhcp.network"
 assert_grep "omarchy-cloud-setup drops privileges via runuser on live home provisioning" 'runuser -u "[$]username" -- /bin/bash "[$]SCRIPT_SELF" --provision-user' "$CLOUD_CFG/bin/omarchy-cloud-setup"
 if jq -e '.files[] | select(.path == "docs/cloud-images.md")' "$REPO_ROOT/.greptile/files.json" >/dev/null 2>&1; then
   pass ".greptile/files.json indexes docs/cloud-images.md"
@@ -128,7 +128,7 @@ else
 fi
 
 if command -v udevadm >/dev/null 2>&1; then
-  if udevadm verify "$CLOUD_CFG/udev/70-omarchy-vkms.rules" "$CLOUD_CFG/udev/75-omarchy-cloud-network-fallback.rules" >/dev/null 2>&1; then
+  if udevadm verify "$CLOUD_CFG/udev/70-omarchy-vkms.rules" >/dev/null 2>&1; then
     pass "udevadm verify passes on cloud udev rules"
   else
     fail "udevadm verify failed on cloud udev rules"
@@ -243,30 +243,7 @@ else
   fail "omarchy-cloud-exec legacy fallback failed (env=$legacy_env)"
 fi
 
-# 3c. omarchy-cloud-network-fallback (primary NIC scoping, concurrent hotplug, cloud-init yield)
-NET_ROOT="$WORK_DIR/net-root" SYS_NET="$WORK_DIR/sys-net"
-mkdir -p "$NET_ROOT/etc/systemd/network" "$NET_ROOT/run/systemd/network" "$SYS_NET/ens5/device" "$SYS_NET/ens6/device"
-printf '1\n' >"$SYS_NET/ens5/type"; printf '2\n' >"$SYS_NET/ens5/ifindex"
-printf '1\n' >"$SYS_NET/ens6/type"; printf '3\n' >"$SYS_NET/ens6/ifindex"
-OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$SYS_NET" "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens6 &
-hp1=$!
-OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$SYS_NET" "$CLOUD_CFG/bin/omarchy-cloud-network-fallback" --hotplug-interface ens5 &
-hp2=$!
-wait "$hp1" && wait "$hp2"
-if grep -qx 'Name=ens5' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" && ! grep -q 'ens6' "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network"; then
-  pass "omarchy-cloud-network-fallback scopes DHCP fallback to primary NIC (ens5) under concurrent hotplug"
-else
-  fail "omarchy-cloud-network-fallback failed primary NIC scoping"
-fi
-printf '[Match]\nName=ens5\n' >"$NET_ROOT/etc/systemd/network/10-cloud-init-ens5.network"
-OMARCHY_CLOUD_ROOT="$NET_ROOT" OMARCHY_CLOUD_SYS_NET="$SYS_NET" "$CLOUD_CFG/bin/omarchy-cloud-network-fallback"
-if [[ ! -e "$NET_ROOT/run/systemd/network/20-cloud-dhcp.network" ]]; then
-  pass "omarchy-cloud-network-fallback yields to 10-cloud-init-*.network"
-else
-  fail "fallback remained"
-fi
-
-# 3d. omarchy-cloud-boot-guard (NoExtract + Virtual-1 monitors.lua preservation)
+# 3c. omarchy-cloud-boot-guard (NoExtract + Virtual-1 monitors.lua preservation)
 GUARD_ROOT="$WORK_DIR/guard-root"
 mkdir -p "$GUARD_ROOT/etc/pacman.d/hooks" "$GUARD_ROOT/etc/skel/.config/hypr" "$GUARD_ROOT/usr/lib/snapper/plugins" "$GUARD_ROOT/var/lib/omarchy/image"
 printf 'profile=cloud\n' >"$GUARD_ROOT/var/lib/omarchy/image/target.booted"

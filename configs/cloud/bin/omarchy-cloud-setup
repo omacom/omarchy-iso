@@ -1,88 +1,31 @@
 #!/bin/bash
 # Idempotently configure Omarchy Cloud, DRM/seat groups, Virtual-1 monitor defaults,
 # real headless theme initialization, unlocked passwordless keyring, systemd linger,
-# and user@<uid>.service for all human cloud-init users (default 'omarchy' or custom).
+# and user@<uid>.service for human cloud-init users (default 'omarchy' or custom).
 
 set -euo pipefail
 
 SCRIPT_SELF=$(realpath -- "${BASH_SOURCE[0]}")
 
-no_symlink_under() {
-  local base="$1" target="$2" cur="$1" rel part
-  [[ ! -L $base ]] || return 1
-  rel="${target#"$base"}"; rel="${rel#/}"
-  local -a parts=()
-  IFS='/' read -r -a parts <<<"$rel"
-  for part in "${parts[@]}"; do
-    [[ -n $part ]] || continue
-    cur="$cur/$part"
-    [[ ! -L $cur ]] || return 1
-  done
-}
-
-ensure_user_dir() {
-  local base="$1" target="$2" cur="$1" rel part
-  no_symlink_under "$base" "$target" || return 1
-  rel="${target#"$base"}"; rel="${rel#/}"
-  local -a parts=()
-  IFS='/' read -r -a parts <<<"$rel"
-  for part in "${parts[@]}"; do
-    [[ -n $part ]] || continue
-    cur="$cur/$part"
-    [[ -d $cur ]] || install -d -m 0755 "$cur"
-  done
-}
-
-seed_file() {
-  local src="$1" dst="$2" mode="$3" home="$4"
-  [[ -f $src && ! -e $dst && ! -L $dst ]] || return 0
-  no_symlink_under "$home" "$dst" || return 0
-  ensure_user_dir "$home" "$(dirname -- "$dst")" || return 0
-  install -m "$mode" "$src" "$dst"
-}
-
-seed_dir_merge() {
-  local src="$1" dst="$2" home="$3" entry target
-  [[ -d $src ]] || return 0
-  no_symlink_under "$home" "$dst" || return 0
-  if [[ ! -e $dst && ! -L $dst ]]; then
-    ensure_user_dir "$home" "$(dirname -- "$dst")" || return 0
-    cp -RP --no-preserve=ownership "$src" "$dst"
-    return 0
-  fi
-  [[ -d $dst && ! -L $dst ]] || return 0
-  while IFS= read -r -d '' entry; do
-    target="$dst/${entry##*/}"
-    if [[ -d $entry && ! -L $entry ]]; then
-      seed_dir_merge "$entry" "$target" "$home"
-    elif [[ ! -e $target && ! -L $target ]]; then
-      cp -RP --no-preserve=ownership "$entry" "$target"
-    fi
-  done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
-}
-
 provision_user_home() {
   local target_home="$1" uid="$2" skel_dir="$3" theme_dir="$4" do_theme_init="$5" is_headless_owner="$6"
-  local rc entry mon kr_dir kr_file kr_def default_theme rt_dir rt_tmp
+  local rc mon kr_dir kr_file kr_def default_theme rt_dir rt_tmp
 
-  # 2. Seed missing shell & Cloud configs from /etc/skel without clobbering user files.
+  # 1. Seed missing shell & Cloud configs from /etc/skel without overwriting user files/symlinks.
   for rc in .bashrc .bash_profile .bash_logout; do
-    seed_file "$skel_dir/$rc" "$target_home/$rc" 0644 "$target_home"
+    if [[ -f "$skel_dir/$rc" && ! -e "$target_home/$rc" && ! -L "$target_home/$rc" ]]; then
+      install -m 0644 "$skel_dir/$rc" "$target_home/$rc"
+    fi
   done
-  if [[ -d "$skel_dir/.config" ]] && no_symlink_under "$target_home" "$target_home/.config"; then
-    for entry in "$skel_dir/.config"/*; do
-      [[ -e $entry ]] || continue
-      if [[ -d $entry ]]; then
-        seed_dir_merge "$entry" "$target_home/.config/${entry##*/}" "$target_home"
-      elif [[ -f $entry ]]; then
-        seed_file "$entry" "$target_home/.config/${entry##*/}" 0644 "$target_home"
-      fi
-    done
+  if [[ -d "$skel_dir/.config" && ! -L "$target_home/.config" ]]; then
+    mkdir -p "$target_home/.config"
+    cp -RP --no-preserve=ownership --update=none "$skel_dir/.config/." "$target_home/.config/"
   fi
 
-  # Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
+  # 2. Ensure vkms Virtual-1 1920x1080@60 scale=1 + GDK_SCALE=1 default.
   mon="$target_home/.config/hypr/monitors.lua"
-  if no_symlink_under "$target_home" "$mon" && [[ -f $mon ]] && ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mon"; then
+  if [[ ! -L "$target_home/.config" && ! -L "$target_home/.config/hypr" && -f $mon && ! -L $mon ]] &&
+     ! grep -Eq '^[[:space:]]*hl\.monitor\([^)]*"Virtual-1"' "$mon"; then
     cat >>"$mon" <<'MONITORS'
 
 -- Omarchy Cloud default for vkms virtual display (gliff --headless auto-resizes to client)
@@ -94,10 +37,12 @@ MONITORS
   fi
 
   # 3. Arm Cloud state marker (and single-owner headless display marker when selected).
-  if no_symlink_under "$target_home" "$target_home/.local/state/omarchy/cloud"; then
-    ensure_user_dir "$target_home" "$target_home/.local/state/omarchy"
-    [[ -e $target_home/.local/state/omarchy/cloud ]] || install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud"
-    if (( is_headless_owner == 1 )) && [[ ! -e $target_home/.local/state/omarchy/cloud-headless && ! -L $target_home/.local/state/omarchy/cloud-headless ]]; then
+  if [[ ! -L "$target_home/.local" && ! -L "$target_home/.local/state" && ! -L "$target_home/.local/state/omarchy" ]]; then
+    mkdir -p "$target_home/.local/state/omarchy"
+    [[ -e "$target_home/.local/state/omarchy/cloud" || -L "$target_home/.local/state/omarchy/cloud" ]] ||
+      install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud"
+    if (( is_headless_owner == 1 )) &&
+       [[ ! -e "$target_home/.local/state/omarchy/cloud-headless" && ! -L "$target_home/.local/state/omarchy/cloud-headless" ]]; then
       install -m 0644 /dev/null "$target_home/.local/state/omarchy/cloud-headless"
       printf 'headless_armed=1\n'
     fi
@@ -131,21 +76,25 @@ MONITORS
     if [[ -n $rt_tmp ]]; then rm -rf "$rt_tmp"; fi
     if [[ -s "$target_home/.local/state/omarchy/current/theme.name" ]]; then printf 'theme_initialized=1\n'; fi
   fi
-  seed_file "$skel_dir/.local/state/omarchy/current/theme/foot.ini" \
-    "$target_home/.local/state/omarchy/current/theme/foot.ini" 0644 "$target_home"
-  if no_symlink_under "$target_home" "$target_home/.config/omarchy/current" &&
-     [[ ! -e $target_home/.config/omarchy/current/theme && ! -L $target_home/.config/omarchy/current/theme && -d "$theme_dir" ]]; then
-    ensure_user_dir "$target_home" "$target_home/.config/omarchy/current"
+  if [[ ! -L "$target_home/.local" && ! -L "$target_home/.local/state" && -f "$skel_dir/.local/state/omarchy/current/theme/foot.ini" &&
+        ! -e "$target_home/.local/state/omarchy/current/theme/foot.ini" && ! -L "$target_home/.local/state/omarchy/current/theme/foot.ini" ]]; then
+    mkdir -p "$target_home/.local/state/omarchy/current/theme"
+    install -m 0644 "$skel_dir/.local/state/omarchy/current/theme/foot.ini" \
+      "$target_home/.local/state/omarchy/current/theme/foot.ini"
+  fi
+  if [[ ! -L "$target_home/.config" && ! -L "$target_home/.config/omarchy" && ! -L "$target_home/.config/omarchy/current" &&
+        ! -e "$target_home/.config/omarchy/current/theme" && ! -L "$target_home/.config/omarchy/current/theme" && -d "$theme_dir" ]]; then
+    mkdir -p "$target_home/.config/omarchy/current"
     ln -sfn "/usr/share/omarchy/themes/tokyo-night" "$target_home/.config/omarchy/current/theme"
   fi
 
   # 5. Seed unlocked passwordless GNOME keyring (preserving any existing keyring file).
-  if no_symlink_under "$target_home" "$target_home/.local/share/keyrings"; then
+  if [[ ! -L "$target_home/.local" && ! -L "$target_home/.local/share" && ! -L "$target_home/.local/share/keyrings" ]]; then
     kr_dir="$target_home/.local/share/keyrings"
     kr_file="$kr_dir/Default_keyring.keyring"
     kr_def="$kr_dir/default"
     if [[ ( ! -e $kr_file && ! -L $kr_file ) || ( ! -e $kr_def && ! -L $kr_def ) ]]; then
-      ensure_user_dir "$target_home" "$target_home/.local/share"
+      mkdir -p "$target_home/.local/share"
       install -d -m 0700 "$kr_dir"
       if [[ ! -e $kr_file && ! -L $kr_file ]]; then
         (umask 0077; printf '[keyring]\ndisplay-name=Default keyring\nctime=%s\nmtime=0\nlock-on-idle=false\nlock-after=false\n' "$(date +%s)" >"$kr_file")
@@ -225,8 +174,7 @@ for entry in "${eligible_users[@]+"${eligible_users[@]}"}"; do
     done
   fi
 
-  # 2-5. Provision user home: on live systems drop privileges to $username via runuser
-  # so symlink races inside user-owned directories can never affect protected system files.
+  # 2-5. Provision user home: on live systems drop privileges to $username via runuser.
   prov_out=""
   if [[ -z $ROOT ]]; then
     if prov_out=$(runuser -u "$username" -- /bin/bash "$SCRIPT_SELF" --provision-user \

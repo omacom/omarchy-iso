@@ -1321,12 +1321,12 @@ disk_form() {
   # Don't offer the install media as an option (Arch ISO mounts it here)
   local boot_mount
   local exclude_disk=""
-  # The PXE NFS entry mounts a server export. Only local media need a
-  # parent disk, and guessing when that lookup fails risks selecting it.
+  # PXE NFS mounts a server export and PXE HTTP mounts a tmpfs. Only local
+  # media need a parent disk, and guessing when that lookup fails risks selecting it.
   boot_mount=$(findmnt -nro FSTYPE,SOURCE --nofsroot --mountpoint /run/archiso/bootmnt 2>/dev/null || true)
   case "$boot_mount" in
     *$'\n'*) abort "$(t disk.none)" ;;
-    "" | "nfs "* | "nfs4 "*) ;;
+    "" | "nfs "* | "nfs4 "* | "tmpfs "*) ;;
     *) exclude_disk=$(get_root_disk "${boot_mount#* }") || abort "$(t disk.none)" ;;
   esac
 

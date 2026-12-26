@@ -171,9 +171,11 @@ check "loop backed by device-mapper excludes the USB disk" "/dev/nvme0n1 true" "
 check "multi-disk device-mapper stops selection" "disk.none" "$(media_choice /dev/mapper/raid '')"
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
-for fs in nfs nfs4; do
+for fs in nfs nfs4 tmpfs; do
+  src=server:/run/archiso/bootmnt
+  [[ $fs == tmpfs ]] && src=httpspace
   check "$fs boot has no local disk to exclude" "/dev/nvme0n1 true" \
-    "$(media_choice server:/run/archiso/bootmnt '' "$fs")"
+    "$(media_choice "$src" '' "$fs")"
 done
 check "an unknown local source still stops selection" "disk.none" "$(media_choice /dev/missing '')"
 check "multiple mounts cannot hide a local source" "disk.none" \

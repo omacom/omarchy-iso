@@ -138,7 +138,29 @@ check_firmware_boot() {
   fi
 }
 
+check_dell_xps_16() {
+  local install_log="$BASE_DIR/omarchy-install.log" missing_pkgs tuning
+  if [[ ! -s $install_log ]]; then
+    install_log="$RUN_DIR/omarchy-install.log"
+    ssh_sudo "cat /var/log/omarchy-install.log" >"$install_log" 2>/dev/null || true
+  fi
+
+  check "intel-ptl-ipu7 hardware layer was extracted during install" \
+    grep -aqE 'extracting layer \(.* from omarchy-layer\.intel-ptl-ipu7\.tar\.zst\)' "$install_log"
+
+  missing_pkgs=$(ssh_guest 'for p in intel-ipu7-camera lsp-plugins-lv2 linux-omarchy-xpadneo xpadneo sof-firmware intel-lpmd thermald; do pacman -Qq "$p" >/dev/null 2>&1 || echo "$p"; done' 2>/dev/null || echo "ssh-failed")
+  check "Dell XPS 16 packages are installed${missing_pkgs:+ (missing: ${missing_pkgs//$'\n'/ })}" \
+    test -z "$missing_pkgs"
+
+  tuning=$(ssh_guest 'OMARCHY_PATH=/usr/share/omarchy omarchy-audio-tuning match' 2>/dev/null | tr -d '\r\n' || true)
+  check "omarchy-audio-tuning match selects dell-xps-2026 (got: ${tuning:-nothing})" \
+    test "$(basename "${tuning:-}")" = dell-xps-2026
+}
+
 check_firmware_boot
+if [[ $VARIANT == dell-xps-16 && $RELEASE_ISO != true ]]; then
+  check_dell_xps_16
+fi
 capture_console "success-boot"
 
 stop_vm

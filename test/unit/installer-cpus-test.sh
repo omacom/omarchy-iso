@@ -2,7 +2,8 @@
 #
 # omarchy-installer-cpus names the performance cores of a hybrid CPU with at
 # least four of them, and nothing on any other machine, and omarchy-iso-install
-# moves itself there before it starts the installer.
+# moves itself there before it starts the installer. Also check the wrapper's
+# inherited umask before it hands control to the installer.
 
 set -euo pipefail
 
@@ -65,7 +66,10 @@ done
 wrapper="$ROOT/configs/airootfs/usr/local/bin/omarchy-iso-install"
 mkdir -p "$work/bin"
 sed '$d' "$wrapper" | sed '/^cd \/usr\/share\/omarchy-iso$/d' >"$work/wrapper"
-echo 'echo "pinned=$(cat "$STATE") all=${OMARCHY_INSTALLER_ALL_CPUS:-}"' >>"$work/wrapper"
+cat >>"$work/wrapper" <<'STUB'
+umask >"$STATE.mask"
+echo "pinned=$(cat "$STATE") all=${OMARCHY_INSTALLER_ALL_CPUS:-}"
+STUB
 cat >"$work/bin/taskset" <<'STUB'
 #!/bin/bash
 # taskset -pc PID prints the affinity; taskset -pc LIST PID sets it, within $CPUSET.
@@ -82,14 +86,28 @@ echo "$PCORES"
 STUB
 cat >"$work/bin/cat" <<'STUB'
 #!/bin/bash
-if [[ $1 == /sys/devices/system/cpu/online ]]; then echo "$ONLINE"; else exec /usr/bin/cat "$@"; fi
+if [[ $1 == /sys/devices/system/cpu/online ]]; then echo "$ONLINE"; else exec /bin/cat "$@"; fi
 STUB
 chmod +x "$work/bin"/*
-wrap() { # start-affinity
+wrap() ( # start-affinity [inherited umask]
+  umask "${2:-0022}"
   echo "$1" >"$work/state"
   PATH="$work/bin:$PATH" STATE="$work/state" ONLINE=0-15 PCORES="${PCORES-0-3}" CPUSET="${CPUSET:-}" \
     REFUSE="${REFUSE:-}" bash "$work/wrapper"
-}
+)
+
+# Check the same wrapper with a restrictive service umask.
+for mask in 0077 0027 0001 0004; do
+  status=0
+  output=$(PCORES='' wrap 0-15 "$mask" 2>&1) || status=$?
+  [[ $status == 2 && $output == *"umask $mask"* && $output == *"umask 0022"* && $output != *pinned=* ]] ||
+    fail "umask $mask must stop before install and explain how to retry" "$output"
+done
+
+for mask in 0022 0002; do
+  wrap 0-15 "$mask" >/dev/null
+  [[ $(<"$work/state.mask") == "$mask" ]] || fail "the installer must inherit umask $mask unchanged"
+done
 
 [[ $(wrap 0-15) == "pinned=0-3 all=0-15" ]] || fail "the installer moves to the P-cores and hands on the CPUs it had" "$(wrap 0-15)"
 [[ $(PCORES='' wrap 0-15) == "pinned=0-15 all=" ]] || fail "a machine the helper names no cores for is left alone" "$(PCORES='' wrap 0-15)"

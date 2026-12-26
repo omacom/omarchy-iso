@@ -21,6 +21,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The installer creates /home and /etc/omarchy/input-method as root.
+# A service umask can deny the new user directory search or file read
+# access. Check those bits before partitioning.
+mask=$(umask)
+if (( 8#$mask & 0005 )); then
+  echo "User setup blocked by umask $mask." >&2
+  echo "Restart the installer with umask 0022." >&2
+  exit 2
+fi
+
 # On a hybrid CPU, run the installer and everything it starts on the
 # performance cores (omarchy-installer-cpus says which, and why). Not when
 # something already narrowed where this may run, and only if the move gives it

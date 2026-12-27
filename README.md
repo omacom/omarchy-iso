@@ -174,7 +174,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 ## Releasing and publishing
 
-- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
+- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync` and `omarchy.db`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
 - **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig`, `.sha256`, and optional `.buildinfo` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
@@ -218,7 +218,7 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [USB boot](docs/usb-boot.md) — the ISO's partition layout, which firmware offers a fixed-disk stick, and what to do when a stick doesn't boot.
 - [VM images](docs/vm-images.md) — booting nightly and release `.qcow2` images with QEMU, `vm-boot`, or libvirt, and injecting SSH keys via SMBIOS credentials.
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
-- [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
+- [OEM ISO](docs/oem.md) — factory installation media, and the OEM's license agreement.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
 - [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.
 - [Radxa Orion O6 / O6N](docs/radxa.md) — CIX Sky1 `--cix` image builds on `linux-omarchy-cix`, firmware/BIOS settings, and serial debug notes.

@@ -55,7 +55,7 @@ USB-readiness contract.
 
 USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go is the exception: its USB-C ports belong to its embedded controller.) The hook decides whether they reach the live system:
 
-- **Glymur:** the hook attaches to the SOCCP that UEFI already runs, without firmware files, so every Glymur board gets notifications.
+- **Glymur:** the hook attaches to the SOCCP that UEFI already runs, without firmware files, but Type-C registration still depends on the connector drivers.
 - **Early start:** an X1/SC8280XP board gets them when every file its ADSP node names in `firmware-name` is in the Qualcomm live initramfs; the hook then starts the ADSP before the disk search. That initramfs carries linux-firmware's ADSP images (the live root itself drops its qcom firmware) but none of the per-laptop firmware packages, so today that is the ThinkPad X13s and T14s Gen 6, the XPS 13 9345, the Yoga Slim 7x (X1E), and Qualcomm's X1 CRDs, X1E QCP and Hamoa IoT EVK. The build log names each missing file as `Qualcomm device-tree firmware unavailable`.
 - **Legacy path:** every other X1/SC8280XP board (and any medium-only firmware board booted in Ventoy normal mode) leaves the DSP driver blacklisted, so no notification comes for the whole live session.
 
@@ -72,6 +72,14 @@ sudo grep -ao -e parade,ps8830 -e gpio-sbu-mux /sys/firmware/fdt | sort | uniq -
 ```
 
 The live entry boots with `copytoram=n`: the live root pages in from the stick and the installer streams the root image from it, so a stick at USB 2 slows the whole session and the install. A USB-A port is not a Type-C port, so booting from one, on a laptop that has it, avoids all of this.
+
+On kernels that split the Qualcomm host driver from `thunderbolt`, the Qualcomm
+live hook includes `thunderbolt_qcom` for the `qcom,glymur-usb4` nodes. These
+register Type-C switches before requesting router firmware. A missing router
+firmware file can leave USB4 tunnels unavailable even with a working switch.
+The hook relies on udev to match the router. If bundling the driver introduces
+`msm`, a live-initramfs-only blacklist suppresses its own aliases on other
+machines while allowing it to load as a router dependency.
 
 Where notifications run (Glymur and the early start), the live initramfs needs a driver for every switch a USB-C connector reaches, because UCSI's port registration and `pmic_glink_altmode` wait for all of them. That is why omarchy-iso#410 added `gpio-sbu-mux` beside `ps883x` in `builder/archiso-aarch64-mkinitcpio.sh`: on a board whose SBU lines go through GPIO muxes (`gpio-sbu-mux` nodes), UCSI otherwise retries for 10 s, resetting the port controller each time, and gives up for that boot if the driver hasn't bound by then. A new kind of mux needs its driver there too.
 

@@ -2,7 +2,7 @@ name: Build release ISOs
 
 # Manual 1-click build of all 6 release-compressed ISOs (x86_64, aarch64, and
 # Snapdragon, in both global and China presets) natively on Namespace. Resolves
-# SOURCE_DATE_EPOCH once from each architecture mirror's /lastsync, records
+# SOURCE_DATE_EPOCH once per architecture from /lastsync and omarchy.db, records
 # exact repository database hashes in <iso>.buildinfo alongside <iso>.sha256,
 # and uploads privately to the Namespace workspace (never public GitHub
 # artifacts, no signing or R2 upload here) so an operator can download, sign,
@@ -30,12 +30,14 @@ concurrency:
 
 jobs:
   prepare:
-    name: Resolve /lastsync
+    name: Resolve SOURCE_DATE_EPOCH
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       epoch_x86_64: ${{ steps.resolve.outputs.epoch_x86_64 }}
       epoch_aarch64: ${{ steps.resolve.outputs.epoch_aarch64 }}
+      omarchy_db_sha_x86_64: ${{ steps.resolve.outputs.omarchy_db_sha_x86_64 }}
+      omarchy_db_sha_aarch64: ${{ steps.resolve.outputs.omarchy_db_sha_aarch64 }}
       mirror_x86_64: ${{ steps.resolve.outputs.mirror_x86_64 }}
       mirror_aarch64: ${{ steps.resolve.outputs.mirror_aarch64 }}
     steps:
@@ -54,17 +56,44 @@ jobs:
             esac
           }
 
-          sync_tmp=$(mktemp)
-          trap 'rm -f "$sync_tmp"' EXIT
+          resolve_epoch() {
+            local channel=$1 arch=$2 host=$3
+            (
+              set -euo pipefail
+              work=$(mktemp -d)
+              trap 'rm -rf "$work"' EXIT
+              curl -fsSL --retry 3 -o "$work/lastsync" "https://${host}/lastsync"
+              epoch=$(tr -d '[:space:]' < "$work/lastsync")
+              [[ $epoch =~ ^[1-9][0-9]*$ ]] || {
+                echo "::error::invalid /lastsync from ${host}: ${epoch}" >&2
+                exit 1
+              }
+              curl -fsSL --retry 3 -o "$work/omarchy.db" "https://pkgs.omarchy.org/${channel}/${arch}/omarchy.db"
+              db_epoch=$(
+                tar -xOf "$work/omarchy.db" --wildcards '*/desc' \
+                  | awk '
+                      $0 == "%BUILDDATE%" {
+                        if (getline <= 0 || $0 !~ /^[1-9][0-9]*$/) { bad = 1; exit 1 }
+                        if ($0 + 0 > m) m = $0 + 0
+                      }
+                      END { if (bad || m <= 0) exit 1; printf "%.0f\n", m }
+                    '
+              ) || {
+                echo "::error::invalid omarchy.db build date for ${channel}/${arch}" >&2
+                exit 1
+              }
+              (( db_epoch <= epoch )) || epoch=$db_epoch
+              db_sha=$(sha256sum "$work/omarchy.db" | awk '{print $1}')
+              printf '%s %s\n' "$epoch" "$db_sha"
+            )
+          }
+
           for arch in x86_64 aarch64; do
             host=$(mirror_host "$CHANNEL" "$arch")
-            curl -fsSL --retry 3 -o "$sync_tmp" "https://${host}/lastsync"
-            epoch=$(tr -d '[:space:]' < "$sync_tmp")
-            [[ $epoch =~ ^[1-9][0-9]*$ ]] || {
-              echo "::error::invalid /lastsync from ${host}: ${epoch}"
-              exit 1
-            }
+            resolved=$(resolve_epoch "$CHANNEL" "$arch" "$host")
+            read -r epoch db_sha <<<"$resolved"
             printf 'epoch_%s=%s\n' "$arch" "$epoch" >> "$GITHUB_OUTPUT"
+            printf 'omarchy_db_sha_%s=%s\n' "$arch" "$db_sha" >> "$GITHUB_OUTPUT"
             printf 'mirror_%s=%s\n' "$arch" "$host" >> "$GITHUB_OUTPUT"
           done
 
@@ -122,6 +151,7 @@ jobs:
           COMMIT: ${{ github.sha }}
           MIRROR_HOST: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.mirror_aarch64 || needs.prepare.outputs.mirror_x86_64 }}
           SOURCE_DATE_EPOCH: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.epoch_aarch64 || needs.prepare.outputs.epoch_x86_64 }}
+          EXPECTED_OMARCHY_DB_SHA: ${{ matrix.arch == 'aarch64' && needs.prepare.outputs.omarchy_db_sha_aarch64 || needs.prepare.outputs.omarchy_db_sha_x86_64 }}
           TZ: UTC
           LC_ALL: C.UTF-8
         run: |
@@ -159,6 +189,15 @@ jobs:
           db_work=$(mktemp -d)
           trap 'rm -rf "$db_work"' EXIT
           hash_repo_dbs > "$db_work/dbs.before"
+          actual_omarchy_db_sha=$(awk '$2 ~ /\/omarchy\.db$/ { print $3; exit }' "$db_work/dbs.before")
+          if [[ $actual_omarchy_db_sha != "$EXPECTED_OMARCHY_DB_SHA" ]]; then
+            if [[ $CHANNEL == edge ]]; then
+              echo "::warning::${CHANNEL}/${ARCH} omarchy.db changed after prepare; buildinfo reflects pre-build snapshot"
+            else
+              echo "::error::${CHANNEL}/${ARCH} omarchy.db changed after prepare (${EXPECTED_OMARCHY_DB_SHA} -> ${actual_omarchy_db_sha})"
+              exit 1
+            fi
+          fi
 
           read -r -a args <<<"$PLATFORM"
           args+=(--no-cache --no-boot-offer)

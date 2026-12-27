@@ -116,7 +116,7 @@ step() { shown=true; }
 gum() { shown=true; printf '%s\n' "$CHOSEN"; }
 t() { printf '%s' "$1"; }
 get_disk_info() { printf '%s 1TB\n' "$1"; }
-findmnt() { :; }
+findmnt() { [[ -n ${BOOT_DISK:-} ]] && echo "iso9660 $BOOT_DISK"; }
 get_root_disk() { printf '%s' "${BOOT_DISK:-}"; }
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'

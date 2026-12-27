@@ -97,6 +97,8 @@
   "finish.title": "Omarchy asennettu",
   "finish.titleWithTime": "Omarchy asennettu ajassa %1",
   "finish.reboot": "Käynnistä uudelleen",
+  "finish.startingTiny": "Käynnistetään Tiny-tilassa...",
+  "finish.tinyFailed": "Tiny-tilaa ei voitu ottaa käyttöön. Käynnistä uudelleen painamalla Enter.",
   "finish.removeMedium": "Voit nyt poistaa asennusmedian",
   "finish.keepMedium": "Pidä asennusmedia kytkettynä, kunnes uudelleenkäynnistys päättyy",
   "finish.fallback": "Asennus valmis",

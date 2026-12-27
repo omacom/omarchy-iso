@@ -30,9 +30,13 @@ refused() { # description, command...: it has to fail and say why
 planned() { "$plan" "$@" 2>/dev/null; }
 
 first=$(planned 2026.10.09 431 1 schedule v4.0.4 "")
-equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,stable"
+equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
 lane() { jq -r --arg c "$1" ".[] | select(.channel == \$c) | $2" <<<"$3"; }
-equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64"
+equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64,aarch64,x86_64"
+equal "the cloud-edge lane has the edge version" "$(lane cloud-edge .version "$first")" "2026.10.09.431"
+equal "the cloud-edge path" "$(lane cloud-edge .release "$first")" "cloud-edge/2026.10.09.431"
+equal "the cloud-edge-aarch64 lane has the edge version" "$(lane cloud-edge-aarch64 .version "$first")" "2026.10.09.431"
+equal "the cloud-edge-aarch64 path" "$(lane cloud-edge-aarch64 .release "$first")" "cloud-edge-aarch64/2026.10.09.431"
 equal "the aarch64 lane has the edge version" "$(lane edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the aarch64 path" "$(lane edge-aarch64 .release "$first")" "edge-aarch64/2026.10.09.431"
 equal "the Snapdragon lane has the edge version" "$(lane edge-snapdragon .version "$first")" "2026.10.09.431"
@@ -49,11 +53,11 @@ equal "a run started again has its own stable path" "$(lane stable .release "$ag
   fail "two attempts of one run share a path"
 
 equal "a published release is left out of a scheduled run" \
-  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon"
+  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64"
 equal "a new release is made on the next scheduled run" \
   "$(lane stable .version "$(planned 2026.10.09 432 1 schedule v4.0.5 4.0.4)")" "4.0.5"
 equal "a manual run makes a published release again" \
-  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,stable"
+  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
 
 refused "a release tag that is not a version" "$plan" 2026.10.09 431 1 schedule nightly ""
 refused "an empty release tag" "$plan" 2026.10.09 431 1 schedule "" ""
@@ -188,6 +192,41 @@ refused "a Snapdragon lane given a sealed image" "$layout" edge-snapdragon 2026.
   "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" "$tmp/sealed-edge" "$tmp/arm-packages" "$tmp/out8"
 refused "a channel nobody plans" "$layout" edge-riscv 2026.10.09.432 edge-riscv/2026.10.09.432 \
   "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" - "$tmp/arm-packages" "$tmp/out9"
+
+# cloud-edge and cloud-edge-aarch64: compressed qcow2 + raw.zst and latest.json.
+rm -rf "$tmp/out" "$tmp/cloud-x86"
+mkdir -p "$tmp/cloud-x86"
+echo "cloud x86 qcow2" >"$tmp/cloud-x86/omarchy-cloud-2026.10.09.431-x86_64.qcow2"
+echo "cloud x86 raw zst" >"$tmp/cloud-x86/omarchy-cloud-2026.10.09.431-x86_64.raw.zst"
+printf '%s\n' "omarchy-dev 4.0.0.r7100.ga1b2c3d-1" "6.18.71-2-lts" >"$tmp/cloud-packages"
+"$layout" cloud-edge 2026.10.09.431 cloud-edge/2026.10.09.431 "$tmp/cloud-x86" - "$tmp/cloud-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-edge/latest.json
+dir=$tmp/out/cloud-edge/2026.10.09.431
+equal "cloud-edge: files published" "$(cd "$tmp/out" && find . -type f | sort | paste -sd' ')" \
+  "./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2 ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2.sha256 ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst.sha256 ./cloud-edge/latest.json"
+(cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "cloud-edge: checksum mismatch"
+equal "cloud-edge: channel" "$(field .channel)" "cloud-edge"
+equal "cloud-edge: arch" "$(field .arch)" "x86_64"
+equal "cloud-edge: url" "$(field .url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2"
+equal "cloud-edge: cloud.qcow2_url" "$(field .cloud.qcow2_url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2"
+equal "cloud-edge: cloud.raw_zst_url" "$(field .cloud.raw_zst_url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst"
+equal "cloud-edge: kernel" "$(field .kernel)" "6.18.71-2-lts"
+equal "cloud-edge: omarchy_commit" "$(field .omarchy_commit)" "a1b2c3d"
+equal "cloud-edge: no vm section" "$(field 'has("vm")')" "false"
+
+rm -rf "$tmp/out" "$tmp/cloud-arm"
+mkdir -p "$tmp/cloud-arm"
+echo "cloud arm qcow2" >"$tmp/cloud-arm/omarchy-cloud-2026.10.09.431-aarch64.qcow2"
+"$layout" cloud-edge-aarch64 2026.10.09.431 cloud-edge-aarch64/2026.10.09.431 "$tmp/cloud-arm" - "$tmp/arm-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-edge-aarch64/latest.json
+equal "cloud-edge-aarch64: arch" "$(field .arch)" "aarch64"
+equal "cloud-edge-aarch64: url" "$(field .url)" "https://nightly.example/cloud-edge-aarch64/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-aarch64.qcow2"
+equal "cloud-edge-aarch64: raw_zst omitted when absent" "$(field '.cloud | has("raw_zst_url")')" "false"
+mkdir -p "$tmp/cloud-empty"
+refused "a cloud lane without a qcow2" "$layout" cloud-edge 2026.10.09.432 cloud-edge/2026.10.09.432 "$tmp/cloud-empty" - "$tmp/cloud-packages" "$tmp/out10"
+mkdir -p "$tmp/cloud-bad"
+echo "x" >"$tmp/cloud-bad/a.qcow2"
+refused "a cloud lane given a sealed dir" "$layout" cloud-edge 2026.10.09.432 cloud-edge/2026.10.09.432 "$tmp/cloud-bad" "$tmp/sealed-edge" "$tmp/cloud-packages" "$tmp/out11"
 
 # Nothing half-made is described.
 sealed "$tmp/sealed-short"; rm "$tmp/sealed-short/initrd"

@@ -111,8 +111,8 @@ is_flow_control_rule() {
 # add. A line that names no device could match any, and everything is never
 # triggered: it waits for the next boot, and the log says so.
 replay_add() {
-  local line buf="" subsystem kernel vendor product name key status=0
-  local -a args
+  local line buf="" subsystem kernel attr name key status=0
+  local -a args attrs values
   local -A seen=()
   while IFS= read -r line || [[ -n $line || -n $buf ]]; do
     if [[ -z $buf && $line =~ ^[[:space:]]*(#|$) ]]; then
@@ -128,11 +128,9 @@ replay_add() {
     if [[ $line =~ (^|[[:space:],])ACTION==\"([^\"]+)\" ]]; then
       [[ "|${BASH_REMATCH[2]}|" == *"|add|"* ]] || continue
     fi
-    subsystem="" kernel="" vendor="" product=""
+    subsystem="" kernel=""
     [[ $line =~ (^|[[:space:],])SUBSYSTEM==\"([^\"]+)\" ]] && subsystem=${BASH_REMATCH[2]}
     [[ $line =~ (^|[[:space:],])KERNEL==\"([^\"]+)\" ]] && kernel=${BASH_REMATCH[2]}
-    [[ $line =~ (^|[[:space:],])ATTR\{idVendor\}==\"([^\"]+)\" ]] && vendor=${BASH_REMATCH[2]}
-    [[ $line =~ (^|[[:space:],])ATTR\{idProduct\}==\"([^\"]+)\" ]] && product=${BASH_REMATCH[2]}
     # Pure flow-control lines (LABEL="..." or match-only ... GOTO="...") apply
     # no device setting on their own; the device rules inside the jump target
     # are replayed individually below.
@@ -146,8 +144,18 @@ replay_add() {
     args=()
     for name in ${subsystem//|/ }; do args+=("--subsystem-match=$name"); done
     for name in ${kernel//|/ }; do args+=("--sysname-match=$name"); done
-    for name in ${vendor//|/ }; do args+=("--attr-match=idVendor=$name"); done
-    for name in ${product//|/ }; do args+=("--attr-match=idProduct=$name"); done
+    # Keep the Surface Wi-Fi rule from replaying every PCI device. Only
+    # ATTR matches this device. ATTRS may refer to a parent instead.
+    attrs=(idVendor idProduct)
+    if [[ $subsystem == "pci" ]]; then
+      attrs=(vendor device)
+    fi
+    for attr in "${attrs[@]}"; do
+      if [[ $line =~ (^|[[:space:],])ATTR\{$attr\}[[:space:]]*==[[:space:]]*\"([^\"]+)\" ]]; then
+        IFS='|' read -ra values <<<"${BASH_REMATCH[2]}"
+        for name in "${values[@]}"; do args+=("--attr-match=$attr=$name"); done
+      fi
+    done
     key="${args[*]}"
     [[ -n ${seen[$key]+x} ]] && continue
     seen[$key]=1

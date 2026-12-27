@@ -630,7 +630,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         staged = self.state_dir / "target-gnupg"
         self.assertEqual(
             cmd[8],
-            f"rm -rf {staged} && mkdir -m 700 -p {staged} && "
+            f"rm -rf {staged} && mkdir -m 755 -p {staged} && "
             f"pacman-key --gpgdir {staged} --init && "
             f"pacman-key --gpgdir {staged} "
             f"--populate-from {self.target}/usr/share/pacman/keyrings --populate archlinux omarchy",
@@ -717,9 +717,11 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"
-        (staged / "private-keys-v1.d").mkdir(parents=True)
+        private_dir = staged / "private-keys-v1.d"
+        private_dir.mkdir(parents=True)
+        private_dir.chmod(0o700)
         (staged / "pubring.gpg").write_bytes(b"pubring")
-        key_file = staged / "private-keys-v1.d" / "master.key"
+        key_file = private_dir / "master.key"
         key_file.write_bytes(b"secret")
         key_file.chmod(0o600)
         sock_path = staged / "S.gpg-agent"
@@ -738,7 +740,9 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
         self.assertEqual((existing / "pubring.gpg").read_bytes(), b"pubring")
         self.assertEqual((existing / "private-keys-v1.d" / "master.key").read_bytes(), b"secret")
-        self.assertEqual(existing.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((existing / "private-keys-v1.d").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((existing / "private-keys-v1.d" / "master.key").stat().st_mode & 0o777, 0o600)
         self.assertFalse((existing / "stale.txt").exists())
         self.assertFalse((existing / "S.gpg-agent").exists())
         self.assertFalse(staged.exists())

@@ -97,6 +97,8 @@
   "finish.title": "Omarchy instalēta",
   "finish.titleWithTime": "Omarchy instalēta %1",
   "finish.reboot": "Restartēt tagad",
+  "finish.startingTiny": "Startē Tiny režīmā...",
+  "finish.tinyFailed": "Neizdevās ieslēgt Tiny režīmu. Nospied Enter parastam restartam.",
   "finish.removeMedium": "Tagad vari izņemt instalēšanas datu nesēju",
   "finish.keepMedium": "Atstāj instalēšanas datu nesēju, līdz restartēšana ir pabeigta",
   "finish.fallback": "Instalēšana pabeigta",

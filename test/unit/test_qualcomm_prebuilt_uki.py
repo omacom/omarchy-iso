@@ -159,12 +159,32 @@ class QualcommPrebuiltUkiTests(unittest.TestCase):
         self.assertIsNone(self.check())
 
     def test_extra_board_firmware_files_build_their_own(self):
+        from unittest.mock import patch
+
         (self.conf / "surface-pro-11-initramfs.conf").write_text(
             "for firmware in \\\n  qcom/gen80100_sqe.fw \\\n  ath12k/WCN7850/hw2.0/board.bin; do\n"
             '  FILES+=("$directory/$firmware$suffix")\n'
             "done\n"
         )
-        self.assertIsNone(self.check())
+        messages: list[str] = []
+        with patch.object(self.phases_impl, "info", side_effect=messages.append):
+            self.assertIsNone(self.check())
+        self.assertTrue(
+            any("ath12k/WCN7850/hw2.0/board.bin" in m and "surface-pro-11-initramfs.conf" in m for m in messages),
+            f"expected uncovered firmware skip log, got: {messages}",
+        )
+
+    def test_glymur_display_aqe_firmware_is_accepted_when_covered(self):
+        (self.state / "prebuilt-uki-qualcomm.files").write_text(
+            "qcom/gen80100_sqe.fw\nqcom/gen80100_gmu.bin\nqcom/gen80100_aqe.fw\n"
+        )
+        (self.conf / "qualcomm-glymur-display.conf").write_text(
+            "MODULES+=(qrtr? qcom_pd_mapper? pmic_glink? pmic_glink_altmode?)\n"
+            "for firmware in qcom/gen80100_sqe.fw qcom/gen80100_gmu.bin qcom/gen80100_aqe.fw; do\n"
+            '  FILES+=("$directory/$firmware$suffix")\n'
+            "done\n"
+        )
+        self.assertEqual(self.check(), self.state / "prebuilt-uki-qualcomm.efi")
 
     def test_unrelated_dollar_var_next_to_covered_loop_builds_its_own(self):
         (self.conf / "mixed-files.conf").write_text(
@@ -414,6 +434,63 @@ class QualcommPrebuiltUkiTests(unittest.TestCase):
             for rel, digest in sorted(self.phases_impl._qualcomm_initramfs_inputs(self.target).items())
         )
         self.assertEqual(py_inputs, sh_inputs)
+
+        # builder/qualcomm/adreno-firmware.py merges default Adreno firmware with any
+        # shared Adreno GPU microcode referenced by Qualcomm hardware scripts (including
+        # backslash-continued loops and inline comments), while excluding board-specific
+        # DSP/Wi-Fi/audio blobs and non-Qualcomm scripts.
+        import importlib.util
+
+        fw_array = re.search(r"^QUALCOMM_ADRENO_FIRMWARE=\(\n.*?\n\)\n", code, re.S | re.M).group(0)
+        fw_fn = re.search(r"^qualcomm_adreno_firmware\(\) \{\n.*?^\}\n", code, re.S | re.M).group(0)
+        self.assertIn("qcom/gen80100_aqe.fw", fw_array)
+        self.assertIn("qcom/a660_sqe.fw", fw_array)
+        self.assertIn("qcom/a660_gmu.bin", fw_array)
+        self.assertIn("qualcomm/adreno-firmware.py", fw_fn)
+
+        helper_path = ROOT / "builder/qualcomm/adreno-firmware.py"
+        spec = importlib.util.spec_from_file_location("adreno_firmware", helper_path)
+        self.assertIsNotNone(spec)
+        adreno_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adreno_mod)
+
+        qcom_hw = root / "usr/share/omarchy/install/hardware/qualcomm"
+        qcom_hw.mkdir(parents=True, exist_ok=True)
+        (qcom_hw / "future-display.sh").write_text(
+            "if omarchy-hw-aarch64-qualcomm; then\n"
+            '  cat >"$mkinitcpio_dir/future-display.conf" <<\'CONF\'\n'
+            "for firmware in \\\n"
+            "  qcom/gen80200_sqe.fw \\\n"
+            "  qcom/gen80200_aqe.fw \\\n"
+            "  qcom/glymur/microsoft/mahua/qcadsp8480.mbn \\\n"
+            "  ath12k/WCN7850/hw2.0/board.bin \\\n"
+            "  qcom/x1e80100/X1E80100-Board-tplg.bin; do # trailing comment\n"
+            '  FILES+=("$directory/$firmware$suffix")\n'
+            "done\n"
+            "CONF\nfi\n"
+        )
+        (qcom_hw / "non-qualcomm.sh").write_text(
+            "for firmware in qcom/gen99999_sqe.fw; do\n"
+            '  FILES+=("$directory/$firmware$suffix")\n'
+            "done\n"
+        )
+        defaults = ("qcom/a660_sqe.fw", "qcom/a660_gmu.bin", "qcom/gen80100_aqe.fw")
+        fw_list = adreno_mod.collect_adreno_firmware(root, defaults)
+        self.assertIn("qcom/gen80100_aqe.fw", fw_list)
+        self.assertIn("qcom/a660_sqe.fw", fw_list)
+        self.assertIn("qcom/a660_gmu.bin", fw_list)
+        self.assertIn("qcom/gen80200_sqe.fw", fw_list)
+        self.assertIn("qcom/gen80200_aqe.fw", fw_list)
+        self.assertNotIn("qcom/gen99999_sqe.fw", fw_list)
+        self.assertNotIn("qcom/glymur/microsoft/mahua/qcadsp8480.mbn", fw_list)
+        self.assertNotIn("ath12k/WCN7850/hw2.0/board.bin", fw_list)
+        self.assertNotIn("qcom/x1e80100/X1E80100-Board-tplg.bin", fw_list)
+
+        cli_res = subprocess.run(
+            [sys.executable, str(helper_path), str(root), *defaults],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(cli_res.stdout.splitlines(), fw_list)
 
         # build_qualcomm_uki_in static invariants: excludes -el2 DTBs, passes HWIDs=,
         # checks mkinitcpio exit status, verifies .hwids/.dtbauto with ukify inspect,

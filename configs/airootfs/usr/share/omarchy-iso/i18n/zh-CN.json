@@ -97,6 +97,8 @@
   "finish.title": "Omarchy 安装完成",
   "finish.titleWithTime": "Omarchy 安装完成，用时 %1",
   "finish.reboot": "立即重启",
+  "finish.startingTiny": "正在以 Tiny 模式启动...",
+  "finish.tinyFailed": "无法启用 Tiny 模式。按回车键正常重启。",
   "finish.removeMedium": "现在可以移除安装介质",
   "finish.keepMedium": "重启完成前请勿移除安装介质",
   "finish.fallback": "安装完成",

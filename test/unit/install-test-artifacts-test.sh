@@ -77,7 +77,7 @@ want_arm="\${{ ($trusted_if) && 'namespace-profile-arm64-linux-apple-12x32' || '
 awk -v trusted="$trusted_if" -v want_x86="$want_x86" -v want_arm="$want_arm" '
   function check_job() {
     if (!job) return
-    if (job == "arches") want = "ubuntu-26.04"
+    if (job == "arches" || job == "result") want = "ubuntu-26.04"
     else want = job ~ /aarch64/ ? want_arm : want_x86
     if (runs != want) { print job " runs on " (runs ? runs : "no runner") ", not " want; bad = 1 }
   }

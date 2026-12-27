@@ -2,7 +2,7 @@ name: Reproducibility check
 
 # Manual two-build ISO SHA-256 check against a frozen package channel (rc or
 # stable). Builds the same ISO twice on two independent Namespace runners with
-# one SOURCE_DATE_EPOCH (from the mirror's /lastsync), verifies both builds
+# one SOURCE_DATE_EPOCH (from /lastsync and omarchy.db), verifies both builds
 # saw identical repository database hashes, prints both SHA-256s, and fails if
 # they differ.
 
@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Resolve /lastsync
+    name: Resolve SOURCE_DATE_EPOCH
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
@@ -52,14 +52,46 @@ jobs:
             both) arches=(x86_64 aarch64) ;;
           esac
 
+          resolve_epoch() {
+            local channel=$1 arch=$2 host=$3
+            (
+              set -euo pipefail
+              work=$(mktemp -d)
+              trap 'rm -rf "$work"' EXIT
+              curl -fsSL --retry 3 -o "$work/lastsync" "https://${host}/lastsync"
+              epoch=$(tr -d '[:space:]' < "$work/lastsync")
+              [[ $epoch =~ ^[1-9][0-9]*$ ]] || {
+                echo "::error::invalid /lastsync from ${host}: ${epoch}" >&2
+                exit 1
+              }
+              curl -fsSL --retry 3 -o "$work/omarchy.db" "https://pkgs.omarchy.org/${channel}/${arch}/omarchy.db"
+              db_epoch=$(
+                tar -xOf "$work/omarchy.db" --wildcards '*/desc' \
+                  | awk '
+                      $0 == "%BUILDDATE%" {
+                        if (getline <= 0 || $0 !~ /^[1-9][0-9]*$/) { bad = 1; exit 1 }
+                        if ($0 + 0 > m) m = $0 + 0
+                      }
+                      END { if (bad || m <= 0) exit 1; printf "%.0f\n", m }
+                    '
+              ) || {
+                echo "::error::invalid omarchy.db build date for ${channel}/${arch}" >&2
+                exit 1
+              }
+              (( db_epoch <= epoch )) || epoch=$db_epoch
+              db_sha=$(sha256sum "$work/omarchy.db" | awk '{print $1}')
+              printf '%s %s\n' "$epoch" "$db_sha"
+            )
+          }
+
           entries=()
           for a in "${arches[@]}"; do
             host="${CHANNEL}-mirror.omarchy.org"
             [[ $a != aarch64 ]] || host="arm-${host}"
-            epoch=$(curl -fsSL --retry 3 "https://${host}/lastsync" | tr -d '[:space:]')
-            [[ $epoch =~ ^[0-9]+$ ]] || { echo "::error::invalid /lastsync from ${host}: ${epoch}"; exit 1; }
+            resolved=$(resolve_epoch "$CHANNEL" "$a" "$host")
+            read -r epoch db_sha <<<"$resolved"
             for slot in a b; do
-              entries+=("$(jq -cn --arg arch "$a" --arg slot "$slot" --arg epoch "$epoch" '{arch: $arch, slot: $slot, epoch: $epoch}')")
+              entries+=("$(jq -cn --arg arch "$a" --arg slot "$slot" --arg epoch "$epoch" --arg db_sha "$db_sha" '{arch: $arch, slot: $slot, epoch: $epoch, omarchy_db_sha: $db_sha}')")
             done
           done
 
@@ -90,6 +122,7 @@ jobs:
           SLOT: ${{ matrix.slot }}
           FAST: ${{ inputs.fast }}
           SOURCE_DATE_EPOCH: ${{ matrix.epoch }}
+          EXPECTED_OMARCHY_DB_SHA: ${{ matrix.omarchy_db_sha }}
           TZ: UTC
           LC_ALL: C.UTF-8
         run: |
@@ -114,6 +147,11 @@ jobs:
 
           mkdir -p repro-sha
           hash_repo_dbs > "repro-sha/${ARCH}-${SLOT}.dbs"
+          actual_omarchy_db_sha=$(awk '$2 ~ /\/omarchy\.db$/ { print $1; exit }' "repro-sha/${ARCH}-${SLOT}.dbs")
+          if [[ $actual_omarchy_db_sha != "$EXPECTED_OMARCHY_DB_SHA" ]]; then
+            echo "::error::${CHANNEL}/${ARCH} omarchy.db changed after prepare (${EXPECTED_OMARCHY_DB_SHA} -> ${actual_omarchy_db_sha})"
+            exit 1
+          fi
 
           args=(--arch "$ARCH" --no-cache --no-boot-offer)
           [[ $CHANNEL != rc ]] || args+=(--rc)

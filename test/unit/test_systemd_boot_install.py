@@ -338,26 +338,6 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertEqual((hooks / "60-mkinitcpio-remove.hook").read_text(), "[Trigger]\n")
         phases._assert_boot_hooks_restored(self.ctx)
 
-    def test_oem_scripts_run_with_the_boot_store_mounted(self):
-        scripts = self.root.parent / "oem/scripts"
-        scripts.mkdir(parents=True)
-        (scripts / "10-firmware.sh").write_text("pacman -S --noconfirm some-firmware\n")
-        self.ctx.oem_dir = scripts.parent
-        runs = []
-        with mock.patch.object(phases, "_join_target_keyring_init"), \
-                mock.patch.object(phases, "_run_target_setup_command",
-                                  lambda _ctx, cmd, **kwargs: runs.append((cmd, kwargs))):
-            phases.run_oem_setup(self.ctx)
-            self.ctx.state["boot_loader"] = "limine"
-            phases.run_oem_setup(self.ctx)
-        script = ["/bin/bash", f"/{phases.OEM_SCRIPTS_TARGET_DIR}/10-firmware.sh"]
-        (systemd_boot, kwargs), (limine, limine_kwargs) = runs
-        self.assertEqual(systemd_boot[:4], ["env", "OMARCHY_BOOT_ESP=/boot", "/bin/bash", "-c"])
-        self.assertIn("mount /var/lib/omarchy/boot", systemd_boot[4])
-        self.assertEqual(systemd_boot[-2:], script)
-        self.assertEqual(kwargs, {"private_mounts": True})
-        self.assertEqual((limine, limine_kwargs), (script, {}))
-
     def test_a_complete_install_validates(self):
         self.installed()
         self.validate()
@@ -472,8 +452,6 @@ class SystemdBootInstallTest(unittest.TestCase):
              "omarchy-boot-switch", "install", "--no-efi-register"],
             firmware.commands,
         )
-        self.assertEqual(phases._with_boot_store(self.ctx, ["true"])[:3],
-                         ["env", "OMARCHY_BOOT_ESP=/efi", "OMARCHY_BOOT_XBOOTLDR=/boot"])
 
     def test_beside_windows_the_firmware_changes_only_after_the_boot_files_are_written(self):
         firmware = FakeFirmware(self)
@@ -490,7 +468,7 @@ class SystemdBootInstallTest(unittest.TestCase):
         self.assertLess(index["install"], index["sync_esp"])
         self.assertLess(index["sync_esp"], index["create"])
         self.assertLess(index["sync_boot"], index["create"])
-        # Windows' ESP stays writable after publication so OEM setup hooks can update loader.conf.
+        # Windows' ESP stays writable after publication.
         self.assertFalse(any(c[:3] == ["mount", "-o", "remount,ro"] for c in firmware.commands))
         self.assertFalse((self.root / "efi/EFI/BOOT").exists(), "no fallback loader on Windows' ESP")
         omarchy = next(n for n, (label, _) in firmware.entries.items() if label == "Omarchy Boot")

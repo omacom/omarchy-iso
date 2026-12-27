@@ -72,9 +72,10 @@ corrupt_iso() {
   # hashed the wrong or a stale file.
   local recorded computed hasher=b3sum
   if xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.b3" "$BASE_DIR/image.b3" >/dev/null 2>&1; then
+    command -v b3sum >/dev/null ||
+      { echo "b3sum is required on the host to verify $IMAGE_PATH.b3" >&2; return 1; }
     recorded=$(awk '{print $1; exit}' "$BASE_DIR/image.b3") || true
-  elif [[ ${RELEASE_ISO:-false} == true ]] &&
-    xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.sha256" "$BASE_DIR/image.sha256" >/dev/null 2>&1; then
+  elif xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.sha256" "$BASE_DIR/image.sha256" >/dev/null 2>&1; then
     hasher=sha256sum
     recorded=$(awk '{print $1; exit}' "$BASE_DIR/image.sha256") || true
   fi

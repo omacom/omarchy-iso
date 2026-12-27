@@ -80,14 +80,18 @@ else
   done
 fi
 
-extra_pkgs=()
+need_swtpm=false
+need_b3sum=false
 for scenario in "${SCENARIOS[@]}"; do
-  if [[ $(basename "$scenario") == "boot-switch-test.sh" || $(basename "$scenario") == "secure-boot-test.sh" ]]; then
-    extra_pkgs+=(swtpm)
-    break
-  fi
+  case "$(basename "$scenario")" in
+    boot-switch-test.sh|secure-boot-test.sh) need_swtpm=true ;;
+    corrupt-image-test.sh) [[ $OMARCHY_INTEGRATION_RELEASE_ISO == true ]] || need_b3sum=true ;;
+  esac
 done
-omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn b3sum "${extra_pkgs[@]}"
+extra_pkgs=()
+$need_swtpm && extra_pkgs+=(swtpm)
+$need_b3sum && extra_pkgs+=(b3sum)
+omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
 
 export OMARCHY_INTEGRATION_ISO
 OMARCHY_INTEGRATION_ISO=$(realpath "$ISO")

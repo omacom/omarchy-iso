@@ -15,6 +15,12 @@ name: Nightly ISO Build
 #           way: built from the edge channel, booted and installed. QEMU is no
 #           Snapdragon, so this proves the image builds and installs, not that
 #           a laptop boots it. Only the ISO is published.
+#   cloud-edge
+#           the x86_64 Omarchy Cloud disk image built from the edge channel,
+#           hygiene-inspected, exported to qcow2 and raw.zst, and booted under
+#           QEMU UEFI + NoCloud before publishing.
+#   cloud-edge-aarch64
+#           the same for aarch64, built and boot-tested on the ARM KVM runner.
 #   stable  the ISO is the last release: omacom/omarchy's latest release names
 #           the version, iso.omarchy.org has the ISO, its signature is checked.
 #           Done once for each release, skipped on the nights after.
@@ -27,6 +33,10 @@ name: Nightly ISO Build
 #   https://nightly.omarchy.org/stable/<version>/<run>/unpacked/
 #   https://nightly.omarchy.org/edge-aarch64/<version>/omarchy-edge-<version>-aarch64.iso
 #   https://nightly.omarchy.org/edge-snapdragon/<version>/omarchy-edge-<version>-snapdragon.iso
+#   https://nightly.omarchy.org/cloud-edge/<version>/omarchy-cloud-edge-<version>-x86_64.qcow2
+#   https://nightly.omarchy.org/cloud-edge/<version>/omarchy-cloud-edge-<version>-x86_64.raw.zst
+#   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.qcow2
+#   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.raw.zst
 #
 # Nothing is published unless the ISO installed and the image passed its
 # checks. A version's files are written once and never replaced: the CDN keeps
@@ -128,6 +138,10 @@ jobs:
         if: matrix.channel == 'edge-snapdragon'
         run: ./bin/omarchy-iso-make --snapdragon --edge --no-boot-offer
 
+      - name: Build the edge Cloud image
+        if: startsWith(matrix.channel, 'cloud-')
+        run: ./bin/omarchy-cloud-make --arch "${{ matrix.arch }}" --edge --version "$VERSION" --no-cache --output-dir release
+
       # Good only if the signature is the release key's, the one in this repo.
       - name: Download the released ISO and check its signature
         if: matrix.channel == 'stable'
@@ -148,7 +162,7 @@ jobs:
       # The same install test a pull request gets (install-test.yml), then the
       # image: the installed disk that test leaves behind, sealed and checked.
       - name: Install unattended, boot the installed system, seal it
-        if: matrix.arch != 'aarch64'
+        if: matrix.channel == 'edge' || matrix.channel == 'stable'
         run: |
           sudo chmod 0666 /dev/kvm
           docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
@@ -191,7 +205,7 @@ jobs:
       # aarch64 ISO, the one RTX Spark machines install from). No image is
       # sealed for aarch64 yet.
       - name: Boot, install unattended and boot the installed system (aarch64)
-        if: matrix.arch == 'aarch64'
+        if: matrix.channel == 'edge-aarch64' || matrix.channel == 'edge-snapdragon'
         run: |
           sudo chmod 0666 /dev/kvm
           ./test/arm64-container ./test/arm64-live-boot release/*.iso test-runs/aarch64-live
@@ -200,19 +214,85 @@ jobs:
             PLATFORM=aarch64-n1x ./test/arm64-container ./test/arm64-install release/*.iso test-runs/aarch64-n1x
           fi
 
+      - name: Inspect, export, and boot-test the Cloud image
+        if: startsWith(matrix.channel, 'cloud-')
+        run: |
+          set -euo pipefail
+          buildinfo=$(ls release/*.raw.buildinfo)
+          {
+            awk -F= '$1 == "omarchy_package" { sub(/^[^=]*=/, ""); print; exit }' "$buildinfo"
+            awk -F= '$1 == "kernel_version" { sub(/^[^=]*=/, ""); print; exit }' "$buildinfo"
+          } >cloud-packages.txt
+          cat cloud-packages.txt
+          # Run read-only loop-mount + lsinitcpio hygiene inspection in a
+          # minimal Arch container (only signed repo packages), then run export
+          # and KVM boot verification unprivileged with only /dev/kvm.
+          if [[ ${{ matrix.arch }} == aarch64 ]]; then
+            arm_image=$(sed -n 's/^ *CONTAINER_IMAGE=\(ghcr\.io\/menci\/archlinuxarm@sha256:[0-9a-f]*\)$/\1/p' bin/omarchy-iso-make)
+            docker run --rm --privileged -v "$PWD:/w" -w /w "$arm_image" bash -euo pipefail -c '
+              sed -i "/^\[options\]/a DisableSandboxFilesystem" /etc/pacman.conf
+              echo "Server = https://arm-mirror.omarchy.org/\$arch/\$repo" >/etc/pacman.d/mirrorlist
+              pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinuxarm >/dev/null 2>&1
+              for attempt in 1 2 3; do
+                pacman -Syu --noconfirm --needed mkinitcpio jq dosfstools e2fsprogs gptfdisk >/dev/null && break
+                [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
+                sleep 15
+              done
+              ./test/cloud/test-cloud-inspect.sh release/*.raw | tee cloud-verify.txt
+            '
+            sudo chmod 0666 /dev/kvm
+            ./test/arm64-container bash -euo pipefail -c '
+              ./bin/omarchy-cloud-export --formats qcow2,raw.zst --fast release/*.raw
+              ./test/cloud/test-cloud-boot.sh --arch aarch64 --no-reboot --serial-log cloud-serial.log release/*.qcow2 | tee -a cloud-verify.txt
+            '
+          else
+            docker run --rm --privileged -v "$PWD:/w" -w /w \
+              ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+                if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                  printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                  chmod 0755 /usr/local/bin/pacman
+                fi
+                sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+                for attempt in 1 2 3; do
+                  pacman -Syu --noconfirm --needed mkinitcpio jq dosfstools e2fsprogs gptfdisk >/dev/null && break
+                  [ "$attempt" -lt 3 ] || { echo "::error::the inspect container could not install its tools"; exit 1; }
+                  sleep 15
+                done
+                ./test/cloud/test-cloud-inspect.sh release/*.raw | tee cloud-verify.txt
+              '
+            sudo chmod 0666 /dev/kvm
+            docker run --rm --device /dev/kvm -v "$PWD:/w" -w /w \
+              ghcr.io/archlinux/archlinux:latest bash -euo pipefail -c '
+                if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+                  printf "#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox \"\$@\"\n" >/usr/local/bin/pacman
+                  chmod 0755 /usr/local/bin/pacman
+                fi
+                sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+                for attempt in 1 2 3; do
+                  pacman -Syu --noconfirm --needed qemu-system-x86 qemu-img edk2-ovmf zstd libarchive jq openssh python >/dev/null && break
+                  [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
+                  echo "pacman failed, attempt $attempt of 3; trying again in 15 s"; sleep 15
+                done
+                ./bin/omarchy-cloud-export --formats qcow2,raw.zst --fast release/*.raw
+                ./test/cloud/test-cloud-boot.sh --arch x86_64 --no-reboot --serial-log cloud-serial.log release/*.qcow2 | tee -a cloud-verify.txt
+              '
+          fi
+
       # The container ran as root; what it wrote belongs to root until here.
       - name: Hand the results to the runner's user
         if: always()
         run: |
           mkdir -p test-runs sealed
-          sudo chown -R "$(id -u):$(id -g)" test-runs sealed release vm-*.txt 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" test-runs sealed release vm-*.txt cloud-*.txt cloud-*.log 2>/dev/null || true
 
       - name: Lay out the release and describe it
         env:
           ISO_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ $CHANNEL == edge-aarch64 || $CHANNEL == edge-snapdragon ]]; then
+          if [[ $CHANNEL == cloud-edge || $CHANNEL == cloud-edge-aarch64 ]]; then
+            ./test/vm-image/nightly-layout "$CHANNEL" "$VERSION" "$RELEASE" release - cloud-packages.txt out
+          elif [[ $CHANNEL == edge-aarch64 || $CHANNEL == edge-snapdragon ]]; then
             ./test/vm-image/nightly-layout "$CHANNEL" "$VERSION" "$RELEASE" release/*.iso - test-runs/aarch64-integration/packages.txt out
           else
             ./test/vm-image/nightly-layout "$CHANNEL" "$VERSION" "$RELEASE" release/*.iso sealed vm-packages.txt out
@@ -229,6 +309,11 @@ jobs:
             if [[ -f vm-verify.txt ]]; then
               echo '```'
               cat vm-verify.txt
+              echo '```'
+            fi
+            if [[ -f cloud-verify.txt ]]; then
+              echo '```'
+              cat cloud-verify.txt
               echo '```'
             fi
             for checks in test-runs/*/checks; do
@@ -270,6 +355,9 @@ jobs:
             test-runs/*/*.png
             vm-verify.txt
             vm-packages.txt
+            cloud-verify.txt
+            cloud-packages.txt
+            cloud-serial.log
           if-no-files-found: ignore
           retention-days: 14
 

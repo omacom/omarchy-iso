@@ -38,7 +38,9 @@ build=$run
 channels=$(jq -cn --arg v "$date.$build" '[
   {channel: "edge", arch: "x86_64", version: $v, release: "edge/\($v)"},
   {channel: "edge-aarch64", arch: "aarch64", version: $v, release: "edge-aarch64/\($v)"},
-  {channel: "edge-snapdragon", arch: "aarch64", version: $v, release: "edge-snapdragon/\($v)"}
+  {channel: "edge-snapdragon", arch: "aarch64", version: $v, release: "edge-snapdragon/\($v)"},
+  {channel: "cloud-edge", arch: "x86_64", version: $v, release: "cloud-edge/\($v)"},
+  {channel: "cloud-edge-aarch64", arch: "aarch64", version: $v, release: "cloud-edge-aarch64/\($v)"}
 ]')
 if [[ $event == schedule && $published == "$stable" ]]; then
   echo "nightly-plan: stable $stable is already published" >&2

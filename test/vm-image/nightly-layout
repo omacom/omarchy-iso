@@ -42,15 +42,22 @@ iso_commit=${ISO_COMMIT:-$(git -C "$here" rev-parse HEAD)}
 fail() { echo "nightly-layout: $*" >&2; exit 1; }
 
 case $channel in
-  edge | stable) iso_only= ;;
-  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} ;;
+  edge | stable) iso_only='' cloud_arch='' ;;
+  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} cloud_arch='' ;;
+  cloud-edge) iso_only='' cloud_arch=x86_64 ;;
+  cloud-edge-aarch64) iso_only='' cloud_arch=aarch64 ;;
   *) fail "'$channel' is not a channel" ;;
 esac
-[[ -f $iso_file ]] || fail "no ISO at $iso_file"
+if [[ -n $cloud_arch ]]; then
+  [[ -d $iso_file ]] || fail "no cloud output directory at $iso_file"
+  [[ $sealed == - ]] || fail "$channel publishes no vm-seal directory; its sealed_dir is -"
+else
+  [[ -f $iso_file ]] || fail "no ISO at $iso_file"
+fi
 unpacked=(vmlinuz initrd cmdline)
 if [[ -n $iso_only ]]; then
   [[ $sealed == - ]] || fail "$channel publishes no image; its sealed_dir is -"
-else
+elif [[ -z $cloud_arch ]]; then
   for file in base.qcow2 "${unpacked[@]}"; do
     [[ -s $sealed/$file ]] || fail "the sealed image has no $file"
   done
@@ -66,6 +73,63 @@ omarchy_commit=$(sed -nE 's/.*\.g([0-9a-f]+)-.*/\1/p' <<<"$omarchy")
 dir=$out/$release
 mkdir -p "$dir" "$out/$channel"
 latest=$out/$channel/latest.json
+if [[ -n $cloud_arch ]]; then
+  shopt -s nullglob
+  qcow2_matches=("$iso_file"/*.qcow2)
+  raw_zst_matches=("$iso_file"/*.raw.zst)
+  shopt -u nullglob
+  (( ${#qcow2_matches[@]} == 1 )) || fail "$channel expects one .qcow2 in $iso_file (found ${#qcow2_matches[@]})"
+  (( ${#raw_zst_matches[@]} <= 1 )) || fail "$channel expects at most one .raw.zst in $iso_file (found ${#raw_zst_matches[@]})"
+
+  image="omarchy-cloud-edge-$version-$cloud_arch.qcow2"
+  mv "${qcow2_matches[0]}" "$dir/$image"
+  (cd "$dir" && sha256sum "$image" >"$image.sha256")
+  qcow2_url="$site/$release/$image"
+  qcow2_sha=$(cut -d' ' -f1 "$dir/$image.sha256")
+  qcow2_size=$(stat -c %s "$dir/$image")
+
+  raw_zst_url="" raw_zst_sha="" raw_zst_size=0
+  if (( ${#raw_zst_matches[@]} == 1 )); then
+    raw_zst="omarchy-cloud-edge-$version-$cloud_arch.raw.zst"
+    mv "${raw_zst_matches[0]}" "$dir/$raw_zst"
+    (cd "$dir" && sha256sum "$raw_zst" >"$raw_zst.sha256")
+    raw_zst_url="$site/$release/$raw_zst"
+    raw_zst_sha=$(cut -d' ' -f1 "$dir/$raw_zst.sha256")
+    raw_zst_size=$(stat -c %s "$dir/$raw_zst")
+  fi
+
+  jq -n \
+    --arg version "$version" --arg channel "$channel" --arg arch "$cloud_arch" \
+    --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg url "$qcow2_url" --arg sha256 "$qcow2_sha" --argjson size "$qcow2_size" \
+    --arg raw_zst_url "$raw_zst_url" --arg raw_zst_sha256 "$raw_zst_sha" --argjson raw_zst_size "$raw_zst_size" \
+    --arg iso_commit "$iso_commit" --arg omarchy_version "$omarchy" --arg omarchy_commit "$omarchy_commit" \
+    --arg kernel "$kernel" '{
+      version: $version, channel: $channel, arch: $arch, built_at: $built_at,
+      url: $url, sha256: $sha256, size: $size,
+      iso_commit: $iso_commit, omarchy_version: $omarchy_version, omarchy_commit: $omarchy_commit,
+      kernel: $kernel,
+      cloud: ({
+        url: $url, qcow2_url: $url, sha256: $sha256, size: $size
+      } + (if $raw_zst_url != "" then {
+        raw_zst_url: $raw_zst_url, raw_zst_sha256: $raw_zst_sha256, raw_zst_size: $raw_zst_size
+      } else {} end))
+    }' >"$latest"
+
+  jq -e --arg channel "$channel" --arg arch "$cloud_arch" --arg ending "-$cloud_arch.qcow2" '
+    def one_line: type == "string" and test("^[^\n]+$");
+    def sha: type == "string" and test("^[0-9a-f]{64}$");
+    (.version | one_line) and .channel == $channel and .arch == $arch
+    and (.url | test("^https://[^\n ]+$")) and (.url | endswith($ending)) and (.sha256 | sha) and .size > 0
+    and (.iso_commit | test("^[0-9a-f]{40}$"))
+    and (.omarchy_version | one_line) and (.omarchy_commit | test("^[0-9a-f]*$")) and (.kernel | one_line)
+    and .cloud.url == .url and .cloud.qcow2_url == .url and (.cloud.sha256 | sha) and .cloud.size == .size
+    and (if .cloud.raw_zst_url then (.cloud.raw_zst_url | test("^https://[^\n ]+\\.raw\\.zst$")) and (.cloud.raw_zst_sha256 | sha) and .cloud.raw_zst_size > 0 else true end)
+    and (has("vm") | not)
+  ' "$latest" >/dev/null || { cat "$latest" >&2; fail "latest.json does not say what it should"; }
+  cat "$latest"
+  exit 0
+fi
 if [[ -n $iso_only ]]; then
   iso=omarchy-edge-$version-$iso_only.iso
   mv "$iso_file" "$dir/$iso"

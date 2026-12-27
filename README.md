@@ -16,7 +16,7 @@ The install takes seconds on fast modern hardware and up to 5 minutes on an olde
 
 ### Verify the download
 
-Verify the ISO before you write it to the stick. The live ISO checks the SHA-256 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
+Verify the ISO before you write it to the stick. The live ISO checks the BLAKE3 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
 
 Every release ISO has a `.sha256` file and a `.sig` file next to it. Run these commands to download and verify the ISO of the latest release of [omacom/omarchy](https://github.com/omacom/omarchy/releases):
 

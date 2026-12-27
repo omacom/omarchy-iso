@@ -23,7 +23,7 @@
  * image, and write-squashfs checks each block against it before writing. The
  * boot verifies the whole image, but a machine whose RAM cannot hold it reads
  * some of it off the stick again for the write, and squashfs blocks have no
- * checksum of their own. The table is covered by the image's SHA-256, and the
+ * checksum of their own. The table is covered by the image's BLAKE3 checksum, and the
  * kernel mounts the image as before: it reads no further than the superblock
  * says.
  *

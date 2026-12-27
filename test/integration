@@ -87,6 +87,9 @@ for scenario in "${SCENARIOS[@]}"; do
     break
   fi
 done
+if [[ ${OMARCHY_INTEGRATION_BATTERY:-false} == true || -n ${OMARCHY_INTEGRATION_ACPI_HIDS:-} ]]; then
+  extra_pkgs+=(acpica)
+fi
 omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
 
 export OMARCHY_INTEGRATION_ISO

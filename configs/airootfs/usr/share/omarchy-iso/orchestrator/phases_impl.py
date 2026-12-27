@@ -190,7 +190,7 @@ def _time_step(label: str):
 # the image onto the target partition in place of pacstrapping it, unmounted;
 # Try Omarchy boots the same image (/usr/local/bin/omarchy-try).
 # build-iso.sh ships it as a plain file on the ISO, read straight off the boot
-# medium, with its sha256 next to it. Its one subvolume becomes @.
+# medium, with its BLAKE3 checksum next to it. Its one subvolume becomes @.
 # archiso names the directory after the architecture, which is what
 # platform.machine() says on the live system: arch/x86_64 or arch/aarch64.
 ROOT_IMAGE_DIR = Path("/run/archiso/bootmnt/arch") / platform.machine()
@@ -205,7 +205,7 @@ ROOT_IMAGE_SUBVOLUME = "omarchy-root"
 IMAGE_WRITE = Path("/usr/local/bin/omarchy-image-write")
 
 
-# The live ISO starts omarchy-root-image-verify.service at boot: `sha256sum -c`
+# The live ISO starts omarchy-root-image-verify.service at boot: `b3sum -c`
 # of the image, running while the user is in the configurator. It is the only
 # verifier. Both this phase and the free-space configurator gate collect its
 # verdict through this helper, which logs the boot medium and its I/O scheduler,
@@ -215,7 +215,7 @@ ROOT_IMAGE_VERIFY_UNIT = "omarchy-root-image-verify.service"
 # The other half of the medium check: the shipped package mirror, hashed by
 # its own unit (build-iso.sh writes the sums).
 MIRROR_VERIFY_UNIT = "omarchy-mirror-verify.service"
-MIRROR_SUMS = Path("/usr/share/omarchy-iso/offline-mirror.sha256")
+MIRROR_SUMS = Path("/usr/share/omarchy-iso/offline-mirror.b3")
 OFFLINE_MIRROR = Path("/var/cache/omarchy/mirror/offline")
 
 
@@ -635,7 +635,7 @@ def _verify_unit_property(prop: str, unit: str = ROOT_IMAGE_VERIFY_UNIT) -> str:
 
 def _hasher_positions(unit: str = ROOT_IMAGE_VERIFY_UNIT) -> dict[Path, int]:
     """Read offset of every file the unit's hasher has open: its MainPID is
-    sha256sum while it runs, and fdinfo's pos is how far it has read."""
+    b3sum while it runs, and fdinfo's pos is how far it has read."""
     pid = _verify_unit_property("MainPID", unit)
     positions: dict[Path, int] = {}
     if not pid.isdigit() or pid == "0":
@@ -1478,7 +1478,7 @@ def _install_root_image(ctx: InstallContext) -> None:
 def _platform_layer(directory: Path = ROOT_IMAGE_DIR) -> Path | None:
     """The layer build-root-image.sh packed for this machine's platform next to
     the root image (the RTX Spark's NVIDIA stack), or None. Listed in the image's
-    sha256 file, so omarchy-root-image-verify checked it with the image."""
+    BLAKE3 file, so omarchy-root-image-verify checked it with the image."""
     detected = hw_platform()
     if not detected:
         return None

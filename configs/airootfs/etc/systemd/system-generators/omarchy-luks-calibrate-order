@@ -2,7 +2,7 @@
 # Serialize medium verification behind omarchy-luks-calibrate.service unless
 # the bare-metal host has enough online physical cores (>= 6) and usable RAM
 # (MemTotal >= 11 GiB, nominal 12+ GiB) to overlap single-threaded Nice=19
-# sha256sum verification with 4-thread / 1 GiB Argon2id calibration without
+# b3sum verification with 4-thread / 1 GiB Argon2id calibration without
 # SMT core contention, hypervisor/cgroup overcommit, or page-cache reclaim.
 set -euo pipefail
 

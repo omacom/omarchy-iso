@@ -11,7 +11,7 @@ Description=Verify the offline package mirror on the install medium
 # read off the medium with the mirror second, against 5598 without it).
 After=omarchy-greeter-ready.service
 Before=omarchy-root-image-verify.service
-ConditionPathExists=/usr/share/omarchy-iso/offline-mirror.sha256
+ConditionPathExists=/usr/share/omarchy-iso/offline-mirror.b3
 
 [Service]
 Type=oneshot
@@ -19,7 +19,10 @@ RemainAfterExit=yes
 # TimeoutStartSec comes from a build-time drop-in sized to the mirror, as for
 # the root image (build-iso.sh writes 50-size-timeout.conf next to this unit).
 WorkingDirectory=/var/cache/omarchy/mirror/offline
-ExecStart=/usr/bin/sha256sum --check --strict --quiet /usr/share/omarchy-iso/offline-mirror.sha256
+# test -s rejects a 0-byte file (b3sum --check exits 0 on empty input).
+# --no-mmap avoids SIGBUS on failing media and keeps fdinfo pos: advancing for
+# progress/stall tracking; --num-threads 1 stays single-threaded on idle I/O.
+ExecStart=/bin/sh -c 'test -s /usr/share/omarchy-iso/offline-mirror.b3 && exec /usr/bin/b3sum --no-mmap --num-threads 1 --check --quiet /usr/share/omarchy-iso/offline-mirror.b3'
 # The mirror sits in airootfs.sfs (loop-mounted without direct I/O), so hashing
 # it caches ~1.2 GiB twice: once in squashfs's page cache and once in
 # airootfs.sfs on the medium. Drop the duplicate airootfs.sfs backing cache

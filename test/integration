@@ -87,7 +87,7 @@ for scenario in "${SCENARIOS[@]}"; do
     break
   fi
 done
-omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
+omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn b3sum "${extra_pkgs[@]}"
 
 export OMARCHY_INTEGRATION_ISO
 OMARCHY_INTEGRATION_ISO=$(realpath "$ISO")

@@ -304,11 +304,11 @@ printf '%s\n' archlinuxarm-keyring-20240419-1-any.pkg.tar.xz linux-firmware-1-1-
   eval "$sums_block"
   write_mirror_checksums "$shipped_mirror" >/dev/null
 ) || fail "the builder's mirror checksum list did not run"
-shipped_sums=$fixture/sums-cache/airootfs/usr/share/omarchy-iso/offline-mirror.sha256
-(cd "$shipped_mirror" && sha256sum --check --strict --quiet "$shipped_sums") \
+shipped_sums=$fixture/sums-cache/airootfs/usr/share/omarchy-iso/offline-mirror.b3
+(cd "$shipped_mirror" && b3sum --no-mmap --num-threads 1 --check --quiet "$shipped_sums") \
   || fail "an intact shipped mirror fails its own checksums"
 echo damaged >>"$shipped_mirror/archlinuxarm-keyring-20240419-1-any.pkg.tar.xz.sig"
-(cd "$shipped_mirror" && sha256sum --check --strict --quiet "$shipped_sums") >/dev/null 2>&1 \
+(cd "$shipped_mirror" && b3sum --no-mmap --num-threads 1 --check --quiet "$shipped_sums") >/dev/null 2>&1 \
   && fail "a damaged archlinuxarm-keyring signature passes the boot-time mirror check"
 
 # --- one image for every board ------------------------------------------------

@@ -23,7 +23,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from .command import capture
+from .command import capture, capture_identifier
 from .luks_calibration import format_and_open_luks
 from .ui import info
 from . import free_space as fs
@@ -38,9 +38,22 @@ ESP_SIZE_B = 2 * GIB
 # whole must still fit Omarchy with room to grow.
 MIN_DISK_B = 8 * GIB
 MIN_TOTAL_ROOT_B = 32 * GIB
+# The raw image is written to the first mapper before the other devices join.
+LUKS_HEADER_B = 16 * MIB
+MIN_IMAGE_B = 4 * GIB
+# FAT volume labels are 11 characters. OMCHY_EF00 .. OMCHY_EF99.
+MAX_DISKS = 100
 
 RAID_PROFILES = ("raid0", "raid1", "raid10", "single")
 MIN_DEVICES = {"raid0": 2, "raid1": 2, "raid10": 4, "single": 1}
+
+_BUSY_TYPES = frozenset({
+    "crypt", "lvm", "mpath", "raid", "raid0", "raid1", "raid10",
+    "raid4", "raid5", "raid6", "md",
+})
+
+_ISO_MULTI_DISK = Path(__file__).resolve().parent.parent / "multi-disk"
+LUKS_VOLUMES_CONF = Path("etc/omarchy/luks-volumes.conf")
 
 # The runtime grow command reads this: one ESP PARTUUID per line, the ESPs
 # that mirror /boot. Kept outside fstab so the boot tooling still sees exactly
@@ -104,15 +117,112 @@ def disk_layout(disk_size_b: int, esp_size_b: int = ESP_SIZE_B) -> dict[str, int
     }
 
 
+def _require_cmd(cmd: list[str], what: str) -> subprocess.CompletedProcess:
+    result = capture(cmd)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"could not read {what}: {detail or ' '.join(cmd)}")
+    return result
+
+
+def _esp_label(index: int) -> str:
+    """FAT volume label for the ESP on disk `index` (0-based). 11 characters."""
+    if index < 0 or index >= MAX_DISKS:
+        raise RuntimeError(f"multi_disk_plan supports at most {MAX_DISKS} disks")
+    label = f"OMCHY_EF{index:02d}"
+    if len(label) > 11:
+        raise RuntimeError(f"ESP label {label!r} exceeds FAT's 11-character limit")
+    return label
+
+
+def _required_first_mapper_bytes() -> int:
+    """The first LUKS mapper must hold the raw root image before others join."""
+    payload = MIN_IMAGE_B
+    image = Path("/run/omarchy-iso/root-image/omarchy-root.img")
+    try:
+        if image.is_file():
+            payload = max(payload, image.stat().st_size)
+    except OSError:
+        pass
+    return payload + LUKS_HEADER_B
+
+
 def _mounted_children(disk: str) -> list[str]:
-    """Partitions or holders on `disk` that something has mounted."""
-    listing = capture(["lsblk", "-nrpo", "NAME,MOUNTPOINTS", disk])
+    """Mounts on `disk` itself or any child. A filesystem on the whole disk
+    (no partition table) is reported on the disk row and must not be skipped."""
+    listing = _require_cmd(["lsblk", "-nrpo", "NAME,MOUNTPOINTS", disk], f"mounts on {disk}")
     mounted = []
     for line in listing.stdout.splitlines():
         fields = line.split()
-        if len(fields) > 1 and fields[0] != disk:
+        if len(fields) > 1:
             mounted.append(" ".join(fields))
     return mounted
+
+
+def _busy_holders(disk: str) -> list[str]:
+    """Open LUKS/LVM/md holders that would make `parted mklabel` fail part-way."""
+    listing = _require_cmd(["lsblk", "-nrpo", "NAME,TYPE", disk], f"holders on {disk}")
+    busy = []
+    for line in listing.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] in _BUSY_TYPES:
+            busy.append(f"{fields[0]} ({fields[1]})")
+    return busy
+
+
+def _require_whole_disk(device: Path) -> None:
+    kind = _require_cmd(["lsblk", "-dno", "TYPE", str(device)], f"the type of {device}")
+    disk_type = kind.stdout.strip()
+    if disk_type != "disk":
+        raise RuntimeError(
+            f"multi_disk_plan {device} is a {disk_type or 'unknown'}, not a whole disk"
+        )
+
+
+def _require_writable(device: Path) -> None:
+    ro = _require_cmd(["blockdev", "--getro", str(device)], f"whether {device} is writable")
+    if ro.stdout.strip() != "0":
+        raise RuntimeError(f"multi_disk_plan disk {device} is read-only")
+
+
+def _disk_ident(device: Path) -> dict:
+    wwn = _require_cmd(["lsblk", "-dno", "WWN", str(device)], f"the WWN of {device}")
+    serial = _require_cmd(["lsblk", "-dno", "SERIAL", str(device)], f"the serial of {device}")
+    return {
+        "wwn": wwn.stdout.strip(),
+        "serial": serial.stdout.strip(),
+        "size_b": fs._block_device_size(str(device)),
+    }
+
+
+def _match_disk_ident(device: Path, expected: dict, actual: dict) -> None:
+    if not isinstance(expected, dict):
+        raise RuntimeError(f"multi_disk_plan.disk_idents entry for {device} must be an object")
+    by_id = expected.get("by_id")
+    if by_id:
+        try:
+            linked = Path(str(by_id)).resolve(strict=True)
+        except OSError as exc:
+            raise RuntimeError(f"selected disk {by_id} is no longer present") from exc
+        if linked != device:
+            raise RuntimeError(
+                f"multi_disk_plan disk {device} is not the device selected as {by_id}"
+            )
+    if expected.get("wwn") and actual.get("wwn") and expected["wwn"] != actual["wwn"]:
+        raise RuntimeError(
+            f"multi_disk_plan disk {device} is not the selected device "
+            f"(WWN {expected['wwn']} vs {actual['wwn']})"
+        )
+    if expected.get("serial") and actual.get("serial") and expected["serial"] != actual["serial"]:
+        raise RuntimeError(
+            f"multi_disk_plan disk {device} is not the selected device "
+            f"(serial {expected['serial']} vs {actual['serial']})"
+        )
+    if expected.get("size_b") is not None and expected["size_b"] != actual["size_b"]:
+        raise RuntimeError(
+            f"multi_disk_plan disk {device} is not the selected device "
+            f"(size {expected['size_b']} vs {actual['size_b']})"
+        )
 
 
 def validate_multi_disk_plan(ctx) -> list[Path]:
@@ -145,30 +255,54 @@ def validate_multi_disk_plan(ctx) -> list[Path]:
             raise RuntimeError(f"multi_disk_plan disk does not exist: {raw}") from exc
         if not fs._is_block_device(device):
             raise RuntimeError(f"multi_disk_plan disk is not a block device: {raw} -> {device}")
+        _require_whole_disk(device)
         if device in resolved:
             raise RuntimeError(f"multi_disk_plan names {device} twice")
         resolved.append(device)
 
     if len(resolved) < 2:
         raise RuntimeError("multi_disk_plan needs at least two disks")
+    if len(resolved) > MAX_DISKS:
+        raise RuntimeError(f"multi_disk_plan supports at most {MAX_DISKS} disks, got {len(resolved)}")
     if len(resolved) < MIN_DEVICES[profile]:
         raise RuntimeError(
             f"multi_disk_plan RAID profile {profile} needs at least {MIN_DEVICES[profile]} disks, got {len(resolved)}"
         )
 
+    idents = plan.get("disk_idents")
+    if idents is not None:
+        if not isinstance(idents, list) or len(idents) != len(resolved):
+            raise RuntimeError("multi_disk_plan.disk_idents must list one identity per disk")
+        for device, expected in zip(resolved, idents):
+            _match_disk_ident(device, expected, _disk_ident(device))
+
     boot_disk = fs._boot_medium_disk()
     total_root = 0
-    for device in resolved:
+    first_root = 0
+    for index, device in enumerate(resolved):
         size = fs._block_device_size(str(device))
         if size < MIN_DISK_B:
             raise RuntimeError(f"multi_disk_plan disk {device} is {size} bytes, below the {MIN_DISK_B}-byte minimum")
         if boot_disk is not None and device == boot_disk:
             raise RuntimeError(f"multi_disk_plan targets the boot medium disk: {device}")
+        _require_writable(device)
         mounted = _mounted_children(str(device))
         if mounted:
             raise RuntimeError(f"multi_disk_plan disk {device} has mounted partitions: {', '.join(mounted)}")
+        busy = _busy_holders(str(device))
+        if busy:
+            raise RuntimeError(f"multi_disk_plan disk {device} has holders: {', '.join(busy)}")
         layout = disk_layout(size, esp_size)
-        total_root += layout["root_end_b"] - layout["root_start_b"]
+        root_bytes = layout["root_end_b"] - layout["root_start_b"]
+        total_root += root_bytes
+        if index == 0:
+            first_root = root_bytes
+    needed = _required_first_mapper_bytes()
+    if first_root < needed:
+        raise RuntimeError(
+            f"multi_disk_plan first disk {resolved[0]} has {first_root} bytes for the root "
+            f"image, below the {needed}-byte minimum before the other disks join"
+        )
     if total_root < MIN_TOTAL_ROOT_B:
         raise RuntimeError(
             f"multi_disk_plan offers {total_root} root bytes across the disks, below the "
@@ -200,7 +334,7 @@ def _install_disk_numbers(disk: str, efi_num: int, root_num: int) -> None:
 def _mkfs_esp(device: str, index: int) -> None:
     # One ESP per disk: the labels are unique (11 characters is FAT's limit)
     # so nothing can mount the wrong one by label.
-    label = f"OMARCHY_EF{index}"
+    label = _esp_label(index)
     fs._run_disk_cmd(["mkfs.fat", "-F32", "-n", label, device], f"creating ESP filesystem on {device}")
 
 
@@ -319,11 +453,16 @@ def execute_multi_disk_plan(ctx) -> None:
                     f"creating subvolume {subvol}",
                 )
     finally:
-        subprocess.run(["umount", str(btrfs_root)], check=False, capture_output=True)
+        umount = subprocess.run(["umount", str(btrfs_root)], capture_output=True, text=True)
+        if umount.returncode != 0 and os.path.ismount(btrfs_root):
+            raise RuntimeError(
+                f"could not unmount {btrfs_root} before writing the root image: {umount.stderr.strip()}"
+            )
         try:
             btrfs_root.rmdir()
-        except OSError:
-            pass
+        except OSError as exc:
+            if os.path.ismount(btrfs_root):
+                raise RuntimeError(f"scratch mount {btrfs_root} is still mounted") from exc
 
     # The root image is written over the first encrypted partition while
     # nothing is mounted on it (see _place_root_image); this is the mount
@@ -365,6 +504,8 @@ def execute_multi_disk_plan(ctx) -> None:
     root_mappers_file = ctx.state_dir / "root_mappers"
     root_mappers_file.parent.mkdir(parents=True, exist_ok=True)
     root_mappers_file.write_text("\n".join(mappers) + "\n")
+    # Tiny reopens LUKS after release; findmnt only names the first parent.
+    (ctx.state_dir / "root_luks_devices").write_text("\n".join(root_devs) + "\n")
 
     info(
         f"› multi-disk layout ready: {len(disks)} disks, Btrfs {profile}, "
@@ -372,35 +513,71 @@ def execute_multi_disk_plan(ctx) -> None:
     )
 
 
+def _publish_boot_file(source: Path, destination: Path) -> None:
+    """Copy a discoverable boot binary via a sibling staging file, then
+    os.replace so firmware never sees a truncated .efi at its lookup path."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.with_name("." + destination.name + ".omarchy-new")
+    try:
+        shutil.copy2(source, staging, follow_symlinks=False)
+        if staging.stat().st_size != source.stat().st_size or staging.stat().st_size == 0:
+            raise RuntimeError(f"copied boot file {destination} is empty or truncated")
+        os.replace(staging, destination)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 def _sync_fat_tree(source: Path, destination: Path) -> None:
     """Make `destination` hold exactly what `source` holds.
 
     FAT is case-insensitive, so a file that only changed case would otherwise
     exist twice or keep its old name: everything is removed first and copied
-    from scratch.
+    from scratch. Discoverable .efi files are published atomically.
     """
     for entry in destination.iterdir():
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
         else:
             entry.unlink()
-    for entry in source.iterdir():
-        target = destination / entry.name
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.copytree(entry, target, symlinks=True)
-        else:
-            shutil.copy2(entry, target, follow_symlinks=False)
+    for dirpath, _dirnames, filenames in os.walk(source):
+        rel = Path(dirpath).relative_to(source)
+        dest_dir = destination / rel
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in filenames:
+            src = Path(dirpath) / name
+            dst = dest_dir / name
+            if src.suffix.lower() == ".efi":
+                _publish_boot_file(src, dst)
+            else:
+                shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def mirror_boot_esps(ctx) -> None:
     """Copy the mounted boot ESP onto every mirror ESP and record the mirrors
-    for the runtime, which keeps them in step after kernel updates."""
-    from .phases_impl import _boot_intent, _time_step
+    for the runtime, which keeps them in step after kernel updates.
+
+    Only a multi-disk install that created those ESPs and asked for mirroring
+    may run this: a protected or free-space config that happens to list
+    `storage.esp_devices` must not wipe another OS's boot partition.
+    """
+    plan = multi_disk_plan(ctx)
+    if plan is None or not plan.get("esp_mirror"):
+        return
+    created = (getattr(ctx, "state", None) or {}).get("multi_disk_created")
+    if not created:
+        return
 
     storage = (getattr(ctx, "omarchy_install", None) or {}).get("storage") or {}
     esp_devices = storage.get("esp_devices") or []
     if len(esp_devices) < 2:
         return
+
+    # Imported after the early returns so a protected or free-space config
+    # that lists storage.esp_devices never loads the rest of the installer
+    # just to decide not to touch those partitions.
+    from .phases_impl import _boot_intent, _time_step
+
     primary = storage.get("esp_device") or esp_devices[0]
     primary_mount = ctx.target / _boot_intent(ctx)["esp_mount"].lstrip("/")
 
@@ -413,19 +590,29 @@ def mirror_boot_esps(ctx) -> None:
             try:
                 _mount(device, mountpoint, fstype="vfat")
                 _sync_fat_tree(primary_mount, mountpoint)
-                partuuids.append(capture(["lsblk", "-dno", "PARTUUID", device]).stdout.strip().lower())
+                partuuid = capture_identifier(
+                    ["lsblk", "-dno", "PARTUUID", device], f"the PARTUUID of {device}"
+                ).lower()
+                if not partuuid:
+                    raise RuntimeError(f"no PARTUUID for boot mirror {device}")
+                partuuids.append(partuuid)
                 subprocess.run(["sync", "-f", str(mountpoint)], check=True, capture_output=True)
             finally:
-                subprocess.run(["umount", str(mountpoint)], check=False, capture_output=True)
+                umount = subprocess.run(["umount", str(mountpoint)], capture_output=True, text=True)
+                if umount.returncode != 0 and os.path.ismount(mountpoint):
+                    raise RuntimeError(
+                        f"could not unmount boot mirror {device}: {umount.stderr.strip()}"
+                    )
 
     conf = ctx.target / BOOT_MIRRORS_CONF
     conf.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "# ESPs that mirror /boot, one PARTUUID per line.",
         "# Written by the Omarchy installer; omarchy-boot-mirror keeps them in sync.",
-        *[f"PARTUUID={uuid}" for uuid in partuuids if uuid],
+        *[f"PARTUUID={uuid}" for uuid in partuuids],
     ]
     conf.write_text("\n".join(lines) + "\n")
+    install_boot_mirror_runtime(ctx)
     info(f"› mirrored the boot ESP onto {len(partuuids)} more disk(s)")
 
 
@@ -479,6 +666,108 @@ def validate_boot_mirrors(ctx) -> None:
             )
             raise RuntimeError(f"the boot mirror on {device} does not match the boot ESP: {detail}")
     info(f"› {len(esp_devices) - 1} boot mirror(s) match the ESP")
+
+
+def _copy_iso_helper(name: str, destination: Path, *, mode: int | None = None) -> None:
+    source = _ISO_MULTI_DISK / name
+    if not source.is_file():
+        raise RuntimeError(f"ISO is missing the multi-disk helper {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+    if mode is not None:
+        destination.chmod(mode)
+
+
+def _append_once(path: Path, marker: str, text: str) -> None:
+    if not path.is_file():
+        return
+    contents = path.read_text()
+    if marker in contents:
+        return
+    if not contents.endswith("\n"):
+        contents += "\n"
+    path.write_text(contents + text)
+
+
+def _insert_before(path: Path, needle: str, text: str, marker: str) -> None:
+    if not path.is_file():
+        return
+    contents = path.read_text()
+    if marker in contents:
+        return
+    if needle not in contents:
+        return
+    path.write_text(contents.replace(needle, text + needle, 1))
+
+
+def install_boot_mirror_runtime(ctx) -> None:
+    """Install the helper that keeps extra ESPs in step after kernel updates.
+
+    The bundled Omarchy runtime does not yet ship omarchy-boot-mirror; a
+    pacman hook and a systemd path unit call the ISO-installed copy.
+    """
+    target = ctx.target
+    _copy_iso_helper("omarchy-boot-mirror", target / "usr/local/bin/omarchy-boot-mirror", mode=0o755)
+    _copy_iso_helper(
+        "99-omarchy-boot-mirror.hook",
+        target / "etc/pacman.d/hooks/99-omarchy-boot-mirror.hook",
+    )
+    _copy_iso_helper(
+        "omarchy-boot-mirror.service",
+        target / "etc/systemd/system/omarchy-boot-mirror.service",
+    )
+    _copy_iso_helper(
+        "omarchy-boot-mirror.path",
+        target / "etc/systemd/system/omarchy-boot-mirror.path",
+    )
+    wants = target / "etc/systemd/system/multi-user.target.wants"
+    wants.mkdir(parents=True, exist_ok=True)
+    link = wants / "omarchy-boot-mirror.path"
+    if not link.exists():
+        link.symlink_to("/etc/systemd/system/omarchy-boot-mirror.path")
+
+
+def install_multi_disk_runtime(ctx) -> None:
+    """Write the LUKS volume list and wrap runtime tools that still assume one disk."""
+    storage = (getattr(ctx, "omarchy_install", None) or {}).get("storage") or {}
+    uuids = storage.get("luks_uuids") or []
+    if len(uuids) < 2:
+        return
+
+    conf = ctx.target / LUKS_VOLUMES_CONF
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text("".join(f"UUID={uuid}\n" for uuid in uuids))
+
+    lib = ctx.target / "usr/lib/omarchy-iso"
+    _copy_iso_helper("luks-volumes.sh", lib / "luks-volumes.sh")
+    _copy_iso_helper("luks-rekey-multi.sh", lib / "luks-rekey-multi.sh")
+
+    marker = "luks-rekey-multi.sh"
+    source_line = (
+        "\n# Omarchy ISO multi-disk: re-key every LUKS volume.\n"
+        "[[ -f /usr/lib/omarchy-iso/luks-rekey-multi.sh ]] && "
+        ". /usr/lib/omarchy-iso/luks-rekey-multi.sh\n"
+    )
+    for rel in (
+        "usr/share/omarchy/install/provisioning/luks-rekey.sh",
+        "usr/lib/omarchy/install/provisioning/luks-rekey.sh",
+    ):
+        _append_once(ctx.target / rel, marker, source_line)
+
+    wrap_drive = (_ISO_MULTI_DISK / "wrap-drive-password.sh").read_text()
+    wrap_passwordless = (_ISO_MULTI_DISK / "wrap-passwordless-login.sh").read_text()
+    for rel in ("usr/bin/omarchy-drive-password", "usr/share/omarchy/bin/omarchy-drive-password"):
+        _insert_before(ctx.target / rel, "login=false", wrap_drive + "\n", "omarchy_luks_other_devices")
+    for rel in (
+        "usr/bin/omarchy-security-passwordless-login",
+        "usr/share/omarchy/bin/omarchy-security-passwordless-login",
+    ):
+        _insert_before(
+            ctx.target / rel,
+            'case "${1:-}" in',
+            wrap_passwordless + "\n",
+            "omarchy_luks_other_devices",
+        )
 
 
 def rollback_multi_disk_parts(ctx) -> None:

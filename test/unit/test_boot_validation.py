@@ -140,6 +140,17 @@ class BootValidationTest(unittest.TestCase):
         self.write("boot/limine.conf", LINUX_ENTRY)
         phases.validate_boot(self.ctx)
 
+    def test_linux_entry_accepts_rd_luks_name(self):
+        self.disable_uki()
+        self.write(
+            "boot/limine.conf",
+            LINUX_ENTRY.replace(
+                "cryptdevice=UUID=test:root root=UUID=test rw",
+                "rd.luks.name=test=root root=/dev/mapper/root rw",
+            ),
+        )
+        phases.validate_boot(self.ctx)
+
     def test_disabled_uki_still_requires_firmware_bootloader_and_entry(self):
         self.disable_uki()
         with mock.patch.object(phases, "_read_efibootmgr", return_value={"entries": {}}):

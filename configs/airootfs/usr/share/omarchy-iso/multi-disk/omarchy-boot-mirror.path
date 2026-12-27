@@ -1,0 +1,9 @@
+[Unit]
+Description = Watch /boot and remirror the extra ESPs
+
+[Path]
+PathChanged = /boot
+PathModified = /boot
+
+[Install]
+WantedBy = multi-user.target

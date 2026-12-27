@@ -106,7 +106,11 @@ scenario() { # function-to-call, release_rc  ->  sets TTY_OUT, LOG_OUT, CALLS
   reader=$!
   (
     export BOX
-    export OMARCHY_ROOT_MAPPERS_FILE="${ROOT_MAPPERS_FILE:-/nonexistent}"
+    if [[ -n ${ROOT_MAPPERS_FILE+x} ]]; then
+      export OMARCHY_ROOT_MAPPERS_FILE="$ROOT_MAPPERS_FILE"
+    else
+      unset OMARCHY_ROOT_MAPPERS_FILE
+    fi
     PATH="$BOX/bin:$PATH"
     exec 9>"$BOX/tty.fifo"
     # The definitions run from $BOX, so the catalog is not next to them.
@@ -137,6 +141,11 @@ check_absent "a clean sweep logs no failure" "could not release" "$LOG_OUT"
 printf 'omarchy_root0\nomarchy_root1\n' >"$BOX/root_mappers"
 ROOT_MAPPERS_FILE="$BOX/root_mappers" scenario release_target 0
 check_has "every root mapper is named to the release" "release-helper $BOX/mnt omarchy_root0 omarchy_root1" "$CALLS"
+
+# Without the override, the dashboard reads root_mappers next to $STATE_FILE.
+printf 'omarchy_root0\nomarchy_root1\n' >"$BOX/root_mappers"
+scenario release_target 0
+check_has "mappers next to the state file are named to the release" "release-helper $BOX/mnt omarchy_root0 omarchy_root1" "$CALLS"
 
 scenario release_target 1
 check "a failed sweep withdraws the release" "no" "$RELEASED"

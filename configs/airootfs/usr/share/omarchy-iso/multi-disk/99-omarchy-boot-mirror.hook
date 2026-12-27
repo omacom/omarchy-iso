@@ -1,0 +1,17 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux*
+Target = linux-omarchy*
+Target = linux-firmware
+Target = systemd
+Target = limine
+Target = omarchy-boot-systemd
+Target = omarchy
+
+[Action]
+Description = Mirroring the boot ESP onto the other disks...
+When = PostTransaction
+Exec = /usr/local/bin/omarchy-boot-mirror
+NeedsTargets

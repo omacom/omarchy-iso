@@ -175,6 +175,10 @@ check "write_free_space_config emitted valid free_space_plan JSON schema" "0" "$
   eval "$fn_def"
   say() { printf '%s\n' "$*"; }
   detect_kernel() { echo linux-cachyos; }
+  disk_stable_path() { printf '%s\n' "$1"; }
+  disk_ident_json() {
+    jq -n --arg by_id "$1" '{wwn:"", serial:"", size_b:0, by_id:$by_id}'
+  }
   # shellcheck disable=SC2034 # consumed by eval'd write_multi_disk_config
   keyboard_input_method=none keyboard_xkb_layout="" language=en \
     limine_efi_binary=BOOTX64.EFI \
@@ -193,13 +197,16 @@ oi = cfg["omarchy_install"]
 assert oi["mode"] == "protected"
 assert oi["boot"]["loader"] == "systemd-boot"
 assert oi["boot"]["enable_fallback"] is True
-assert oi["multi_disk_plan"] == {
-    "disks": ["/dev/nvme0n1", "/dev/nvme1n1", "/dev/sda"],
-    "raid_profile": "raid0",
-    "esp_size_b": 2 * 1024 * 1024 * 1024,
-    "encrypt": True,
-    "esp_mirror": True,
-}
+assert oi["multi_disk_plan"]["disks"] == ["/dev/nvme0n1", "/dev/nvme1n1", "/dev/sda"]
+assert oi["multi_disk_plan"]["raid_profile"] == "raid0"
+assert oi["multi_disk_plan"]["esp_size_b"] == 2 * 1024 * 1024 * 1024
+assert oi["multi_disk_plan"]["encrypt"] is True
+assert oi["multi_disk_plan"]["esp_mirror"] is True
+assert oi["multi_disk_plan"]["disk_idents"] == [
+    {"wwn": "", "serial": "", "size_b": 0, "by_id": "/dev/nvme0n1"},
+    {"wwn": "", "serial": "", "size_b": 0, "by_id": "/dev/nvme1n1"},
+    {"wwn": "", "serial": "", "size_b": 0, "by_id": "/dev/sda"},
+]
 assert "free_space_plan" not in oi
 assert cfg["disk_config"] == {"config_type": "pre_mounted_config", "mountpoint": "/mnt"}
 assert cfg["kernels"] == ["linux-cachyos"]

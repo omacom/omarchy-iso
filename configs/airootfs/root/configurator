@@ -815,6 +815,32 @@ get_root_disk() {
   return 1
 }
 
+# Prefer a stable /dev/disk/by-id path so a USB that later takes /dev/sdb
+# cannot be wiped in place of the disk the user approved.
+disk_stable_path() {
+  local disk=$1 id resolved want
+  want=$(readlink -f -- "$disk") || return 1
+  for id in /dev/disk/by-id/wwn-* /dev/disk/by-id/nvme-* /dev/disk/by-id/ata-* /dev/disk/by-id/scsi-*; do
+    [[ -e $id ]] || continue
+    [[ $id == *-part* ]] && continue
+    resolved=$(readlink -f -- "$id") || continue
+    [[ $resolved == "$want" ]] || continue
+    printf '%s\n' "$id"
+    return 0
+  done
+  printf '%s\n' "$disk"
+}
+
+disk_ident_json() {
+  local disk=$1 wwn serial size by_id
+  wwn=$(lsblk -dno WWN "$disk" 2>/dev/null || true)
+  serial=$(lsblk -dno SERIAL "$disk" 2>/dev/null || true)
+  size=$(lsblk -bdno SIZE "$disk")
+  by_id=$(disk_stable_path "$disk")
+  jq -n --arg wwn "$wwn" --arg serial "$serial" --argjson size_b "$size" --arg by_id "$by_id" \
+    '{wwn:$wwn, serial:$serial, size_b:$size_b, by_id:$by_id}'
+}
+
 # BitLocker writes the "-FVE-FS-" signature at offset 3 of the partition.
 # tr drops the NUL bytes other partitions have there (LUKS, ext4, btrfs)
 # before bash reads them: bash drops them too, but warns on the installer's
@@ -1322,9 +1348,15 @@ _EOF_
 # wipes every named disk, makes one encrypted root partition per disk and one
 # Btrfs filesystem across them; the configurator writes no partitions itself.
 write_multi_disk_config() {
-  local kernel_choice disks_json esp_size_b=$((2 * 1024 * 1024 * 1024))
+  local kernel_choice disks_json idents_json esp_size_b=$((2 * 1024 * 1024 * 1024))
+  local d paths=() idents=()
   kernel_choice=$(detect_kernel)
-  disks_json=$(printf '%s\n' "$disk" "${multi_disk_disks[@]}" | jq -R . | jq -sc .)
+  for d in "$disk" "${multi_disk_disks[@]}"; do
+    paths+=("$(disk_stable_path "$d")")
+    idents+=("$(disk_ident_json "$d")")
+  done
+  disks_json=$(printf '%s\n' "${paths[@]}" | jq -R . | jq -sc .)
+  idents_json=$(printf '%s\n' "${idents[@]}" | jq -sc .)
 
   if [[ "${1:-}" == "dry" ]]; then
     say "[dry] would wipe and partition: $disk ${multi_disk_disks[*]}"
@@ -1360,6 +1392,7 @@ write_multi_disk_config() {
         },
         "multi_disk_plan": {
             "disks": $disks_json,
+            "disk_idents": $idents_json,
             "raid_profile": "raid0",
             "esp_size_b": $esp_size_b,
             "encrypt": true,
@@ -1568,11 +1601,18 @@ confirm_disk_overwrite() {
 # from a FAT ESP on each disk. Sets multi_disk_disks and returns 0 when the
 # user accepted, 1 when they backed out.
 multi_disk_form() {
-  local exclude_disk candidates options selected device target_disk warning
-  local warning_heading="" warning_detail="" headings=""
+  local exclude_disk="" candidates options selected device target_disk warning
+  local warning_heading="" warning_detail="" headings="" boot_mount status
 
   multi_disk_disks=()
-  exclude_disk=$(get_root_disk "$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)")
+  # Same boot-medium lookup as disk_form: --nofsroot --mountpoint, refuse on
+  # an unresolved local source, and never offer the installer drive.
+  boot_mount=$(findmnt -nro FSTYPE,SOURCE --nofsroot --mountpoint /run/archiso/bootmnt 2>/dev/null || true)
+  case "$boot_mount" in
+    *$'\n'*) abort "$(t disk.none)" ;;
+    "" | "nfs "* | "nfs4 "*) ;;
+    *) exclude_disk=$(get_root_disk "${boot_mount#* }") || abort "$(t disk.none)" ;;
+  esac
   candidates=$(install_disk_candidates "$exclude_disk" | grep -vx -- "$disk" || true)
   [[ -n $candidates ]] || return 1
 
@@ -1583,7 +1623,13 @@ multi_disk_form() {
   done <<<"$candidates"
 
   step "$(t multi.header)"
-  selected=$(printf '%s' "$options" | gum choose --no-limit --header "$(t multi.header)") || return 1
+  selected=$(printf '%s' "$options" | gum choose --no-limit --header "$(t multi.header)") && status=0 || status=$?
+  if ((status != 0)); then
+    # Esc is Back (return to the mode picker). Ctrl+C still ends the install.
+    # shellcheck disable=SC2154 # set by setup-form.sh
+    ((status == OMARCHY_FORM_BACK)) && return 1
+    abort
+  fi
   [[ -n $selected ]] || return 1
 
   while read -r device; do

@@ -90,19 +90,85 @@ def _block_device_size(disk: str) -> int:
         os.close(fd)
 
 
+def _whole_disk_of(device: str) -> Path:
+    """Walk partitions, device-mapper, and file-backed loops to the unique disk.
+
+    Matches the configurator's get_root_disk so a GRUB img_loop boot cannot
+    be mistaken for a wipe target: lsblk PKNAME stops at the loop device.
+    """
+    seen: set[str] = set()
+    current = device
+    while current:
+        try:
+            current = str(Path(current).resolve(strict=True))
+        except OSError as exc:
+            raise RuntimeError(f"cannot resolve boot medium {device}: {exc}") from exc
+        if not current.startswith("/dev/") or current in seen:
+            raise RuntimeError(f"cannot resolve boot medium {device} to a whole disk")
+        seen.add(current)
+        listing = capture(["lsblk", "-srno", "TYPE,PATH", "--", current])
+        if listing.returncode != 0:
+            raise RuntimeError(
+                f"lsblk failed for boot medium {current}: {listing.stderr.strip()}"
+            )
+        root = ""
+        next_dev = ""
+        for line in listing.stdout.splitlines():
+            fields = line.split(None, 1)
+            if len(fields) != 2:
+                continue
+            kind, path = fields
+            if kind in ("disk", "rom"):
+                try:
+                    path = str(Path(path).resolve(strict=True))
+                except OSError as exc:
+                    raise RuntimeError(f"cannot resolve boot disk {path}: {exc}") from exc
+                if not path.startswith("/dev/"):
+                    raise RuntimeError(f"boot disk {path} is not a device")
+                if root and root != path:
+                    raise RuntimeError(f"boot medium {device} spans multiple disks")
+                root = path
+            elif kind == "loop":
+                if next_dev:
+                    raise RuntimeError(f"boot medium {device} has stacked loop devices")
+                backing = capture(
+                    ["losetup", "--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN", "--", path]
+                )
+                majmin = backing.stdout.strip()
+                if backing.returncode != 0 or not re.fullmatch(r"\d+:\d+", majmin):
+                    raise RuntimeError(f"cannot find the file backing loop device {path}")
+                next_dev = f"/dev/block/{majmin}"
+        if next_dev:
+            if root:
+                raise RuntimeError(f"boot medium {device} is both a disk and a loop")
+            current = next_dev
+            continue
+        if root:
+            return Path(root)
+        raise RuntimeError(f"cannot resolve boot medium {device} to a whole disk")
+    raise RuntimeError(f"cannot resolve boot medium {device} to a whole disk")
+
+
 def _boot_medium_disk() -> Path | None:
-    """Whole block device backing /run/archiso/bootmnt, if mounted from a block device."""
-    res = capture(["findmnt", "-no", "SOURCE", str(BOOT_MEDIUM_MOUNT)])
-    source = res.stdout.strip() if res.returncode == 0 else ""
-    if not source.startswith("/dev/"):
+    """Whole block device backing /run/archiso/bootmnt, if mounted from a block device.
+
+    A local source that cannot be walked to a unique disk is a hard error: the
+    installer must not guess a wipe target. NFS (and an unmounted bootmnt) is
+    not a local disk and returns None.
+    """
+    res = capture(
+        ["findmnt", "-nro", "FSTYPE,SOURCE", "--nofsroot", "--mountpoint", str(BOOT_MEDIUM_MOUNT)]
+    )
+    if res.returncode != 0 or not res.stdout.strip():
         return None
-    pk = capture(["lsblk", "-no", "PKNAME", source])
-    pkname = pk.stdout.strip().splitlines()[0].strip() if pk.returncode == 0 and pk.stdout.strip() else ""
-    candidate = Path("/dev") / pkname if pkname else Path(source)
-    try:
-        return candidate.resolve(strict=True)
-    except OSError:
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise RuntimeError("boot medium has multiple sources; refusing to pick an install disk")
+    fstype, _, source = lines[0].partition(" ")
+    source = source.strip().split("[", 1)[0].strip()
+    if fstype in ("nfs", "nfs4") or not source.startswith("/dev/"):
         return None
+    return _whole_disk_of(source)
 
 
 def _parse_sfdisk_dump(disk: str, output: str) -> tuple[str, list[tuple[int, int, int]]]:

@@ -40,6 +40,24 @@ class PrebuiltUkiProvisioningTest(unittest.TestCase):
                 mock.patch.object(phases_impl, "info", lambda _message: None):
             phases_impl._stage_provisioning_luks_unlock(ctx, provisioning)
         self.assertTrue(phases_impl._initramfs_carries_provisioning_key(self.root))
+        dropin = self.root / "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
+        self.assertIn("cryptkey=rootfs:", dropin.read_text())
+
+    def test_multi_disk_staging_uses_rd_luks_key(self):
+        ctx = types.SimpleNamespace(
+            target=self.root,
+            omarchy_install={"storage": {"luks_uuids": ["uuid-0", "uuid-1"]}},
+        )
+        provisioning = self.root / "var/lib/omarchy/provisioning"
+        provisioning.mkdir(parents=True)
+        with mock.patch.object(phases_impl, "_provision_encryption_password", return_value="secret"), \
+                mock.patch.object(phases_impl, "info", lambda _message: None):
+            phases_impl._stage_provisioning_luks_unlock(ctx, provisioning)
+        dropin = self.root / "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
+        text = dropin.read_text()
+        self.assertIn("rd.luks.key=uuid-0=/etc/omarchy/provisioning.key", text)
+        self.assertIn("rd.luks.key=uuid-1=/etc/omarchy/provisioning.key", text)
+        self.assertNotIn("cryptkey=", text)
 
     def test_staged_luks_calibration_is_persisted_and_scrubbed_from_factory(self):
         import importlib

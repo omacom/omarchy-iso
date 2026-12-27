@@ -1,0 +1,7 @@
+[Unit]
+Description = Mirror the boot ESP onto the other disks
+After = local-fs.target
+
+[Service]
+Type = oneshot
+ExecStart = /usr/local/bin/omarchy-boot-mirror

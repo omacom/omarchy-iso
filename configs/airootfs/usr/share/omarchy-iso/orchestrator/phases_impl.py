@@ -72,6 +72,7 @@ from .free_space import (
 )
 from .multi_disk import (
     execute_multi_disk_plan,
+    install_multi_disk_runtime,
     mirror_boot_esps,
     multi_disk_plan,
     rollback_multi_disk_parts,
@@ -2029,11 +2030,24 @@ def _can_overlap_luks_with_image_write() -> bool:
 
 
 def _start_luks_keyslot_enroll(ctx: InstallContext) -> None:
+    """Start at most one deferred Argon2id enrollment at a time.
+
+    Each job budgets ~1 GiB; starting every disk at once OOMs a 5 GiB
+    machine. join() starts any remaining entries serially.
+    """
     state = getattr(ctx, "state", None)
     if not state:
         return
-    for entry in state.get("luks_deferred_keyslots") or ():
-        entry.start()
+    entries = list(state.get("luks_deferred_keyslots") or ())
+    if any(
+        getattr(entry, "_thread", None) is not None and entry._thread.is_alive()
+        for entry in entries
+    ):
+        return
+    for entry in entries:
+        if getattr(entry, "_thread", None) is None and not getattr(entry, "_done", False):
+            entry.start()
+            return
 
 
 def _join_luks_keyslot_enroll(ctx: InstallContext, *, raise_on_error: bool = True) -> None:
@@ -3349,7 +3363,7 @@ def _boot_intent(ctx: InstallContext) -> dict:
 
 
 def _storage_intent(ctx: InstallContext) -> dict:
-    return dict(ctx.omarchy_install.get("storage") or {})
+    return dict((getattr(ctx, "omarchy_install", None) or {}).get("storage") or {})
 
 
 def verify_protected_mounts(ctx: InstallContext) -> None:
@@ -3453,15 +3467,27 @@ def _write_pre_mounted_fstab(ctx: InstallContext) -> None:
     (ctx.target / "etc" / "fstab").write_text("\n".join(lines))
 
 
-def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
+def _write_pre_mounted_crypttab(ctx: InstallContext, *, luks_options: str | None = None) -> None:
+    from .luks_tuning import cmdline_options, crypttab_options
+
     storage = _storage_intent(ctx)
     uuids = storage.get("luks_uuids") or [storage["luks_uuid"]]
     mappers = storage.get("root_mappers") or ["omarchy_root"]
     if len(mappers) != len(uuids):
         raise RuntimeError(f"{len(mappers)} root mappers but {len(uuids)} LUKS UUIDs")
     crypttab = ctx.target / "etc" / "crypttab.initramfs"
+    keyfile = "none"
+    extra = ""
+    if len(mappers) > 1:
+        extra = ",password-cache=yes"
+        if getattr(ctx, "defer_provisioning", False):
+            keyfile = "/etc/omarchy/provisioning.key"
+    rows = []
+    for mapper, uuid in zip(mappers, uuids):
+        options = crypttab_options(luks_options or cmdline_options(f"UUID={uuid}"))
+        rows.append(f"{mapper}  UUID={uuid}  {keyfile}  luks,{options}{extra}")
     if len(mappers) == 1:
-        crypttab.write_text(f"omarchy_root  UUID={uuids[0]}  none  luks,discard,no-read-workqueue\n")
+        crypttab.write_text(rows[0] + "\n")
         return
     # A multi-disk root unlocks one LUKS volume per disk before Btrfs can
     # mount; sd-encrypt reads these entries (the cmdline names the same
@@ -3469,10 +3495,7 @@ def _write_pre_mounted_crypttab(ctx: InstallContext) -> None:
     lines = [
         "# Unlocked before the multi-disk root is mounted.",
         "# <name>  <device>  <password>  <options>",
-        *[
-            f"{mapper}  UUID={uuid}  none  luks,discard,no-read-workqueue,password-cache=yes"
-            for mapper, uuid in zip(mappers, uuids)
-        ],
+        *rows,
     ]
     crypttab.write_text("\n".join(lines) + "\n")
 
@@ -3492,6 +3515,8 @@ CONSOLE_NO_ANSI_QUERY = "systemd.tty.term.console=dumb"
 
 
 def _build_pre_mounted_cmdline(ctx: InstallContext, *, luks_options: str | None = None) -> str:
+    from .luks_tuning import cmdline_options, crypttab_options
+
     storage = _storage_intent(ctx)
     uuids = storage.get("luks_uuids") or []
     mappers = storage.get("root_mappers") or []
@@ -3499,20 +3524,55 @@ def _build_pre_mounted_cmdline(ctx: InstallContext, *, luks_options: str | None 
         # sd-encrypt spelling, one unlock per disk: there is no single
         # cryptdevice= the busybox encrypt hook could use, and the target's
         # initramfs switches to systemd hooks when it sees several LUKS
-        # volumes (etc/mkinitcpio.conf.d/00-omarchy-hooks.conf).
+        # volumes (etc/mkinitcpio.conf.d/99-omarchy-multi-disk-hooks.conf).
         unlocks = []
         for mapper, uuid in zip(mappers, uuids):
+            options = crypttab_options(luks_options or cmdline_options(f"UUID={uuid}"))
             unlocks.append(f"rd.luks.name={uuid}={mapper}")
-            unlocks.append(f"rd.luks.options={uuid}=discard,no-read-workqueue")
+            unlocks.append(f"rd.luks.options={uuid}={options}")
+            if getattr(ctx, "defer_provisioning", False):
+                unlocks.append(f"rd.luks.key={uuid}=/etc/omarchy/provisioning.key")
         return (
             " ".join(unlocks)
             + f" root={_btrfs_root_device(ctx)} zswap.enabled=0"
             + " rootflags=subvol=@ rw rootfstype=btrfs"
         )
+    options = luks_options or cmdline_options(f"UUID={storage['luks_uuid']}")
     return (
         f"cryptdevice=UUID={storage['luks_uuid']}:omarchy_root:{options} "
         f"root={_btrfs_root_device(ctx)} zswap.enabled=0 "
         "rootflags=subvol=@ rw rootfstype=btrfs"
+    )
+
+
+def _write_multi_disk_mkinitcpio_hooks(ctx: InstallContext) -> None:
+    """Swap udev+encrypt for systemd+sd-encrypt when several LUKS volumes must open.
+
+    The settings package's 00-omarchy-hooks.conf is busybox encrypt, which
+    ignores rd.luks.name=. A later drop-in rewrites HOOKS before mkinitcpio.
+    """
+    storage = _storage_intent(ctx)
+    if len(storage.get("luks_uuids") or []) < 2:
+        return
+    conf_dir = ctx.target / "etc" / "mkinitcpio.conf.d"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    (conf_dir / "99-omarchy-multi-disk-hooks.conf").write_text(
+        textwrap.dedent(
+            """\
+            # Multi-disk LUKS: busybox encrypt only opens cryptdevice=; sd-encrypt
+            # opens every rd.luks.name= / crypttab.initramfs entry.
+            _omarchy_multi_hooks=()
+            for _omarchy_multi_hook in "${HOOKS[@]}"; do
+              case $_omarchy_multi_hook in
+                udev) _omarchy_multi_hooks+=(systemd) ;;
+                encrypt) _omarchy_multi_hooks+=(sd-encrypt) ;;
+                *) _omarchy_multi_hooks+=("$_omarchy_multi_hook") ;;
+              esac
+            done
+            HOOKS=("${_omarchy_multi_hooks[@]}")
+            unset _omarchy_multi_hooks _omarchy_multi_hook
+            """
+        )
     )
 
 
@@ -3524,6 +3584,8 @@ def _write_pre_mounted_limine_defaults(ctx: InstallContext) -> None:
     cmdline = _build_pre_mounted_cmdline(ctx, luks_options=luks_options)
 
     _write_pre_mounted_crypttab(ctx, luks_options=luks_options)
+    _write_multi_disk_mkinitcpio_hooks(ctx)
+    install_multi_disk_runtime(ctx)
     _write_limine_defaults(
         ctx,
         cmdline,
@@ -4253,16 +4315,21 @@ def _stage_provisioning_luks_unlock(ctx: InstallContext, provisioning_dir) -> No
     keyfile.write_text(password)
     keyfile.chmod(0o600)
 
+    storage = _storage_intent(ctx)
+    uuids = storage.get("luks_uuids") or []
+    if len(uuids) > 1:
+        # sd-encrypt reads rd.luks.key=; BusyBox cryptkey= is ignored.
+        keys = " ".join(f"rd.luks.key={uuid}=/etc/omarchy/provisioning.key" for uuid in uuids)
+    else:
+        keys = "cryptkey=rootfs:/etc/omarchy/provisioning.key"
     if _boot_loader(ctx) == "systemd-boot":
         cmdline_dropin = ctx.target / "etc/cmdline.d/99-omarchy-provisioning-unlock.conf"
         cmdline_dropin.parent.mkdir(parents=True, exist_ok=True)
-        cmdline_dropin.write_text("cryptkey=rootfs:/etc/omarchy/provisioning.key\n")
+        cmdline_dropin.write_text(keys + "\n")
     else:
         cmdline_dropin = ctx.target / "etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
         cmdline_dropin.parent.mkdir(parents=True, exist_ok=True)
-        cmdline_dropin.write_text(
-            'KERNEL_CMDLINE[default]+=" cryptkey=rootfs:/etc/omarchy/provisioning.key"\n'
-        )
+        cmdline_dropin.write_text(f'KERNEL_CMDLINE[default]+=" {keys}"\n')
 
     files_dropin = ctx.target / PROVISION_KEY_DROPIN
     files_dropin.parent.mkdir(parents=True, exist_ok=True)
@@ -6794,10 +6861,17 @@ def _validate_limine_boot(ctx: InstallContext, boot: dict, storage: dict, esp_mo
     if not kernel_cmdline.exists():
         raise RuntimeError(f"{kernel_cmdline} missing — UKI would have no cmdline")
 
-    # cryptdevice= has to reach the next limine-mkinitcpio rebuild: through
-    # the entry in limine.conf, or through /etc/kernel/cmdline.
-    if "cryptdevice=" not in limine_conf_text and "cryptdevice=" not in kernel_cmdline.read_text():
-        raise RuntimeError(f"Encrypted install but neither {limine_conf} nor {kernel_cmdline} has cryptdevice=")
+    # cryptdevice= (busybox encrypt) or rd.luks.name= (sd-encrypt) has to
+    # reach the next limine-mkinitcpio rebuild: through the entry in
+    # limine.conf, or through /etc/kernel/cmdline.
+    cmdline_text = kernel_cmdline.read_text()
+    has_busybox = "cryptdevice=" in limine_conf_text or "cryptdevice=" in cmdline_text
+    has_systemd = "rd.luks.name=" in limine_conf_text or "rd.luks.name=" in cmdline_text
+    if not has_busybox and not has_systemd:
+        raise RuntimeError(
+            f"Encrypted install but neither {limine_conf} nor {kernel_cmdline} "
+            "has cryptdevice= or rd.luks.name="
+        )
 
     default_limine = ctx.target / "etc" / "default" / "limine"
     config_text = _limine_combined_config_text(ctx, default_limine.read_text())
@@ -6995,7 +7069,10 @@ def _validate_linux_boot_entry(esp_mount: Path, config_text: str) -> None:
         cmdline = re.search(r"(?m)^\s*cmdline:\s*(.*)$", entry)
         if not cmdline or not re.search(r"(?:^|\s)root=\S+", cmdline.group(1)):
             continue
-        if not re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1)):
+        if not (
+            re.search(r"(?:^|\s)cryptdevice=\S+", cmdline.group(1))
+            or re.search(r"(?:^|\s)rd\.luks\.name=\S+", cmdline.group(1))
+        ):
             continue
         kernel = re.findall(r"(?m)^\s*path:\s*(\S+)\s*$", entry)
         modules = re.findall(r"(?m)^\s*module_path:\s*(\S+)\s*$", entry)
@@ -7124,16 +7201,23 @@ def _validate_provisioning_state(ctx: InstallContext) -> None:
     for required in (provisioning_dir / "luks-key", ctx.target / PROVISION_KEYFILE):
         if not required.exists():
             raise RuntimeError(f"encrypted deferred-provisioning install but {required} is missing")
+    multi_volume = len((_storage_intent(ctx).get("luks_uuids") or [])) > 1
+    unlock_token = "rd.luks.key=" if multi_volume else "cryptkey=rootfs:"
+    unlock_name = "rd.luks.key=" if multi_volume else "cryptkey="
     if _boot_loader(ctx) == "systemd-boot":
         images_mount = ctx.target / _systemd_boot_images_mount(ctx).lstrip("/")
-        if not any("cryptkey=rootfs:" in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, images_mount)):
-            raise RuntimeError("encrypted deferred-provisioning install but no boot image has cryptkey= for auto-unlock")
+        if not any(unlock_token in cmdline for cmdline in _systemd_boot_uki_cmdlines(ctx, images_mount)):
+            raise RuntimeError(
+                f"encrypted deferred-provisioning install but no boot image has {unlock_name} for auto-unlock"
+            )
     else:
         limine_conf_text = (
             ctx.target / _boot_intent(ctx)["esp_mount"].lstrip("/") / "limine.conf"
         ).read_text()
-        if "cryptkey=rootfs:" not in limine_conf_text:
-            raise RuntimeError("encrypted deferred-provisioning install but limine.conf has no cryptkey= for auto-unlock")
+        if unlock_token not in limine_conf_text:
+            raise RuntimeError(
+                f"encrypted deferred-provisioning install but limine.conf has no {unlock_name} for auto-unlock"
+            )
 
 
 def _assert_boot_hooks_restored(ctx: InstallContext) -> None:

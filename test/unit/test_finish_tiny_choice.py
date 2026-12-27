@@ -295,6 +295,25 @@ INSTALLER_I18N={SHARE / 'i18n.sh'} \\
         }
         return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
 
+    def test_multi_disk_reopens_every_luks_volume(self):
+        (self.box / "root_luks_devices").write_text("/dev/nvme0n1p2\n/dev/nvme1n1p2\n")
+        self._write_stub("btrfs", f'echo "btrfs $*" >>"{self.box}/calls"\nexit 0')
+        res = self._run_bash("""
+probe_tiny_target
+echo "AVAILABLE=$TINY_AVAILABLE DEV=$TINY_LUKS_DEV DEVS=${TINY_LUKS_DEVS[*]}"
+TARGET_RELEASED=yes
+arm_tiny_mode
+""")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("AVAILABLE=yes", res.stdout)
+        self.assertIn("DEVS=/dev/nvme0n1p2 /dev/nvme1n1p2", res.stdout)
+        calls = (self.box / "calls").read_text()
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 open --disable-external-tokens --key-file - /dev/nvme0n1p2 omarchy-tiny-arm", calls)
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 open --disable-external-tokens --key-file - /dev/nvme1n1p2 omarchy-tiny-arm-1", calls)
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 close omarchy-tiny-arm", calls)
+        self.assertIn("cryptsetup DM_DISABLE_UDEV=1 close omarchy-tiny-arm-1", calls)
+        self.assertTrue((self.backing / "dhh/.local/state/omarchy/tiny").is_file())
+
     def test_standard_luks_btrfs_probe_and_arm(self):
         res = self._run_bash("""
 probe_tiny_target

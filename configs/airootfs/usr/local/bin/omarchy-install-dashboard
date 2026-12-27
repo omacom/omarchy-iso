@@ -663,6 +663,7 @@ TINY_ENABLE_SLEEP_LOCK=no
 TINY_USER_HOME="" TINY_UID="" TINY_GID=""
 TINY_HOME_SOURCE="" TINY_HOME_FSTYPE="" TINY_HOME_SUBVOL="" TINY_HOME_REL=""
 TINY_LUKS_DEV="" TINY_LUKS_KEY=""
+TINY_LUKS_DEVS=()
 REBOOT_CHOICE="full"
 
 # Capture what arm_tiny_mode needs before release_target unmounts /mnt and
@@ -673,6 +674,7 @@ probe_tiny_target() {
   local mnt_info source_raw fstype options mount_target subvol rel mapper luks_dev rk_file
 
   TINY_AVAILABLE=no TINY_ENABLE_SLEEP_LOCK=no TINY_LUKS_DEV="" TINY_LUKS_KEY=""
+  TINY_LUKS_DEVS=()
 
   target=$(jq -r '.target // "/mnt"' "$STATE_FILE" 2>/dev/null) || target=/mnt
   target=${target%/}; target=${target:-/}
@@ -728,6 +730,24 @@ probe_tiny_target() {
       fi
       [[ -n $TINY_LUKS_KEY ]] || return 0
       TINY_LUKS_DEV=$luks_dev
+      local luks_file
+      if [[ -n ${OMARCHY_ROOT_LUKS_DEVICES_FILE:-} ]]; then
+        luks_file=$OMARCHY_ROOT_LUKS_DEVICES_FILE
+      else
+        luks_file=$(dirname "$STATE_FILE")/root_luks_devices
+      fi
+      if [[ -r $luks_file ]]; then
+        mapfile -t TINY_LUKS_DEVS < <(sed '/^[[:space:]]*$/d' "$luks_file")
+      fi
+      if ((${#TINY_LUKS_DEVS[@]} == 0)); then
+        TINY_LUKS_DEVS=("$TINY_LUKS_DEV")
+      else
+        local seen=0 listed
+        for listed in "${TINY_LUKS_DEVS[@]}"; do
+          [[ $listed == "$TINY_LUKS_DEV" ]] && seen=1
+        done
+        ((seen)) || TINY_LUKS_DEVS=("$TINY_LUKS_DEV" "${TINY_LUKS_DEVS[@]}")
+      fi
     fi
   fi
 
@@ -782,14 +802,39 @@ arm_tiny_mode() {
   local mapper="omarchy-tiny-arm" mount_dir="${OMARCHY_TINY_MOUNT_DIR:-/run/omarchy-tiny-arm}"
   local dev="$TINY_HOME_SOURCE" opened=0 mounted=0 rc=0 user_home
   local mount_opts="rw${TINY_HOME_SUBVOL:+,subvol=$TINY_HOME_SUBVOL}"
+  local -a opened_mappers=() extra_devs=() extra_dev mapper_name
+  local extra_i=0
 
-  if [[ -n $TINY_LUKS_DEV ]]; then
+  extra_devs=("${TINY_LUKS_DEVS[@]}")
+  if ((${#extra_devs[@]} == 0)) && [[ -n $TINY_LUKS_DEV ]]; then
+    extra_devs=("$TINY_LUKS_DEV")
+  fi
+  if ((${#extra_devs[@]} > 0)); then
     # DM_DISABLE_UDEV=1 avoids waiting on udev workers/helpers after USB removal.
-    if printf '%s' "$TINY_LUKS_KEY" | DM_DISABLE_UDEV=1 cryptsetup open --disable-external-tokens --key-file - "$TINY_LUKS_DEV" "$mapper" >>"$LOG_FILE" 2>&1; then
-      opened=1 dev="/dev/mapper/$mapper"
-    else
-      dashboard_log "tiny: could not reopen LUKS device $TINY_LUKS_DEV"
-      return 1
+    # RAID0 / RAID1 needs every member open before Btrfs can mount @home.
+    for extra_dev in "${extra_devs[@]}"; do
+      if [[ $extra_dev == "$TINY_LUKS_DEV" || $extra_i -eq 0 && -z $TINY_LUKS_DEV ]]; then
+        mapper_name=$mapper
+      else
+        extra_i=$((extra_i + 1))
+        mapper_name="${mapper}-$extra_i"
+      fi
+      if printf '%s' "$TINY_LUKS_KEY" | DM_DISABLE_UDEV=1 cryptsetup open --disable-external-tokens --key-file - "$extra_dev" "$mapper_name" >>"$LOG_FILE" 2>&1; then
+        opened_mappers+=("$mapper_name")
+        if [[ $mapper_name == "$mapper" ]]; then
+          opened=1
+          dev="/dev/mapper/$mapper"
+        fi
+      else
+        dashboard_log "tiny: could not reopen LUKS device $extra_dev"
+        for mapper_name in "${opened_mappers[@]}"; do
+          DM_DISABLE_UDEV=1 cryptsetup close "$mapper_name" >>"$LOG_FILE" 2>&1 || true
+        done
+        return 1
+      fi
+    done
+    if ((${#opened_mappers[@]} > 1)); then
+      btrfs device scan >>"$LOG_FILE" 2>&1 || true
     fi
   fi
 
@@ -814,7 +859,13 @@ arm_tiny_mode() {
     rc=1
   fi
   rmdir "$mount_dir" 2>/dev/null || true
-  (( opened )) && { DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not close mapper $mapper"; rc=1; }; }
+  if ((${#opened_mappers[@]} > 0)); then
+    for mapper_name in "${opened_mappers[@]}"; do
+      DM_DISABLE_UDEV=1 cryptsetup close "$mapper_name" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not close mapper $mapper_name"; rc=1; }
+    done
+  elif (( opened )); then
+    DM_DISABLE_UDEV=1 cryptsetup close "$mapper" >>"$LOG_FILE" 2>&1 || { dashboard_log "tiny: could not close mapper $mapper"; rc=1; }
+  fi
   sync
   (( rc == 0 )) && dashboard_log "tiny: armed Tiny mode"
   return "$rc"
@@ -822,7 +873,12 @@ arm_tiny_mode() {
 
 release_target() {
   local target out line mappers=()
-  local mappers_file=${OMARCHY_ROOT_MAPPERS_FILE:-/run/omarchy-install/root_mappers}
+  local mappers_file
+  if [[ -n ${OMARCHY_ROOT_MAPPERS_FILE:-} ]]; then
+    mappers_file=$OMARCHY_ROOT_MAPPERS_FILE
+  else
+    mappers_file=$(dirname "$STATE_FILE")/root_mappers
+  fi
   target=$(jq -r '.target // "/mnt"' "$STATE_FILE" 2>/dev/null) || target=/mnt
   # A multi-disk install leaves one LUKS volume per disk open; findmnt only
   # shows the one the root is mounted from, so the orchestrator lists them.

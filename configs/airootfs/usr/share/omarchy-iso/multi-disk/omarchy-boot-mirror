@@ -1,0 +1,53 @@
+#!/bin/bash
+# Copy the mounted boot ESP onto every mirror listed in
+# /etc/omarchy/boot-mirrors.conf. The installer writes that file; the
+# bundled Omarchy runtime does not yet ship omarchy-boot-mirror, so the
+# ISO installs this helper plus a pacman hook and a path unit.
+set -euo pipefail
+
+CONF=${OMARCHY_BOOT_MIRRORS_CONF:-/etc/omarchy/boot-mirrors.conf}
+BOOT=${OMARCHY_BOOT_MIRROR_SOURCE:-/boot}
+[[ -f $CONF ]] || exit 0
+[[ -d $BOOT ]] || exit 0
+
+sync_tree() {
+  local source=$1 dest=$2
+  local tmp
+  tmp=$(mktemp -d "${dest}.omarchy-mirror.XXXXXX")
+  # rsync onto a sibling directory, then swap file by file so a truncated
+  # .efi is never the name firmware looks up.
+  rsync -a --delete --exclude '.omarchy-mirror.*' --exclude 'lost+found' "$source"/ "$tmp"/
+  find "$tmp" -type f -iname '*.efi' -print0 | while IFS= read -r -d '' staged; do
+    local rel=${staged#"$tmp"/}
+    local published=$dest/$rel
+    mkdir -p "$(dirname "$published")"
+    mv -f "$staged" "$published"
+  done
+  # Drop discoverable loaders the source no longer has: the second rsync
+  # excludes *.efi, so a removed kernel would otherwise stay on the mirror.
+  find "$dest" -type f -iname '*.efi' -print0 | while IFS= read -r -d '' published; do
+    local rel=${published#"$dest"/}
+    [[ -f $source/$rel ]] || rm -f "$published"
+  done
+  rsync -a --delete --exclude '*.efi' --exclude '*.EFI' --exclude 'lost+found' "$tmp"/ "$dest"/
+  rm -rf "$tmp"
+}
+
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line == PARTUUID=* ]] || continue
+  uuid=${line#PARTUUID=}
+  [[ -n $uuid ]] || continue
+  device=/dev/disk/by-partuuid/$uuid
+  [[ -e $device ]] || {
+    echo "omarchy-boot-mirror: $device is missing" >&2
+    exit 1
+  }
+  mountpoint=$(mktemp -d /run/omarchy-boot-mirror.XXXXXX)
+  mount -t vfat -o rw "$device" "$mountpoint"
+  trap 'umount "$mountpoint" 2>/dev/null || true; rmdir "$mountpoint" 2>/dev/null || true' EXIT
+  sync_tree "$BOOT" "$mountpoint"
+  sync -f "$mountpoint"
+  umount "$mountpoint"
+  rmdir "$mountpoint" || true
+  trap - EXIT
+done <"$CONF"

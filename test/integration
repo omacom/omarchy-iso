@@ -91,7 +91,7 @@ done
 extra_pkgs=()
 $need_swtpm && extra_pkgs+=(swtpm)
 omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
-if $need_corrupt && xorriso -indev "$ISO" -find /arch -name 'omarchy-root.sfs.b3' 2>/dev/null | grep -q 'omarchy-root.sfs.b3'; then
+if $need_corrupt && grep -q 'omarchy-root.sfs.b3' < <(xorriso -indev "$ISO" -find /arch -name 'omarchy-root.sfs.b3' 2>/dev/null); then
   omarchy-pkg-add b3sum
 fi
 

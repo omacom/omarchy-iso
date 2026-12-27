@@ -85,7 +85,7 @@ need_b3sum=false
 for scenario in "${SCENARIOS[@]}"; do
   case "$(basename "$scenario")" in
     boot-switch-test.sh|secure-boot-test.sh) need_swtpm=true ;;
-    corrupt-image-test.sh) [[ $OMARCHY_INTEGRATION_RELEASE_ISO == true ]] || need_b3sum=true ;;
+    corrupt-image-test.sh) need_b3sum=true ;;
   esac
 done
 extra_pkgs=()

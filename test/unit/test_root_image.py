@@ -140,7 +140,7 @@ class VerifyRootImageTest(unittest.TestCase):
 
     def test_corrupt_medium_raises_with_the_helpers_message(self):
         stderr = ("install medium is corrupt: re-flash it\n"
-                  "sha256 mismatch on the root image\n"
+                  "blake3 mismatch on the root image\n"
                   "omarchy-root.sfs: FAILED")
         with self.helper_returns(1, stdout="boot medium: /dev/sda1 ...\n", stderr=stderr):
             with self.assertRaises(RuntimeError) as raised:
@@ -196,7 +196,7 @@ class VerifyRootImageTest(unittest.TestCase):
 class PublishVerifyProgressTest(unittest.TestCase):
     """_publish_verify_progress mirrors the hasher's fdinfo read position into
     phase_progress while the unit is activating. Our own unbuffered fd on a
-    temp stream stands in for sha256sum's, with MainPID pointed at this
+    temp stream stands in for b3sum's, with MainPID pointed at this
     process."""
 
     def test_mirrors_hasher_read_position(self):
@@ -235,7 +235,7 @@ class PublishVerifyProgressTest(unittest.TestCase):
             mirror.mkdir()
             for name in ("a.pkg.tar.zst", "b.pkg.tar.zst"):
                 (mirror / name).write_bytes(b"\1" * 1000)
-            sums = tmp / "offline-mirror.sha256"
+            sums = tmp / "offline-mirror.b3"
             sums.write_text("00  a.pkg.tar.zst\n00  b.pkg.tar.zst\n")
             mirror_states = iter(["activating", "active"])
             image_states = iter(["inactive", "activating", "active"])

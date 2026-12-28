@@ -67,7 +67,7 @@ eval "$(sed -n '/^check_install_fast_path() {$/,/^}$/p' "$ROOT/test/integration.
 # ... and the harness's settings, with its defaults, which build_cidata reads:
 # the disk it lays the partitions out for, the UKI and keyboard choices. All
 # of them, so a setting the harness adds later comes along too.
-eval "$(grep -E '^[A-Z_]+="\$\{OMARCHY_INTEGRATION_[A-Z_]+:-[^}]*\}"$' "$ROOT/test/integration.d/base-test.sh")"
+eval "$(LC_ALL=C grep -E '^[A-Z_]+="\$\{OMARCHY_INTEGRATION_[A-Z_]+:-[^}]*\}"$' "$ROOT/test/integration.d/base-test.sh")"
 ISO=$iso detect_packages
 build_cidata
 answers=$state/cidata/user_configuration.json

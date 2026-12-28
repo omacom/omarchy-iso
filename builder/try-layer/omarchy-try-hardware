@@ -68,6 +68,7 @@ rules_files() {
 # True when a udev rule line contains only GOTO=/LABEL= flow control and pure
 # match comparisons (== or !=, excluding command-running PROGRAM/IMPORT keys).
 is_flow_control_rule() {
+  local LC_ALL=C
   local rest=$1 has_flow=0 tok="" ch in_quote=0 escaped=0 i len=${#1}
   local -a tokens=()
   for ((i = 0; i < len; i++)); do
@@ -327,7 +328,7 @@ user_setup() {
     runuser -u "$user" -- env HOME="$home" USER="$user" LOGNAME="$user" \
       OMARCHY_PATH="$omarchy_path" OMARCHY_INSTALL="$omarchy_path/install" PATH="$PATH" \
       bash "$omarchy_path/install/$step" || status=1
-  done < <(grep -oE 'user/hardware/[A-Za-z0-9_./-]+\.sh' "$omarchy_path/install/user/all.sh")
+  done < <(LC_ALL=C grep -oE 'user/hardware/[A-Za-z0-9_./-]+\.sh' "$omarchy_path/install/user/all.sh")
   return "$status"
 }
 

@@ -5,17 +5,78 @@
 
 set -euo pipefail
 
-ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+strict_skips=0
+if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
+  strict_skips=1
+fi
 
+for arg in "$@"; do
+  case $arg in
+    --strict-skips) strict_skips=1 ;;
+    *)
+      echo "Usage: $0 [--strict-skips]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+
+# Match explicit skip markers (TAP `# SKIP`, `SKIP:`/`skip:`, `SKIP -`/`skip -`,
+# and `<suite> tests skipped:`) without matching passing test descriptions or
+# zero-skip summaries.
+skip_re='(^|[[:space:]])#[[:space:]]*SKIP([^A-Za-z0-9_]|$)|^(SKIP|skip)(:| -)|^[A-Za-z].* tests skipped:'
+shell_files=0
+shell_skips=()
+
+shopt -s nullglob
 for test in "$ROOT"/test/unit/*-test.sh; do
-  printf '==> %s\n' "${test#$ROOT/}"
-  bash "$test"
+  rel=${test#"$ROOT"/}
+  printf '==> %s\n' "$rel"
+  shell_files=$((shell_files + 1))
+  if ! bash "$test" 2>&1 | tee "$log"; then
+    exit 1
+  fi
+  grep_status=0
+  matches=$(LC_ALL=C grep -E "$skip_re" "$log") || grep_status=$?
+  if (( grep_status > 1 )); then
+    printf 'FAIL: failed to inspect %s output for skips (grep exit %d)\n' "$rel" "$grep_status" >&2
+    exit 1
+  fi
+  if (( grep_status == 0 )); then
+    while IFS= read -r line; do
+      shell_skips+=("$rel: $line")
+    done <<<"$matches"
+  fi
+done
+shopt -u nullglob
+
+if (( shell_files == 0 )); then
+  echo "FAIL: no shell unit tests discovered in $ROOT/test/unit" >&2
+  exit 1
+fi
+
+printf 'shell unit summary: %d files ran, %d skipped\n' "$shell_files" "${#shell_skips[@]}"
+for entry in "${shell_skips[@]}"; do
+  printf '# SKIP: %s\n' "$entry" >&2
 done
 
 printf '==> test/unit/test_*.py\n'
-# -t test/unit, not the repo root: discovery names modules relative to -t, and
-# from the root that is `test.unit.<name>`, which imports Python's own stdlib
-# `test` package, since there is no test/__init__.py to shadow it. Every module
-# then fails to load ("No module named 'test.unit'") and the run reports a
-# single failed loader instead of running the tests.
-python3 -m unittest discover -t "$ROOT/test/unit" -s "$ROOT/test/unit"
+# Discover from test/unit, not the repo root: discovery names modules relative
+# to top_level_dir, and from the root that is `test.unit.<name>`, which imports
+# Python's own stdlib `test` package since there is no test/__init__.py.
+py_args=()
+if (( strict_skips )); then
+  py_args+=(--strict-skips)
+fi
+py_status=0
+python3 "$ROOT/test/unit-python.py" "${py_args[@]}" "$ROOT/test/unit" || py_status=$?
+
+if (( strict_skips && ${#shell_skips[@]} > 0 )); then
+  printf 'FAIL: %d skipped shell unit test(s) forbidden in strict mode\n' "${#shell_skips[@]}" >&2
+  exit 1
+fi
+
+exit "$py_status"

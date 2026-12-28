@@ -103,7 +103,7 @@ All aarch64 images default to the stable channel (`--rc` or `--edge` selects ano
 
 ## Testing the ISO
 
-- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
+- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Pass `--strict-skips` (enabled automatically when `CI` is set) to fail on any skipped test. CI runs the full suite with zero skips under both `LC_ALL=C.UTF-8` and `LC_ALL=tr_TR.UTF-8`. Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
 - **Interactive VM boot:** `./bin/omarchy-iso-boot [release/omarchy.iso]`.
 - **Dual-boot fixture:** `./bin/omarchy-iso-test-windows-disk [release/omarchy.iso]` builds a synthetic `/tmp` disk with an ESP, data partition, and unallocated space (no Windows) to exercise partition preservation.
 

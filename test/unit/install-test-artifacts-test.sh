@@ -114,18 +114,18 @@ grep -Fq -- '"install-test-$run_id-$a-aarch64"' "$ROOT/.github/workflows/install
 # any of them fails, so one architecture's failed build would skip the other
 # architecture's installs, though its ISO built.
 job_of() {
-  awk -v job="$1" '/^  [A-Za-z0-9_-]+:/ { keep = ($0 == "  " job ":") } keep' "$WORKFLOW"
+  LC_ALL=C awk -v job="$1" '/^  [A-Za-z0-9_-]+:/ { keep = ($0 == "  " job ":") } keep' "$WORKFLOW"
 }
 for arch in x86_64 aarch64; do
   build_block=$(job_of "build-$arch")
   grep -Eq "^      ARCH: $arch\$" <<<"$build_block" || fail "no build-$arch job builds the $arch ISO"
   fetchers=0
-  for job in $(sed -nE 's/^  ([A-Za-z0-9_-]+):$/\1/p' "$WORKFLOW"); do
+  for job in $(LC_ALL=C sed -nE 's/^  ([A-Za-z0-9_-]+):$/\1/p' "$WORKFLOW"); do
     block=$(job_of "$job")
     grep -Fxq "          name: iso-\${{ github.run_id }}-$arch" <<<"$block" || continue
     fetchers=$((fetchers + 1))
     needs=$(sed -nE 's/^    needs: *//p' <<<"$block")
-    builds=$(grep -oE 'build[A-Za-z0-9_-]*' <<<"$needs" | paste -sd ' ' - || true)
+    builds=$(LC_ALL=C grep -oE 'build[A-Za-z0-9_-]*' <<<"$needs" | paste -sd ' ' - || true)
     [[ $builds == "build-$arch" ]] || fail "$job fetches the $arch ISO but waits for ${builds:-no build}, not only build-$arch (needs: $needs)"
   done
   ((fetchers > 0)) || fail "no install job fetches the $arch ISO"

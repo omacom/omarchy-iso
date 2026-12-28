@@ -1744,19 +1744,19 @@ verify_fake_pci() {
     fi
   done
   if [[ -n $nvidia_stack ]]; then
-    local expect_driver=linux-omarchy-nvidia-open expect_utils=nvidia-utils expect_extra="libva-nvidia-driver nvidia-container-toolkit" expect_gsp=omarchy-hw-nvidia-gsp
+    local pkg_check expect_gsp=omarchy-hw-nvidia-gsp
     if [[ $nvidia_stack == 580xx ]]; then
-      expect_driver=linux-omarchy-nvidia-580xx
-      expect_utils=nvidia-580xx-utils
-      expect_extra="nvidia-container-toolkit"
       expect_gsp=omarchy-hw-nvidia-without-gsp
+      pkg_check='pacman -Q nvidia-580xx-utils nvidia-container-toolkit && (pacman -Q linux-omarchy-nvidia-580xx || pacman -Q nvidia-580xx-dkms)'
+    else
+      pkg_check='pacman -Q linux-omarchy-nvidia-open nvidia-utils libva-nvidia-driver nvidia-container-toolkit'
     fi
     if ! ssh_guest "PATH=/usr/share/omarchy/bin:\$PATH bash -euo pipefail -c '
         omarchy-hw-nvidia
         $expect_gsp
         command -v omarchy-hw-nvidia-display >/dev/null
         if omarchy-hw-nvidia-display; then exit 1; fi
-        pacman -Q $expect_driver $expect_utils $expect_extra
+        $pkg_check
         test -s /etc/modprobe.d/nvidia.conf
         test -s /etc/mkinitcpio.conf.d/nvidia.conf
         modinfo -k \"\$(uname -r)\" nvidia >/dev/null
@@ -1765,7 +1765,7 @@ verify_fake_pci() {
       echo "Hybrid NVIDIA setup ($nvidia_stack) failed verification; see $report" >&2
       return 1
     fi
-    log "Hybrid NVIDIA stack verified ($expect_driver + $expect_utils, hybrid display mode)"
+    log "Hybrid NVIDIA stack verified ($nvidia_stack, hybrid display mode)"
   fi
 }
 

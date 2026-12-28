@@ -528,7 +528,7 @@ echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap number
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-gsp"
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-without-gsp"
   printf '#!/bin/sh\nexit "${DISPLAY_RC:-1}"\n' >"$guest_bin/omarchy-hw-nvidia-display"
-  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >"%s/pacman.args"\nexit "${PACMAN_RC:-0}"\n' "$RUN_DIR" >"$guest_bin/pacman"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/pacman.args"\nfor pkg in "$@"; do\n  case " ${PACMAN_MISSING:-} " in *" $pkg "*) exit 1 ;; esac\ndone\nexit "${PACMAN_RC:-0}"\n' "$RUN_DIR" >"$guest_bin/pacman"
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/modinfo"
   chmod +x "$guest_bin"/*
   log() { :; }
@@ -574,8 +574,22 @@ echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap number
   [[ ! -e $RUN_DIR/pacman.args ]] || fail "Kepler (< 0x1340) wrongly asserted NVIDIA driver packages"
 
   # Mixed GSP + Maxwell selects only the open stack (matching nvidia.sh precedence).
+  rm -f "$RUN_DIR/pacman.args"
   FAKE_PCI=("10de:1b80:038000" "10de:2684:038000")
   (set -e; verify_fake_pci) 2>"$work/err" || fail "mixed NVIDIA GPUs failed: $(cat "$work/err")"
   grep -q 'linux-omarchy-nvidia-open' "$RUN_DIR/pacman.args" || fail "mixed GPUs did not prefer open stack"
+
+  # Pre-GSP Maxwell/Pascal (0x1340..0x1dff) accepts either linux-omarchy-nvidia-580xx
+  # or nvidia-580xx-dkms (stock linux kernel), and fails if both are absent.
+  rm -f "$RUN_DIR/pacman.args"
+  FAKE_PCI=("10de:1b80:038000")
+  (set -e; PACMAN_MISSING="linux-omarchy-nvidia-580xx" verify_fake_pci) 2>"$work/err" \
+    || fail "580xx DKMS install on stock linux kernel failed: $(cat "$work/err")"
+  grep -q 'nvidia-580xx-dkms' "$RUN_DIR/pacman.args" || fail "580xx verifier did not accept nvidia-580xx-dkms"
+  if PACMAN_MISSING="linux-omarchy-nvidia-580xx nvidia-580xx-dkms" verify_fake_pci 2>"$work/err"; then
+    fail "580xx install missing both kernel driver packages passed"
+  fi
+  grep -q "Hybrid NVIDIA setup (580xx) failed verification" "$work/err" \
+    || fail "missing 580xx driver gave wrong error: $(cat "$work/err")"
 )
 echo "ok - verify_fake_pci checks sysfs presence, NVIDIA precedence, and fail-closed hybrid detection"

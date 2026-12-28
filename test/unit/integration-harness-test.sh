@@ -931,3 +931,97 @@ run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>
 grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
 grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
 echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"
+
+# ---------------------------------------- boot coredump and dmesg health checks
+#
+# Both first boot and everyday boot fail hard on any recorded coredump or any
+# non-benign kernel error (dmesg --level=err,crit,alert,emerg), and fail closed
+# when SSH or the guest command fails.
+
+take filter_qemu_dmesg_errors collect_guest_coredumps collect_guest_dmesg_errors check_first_boot_health
+
+filtered=$(printf "%s\n" \
+  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \
+  "[    0.075172] [      T0] RDSEED32 is broken. Disabling the corresponding CPUID bit." | filter_qemu_dmesg_errors)
+[[ -z $filtered ]] || fail "benign QEMU host-CPU lines were not filtered: $filtered"
+
+filtered=$(printf "%s\n" \
+  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \
+  "[   12.001000] [     T42] BTRFS error (device dm-0): superblock checksum mismatch" | filter_qemu_dmesg_errors)
+grep -Fq "BTRFS error (device dm-0): superblock checksum mismatch" <<<"$filtered" ||
+  fail "real kernel error was dropped by filter_qemu_dmesg_errors: $filtered"
+! grep -Fq "virt/tdx" <<<"$filtered" || fail "benign TDX line leaked alongside real error: $filtered"
+
+filtered=$(filter_qemu_dmesg_errors </dev/null)
+[[ -z $filtered ]] || fail "empty dmesg produced filtered output: $filtered"
+
+# collect_guest_coredumps: clean ("No coredumps found." rc=1) -> empty; crash -> captured; error -> fails closed.
+ssh_sudo() { bash -c "$1"; }
+mkdir -p "$work/health-bin"
+cat >"$work/health-bin/coredumpctl" <<'EOF'
+#!/bin/bash
+case "${MOCK_COREDUMP_MODE:-clean}" in
+  clean) echo "No coredumps found." >&2; exit 1 ;;
+  crash) echo "Mon 2026-12-28 01:55:12 UTC 1234 1000 1000 SIGSEGV present /usr/bin/foo"; exit 0 ;;
+  error) echo "Failed to open journal" >&2; exit 2 ;;
+esac
+EOF
+chmod +x "$work/health-bin/coredumpctl"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=clean collect_guest_coredumps "$work/cd-clean.txt"
+[[ ! -s $work/cd-clean.txt ]] || fail "clean coredumpctl produced non-empty file: $(cat "$work/cd-clean.txt")"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=crash collect_guest_coredumps "$work/cd-crash.txt"
+grep -Fq "/usr/bin/foo" "$work/cd-crash.txt" || fail "coredump list was not recorded: $(cat "$work/cd-crash.txt")"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=error collect_guest_coredumps "$work/cd-err.txt"
+grep -Fq "coredumpctl failed (rc=2)" "$work/cd-err.txt" || fail "coredumpctl error did not fail closed: $(cat "$work/cd-err.txt")"
+
+ssh_sudo() { return 255; }
+collect_guest_coredumps "$work/cd-ssh.txt"
+grep -Fq "could not query coredumps over SSH" "$work/cd-ssh.txt" || fail "SSH failure did not fail closed for coredumps"
+
+# collect_guest_dmesg_errors: benign only -> empty; real error -> recorded; SSH/dmesg failure -> fails closed.
+ssh_sudo() {
+  case "${MOCK_DMESG_MODE:-benign}" in
+    benign) echo "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" ;;
+    real)
+      echo "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform"
+      echo "[   14.123456] [     T99] EXT4-fs error (device vda2): ext4_lookup"
+      ;;
+    fail) return 1 ;;
+  esac
+}
+MOCK_DMESG_MODE=benign collect_guest_dmesg_errors "$work/dm-raw.txt" "$work/dm-filt.txt"
+[[ ! -s $work/dm-filt.txt ]] || fail "benign-only dmesg produced non-empty filtered file: $(cat "$work/dm-filt.txt")"
+
+MOCK_DMESG_MODE=real collect_guest_dmesg_errors "$work/dm-raw.txt" "$work/dm-filt.txt"
+grep -Fq "EXT4-fs error" "$work/dm-filt.txt" || fail "real dmesg error was not recorded: $(cat "$work/dm-filt.txt")"
+
+MOCK_DMESG_MODE=fail collect_guest_dmesg_errors "$work/dm-ssh-raw.txt" "$work/dm-ssh.txt"
+grep -Fq "could not query dmesg over SSH" "$work/dm-ssh.txt" || fail "dmesg SSH failure did not fail closed"
+
+# check_first_boot_health: clean passes; coredump, kernel error, or SSH error fails (even with RELEASE_ISO=true).
+: >"$work/empty.txt"
+run check_first_boot_health "$work/empty.txt" "$work/empty.txt"
+((status == 0)) || fail "clean first boot health failed: $(cat "$work/out")"
+
+run check_first_boot_health "$work/cd-crash.txt" "$work/empty.txt"
+((status == 1)) || fail "first boot coredump passed (status $status)"
+grep -Fq "/usr/bin/foo" "$work/out" || fail "first boot coredump output missing: $(cat "$work/out")"
+
+run check_first_boot_health "$work/empty.txt" "$work/dm-filt.txt"
+((status == 1)) || fail "first boot dmesg error passed (status $status)"
+grep -Fq "EXT4-fs error" "$work/out" || fail "first boot dmesg error output missing: $(cat "$work/out")"
+
+RELEASE_ISO=true run check_first_boot_health "$work/cd-ssh.txt" "$work/dm-ssh.txt"
+((status == 1)) || fail "release ISO bypassed first boot health failure (status $status)"
+
+grep -q 'check_first_boot_health "\$RUN_DIR/first-boot-coredumps.txt" "\$RUN_DIR/first-boot-dmesg-errors.txt"' "$harness" ||
+  fail "install_phase does not enforce check_first_boot_health in RUN_DIR"
+grep -q 'collect_guest_coredumps "\$RUN_DIR/coredumps.txt"' "$ROOT/test/integration.d/boot-test.sh" ||
+  fail "boot-test.sh does not collect coredumps"
+grep -q 'collect_guest_dmesg_errors "\$RUN_DIR/dmesg-errors.raw.txt" "\$RUN_DIR/dmesg-errors.txt"' "$ROOT/test/integration.d/boot-test.sh" ||
+  fail "boot-test.sh does not collect dmesg errors"
+
+echo "ok - boot coredump and dmesg health checks filter only benign QEMU lines and fail closed"

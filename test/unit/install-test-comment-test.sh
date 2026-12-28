@@ -433,7 +433,7 @@ pass "jobs.tsv reruns, firmware-boot isolation, truncated encrypted resilience, 
 
 # desktop-test.sh observer harness: verifies observe_desktop_startup invokes ssh
 # under timeout, check_desktop_startup writes desktop-timing.json, unseen visual
-# metrics warn without failing CI, and arithmetic-injection flags are rejected.
+# metrics fail hard, and arithmetic-injection flags are rejected.
 observer_block=$(awk '
   /# --- begin desktop startup observer ---/ { keep = 1; next }
   /# --- end desktop startup observer ---/ { keep = 0 }
@@ -456,12 +456,20 @@ desk_test_out=$(
   GUEST_SSH_OPTS=()
   log() { printf '%s\n' "$*"; }
   diagnose_login() { :; }
+  capture_console() { echo "$1" >>"$RUN_DIR/shots"; }
+  timeout() { echo "$*" >>"$RUN_DIR/timeouts"; command timeout "$@"; }
   eval "$observer_block"
   obs_out=$(observe_desktop_startup "10.00") || exit 11
   check_desktop_startup 0 "$obs_out" >/dev/null || exit 12
   jq -e '.login_to_hyprland_s == 0.5 and .login_to_desktop_s == 2.1 and .login_to_settled_s == 4.3' "$RUN_DIR/desktop-timing.json" >/dev/null || exit 13
-  warn_out=$(check_desktop_startup 0 "$(printf 'hypr_seen=1\nunlocked_seen=1\ndesktop_seen=0\nsettled_seen=1\nhypr=0.500\ndesktop=\nsettled=4.300\n')") || exit 16
-  grep -Fq "Warning: desktop bar visibility was not observed" <<<"$warn_out" || exit 17
+  FAILURES=0
+  unseen_rc=0
+  check_desktop_startup 0 "$(printf 'hypr_seen=1\nunlocked_seen=1\ndesktop_seen=0\nsettled_seen=1\nhypr=0.500\ndesktop=\nsettled=4.300\n')" >"$RUN_DIR/unseen.out" || unseen_rc=$?
+  (( unseen_rc != 0 && FAILURES == 1 )) || exit 16
+  grep -Fq "not ok - the desktop bar is visible and the startup cover is gone" "$RUN_DIR/unseen.out" || exit 17
+  grep -qx "failure-desktop-visible" "$RUN_DIR/shots" || exit 19
+  [[ -s "$RUN_DIR/desktop-visible.txt" ]] || exit 20
+  grep -q '^--foreground 15 ssh .*hyprctl .*layers' "$RUN_DIR/timeouts" || exit 21
   jq -e '.login_to_desktop_s == null and .login_to_settled_s == 4.3' "$RUN_DIR/desktop-timing.json" >/dev/null || exit 18
   if check_desktop_startup 0 "hypr_seen=1+\$(touch $work/pwned)" >/dev/null 2>&1; then
     exit 14

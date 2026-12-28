@@ -63,6 +63,7 @@ class DiskFailureEvidenceTest(unittest.TestCase):
         mods = [types.SimpleNamespace(device=types.SimpleNamespace(device_info=types.SimpleNamespace(path=Path(d)))) for d in disks]
         return types.SimpleNamespace(disk_config=types.SimpleNamespace(device_modifications=mods))
 
+    @mock.patch.dict(os.environ, {"LC_ALL": "C"})  # stat translates "regular file".
     def test_records_what_is_at_each_partition_path_and_what_the_kernel_said(self):
         disk = self.dev / "vda"
         self.namespace["_log_disk_state"](self.arch_config(disk))

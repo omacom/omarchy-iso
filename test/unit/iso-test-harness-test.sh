@@ -523,7 +523,7 @@ echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap number
   guest_etc="$work/fakepci-etc"
   mkdir -p "$RUN_DIR" "$guest_bin" "$guest_etc/modprobe.d" "$guest_etc/mkinitcpio.conf.d"
   echo "options nvidia_drm modeset=1" >"$guest_etc/modprobe.d/nvidia.conf"
-  echo "MODULES+=(nvidia)" >"$guest_etc/mkinitcpio.conf.d/nvidia.conf"
+  echo "MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)" >"$guest_etc/mkinitcpio.conf.d/nvidia.conf"
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia"
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-gsp"
   printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-without-gsp"
@@ -588,10 +588,18 @@ echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap number
   (set -e; PACMAN_MISSING="linux-omarchy-nvidia-580xx" verify_fake_pci) 2>"$work/err" \
     || fail "580xx DKMS install on stock linux kernel failed: $(cat "$work/err")"
   grep -q 'nvidia-580xx-dkms' "$RUN_DIR/pacman.args" || fail "580xx verifier did not accept nvidia-580xx-dkms"
-  if PACMAN_MISSING="linux-omarchy-nvidia-580xx nvidia-580xx-dkms" verify_fake_pci 2>"$work/err"; then
-    fail "580xx install missing both kernel driver packages passed"
+  for missing in nvidia-580xx-utils nvidia-container-toolkit "linux-omarchy-nvidia-580xx nvidia-580xx-dkms"; do
+    if PACMAN_MISSING="$missing" verify_fake_pci 2>"$work/err"; then
+      fail "580xx install missing $missing passed"
+    fi
+    grep -q "Hybrid NVIDIA setup (580xx) failed verification" "$work/err" \
+      || fail "missing $missing gave wrong error: $(cat "$work/err")"
+  done
+  echo "MODULES+=(nouveau)" >"$guest_etc/mkinitcpio.conf.d/nvidia.conf"
+  if verify_fake_pci 2>"$work/err"; then
+    fail "non-NVIDIA early boot modules passed"
   fi
   grep -q "Hybrid NVIDIA setup (580xx) failed verification" "$work/err" \
-    || fail "missing 580xx driver gave wrong error: $(cat "$work/err")"
+    || fail "wrong early boot modules gave wrong error: $(cat "$work/err")"
 )
 echo "ok - verify_fake_pci checks sysfs presence, NVIDIA precedence, and fail-closed hybrid detection"

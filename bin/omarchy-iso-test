@@ -1747,7 +1747,8 @@ verify_fake_pci() {
     local pkg_check expect_gsp=omarchy-hw-nvidia-gsp
     if [[ $nvidia_stack == 580xx ]]; then
       expect_gsp=omarchy-hw-nvidia-without-gsp
-      pkg_check='pacman -Q nvidia-580xx-utils nvidia-container-toolkit && (pacman -Q linux-omarchy-nvidia-580xx || pacman -Q nvidia-580xx-dkms)'
+      pkg_check='pacman -Q nvidia-580xx-utils nvidia-container-toolkit
+        pacman -Q linux-omarchy-nvidia-580xx || pacman -Q nvidia-580xx-dkms'
     else
       pkg_check='pacman -Q linux-omarchy-nvidia-open nvidia-utils libva-nvidia-driver nvidia-container-toolkit'
     fi
@@ -1758,8 +1759,8 @@ verify_fake_pci() {
         omarchy-hw-nvidia-display || display_rc=\$?
         (( display_rc == 1 ))
         $pkg_check
-        test -s /etc/modprobe.d/nvidia.conf
-        test -s /etc/mkinitcpio.conf.d/nvidia.conf
+        grep -Eq \"^options +nvidia_drm .*modeset=1( |$)\" /etc/modprobe.d/nvidia.conf
+        grep -Eq \"^MODULES[+]?=\\(.*nvidia_drm[ )]\" /etc/mkinitcpio.conf.d/nvidia.conf
         modinfo -k \"\$(uname -r)\" nvidia >/dev/null
         echo nvidia-hybrid-ok'" >>"$report" 2>&1; then
       capture_console "failure-fake-pci-nvidia"

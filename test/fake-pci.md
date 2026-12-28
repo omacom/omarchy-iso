@@ -11,7 +11,14 @@ builds and boot configuration.
 | --- | --- |
 | Apple T2 | `106b:1802:088000` |
 | NVIDIA, open driver (Turing and newer) | `10de:2684:030000` (RTX 4090) |
+| NVIDIA, open driver (hybrid CI, no driver BAR probe) | `10de:2684:038000` (RTX 4090, Display controller class) |
 | NVIDIA, 580xx driver (Maxwell to Volta) | `10de:1b80:030000` (GTX 1080) |
+
+Use display controller class `038000` when booting the installed system with
+the fake NVIDIA device still attached: `omarchy-hw-nvidia` and
+`omarchy-hw-nvidia-gsp` match class `0x03*`, while `nvidia.ko` only binds to
+classes `030000`, `030200`, and `068000` and would otherwise hang probing
+`gpio-pci-idio-16`'s stub BARs during early KMS.
 
 ## How it works
 

@@ -110,7 +110,7 @@ check_firmware_boot() {
     check "Limine BIOS stage is installed under /boot" \
       ssh_sudo "test -f /boot/limine/limine-bios.sys"
     check "Limine's boot code is in the disk's MBR" \
-      ssh_sudo "dd if=/dev/vda bs=512 count=2048 2>/dev/null | grep -qa -i limine"
+      ssh_sudo "dd if=$TARGET_DISK bs=512 count=2048 2>/dev/null | grep -qa -i limine"
   else
     check "booted in UEFI mode (EFI runtime present)" \
       ssh_guest "test -d /sys/firmware/efi"
@@ -139,6 +139,23 @@ check_firmware_boot() {
 }
 
 check_firmware_boot
+
+if [[ ${DISK_BUS:-virtio} == nvme ]]; then
+  boot_src=$(ssh_guest "findmnt -no SOURCE /boot" 2>/dev/null | tr -d '\r\n' || true)
+  luks_dev=$(ssh_sudo 'blkid -t TYPE=crypto_LUKS -o device | head -n 1' 2>/dev/null | tr -d '\r\n' || true)
+  check "NVMe install mounted /boot from ${TARGET_DISK}p1 (got: ${boot_src:-nothing})" test "$boot_src" = "${TARGET_DISK}p1"
+  check "NVMe install encrypted ${TARGET_DISK}p2 (got: ${luks_dev:-nothing})" test "$luks_dev" = "${TARGET_DISK}p2"
+fi
+if [[ $GUEST_USER != omarchy ]]; then
+  got_user=$(ssh_guest 'id -un' 2>/dev/null | tr -d '\r\n' || true)
+  got_uid=$(ssh_guest 'id -u' 2>/dev/null | tr -d '\r\n' || true)
+  got_home=$(ssh_guest 'printf %s "$HOME"' 2>/dev/null | tr -d '\r\n' || true)
+  check "custom user account is $GUEST_USER (got: ${got_user:-nothing})" test "$got_user" = "$GUEST_USER"
+  check "custom user $GUEST_USER has UID 1000 (got: ${got_uid:-nothing})" test "$got_uid" = 1000
+  check "custom user home is /home/$GUEST_USER (got: ${got_home:-nothing})" test "$got_home" = "/home/$GUEST_USER"
+  check "default /home/omarchy was not created for custom user $GUEST_USER" ssh_guest 'test ! -e /home/omarchy'
+fi
+
 capture_console "success-boot"
 
 stop_vm

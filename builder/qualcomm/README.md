@@ -53,7 +53,7 @@ USB-readiness contract.
 
 ## USB-C on the live ISO
 
-USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go is the exception: its USB-C ports belong to its embedded controller.) The hook decides whether they reach the live system:
+USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go and Samsung Galaxy Book4 Edge 14/16 are exceptions: their USB-C ports belong to their embedded controllers.) The hook decides whether they reach the live system:
 
 - **Glymur:** the hook attaches to the SOCCP that UEFI already runs, without firmware files, but Type-C registration still depends on the connector drivers.
 - **Early start:** an X1/SC8280XP board gets them when every file its ADSP node names in `firmware-name` is in the Qualcomm live initramfs; the hook then starts the ADSP before the disk search. That initramfs carries linux-firmware's ADSP images (the live root itself drops its qcom firmware) but none of the per-laptop firmware packages, so today that is the ThinkPad X13s and T14s Gen 6, the XPS 13 9345, the Yoga Slim 7x (X1E), and Qualcomm's X1 CRDs, X1E QCP and Hamoa IoT EVK. The build log names each missing file as `Qualcomm device-tree firmware unavailable`.

@@ -29,7 +29,8 @@ INSTALL_KERNEL="${OMARCHY_INTEGRATION_KERNEL:-linux-omarchy}"
 # shellcheck disable=SC2034 # read by the scenarios that source this file
 BOOT_TIMEOUT=600
 
-GUEST_USER="omarchy"
+GUEST_USER="${OMARCHY_INTEGRATION_USER:-omarchy}"
+[[ $GUEST_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "OMARCHY_INTEGRATION_USER is not a valid Linux username: $GUEST_USER" >&2; exit 2; }
 GUEST_PASSWORD="omarchy"
 GUEST_HOSTNAME="omarchy-test"
 
@@ -72,6 +73,23 @@ fi
 # so the scenarios that boot an overlay stay independent.
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
+# Target disk bus: virtio (/dev/vda, default) or nvme (/dev/nvme0n1, exercises
+# p-separator partition names like /dev/nvme0n1p1 and NVMe LUKS/udev paths).
+DISK_BUS="${OMARCHY_INTEGRATION_DISK_BUS:-virtio}"
+case "$DISK_BUS" in
+  virtio)
+    # shellcheck disable=SC2034 # read by boot-test.sh and other scenarios
+    TARGET_DISK="/dev/vda"
+    ;;
+  nvme)
+    # shellcheck disable=SC2034 # read by boot-test.sh and other scenarios
+    TARGET_DISK="/dev/nvme0n1"
+    ;;
+  *)
+    echo "OMARCHY_INTEGRATION_DISK_BUS=$DISK_BUS: expected virtio or nvme" >&2
+    exit 2
+    ;;
+esac
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
 # limine asks the install config for Limine, which keeps its UEFI path tested.
 # The loader a UEFI install must end up on is that, or what the workflow knows
@@ -143,6 +161,12 @@ if [[ $BOOT_LOADER == limine ]]; then
 fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
+fi
+if [[ $DISK_BUS != virtio ]]; then
+  BASE_DIR+="-$DISK_BUS"
+fi
+if [[ $GUEST_USER != omarchy ]]; then
+  BASE_DIR+="-user-$GUEST_USER"
 fi
 if [[ -n $CPU_FLAGS ]]; then
   BASE_DIR+="-cpu${CPU_FLAGS//[^a-zA-Z0-9_-]/}"
@@ -351,13 +375,18 @@ start_vm() {
     input_gpu_args=(-device virtio-gpu-pci -display none -device qemu-xhci -device usb-kbd -device usb-tablet)
   fi
 
+  local disk_device_args=(-device "virtio-blk-pci,drive=drive0,bootindex=1")
+  if [[ ${DISK_BUS:-virtio} == nvme ]]; then
+    disk_device_args=(-device "nvme,drive=drive0,serial=omarchy0,bootindex=1")
+  fi
+
   "$qemu_bin" \
     "${machine_args[@]}" \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
     -drive "file=$disk,format=qcow2,if=none,id=drive0${DISK_CACHE:+,cache=$DISK_CACHE}${OMARCHY_DISK_DRIVE_OPTS:+,$OMARCHY_DISK_DRIVE_OPTS}" \
-    -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    "${disk_device_args[@]}" \
     "${input_gpu_args[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22$NETDEV_EXTRA" \
     -device "virtio-net-pci,netdev=net0$NIC_EXTRA" \
@@ -911,6 +940,9 @@ EOF
             {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
   fi
 
+  local target_disk="/dev/vda"
+  [[ ${DISK_BUS:-virtio} == nvme ]] && target_disk="/dev/nvme0n1"
+
   cat >"$dir/user_configuration.json" <<EOF
 {
     "app_config": null,
@@ -935,7 +967,7 @@ EOF
         "config_type": "default_layout",
         "device_modifications": [
             {
-                "device": "/dev/vda",
+                "device": "$target_disk",
                 "partitions": [
                     {
                         "btrfs": [],

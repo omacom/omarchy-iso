@@ -642,7 +642,7 @@ naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    UKI=false BOOT_LOADER="" DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false BOOT_LOADER="" DISK_GB=40 DISK_BUS=virtio GUEST_USER=omarchy CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
@@ -651,7 +651,7 @@ base_dir() { # [VAR=value]...
 [[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 DISK_BUS=nvme GUEST_USER=alice CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting
@@ -892,6 +892,20 @@ HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
 grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail "start_vm did not invoke qemu-system-x86_64"
 grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
 echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
+
+# NVMe target disk bus and custom owner username in build_cidata and start_vm.
+DISK_BUS=nvme GUEST_USER=alice HOST_ARCH=x86_64 build_cidata
+[[ $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg") == /dev/nvme0n1 ]] \
+  || fail "nvme build_cidata wrote wrong device: $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg")"
+[[ $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json") == alice ]] \
+  || fail "custom-user build_cidata wrote wrong username: $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json")"
+DISK_BUS=nvme HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "nvme,drive=drive0,serial=omarchy0,bootindex=1" "$work/qemu-system-x86_64.args" \
+  || fail "start_vm with DISK_BUS=nvme did not attach -device nvme"
+! grep -qxF "virtio-blk-pci,drive=drive0,bootindex=1" "$work/qemu-system-x86_64.args" \
+  || fail "start_vm with DISK_BUS=nvme still attached virtio-blk-pci"
+DISK_BUS=virtio GUEST_USER=omarchy
+echo "ok - build_cidata and start_vm support NVMe (/dev/nvme0n1) and custom usernames"
 
 # ------------------------------------------ parallel Secure Boot wave runner
 #

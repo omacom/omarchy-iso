@@ -198,10 +198,10 @@ channel_core_server() {
 }
 
 # Only --local-source builds packages inside the container; normal builds skip
-# makepkg, go, imagemagick and the neovim/node/tree-sitter toolchain.
+# makepkg, go, rust, imagemagick and the neovim/node/tree-sitter toolchain.
 local_build_packages=()
 if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
-  local_build_packages+=(git sudo base-devel go imagemagick)
+  local_build_packages+=(git sudo base-devel go rust imagemagick)
   if [[ " $OMARCHY_LOCAL_PACKAGES " == *" $OMARCHY_NVIM_PACKAGE "* ]]; then
     local_build_packages+=(neovim nodejs npm tree-sitter-cli)
   fi

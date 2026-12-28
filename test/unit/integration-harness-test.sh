@@ -925,8 +925,9 @@ echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"
 take filter_qemu_dmesg_errors collect_guest_coredumps collect_guest_dmesg_errors check_first_boot_health
 
 filtered=$(printf "%s\n" \
-  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" | filter_qemu_dmesg_errors)
-[[ -z $filtered ]] || fail "benign QEMU TDX line was not filtered: $filtered"
+  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \
+  "[    0.075172] [      T0] RDSEED32 is broken. Disabling the corresponding CPUID bit." | filter_qemu_dmesg_errors)
+[[ -z $filtered ]] || fail "benign QEMU host-CPU lines were not filtered: $filtered"
 
 filtered=$(printf "%s\n" \
   "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \

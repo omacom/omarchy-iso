@@ -1266,12 +1266,14 @@ check_first_boot_update_units() {
   [[ $RELEASE_ISO == true ]]
 }
 
-# Benign kernel errors emitted solely by QEMU virtual hardware (never real
+# Benign kernel errors emitted solely by QEMU host CPU passthrough (never real
 # driver, filesystem, storage, or LUKS errors):
 # - virt/tdx: TDX host initcall probes Intel TDX inside non-TDX KVM guests.
+# - RDSEED32: AMD Zen 5 erratum (AMD-SB-7055) logged under -cpu host when the
+#   kernel disables the host CPU's broken 32-bit RDSEED CPUID bit.
 filter_qemu_dmesg_errors() {
   local rc=0
-  grep -vE '\] virt/tdx: TDX not supported by the host platform$' || rc=$?
+  grep -vE '\] (virt/tdx: TDX not supported by the host platform|RDSEED32 is broken\. Disabling the corresponding CPUID bit\.)$' || rc=$?
   (( rc == 0 || rc == 1 ))
 }
 

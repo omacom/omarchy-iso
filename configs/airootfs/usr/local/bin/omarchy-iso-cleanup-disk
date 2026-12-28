@@ -127,6 +127,11 @@ release_and_wipe() {
   # back when the table is re-read. The disk's own signatures go too (an md 0.90
   # member keeps its superblock near the end), all but the partition table.
   for part in $(partitions); do
+    # An MBR extended partition starts with the first EBR. Wiping its
+    # signature drops the logical partitions archinstall already listed.
+    case $(blkid -p -s PART_ENTRY_TYPE -o value "/dev/$part" 2>/dev/null) in
+      0x5 | 0xf | 0x85) continue ;;
+    esac
     if has_signatures "/dev/$part"; then
       wipefs --all --force "/dev/$part" >/dev/null || true
     fi

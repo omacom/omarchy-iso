@@ -134,6 +134,8 @@ for cfg in grub.cfg loopback.cfg; do
     LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
     if command -v grub-script-check >/dev/null; then
       grub-script-check "$fixture/$platform-$cfg" || fail "$cfg ($platform) is not valid GRUB script"
+    else
+      echo "SKIP: $cfg ($platform) syntax check needs grub-script-check"
     fi
     if [[ $platform == aarch64 ]]; then
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" || fail "the aarch64 menu lost the RTX Spark recovery entry in $cfg"
@@ -188,6 +190,8 @@ for cfg in grub.cfg loopback.cfg; do
   LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
   if command -v grub-script-check >/dev/null; then
     grub-script-check "$fixture/cix-$cfg" || fail "$cfg (cix) is not valid GRUB script"
+  else
+    echo "SKIP: $cfg (cix) syntax check needs grub-script-check"
   fi
   grep -Fq 'orion-serial-debug' "$fixture/cix-$cfg" || fail "the --cix $cfg lost the Orion serial debug entry"
   grep -Fq 'clk_ignore_unused cma=512M fbcon=nodefer earlymodules=pwm_bl,linlon_dp,trilin_dpsub' "$fixture/cix-$cfg" \

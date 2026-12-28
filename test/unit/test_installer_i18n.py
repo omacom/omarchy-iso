@@ -406,7 +406,9 @@ class ShellLookupTest(unittest.TestCase):
             directory = Path(directory)
             (directory / "en.json").write_text(json.dumps({"a.b": "Disk %1 has %2", "a.only": "English only"}))
             (directory / "da.json").write_text(json.dumps({"a.b": "%2 på %1 & mere"}))
+            (directory / "it.json").write_text(json.dumps({"a.b": "%1 ha %2"}))
             self.assertEqual(self.lookup('i18n_load da; t a.b /dev/sda 32GB', directory), "32GB på /dev/sda & mere")
+            self.assertEqual(self.lookup('i18n_load it; t a.b /dev/sda 32GB', directory), "/dev/sda ha 32GB")
             self.assertEqual(self.lookup('i18n_load da; t a.only', directory), "English only")
             self.assertEqual(self.lookup('i18n_load ../da; t a.b x y', directory), "Disk x has y")
 

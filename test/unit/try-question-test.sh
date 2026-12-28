@@ -773,6 +773,7 @@ cat >"$HW/root/etc/udev/rules.d/90-goto.rules" <<'RULES'
 ATTR{[dmi/id]sys_vendor}=="ASUS*", ATTR{[dmi/id]board_name}=="UX3480QA*", GOTO="ux_start"
 GOTO = "ux_end", ENV{FOO}=="1"
 SUBSYSTEM=="pci", ENV{FOO}==i"bar", GOTO="ux_end"
+DRIVER=="snd_hda_intel", GOTO="ux_end"
 LABEL="ux_start"
 ACTION=="add|change", SUBSYSTEM=="pci", ATTR{power/control}="auto"
 LABEL="ux_end"

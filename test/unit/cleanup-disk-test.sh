@@ -46,6 +46,15 @@ run_case() {
 
     partitions() {
       [[ $mode == "used" || $mode == "read-only" || $mode == "kernel-ro" ]] && echo "fake-disk1" || true
+      [[ $mode == "used" ]] && printf "%s\n" fake-disk{2..5} || true
+    }
+    blkid() {
+      case ${!#} in
+        /dev/fake-disk2) return 2 ;;
+        /dev/fake-disk3) echo 0xf ;;
+        /dev/fake-disk4) return 0 ;;
+        *) echo 0x7 ;;
+      esac
     }
     [[ $mode != "read-only" ]] || chmod 444 "$disk"
     udevadm() { echo "udevadm $*" >>"$log"; }
@@ -83,6 +92,14 @@ grep -q '^blockdev --rereadpt ' "$work/clean.log" || fail "a clean disk still ch
 echo "ok - clean disk skips flock -x, O_RDWR wipefs, and udevadm trigger"
 
 run_case used
+! grep -q '^wipefs --all .* /dev/fake-disk3$' "$work/used.log" || fail "cleanup erased the extended boot record"
+grep -q '^wipefs --all --force /dev/fake-disk5$' "$work/used.log" || fail "cleanup skipped the logical partition"
+echo "ok - cleanup spares the extended partition and wipes its logical partition"
+for part in fake-disk2 fake-disk4; do
+  grep -qx "wipefs --all --force --types nodos /dev/$part" "$work/used.log" ||
+    fail "a failed or empty partition probe must spare a possible EBR while clearing other signatures"
+done
+echo "ok - an unknown partition type keeps its dos signature"
 flock_line=$(grep -n '^flock -x ' "$work/used.log" | head -n1 | cut -d: -f1)
 wipe_line=$(grep -n '^wipefs --all --force /dev/fake-disk1$' "$work/used.log" | head -n1 | cut -d: -f1)
 reread_line=$(grep -n '^blockdev --rereadpt ' "$work/used.log" | head -n1 | cut -d: -f1)

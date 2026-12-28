@@ -25,6 +25,7 @@ i18n_load() {
 }
 
 i18n_translated() {
+  local LC_ALL=C
   [[ $1 =~ ^[a-z]{2,3}(-[A-Z]{2})?$ && -r $OMARCHY_ISO_I18N_DIR/$1.json ]] || return 1
   # CJK is beyond any console font: its catalog only applies inside kmscon,
   # which draws with real fonts. On the plain VT the language stays English.

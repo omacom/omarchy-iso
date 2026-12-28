@@ -29,7 +29,8 @@ INSTALL_KERNEL="${OMARCHY_INTEGRATION_KERNEL:-linux-omarchy}"
 # shellcheck disable=SC2034 # read by the scenarios that source this file
 BOOT_TIMEOUT=600
 
-GUEST_USER="omarchy"
+GUEST_USER="${OMARCHY_INTEGRATION_USER:-omarchy}"
+[[ $GUEST_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "OMARCHY_INTEGRATION_USER is not a valid Linux username: $GUEST_USER" >&2; exit 2; }
 GUEST_PASSWORD="omarchy"
 GUEST_HOSTNAME="omarchy-test"
 
@@ -72,6 +73,17 @@ fi
 # so the scenarios that boot an overlay stay independent.
 VARIANT="${OMARCHY_INTEGRATION_VARIANT:-default}"
 DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
+# Target disk bus: virtio (/dev/vda, default) or nvme (/dev/nvme0n1, exercises
+# p-separator partition names like /dev/nvme0n1p1 and NVMe LUKS/udev paths).
+DISK_BUS="${OMARCHY_INTEGRATION_DISK_BUS:-virtio}"
+case "$DISK_BUS" in
+  virtio) TARGET_DISK=/dev/vda ;;
+  nvme) TARGET_DISK=/dev/nvme0n1 ;;
+  *)
+    echo "OMARCHY_INTEGRATION_DISK_BUS=$DISK_BUS: expected virtio or nvme" >&2
+    exit 2
+    ;;
+esac
 UKI="${OMARCHY_INTEGRATION_UKI:-false}"
 # limine asks the install config for Limine, which keeps its UEFI path tested.
 # The loader a UEFI install must end up on is that, or what the workflow knows
@@ -143,6 +155,12 @@ if [[ $BOOT_LOADER == limine ]]; then
 fi
 if [[ $DISK_GB != 40 ]]; then
   BASE_DIR+="-${DISK_GB}g"
+fi
+if [[ $DISK_BUS != virtio ]]; then
+  BASE_DIR+="-$DISK_BUS"
+fi
+if [[ $GUEST_USER != omarchy ]]; then
+  BASE_DIR+="-user-$GUEST_USER"
 fi
 if [[ -n $CPU_FLAGS ]]; then
   BASE_DIR+="-cpu${CPU_FLAGS//[^a-zA-Z0-9_-]/}"
@@ -351,13 +369,18 @@ start_vm() {
     input_gpu_args=(-device virtio-gpu-pci -display none -device qemu-xhci -device usb-kbd -device usb-tablet)
   fi
 
+  local disk_device_args=(-device "virtio-blk-pci,drive=drive0,bootindex=1")
+  if [[ ${DISK_BUS:-virtio} == nvme ]]; then
+    disk_device_args=(-device "nvme,drive=drive0,serial=omarchy0,bootindex=1")
+  fi
+
   "$qemu_bin" \
     "${machine_args[@]}" \
     -smp "$(nproc)" \
     -m "$MEMORY" \
     "${firmware_args[@]}" \
     -drive "file=$disk,format=qcow2,if=none,id=drive0${DISK_CACHE:+,cache=$DISK_CACHE}${OMARCHY_DISK_DRIVE_OPTS:+,$OMARCHY_DISK_DRIVE_OPTS}" \
-    -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    "${disk_device_args[@]}" \
     "${input_gpu_args[@]}" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22$NETDEV_EXTRA" \
     -device "virtio-net-pci,netdev=net0$NIC_EXTRA" \
@@ -935,7 +958,7 @@ EOF
         "config_type": "default_layout",
         "device_modifications": [
             {
-                "device": "/dev/vda",
+                "device": "${TARGET_DISK:-/dev/vda}",
                 "partitions": [
                     {
                         "btrfs": [],
@@ -1266,6 +1289,61 @@ check_first_boot_update_units() {
   [[ $RELEASE_ISO == true ]]
 }
 
+# Benign kernel errors emitted solely by QEMU host CPU passthrough (never real
+# driver, filesystem, storage, or LUKS errors):
+# - virt/tdx: TDX host initcall probes Intel TDX inside non-TDX KVM guests.
+# - RDSEED32: AMD Zen 5 erratum (AMD-SB-7055) logged under -cpu host when the
+#   kernel disables the host CPU's broken 32-bit RDSEED CPUID bit.
+filter_qemu_dmesg_errors() {
+  local rc=0
+  grep -vE '\] (virt/tdx: TDX not supported by the host platform|RDSEED32 is broken\. Disabling the corresponding CPUID bit\.)$' || rc=$?
+  (( rc == 0 || rc == 1 ))
+}
+
+collect_guest_coredumps() {
+  local out="$1"
+  # coredumpctl exits 1 with "No coredumps found." when clean; any other
+  # non-zero status or SSH failure must fail closed rather than read clean.
+  ssh_sudo '
+    out=$(LC_ALL=C coredumpctl list --no-pager --no-legend 2>&1)
+    rc=$?
+    if (( rc == 0 )); then
+      printf "%s\n" "$out"
+    elif (( rc == 1 )) && [[ $out == "No coredumps found." ]]; then
+      :
+    else
+      printf "coredumpctl failed (rc=%d): %s\n" "$rc" "$out"
+    fi
+  ' >"$out" 2>/dev/null || echo "could not query coredumps over SSH" >"$out"
+}
+
+collect_guest_dmesg_errors() {
+  local raw="$1" filtered="$2"
+  # A query or filter failure must not read as "no kernel errors".
+  if ssh_sudo "dmesg --level=err,crit,alert,emerg" >"$raw" 2>/dev/null; then
+    filter_qemu_dmesg_errors <"$raw" >"$filtered" || echo "could not filter dmesg errors" >"$filtered"
+  else
+    echo "could not query dmesg over SSH" >"$filtered"
+  fi
+}
+
+# First boot must finish with zero coredumps and zero unexpected kernel errors.
+check_first_boot_health() {
+  local coredumps="$1" dmesg_errors="$2" fail=0
+
+  if [[ -s $coredumps ]]; then
+    echo "First boot recorded coredumps (see $coredumps):" >&2
+    cat "$coredumps" >&2
+    fail=1
+  fi
+  if [[ -s $dmesg_errors ]]; then
+    echo "First boot logged kernel errors (see $dmesg_errors):" >&2
+    cat "$dmesg_errors" >&2
+    fail=1
+  fi
+  (( fail == 0 ))
+}
+
 # Guard the install hot path on edge/rehearsal builds from this tree: default
 # UEFI installs must reuse the pre-built initramfs/UKI, helpers/flush-packages.sh
 # must not run deferred pacman installs on generic VM hardware, and Configuring
@@ -1386,6 +1464,9 @@ install_phase() {
   ssh_sudo "systemctl show ldconfig.service systemd-hwdb-update.service systemd-journal-catalog-update.service systemd-sysusers.service -p Id -p ConditionResult" \
     >"$BASE_DIR/first-boot-update-units.txt" 2>/dev/null || true
   check_first_boot_update_units "$BASE_DIR/first-boot-update-units.txt" || return 1
+  collect_guest_coredumps "$RUN_DIR/first-boot-coredumps.txt"
+  collect_guest_dmesg_errors "$RUN_DIR/first-boot-dmesg-errors.raw.txt" "$RUN_DIR/first-boot-dmesg-errors.txt"
+  check_first_boot_health "$RUN_DIR/first-boot-coredumps.txt" "$RUN_DIR/first-boot-dmesg-errors.txt" || return 1
   check_install_fast_path "$BASE_DIR/omarchy-install.log" "$BASE_DIR/omarchy-install-timing.json" || return 1
 
   # Everything the boot and the install read off the install medium, as QEMU

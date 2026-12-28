@@ -206,6 +206,12 @@ OMARCHY_SNAPDRAGON=1 build_hardware_layers >/dev/null
 grep -qxF "build_hardware_layer_in snapdragon qcom" "$work/calls" || fail "the snapdragon layer was not built with OMARCHY_SNAPDRAGON=1: $(cat "$work/calls")"
 echo "ok - each layer is built for its own architecture and variant, and one that fails is not shipped"
 
+# What a layer is packed from must be mounted without the overlayfs features
+# that leave opaque directories and data-less files in the upper layer.
+# shellcheck disable=SC2016 # the line as written in the builder, unexpanded
+[[ $(grep -cF 'workdir=$overlay/rw/work,index=off,metacopy=off,redirect_dir=off"' "$builder") == 2 ]] ||
+  fail "a layer overlay must be mounted with index, metacopy and redirect_dir off"
+
 # build-iso.sh hands the directory over, and the layers are packed once the
 # image's tree is final, after its build-only files are gone.
 # shellcheck disable=SC2016 # the line as written in build-iso.sh, unexpanded

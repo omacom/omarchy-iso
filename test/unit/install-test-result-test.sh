@@ -70,12 +70,13 @@ script=$(awk '
 case_json() {
   jq -cn \
     --arg ar "$1" --arg x "$2" --arg a "$3" \
-    --arg bx "$4" --arg ba "$5" --arg i "$6" --arg fs "$7" --arg p "$8" --arg ia "$9" \
+    --arg bx "$4" --arg ba "$5" --arg i "$6" --arg fs "$7" --arg p "$8" --arg nv "$9" --arg oem "${10}" --arg ia "${11}" \
     '{
       arches: {result: $ar, outputs: {x86_64: $x, aarch64: $a}},
       "build-x86_64": {result: $bx, outputs: {}}, "build-aarch64": {result: $ba, outputs: {}},
       install: {result: $i, outputs: {}}, "free-space": {result: $fs, outputs: {}},
-      provision: {result: $p, outputs: {}}, "install-aarch64": {result: $ia, outputs: {}}
+      provision: {result: $p, outputs: {}}, "nvidia-hybrid": {result: $nv, outputs: {}},
+      oem: {result: $oem, outputs: {}}, "install-aarch64": {result: $ia, outputs: {}}
     }'
 }
 
@@ -86,18 +87,18 @@ check() {
     || fail "$desc: expected $want, got exit $rc"
 }
 
-check pass "docs-only PR"              "$(case_json success false false skipped skipped skipped skipped skipped skipped)"
-check pass "x86_64-only PR"            "$(case_json success true  false success skipped success success success skipped)"
-check pass "aarch64-only PR"           "$(case_json success false true  skipped success skipped skipped skipped success)"
-check pass "both-arches PR"            "$(case_json success true  true  success success success success success success)"
+check pass "docs-only PR"              "$(case_json success false false skipped skipped skipped skipped skipped skipped skipped skipped)"
+check pass "x86_64-only PR"            "$(case_json success true  false success skipped success success success success success skipped)"
+check pass "aarch64-only PR"           "$(case_json success false true  skipped success skipped skipped skipped skipped skipped success)"
+check pass "both-arches PR"            "$(case_json success true  true  success success success success success success success success)"
 
-check fail "arches failed"             "$(case_json failure false false skipped skipped skipped skipped skipped skipped)"
-check fail "arches invalid outputs"    "$(case_json success ""    false skipped skipped skipped skipped skipped skipped)"
-check fail "x86_64 build failed"       "$(case_json success true  true  failure success skipped skipped skipped success)"
-check fail "aarch64 install failed"    "$(case_json success false true  skipped success skipped skipped skipped failure)"
-check fail "job timed out (cancelled)" "$(case_json success true  false success skipped cancelled success success skipped)"
-check fail "unrequested job cancelled" "$(case_json success false false skipped skipped cancelled skipped skipped skipped)"
-check fail "requested x86_64 skipped"  "$(case_json success true  false success skipped skipped success success skipped)"
-check fail "requested aarch64 skipped" "$(case_json success false true  skipped success skipped skipped skipped skipped)"
+check fail "arches failed"             "$(case_json failure false false skipped skipped skipped skipped skipped skipped skipped skipped)"
+check fail "arches invalid outputs"    "$(case_json success ""    false skipped skipped skipped skipped skipped skipped skipped skipped)"
+check fail "x86_64 build failed"       "$(case_json success true  true  failure success skipped skipped skipped skipped skipped success)"
+check fail "aarch64 install failed"    "$(case_json success false true  skipped success skipped skipped skipped skipped skipped failure)"
+check fail "job timed out (cancelled)" "$(case_json success true  false success skipped cancelled success success success success skipped)"
+check fail "unrequested job cancelled" "$(case_json success false false skipped skipped cancelled skipped skipped skipped skipped skipped)"
+check fail "requested x86_64 skipped"  "$(case_json success true  false success skipped skipped success success success success skipped)"
+check fail "requested aarch64 skipped" "$(case_json success false true  skipped success skipped skipped skipped skipped skipped skipped)"
 
 echo "ok - install-test result rollup job passes all outcome checks"

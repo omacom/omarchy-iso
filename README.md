@@ -16,7 +16,7 @@ The install takes seconds on fast modern hardware and up to 5 minutes on an olde
 
 ### Verify the download
 
-Verify the ISO before you write it to the stick. The live ISO checks the SHA-256 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
+Verify the ISO before you write it to the stick. The live ISO checks the BLAKE3 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
 
 Every release ISO has a `.sha256` file and a `.sig` file next to it. Run these commands to download and verify the ISO of the latest release of [omacom/omarchy](https://github.com/omacom/omarchy/releases):
 
@@ -103,7 +103,7 @@ All aarch64 images default to the stable channel (`--rc` or `--edge` selects ano
 
 ## Testing the ISO
 
-- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
+- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Pass `--strict-skips` (enabled automatically when `CI` is set) to fail on any skipped test. CI runs the full suite with zero skips under both `LC_ALL=C.UTF-8` and `LC_ALL=tr_TR.UTF-8`. Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
 - **Interactive VM boot:** `./bin/omarchy-iso-boot [release/omarchy.iso]`.
 - **Dual-boot fixture:** `./bin/omarchy-iso-test-windows-disk [release/omarchy.iso]` builds a synthetic `/tmp` disk with an ESP, data partition, and unallocated space (no Windows) to exercise partition preservation.
 
@@ -208,8 +208,8 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 ## How the install works
 
 - **Live boot & Just try:** Interactive media boot into the Omarchy Configurator inside `kmscon`. On x86_64 consumer ISOs, the welcome screen also offers **Just try**, which soft-reboots (`systemctl soft-reboot`) into a live Omarchy desktop over a tmpfs + `omarchy-root.sfs` + `omarchy-try.sfs` overlay without touching any disk.
-- **Background prep units:** Once the greeter draws its logo (`omarchy-greeter-ready.service`, released immediately on unattended and OEM paths), background units verify the medium's SHA-256 checksums (`omarchy-mirror-verify.service`, `omarchy-root-image-verify.service`), calibrate LUKS Argon2id (`omarchy-luks-calibrate.service`), pre-build a per-machine pacman keyring, and warm the page cache.
-- **Disk, encryption, and root image:** Before touching any disk, the orchestrator checks the verification verdicts, partitions and encrypts the target (reusing cached LUKS Argon2id calibration when valid, and on capable machines — at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM — deferring full-disk slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install before removing the temporary slot prior to `@factory`), and writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
+- **Background prep units:** Once the greeter draws its logo (`omarchy-greeter-ready.service`, released immediately on unattended and OEM paths), background units verify the medium's BLAKE3 checksums (`omarchy-mirror-verify.service`, `omarchy-root-image-verify.service`), calibrate LUKS Argon2id (`omarchy-luks-calibrate.service`), pre-build a per-machine pacman keyring, and warm the page cache.
+- **Disk, encryption, and root image:** During interactive installs, once the user confirms the account passphrase, the configurator pre-bakes a 16 MiB inline LUKS2 header in `/run` while disk selection and confirmation continue. Before touching any disk, the orchestrator checks the verification verdicts, partitions the target, and encrypts it. When a validated pre-baked header matches the passphrase and target policy (full-disk or free-space), the orchestrator writes that header directly, opens the mapper with its volume key, and deletes the temporary files right away. Unattended installs, deferred provisioning, low-RAM hosts, and mismatches fall back to formatting on target using cached LUKS Argon2id calibration when valid. On capable machines (at least 4 CPUs, 4 GiB usable RAM, and 2.5 GiB available RAM), full-disk fallback defers slot-0 Argon2id enrollment to a background thread in parallel with the rest of the install and removes the temporary slot before `@factory`. The orchestrator then writes the pre-built Arch Linux + Omarchy btrfs root image (`omarchy-root.sfs`) in parallel with `omarchy-image-write`.
 - **System setup, boot, and handoff:** The orchestrator assigns a fresh filesystem ID, grows the filesystem and reshapes its subvolumes, extracts any matching pre-packed hardware/platform layer and installs remaining per-machine packages from the bundled offline mirror, creates the user, and runs `omarchy-apply-system` in the chroot. Boot setup (`systemd-boot` on UEFI, Limine on BIOS, Intel T2 Macs and installs into partitions made beforehand; a free-space install beside Windows gets systemd-boot on Windows' own ESP, which lists Windows by itself, with its boot images on an XBOOTLDR partition of its own) then runs in parallel with `omarchy-provision-user` (or defers user setup to first boot), followed by boot validation, a read-only `@factory` btrfs snapshot, optional TPM2+PIN disk-unlock enrollment (on non-deferred TPM 2.0 installs), and target unmount/close so the stick can be removed before rebooting.
 
 ## Guides
@@ -217,7 +217,7 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [USB boot](docs/usb-boot.md) — the ISO's partition layout, which firmware offers a fixed-disk stick, and what to do when a stick doesn't boot.
 - [VM images](docs/vm-images.md) — booting nightly and release `.qcow2` images with QEMU, `vm-boot`, or libvirt, and injecting SSH keys via SMBIOS credentials.
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
-- [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
+- [OEM ISO](docs/oem.md) — factory installation media, and the OEM's license agreement.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
 - [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.
 - [Radxa Orion O6 / O6N](docs/radxa.md) — CIX Sky1 `--cix` image builds on `linux-omarchy-cix`, firmware/BIOS settings, and serial debug notes.

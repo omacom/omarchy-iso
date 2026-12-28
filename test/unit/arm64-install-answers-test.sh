@@ -44,6 +44,6 @@ jq -e . "$config" >/dev/null || fail "build_cidata wrote no valid user_configura
 echo "ok - arm64-install gives build_cidata every setting it reads"
 
 # The answers describe the disk the VM is given: the same size on both sides.
-disk_gb=$(sed -n 's/^qemu-img create -q -f qcow2 "\$state\/target.qcow2" "\${\([A-Z_]*\)}G"$/\1/p' "$script")
+disk_gb=$(LC_ALL=C sed -n 's/^qemu-img create -q -f qcow2 "\$state\/target.qcow2" "\${\([A-Z_]*\)}G"$/\1/p' "$script")
 [[ $disk_gb == DISK_GB ]] || fail "arm64-install's target disk is not sized by DISK_GB, the size the answers are built for"
 echo "ok - the VM's disk is the size the answers were built for"

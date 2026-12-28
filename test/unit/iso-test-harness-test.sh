@@ -135,7 +135,7 @@ naming=$(sed -n '/^BASE_NAME="/,/^BASE_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base image with BASE_NAME"
 base_name() { # [VAR=value | VAR+=(value)]...
   ISO="$work/omarchy.iso" KEYBOARD_LABEL="English (US)" REPO_DIR="$work"
-  PROVISION=false FREE_SPACE=false
+  PROVISION=false FREE_SPACE=false FREE_SPACE_GAP=false
   FAKE_PCI=() SMBIOS=() CPU_ID="" BATTERY=false ACPI_HIDS=() NO_NETWORK=false
   local setting
   for setting; do eval "$setting"; done
@@ -150,7 +150,7 @@ base_name() { # [VAR=value | VAR+=(value)]...
 declare -A seen=([$(base_name)]="no fake hardware")
 for setting in "FAKE_PCI+=(106b:1802:088000)" "FAKE_PCI+=(10de:2684:030000)" \
   "SMBIOS+=('manufacturer=Framework,,product=Laptop 16')" "CPU_ID=vendor=GenuineIntel,model=170" \
-  "BATTERY=true" "ACPI_HIDS+=(OVTI08F4)" "NO_NETWORK=true"; do
+  "BATTERY=true" "ACPI_HIDS+=(OVTI08F4)" "NO_NETWORK=true" "FREE_SPACE=true" "FREE_SPACE=true; FREE_SPACE_GAP=true"; do
   name=$(base_name "$setting")
   [[ ! -v seen[$name] ]] || fail "$setting reuses the base image of ${seen[$name]} ($name)"
   seen[$name]=$setting
@@ -225,6 +225,11 @@ chmod +x "$work/refuse/omarchy-pkg-add"
 grep -q -- "--oem installs over the whole disk" "$work/err" || fail "--oem --free-space was refused without saying why: $(cat "$work/err")"
 [[ ! -e $work/refuse/setup ]] || fail "--oem --free-space got as far as installing dependencies"
 
+! PATH="$work/refuse:$PATH" bash "$harness" "$work/omarchy-oem.iso" --gap 2>"$work/err" ||
+  fail "--gap without --free-space was accepted"
+grep -q -- "--gap builds a free-space fixture" "$work/err" || fail "--gap without --free-space was refused without saying why: $(cat "$work/err")"
+[[ ! -e $work/refuse/setup ]] || fail "--gap without --free-space got as far as installing dependencies"
+
 echo "ok - an OEM install is sent no keys, and is not asked for a free-space install"
 
 # ------------------------------------------------------- first-boot setup
@@ -236,7 +241,7 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
 (
   take drive_provision_owner drive_oem_agreement wait_for_screen wait_for_screen_any
   KEYBOARD_LABEL="English (US)" GUEST_USER=owner GUEST_PASSWORD=secret
-  GREETER_TEXT="Linux by DHH" GREETER_OCR_THRESHOLD=50 OEM_EULA=false
+  OEM_EULA=false
   press() {
     [[ $(sed -n "$(($(<"$work/screen") - 1))p" "$work/screens") != "Let's set your timezone..." ]] ||
       fail "the harness answered the timezone heading, before the picker was up"
@@ -278,12 +283,11 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
   [[ $(tr '\n' ',' <"$work/actions") == "$expected" ]] ||
     fail "the older order was answered as: $(tr '\n' ' ' <"$work/actions")"
 
-  # An OEM's greeter carries its own tagline, so it is known by its hint, and
-  # its agreement is the form's last question: the driver reads on, comes back
-  # from Ctrl+C's reboot offer and from declining, and only then accepts.
-  GREETER_TEXT="Start Setup" OEM_EULA=true
+  # An OEM's agreement is the form's last question: the driver reads on, comes
+  # back from Ctrl+C's reboot offer and from declining, and only then accepts.
+  OEM_EULA=true
   agreement="Do you accept this agreement?"
-  drive "Acme Book 14, pouwered by Omarchy Press Return to Start Setup" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
+  drive "Linux by DHH" "Language" "Select keyboard layout" "$zones" "Username>" "Password>" \
     "Confirm>" "Does this look right?" "$agreement" "Reboot this machine?" "$agreement" \
     "Shut doun this machine? Yes, shut doun No, back to the agreement" "$agreement" "50%" "desktop" "desktop"
   driven_ok
@@ -293,10 +297,10 @@ echo "ok - an OEM install is sent no keys, and is not asked for a free-space ins
     fail "the OEM's agreement was answered as: $(tr '\n' ' ' <"$work/actions")"
 
   # An ISO whose agreement never comes up was not built with the config named.
-  drive "Press Return to Start Setup" "Select keyboard layout" "Does this look right?" "50%"
+  drive "Linux by DHH" "Select keyboard layout" "Does this look right?" "50%"
   ((driven != 0)) && grep -q "waiting for screen: accept this agreement" "$work/err" ||
     fail "a first boot without the expected agreement passed: $(cat "$work/err")"
-  GREETER_TEXT="Linux by DHH" OEM_EULA=false
+  OEM_EULA=false
 
   # A form that stops on a screen the driver cannot answer fails the run.
   drive "Linux by DHH" "Select keyboard layout" "Passwords didn't match!"
@@ -444,3 +448,158 @@ echo "ok - the free-space wizard harness preserves the fixture's existing partit
 
 )
 echo "ok - wait_for_install retries Enter until the reboot screen clears"
+
+# ------------------------------------------------------- --gap fixture & checks
+#
+# --gap builds a sparse 96 GiB GPT image with slots 1, 2, 4 (slot 3 deleted),
+# formatting slot 4 as WINDOWS_MORE; verify_preserved_partitions refuses lost
+# slot-4 data or contiguous/wrong partition numbers.
+
+(
+  take create_free_space_disk
+  RUN_DIR="$work/gap-disk"
+  mkdir -p "$RUN_DIR"
+  FREE_SPACE_GAP=true
+  # Keep the sparse raw image instead of converting to qcow2 so parted can
+  # inspect the real GPT partition table directly without root or qemu-nbd.
+  mkfs.fat() { :; }
+  mmd() { :; }
+  mcopy() { :; }
+  dd() { :; }
+  mkfs.ext4() { echo "mkfs.ext4 $*" >>"$RUN_DIR/mkfs.log"; }
+  qemu-img() { mv "$6" "$7"; }
+  create_free_space_disk "$RUN_DIR/gap.raw"
+  nums=$(parted -ms "$RUN_DIR/gap.raw" unit B print | tail -n +3 | cut -d: -f1 | sort -n | tr '\n' ' ')
+  [[ $nums == "1 2 4 " ]] || fail "--gap created partition numbers '$nums', expected '1 2 4 '"
+  grep -q -- '-L WINDOWS_DATA ' "$RUN_DIR/mkfs.log" || fail "--gap did not format WINDOWS_DATA"
+  grep -q -- '-L WINDOWS_MORE ' "$RUN_DIR/mkfs.log" || fail "--gap did not format slot-4 WINDOWS_MORE"
+)
+echo "ok - --gap creates a 1, 2, 4 GPT fixture with WINDOWS_MORE in slot 4"
+
+(
+  take verify_preserved_partitions
+  RUN_DIR="$work/gap-verify"
+  mkdir -p "$RUN_DIR"
+  FREE_SPACE_GAP=true GUEST_PASSWORD=omarchy
+  log() { :; }
+  capture_console() { echo "$1" >>"$RUN_DIR/shots"; }
+  ssh_guest() {
+    case "$*" in
+      *lsblk*-o\ NAME*) echo "vda" ;;
+      *WINDOWS_DATA*) return 0 ;;
+      *WINDOWS_MORE*) return "${MORE_RC:-0}" ;;
+      *PKNAME*) printf '%s\n' "nums=${GAP_NUMS:-1 2 3 4 5 }" "boot=${GAP_BOOT:-/dev/vda3}" "luks=${GAP_LUKS:-/dev/vda5}" ;;
+    esac
+  }
+  (set -e; verify_preserved_partitions) 2>"$work/err" || fail "valid gap layout failed: $(cat "$work/err")"
+  if MORE_RC=1 verify_preserved_partitions 2>"$work/err"; then
+    fail "missing WINDOWS_MORE passed"
+  fi
+  grep -q "Slot-4 WINDOWS_MORE partition was not preserved" "$work/err" \
+    || fail "missing WINDOWS_MORE gave wrong error: $(cat "$work/err")"
+  if GAP_BOOT=/dev/vda5 GAP_LUKS=/dev/vda6 GAP_NUMS="1 2 4 5 6 " verify_preserved_partitions 2>"$work/err"; then
+    fail "wrong gap numbering (5/6) passed"
+  fi
+  grep -q "did not create partitions 3 (/boot) and 5 (LUKS)" "$work/err" \
+    || fail "wrong gap numbering gave wrong error: $(cat "$work/err")"
+  if GAP_BOOT=/dev/vda5 GAP_LUKS=/dev/vda3 GAP_NUMS="1 2 3 4 5 " verify_preserved_partitions 2>"$work/err"; then
+    fail "swapped gap partition roles (boot=5, luks=3) passed"
+  fi
+  grep -q "did not create partitions 3 (/boot) and 5 (LUKS)" "$work/err" \
+    || fail "swapped gap roles gave wrong error: $(cat "$work/err")"
+)
+echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap numbering"
+
+# ------------------------------------------------------- verify_fake_pci
+#
+# --fake-pci must verify the injected vendor:device:class appears in sysfs and,
+# for supported NVIDIA display devices (>= 0x1340), execute the guest check so
+# broken hybrid detection (omarchy-hw-nvidia-display returning 0) fails closed.
+
+(
+  take verify_fake_pci
+  RUN_DIR="$work/fakepci-verify"
+  guest_bin="$work/fakepci-bin"
+  guest_etc="$work/fakepci-etc"
+  mkdir -p "$RUN_DIR" "$guest_bin" "$guest_etc/modprobe.d" "$guest_etc/mkinitcpio.conf.d"
+  echo "options nvidia_drm modeset=1" >"$guest_etc/modprobe.d/nvidia.conf"
+  echo "MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)" >"$guest_etc/mkinitcpio.conf.d/nvidia.conf"
+  printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia"
+  printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-gsp"
+  printf '#!/bin/sh\nexit 0\n' >"$guest_bin/omarchy-hw-nvidia-without-gsp"
+  printf '#!/bin/sh\nexit "${DISPLAY_RC:-1}"\n' >"$guest_bin/omarchy-hw-nvidia-display"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/pacman.args"\nfor pkg in "$@"; do\n  case " ${PACMAN_MISSING:-} " in *" $pkg "*) exit 1 ;; esac\ndone\nexit "${PACMAN_RC:-0}"\n' "$RUN_DIR" >"$guest_bin/pacman"
+  printf '#!/bin/sh\nexit 0\n' >"$guest_bin/modinfo"
+  chmod +x "$guest_bin"/*
+  log() { :; }
+  capture_console() { :; }
+  ssh_guest() {
+    case "$*" in
+      */sys/bus/pci/devices/*)
+        [[ ${SYSFS_RC:-0} == 0 ]] || return 1
+        grep -qE '0x10de.*0x(2684|1b80|1004).*0x0?38000' <<<"$*" || return 1
+        ;;
+      *omarchy-hw-nvidia*)
+        local cmd=${1//\/usr\/share\/omarchy\/bin/$guest_bin}
+        cmd=${cmd//\/etc\/modprobe.d/$guest_etc/modprobe.d}
+        cmd=${cmd//\/etc\/mkinitcpio.conf.d/$guest_etc/mkinitcpio.conf.d}
+        PATH="$guest_bin:$PATH" bash -c "$cmd"
+        ;;
+    esac
+  }
+
+  # Hybrid RTX 4090 (GSP >= 0x1e00, also exercises unpadded hex class 38000).
+  FAKE_PCI=("10de:2684:38000")
+  (set -e; verify_fake_pci) 2>"$work/err" || fail "valid hybrid NVIDIA fake-pci check failed: $(cat "$work/err")"
+  grep -q 'linux-omarchy-nvidia-open' "$RUN_DIR/pacman.args" || fail "GSP card did not require linux-omarchy-nvidia-open"
+
+  # Broken hybrid display detection (0 = non-hybrid, 2 = syntax error) MUST fail.
+  for bad_rc in 0 2; do
+    if DISPLAY_RC=$bad_rc verify_fake_pci 2>"$work/err"; then
+      fail "broken hybrid detection (omarchy-hw-nvidia-display returning $bad_rc) passed"
+    fi
+    grep -q "Hybrid NVIDIA setup (open) failed verification" "$work/err" \
+      || fail "broken hybrid detection ($bad_rc) gave wrong error: $(cat "$work/err")"
+  done
+
+  # Missing sysfs device fails with exact error.
+  if SYSFS_RC=1 verify_fake_pci 2>"$work/err"; then
+    fail "missing sysfs fake PCI device passed"
+  fi
+  grep -q "did not appear in /sys/bus/pci/devices" "$work/err" \
+    || fail "missing sysfs device gave wrong error: $(cat "$work/err")"
+
+  # Pre-Maxwell Kepler (< 0x1340) installs no driver; verify_fake_pci checks sysfs only.
+  rm -f "$RUN_DIR/pacman.args"
+  FAKE_PCI=("10de:1004:038000")
+  (set -e; verify_fake_pci) 2>"$work/err" || fail "Kepler (< 0x1340) failed: $(cat "$work/err")"
+  [[ ! -e $RUN_DIR/pacman.args ]] || fail "Kepler (< 0x1340) wrongly asserted NVIDIA driver packages"
+
+  # Mixed GSP + Maxwell selects only the open stack (matching nvidia.sh precedence).
+  rm -f "$RUN_DIR/pacman.args"
+  FAKE_PCI=("10de:1b80:038000" "10de:2684:038000")
+  (set -e; verify_fake_pci) 2>"$work/err" || fail "mixed NVIDIA GPUs failed: $(cat "$work/err")"
+  grep -q 'linux-omarchy-nvidia-open' "$RUN_DIR/pacman.args" || fail "mixed GPUs did not prefer open stack"
+
+  # Pre-GSP Maxwell/Pascal (0x1340..0x1dff) accepts either linux-omarchy-nvidia-580xx
+  # or nvidia-580xx-dkms (stock linux kernel), and fails if both are absent.
+  rm -f "$RUN_DIR/pacman.args"
+  FAKE_PCI=("10de:1b80:038000")
+  (set -e; PACMAN_MISSING="linux-omarchy-nvidia-580xx" verify_fake_pci) 2>"$work/err" \
+    || fail "580xx DKMS install on stock linux kernel failed: $(cat "$work/err")"
+  grep -q 'nvidia-580xx-dkms' "$RUN_DIR/pacman.args" || fail "580xx verifier did not accept nvidia-580xx-dkms"
+  for missing in nvidia-580xx-utils nvidia-container-toolkit "linux-omarchy-nvidia-580xx nvidia-580xx-dkms"; do
+    if PACMAN_MISSING="$missing" verify_fake_pci 2>"$work/err"; then
+      fail "580xx install missing $missing passed"
+    fi
+    grep -q "Hybrid NVIDIA setup (580xx) failed verification" "$work/err" \
+      || fail "missing $missing gave wrong error: $(cat "$work/err")"
+  done
+  echo "MODULES+=(nouveau)" >"$guest_etc/mkinitcpio.conf.d/nvidia.conf"
+  if verify_fake_pci 2>"$work/err"; then
+    fail "non-NVIDIA early boot modules passed"
+  fi
+  grep -q "Hybrid NVIDIA setup (580xx) failed verification" "$work/err" \
+    || fail "wrong early boot modules gave wrong error: $(cat "$work/err")"
+)
+echo "ok - verify_fake_pci checks sysfs presence, NVIDIA precedence, and fail-closed hybrid detection"

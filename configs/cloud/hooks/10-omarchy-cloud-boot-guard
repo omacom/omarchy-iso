@@ -1,0 +1,14 @@
+#!/bin/bash
+# Invoked by omarchy-refresh-pacman (`omarchy-hook pre-refresh-pacman`) after
+# rewriting /etc/pacman.conf and BEFORE pacman -Syyuu starts, preserving the
+# cloud image's NoExtract guard against desktop UKI hooks/snapper markers.
+
+set -euo pipefail
+
+if [[ -x /usr/local/bin/omarchy-cloud-boot-guard ]]; then
+  if (( EUID == 0 )); then
+    /usr/local/bin/omarchy-cloud-boot-guard
+  else
+    sudo /usr/local/bin/omarchy-cloud-boot-guard
+  fi
+fi

@@ -642,7 +642,7 @@ naming=$(sed -n '/^BASE_DIR="/,/^RUN_DIR=/p' "$harness")
 [[ -n $naming ]] || fail "the harness no longer names its base folder with BASE_DIR"
 base_dir() { # [VAR=value]...
   local ROOT=/r ISO=/i/omarchy-9.9.9.iso FIRMWARE=uefi VARIANT=default KB_LAYOUT=us \
-    UKI=false BOOT_LOADER="" DISK_GB=40 CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
+    UKI=false BOOT_LOADER="" DISK_GB=40 DISK_BUS=virtio GUEST_USER=omarchy CPU_FLAGS="" INSTALL_KERNEL=linux-omarchy SCENARIO=boot setting BASE_DIR RUN_DIR
   for setting; do eval "local $setting"; done
   eval "$naming"
   echo "$BASE_DIR"
@@ -651,7 +651,7 @@ base_dir() { # [VAR=value]...
 [[ $(base_dir) == /r/test-runs/omarchy-9.9.9-integration-luks ]] ||
   fail "the default install's base folder moved to $(base_dir), so the saved ones are not reused"
 declare -A seen=([$(base_dir)]="the default settings")
-for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
+for setting in FIRMWARE=bios VARIANT=small KB_LAYOUT=uk UKI=true BOOT_LOADER=limine DISK_GB=24 DISK_BUS=nvme GUEST_USER=alice CPU_FLAGS=-aes INSTALL_KERNEL=linux; do
   dir=$(base_dir "$setting")
   [[ ! -v seen[$dir] ]] || fail "$setting reuses the base of ${seen[$dir]} ($dir)"
   seen[$dir]=$setting
@@ -893,6 +893,22 @@ grep -qxF "$work/bin/qemu-system-x86_64" "$work/qemu-system-x86_64.args" || fail
 grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing virtio-vga on x86_64"
 echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
 
+# NVMe target disk bus and custom owner username in build_cidata and start_vm.
+DISK_BUS=nvme
+eval "$(sed -n '/^case "\$DISK_BUS" in$/,/^esac$/p' "$harness")"
+GUEST_USER=alice build_cidata
+[[ $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg") == /dev/nvme0n1 ]] \
+  || fail "nvme build_cidata wrote wrong device: $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg")"
+[[ $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json") == alice ]] \
+  || fail "custom-user build_cidata wrote wrong username: $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json")"
+start_vm "$work/d.qcow2" "$work/s.log"
+grep -qxF "nvme,drive=drive0,serial=omarchy0,bootindex=1" "$work/qemu-system-x86_64.args" \
+  || fail "start_vm with DISK_BUS=nvme did not attach -device nvme"
+! grep -qxF "virtio-blk-pci,drive=drive0,bootindex=1" "$work/qemu-system-x86_64.args" \
+  || fail "start_vm with DISK_BUS=nvme still attached virtio-blk-pci"
+DISK_BUS=virtio TARGET_DISK=/dev/vda
+echo "ok - build_cidata and start_vm support NVMe (/dev/nvme0n1) and custom usernames"
+
 # ------------------------------------------ parallel Secure Boot wave runner
 #
 # secure-boot-test.sh runs independent SB overlays in parallel waves; verify
@@ -915,3 +931,97 @@ run_sb_wave "w1:sb_ok" "w2:sb_fail_count" "w3:sb_fail_exit" >"$work/wave.out" 2>
 grep -q "worker ran on port 2410" "$work/wave.out" || fail "worker 1 did not get isolated SSH port: $(cat "$work/wave.out")"
 grep -q "not ok - w3 exited with status 7" "$work/wave.out" || fail "worker 3 non-zero exit was not reported"
 echo "ok - secure-boot run_sb_wave isolates ports and aggregates failures"
+
+# ---------------------------------------- boot coredump and dmesg health checks
+#
+# Both first boot and everyday boot fail hard on any recorded coredump or any
+# non-benign kernel error (dmesg --level=err,crit,alert,emerg), and fail closed
+# when SSH or the guest command fails.
+
+take filter_qemu_dmesg_errors collect_guest_coredumps collect_guest_dmesg_errors check_first_boot_health
+
+filtered=$(printf "%s\n" \
+  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \
+  "[    0.075172] [      T0] RDSEED32 is broken. Disabling the corresponding CPUID bit." | filter_qemu_dmesg_errors)
+[[ -z $filtered ]] || fail "benign QEMU host-CPU lines were not filtered: $filtered"
+
+filtered=$(printf "%s\n" \
+  "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" \
+  "[   12.001000] [     T42] BTRFS error (device dm-0): superblock checksum mismatch" | filter_qemu_dmesg_errors)
+grep -Fq "BTRFS error (device dm-0): superblock checksum mismatch" <<<"$filtered" ||
+  fail "real kernel error was dropped by filter_qemu_dmesg_errors: $filtered"
+! grep -Fq "virt/tdx" <<<"$filtered" || fail "benign TDX line leaked alongside real error: $filtered"
+
+filtered=$(filter_qemu_dmesg_errors </dev/null)
+[[ -z $filtered ]] || fail "empty dmesg produced filtered output: $filtered"
+
+# collect_guest_coredumps: clean ("No coredumps found." rc=1) -> empty; crash -> captured; error -> fails closed.
+ssh_sudo() { bash -c "$1"; }
+mkdir -p "$work/health-bin"
+cat >"$work/health-bin/coredumpctl" <<'EOF'
+#!/bin/bash
+case "${MOCK_COREDUMP_MODE:-clean}" in
+  clean) echo "No coredumps found." >&2; exit 1 ;;
+  crash) echo "Mon 2026-12-28 01:55:12 UTC 1234 1000 1000 SIGSEGV present /usr/bin/foo"; exit 0 ;;
+  error) echo "Failed to open journal" >&2; exit 2 ;;
+esac
+EOF
+chmod +x "$work/health-bin/coredumpctl"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=clean collect_guest_coredumps "$work/cd-clean.txt"
+[[ ! -s $work/cd-clean.txt ]] || fail "clean coredumpctl produced non-empty file: $(cat "$work/cd-clean.txt")"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=crash collect_guest_coredumps "$work/cd-crash.txt"
+grep -Fq "/usr/bin/foo" "$work/cd-crash.txt" || fail "coredump list was not recorded: $(cat "$work/cd-crash.txt")"
+
+PATH="$work/health-bin:$PATH" MOCK_COREDUMP_MODE=error collect_guest_coredumps "$work/cd-err.txt"
+grep -Fq "coredumpctl failed (rc=2)" "$work/cd-err.txt" || fail "coredumpctl error did not fail closed: $(cat "$work/cd-err.txt")"
+
+ssh_sudo() { return 255; }
+collect_guest_coredumps "$work/cd-ssh.txt"
+grep -Fq "could not query coredumps over SSH" "$work/cd-ssh.txt" || fail "SSH failure did not fail closed for coredumps"
+
+# collect_guest_dmesg_errors: benign only -> empty; real error -> recorded; SSH/dmesg failure -> fails closed.
+ssh_sudo() {
+  case "${MOCK_DMESG_MODE:-benign}" in
+    benign) echo "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform" ;;
+    real)
+      echo "[    7.251331] [      T1] virt/tdx: TDX not supported by the host platform"
+      echo "[   14.123456] [     T99] EXT4-fs error (device vda2): ext4_lookup"
+      ;;
+    fail) return 1 ;;
+  esac
+}
+MOCK_DMESG_MODE=benign collect_guest_dmesg_errors "$work/dm-raw.txt" "$work/dm-filt.txt"
+[[ ! -s $work/dm-filt.txt ]] || fail "benign-only dmesg produced non-empty filtered file: $(cat "$work/dm-filt.txt")"
+
+MOCK_DMESG_MODE=real collect_guest_dmesg_errors "$work/dm-raw.txt" "$work/dm-filt.txt"
+grep -Fq "EXT4-fs error" "$work/dm-filt.txt" || fail "real dmesg error was not recorded: $(cat "$work/dm-filt.txt")"
+
+MOCK_DMESG_MODE=fail collect_guest_dmesg_errors "$work/dm-ssh-raw.txt" "$work/dm-ssh.txt"
+grep -Fq "could not query dmesg over SSH" "$work/dm-ssh.txt" || fail "dmesg SSH failure did not fail closed"
+
+# check_first_boot_health: clean passes; coredump, kernel error, or SSH error fails (even with RELEASE_ISO=true).
+: >"$work/empty.txt"
+run check_first_boot_health "$work/empty.txt" "$work/empty.txt"
+((status == 0)) || fail "clean first boot health failed: $(cat "$work/out")"
+
+run check_first_boot_health "$work/cd-crash.txt" "$work/empty.txt"
+((status == 1)) || fail "first boot coredump passed (status $status)"
+grep -Fq "/usr/bin/foo" "$work/out" || fail "first boot coredump output missing: $(cat "$work/out")"
+
+run check_first_boot_health "$work/empty.txt" "$work/dm-filt.txt"
+((status == 1)) || fail "first boot dmesg error passed (status $status)"
+grep -Fq "EXT4-fs error" "$work/out" || fail "first boot dmesg error output missing: $(cat "$work/out")"
+
+RELEASE_ISO=true run check_first_boot_health "$work/cd-ssh.txt" "$work/dm-ssh.txt"
+((status == 1)) || fail "release ISO bypassed first boot health failure (status $status)"
+
+grep -q 'check_first_boot_health "\$RUN_DIR/first-boot-coredumps.txt" "\$RUN_DIR/first-boot-dmesg-errors.txt"' "$harness" ||
+  fail "install_phase does not enforce check_first_boot_health in RUN_DIR"
+grep -q 'collect_guest_coredumps "\$RUN_DIR/coredumps.txt"' "$ROOT/test/integration.d/boot-test.sh" ||
+  fail "boot-test.sh does not collect coredumps"
+grep -q 'collect_guest_dmesg_errors "\$RUN_DIR/dmesg-errors.raw.txt" "\$RUN_DIR/dmesg-errors.txt"' "$ROOT/test/integration.d/boot-test.sh" ||
+  fail "boot-test.sh does not collect dmesg errors"
+
+echo "ok - boot coredump and dmesg health checks filter only benign QEMU lines and fail closed"

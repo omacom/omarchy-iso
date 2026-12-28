@@ -16,14 +16,26 @@ permissions:
 jobs:
   unit:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       # The archiso submodule too: the aarch64 build test checks that the
       # arm64 patches still apply to the pinned archiso, and fails in CI
       # without it rather than skipping.
       - uses: actions/checkout@v7.0.1
         with:
+          path: omarchy-iso
           submodules: true
+          persist-credentials: false
+
+      # Cross-repo runtime checks (language registry, setup-form keymaps,
+      # regions, non-Latin mkinitcpio layouts) read from /omarchy-source.
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: omacom/omarchy
+          ref: quattro
+          path: omarchy-source
+          fetch-depth: 1
+          persist-credentials: false
 
       # The tests run where the code they cover runs: on Arch, the same as
       # the live ISO and an Omarchy workstation. The container boots systemd
@@ -38,7 +50,9 @@ jobs:
         run: |
           docker run -d --name unit --privileged --cgroupns=host \
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /tmp:exec \
-            -v "$PWD:/src:ro" ghcr.io/archlinux/archlinux:latest bash -c '
+            -v "$PWD/omarchy-iso:/src:ro" \
+            -v "$PWD/omarchy-source:/omarchy-source:ro" \
+            ghcr.io/archlinux/archlinux:latest bash -c '
               systemctl mask getty.target console-getty.service \
                 systemd-udev-trigger.service systemd-udevd.service \
                 systemd-vconsole-setup.service
@@ -54,16 +68,23 @@ jobs:
             # From our own Arch mirror first, and a second and third try: a
             # mirror that drops one file must not fail the tests.
             sed -i "1i Server = https://mirror.omarchy.org/\$repo/os/\$arch" /etc/pacman.d/mirrorlist
+            # Keep tr_TR locale source so localedef can build tr_TR.UTF-8.
+            sed -i "/^NoExtract.*locales\/en_/s|$| !usr/share/i18n/locales/tr_TR|" /etc/pacman.conf
             for attempt in 1 2 3; do
-              pacman -Syu --noconfirm --needed python parted gcc diffutils jq zip unzip openssh patch git gum terminus-font imagemagick tesseract tesseract-data-eng squashfs-tools btrfs-progs shellcheck rclone xxhash aria2 >/dev/null && break
+              pacman -Syu --noconfirm --needed python parted gcc diffutils jq zip unzip openssh patch git gum terminus-font imagemagick tesseract tesseract-data-eng squashfs-tools btrfs-progs shellcheck rclone xxhash b3sum aria2 mkinitcpio grub cryptsetup >/dev/null &&
+                ( [[ -f /usr/share/i18n/locales/tr_TR ]] || pacman -S --noconfirm glibc >/dev/null ) &&
+                [[ -f /usr/share/i18n/locales/tr_TR ]] && break
               [ "$attempt" -lt 3 ] || { echo "::error::the test container could not install its tools"; exit 1; }
               sleep 15
             done
+            localedef -i tr_TR -c -f UTF-8 -A /usr/share/locale/locale.alias tr_TR.UTF-8
+            locale -a | LC_ALL=C grep -Fxq tr_TR.utf8
             useradd -m tester
             cp -r /src /home/tester/omarchy-iso
             chown -R tester /home/tester/omarchy-iso
             cd /home/tester/omarchy-iso
-            setpriv --reuid=tester --regid=tester --init-groups ./test/all
+            setpriv --reuid=tester --regid=tester --init-groups env LC_ALL=C.UTF-8 ./test/all --strict-skips
+            setpriv --reuid=tester --regid=tester --init-groups env LC_ALL=tr_TR.UTF-8 ./test/all --strict-skips
           '
 
   verify-lockfile:

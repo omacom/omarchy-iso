@@ -31,6 +31,10 @@ configure_archiso_aarch64_mkinitcpio() {
     phy-qcom-qmp-pcie? phy-qcom-qmp-combo? phy-qcom-eusb2-repeater? phy-nxp-ptn3222?
     phy-qcom-qmp-usb? phy-qcom-m31-eusb2?
     phy-snps-eusb2? phy-qcom-edp? dwc3-qcom? xhci-plat-hcd? ps883x? pmic_glink?
+    # Samsung Galaxy Book4 Edge 14/16 route USB-C through the S2MM006 EC
+    # controller rather than pmic_glink; without samsung-emuec, ps883x powers
+    # both Type-C retimers off at probe and the USB-C boot stick disappears.
+    samsung-emuec? aux-hpd-bridge?
     # The chips before the X1 (sc7180, sc8180x, sc8280xp, sdm845, msm8998)
     # still describe USB the old way, with the controller as a child node,
     # and only this driver binds that. Without it the image never finds the

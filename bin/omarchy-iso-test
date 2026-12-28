@@ -22,12 +22,15 @@
 #                      no keystrokes, encrypted, and reboots into the first-boot
 #                      setup, which is then driven the way --provision drives it
 #   --oem-config FILE  The config the OEM ISO was built with (omarchy-iso-make
-#                      --oem-config): first boot is then expected to carry its
-#                      branding, and to end on its agreement where it has one
+#                      --oem-config): first boot is then expected to end on
+#                      its agreement
 #   --free-space       Install into the free space of a synthetic Windows-style
 #                      disk (existing ESP + data partition kept, a Windows Boot
 #                      Manager entry in the firmware) and verify the existing
 #                      partitions survive
+#   --gap              With --free-space: build the numbering-hole fixture
+#                      (slot 3 deleted while slot 4 stays in use) so the
+#                      installer must fill slots 3 and 5
 #   --require-boot-beside-windows
 #                      With --free-space: fail unless the installed runtime boots
 #                      systemd-boot from Windows' ESP (omarchy-boot-partitions)
@@ -57,6 +60,7 @@ PROVISION=false
 OEM=false
 OEM_CONFIG=""
 FREE_SPACE=false
+FREE_SPACE_GAP=false
 REQUIRE_BESIDE_WINDOWS=false
 # The disk's PCI address, fixed where the firmware holds a boot entry for it
 # (--free-space): OVMF keeps an entry in BootOrder only while its device path
@@ -115,6 +119,7 @@ while (($#)); do
     --oem) OEM=true; PROVISION=true ;;
     --oem-config) OEM_CONFIG="$2"; shift ;;
     --free-space) FREE_SPACE=true; DISK_ADDR=0x10 ;;
+    --gap) FREE_SPACE_GAP=true ;;
     --require-boot-beside-windows) REQUIRE_BESIDE_WINDOWS=true ;;
     --reuse-base) REUSE_BASE=true ;;
     --install-only) INSTALL_ONLY=true ;;
@@ -161,6 +166,11 @@ if $OEM && $FREE_SPACE; then
   exit 1
 fi
 
+if $FREE_SPACE_GAP && ! $FREE_SPACE; then
+  echo "--gap builds a free-space fixture with a partition-number hole; add --free-space" >&2
+  exit 1
+fi
+
 if [[ -n $OEM_CONFIG ]]; then
   if ! $OEM; then
     echo "--oem-config describes an OEM ISO's bundle; add --oem" >&2
@@ -195,6 +205,7 @@ fi
 BASE_NAME+="-encrypted"
 $PROVISION && BASE_NAME+="-provision"
 $FREE_SPACE && BASE_NAME+="-free-space"
+$FREE_SPACE_GAP && BASE_NAME+="-gap"
 $NO_NETWORK && BASE_NAME+="-no-network"
 # The fake hardware changes what the install does (packages, kernel, boot
 # configuration), so --reuse-base must not boot an image installed with other
@@ -212,21 +223,12 @@ HTTP_PID=""
 
 mkdir -p "$BASE_DIR" "$RUN_DIR"
 
-# First-boot setup's greeter is known by its tagline. An OEM's config can
-# replace that with words OCR may misread, so there the greeter is known by
-# the hint under it, which is dim and needs a threshold of its own.
-GREETER_TEXT="Linux by DHH"
-GREETER_OCR_THRESHOLD=50
 OEM_BUNDLE=""
 OEM_EULA=false
 if [[ -n $OEM_CONFIG ]]; then
   # Laid out the way the build lays it out, to hold the installed machine to.
   OEM_BUNDLE="$RUN_DIR/oem-bundle"
   python3 "$REPO_DIR/builder/oem-bundle.py" "$OEM_BUNDLE" "--config=$OEM_CONFIG"
-  if grep -q '^  "tagline":' "$OEM_BUNDLE/oem.json"; then
-    GREETER_TEXT="Start Setup"
-    GREETER_OCR_THRESHOLD=80
-  fi
   [[ ! -f $OEM_BUNDLE/eula.txt ]] || OEM_EULA=true
 fi
 
@@ -1057,7 +1059,7 @@ verify_oem_setup() {
 
   ssh_guest "tail -n +1 /etc/omarchy/oem/* /var/lib/omarchy/oem/eula-accepted.json; ls -la /etc/omarchy/oem" >"$report" 2>&1 || true
 
-  for file in oem.json logo.txt eula.txt; do
+  for file in oem.json eula.txt; do
     [[ -f $OEM_BUNDLE/$file ]] || continue
     if [[ $(ssh_guest "cat /etc/omarchy/oem/$file" 2>/dev/null | sha256sum) != "$(sha256sum <"$OEM_BUNDLE/$file")" ]]; then
       echo "The installed system's /etc/omarchy/oem/$file is not what the config lays out; see $report" >&2
@@ -1084,7 +1086,7 @@ drive_provision_owner() {
   log "Driving the deferred-provisioning first-boot setup"
 
   # A greeter (animated logo + tagline) opens first boot; Return begins.
-  OCR_THRESHOLD=$GREETER_OCR_THRESHOLD wait_for_screen "$GREETER_TEXT" 600
+  wait_for_screen "Linux by DHH" 600
   capture_console "success-provision-00-greeter"
   press ret
 
@@ -1117,15 +1119,15 @@ drive_provision_owner() {
   while true; do
     screen=$(ocr_screen)
     prompt=""
-    if grep -qi "look right" <<<"$screen"; then
+    if LC_ALL=C grep -qi "look right" <<<"$screen"; then
       break
-    elif grep -qi "Conf *irm" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Conf *irm" <<<"$screen"; then
       prompt=confirmation
-    elif grep -qi "Password" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Password" <<<"$screen"; then
       prompt=password
-    elif grep -qi "Username" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Username" <<<"$screen"; then
       prompt=username
-    elif grep -q "[A-Z][a-z]\+/[A-Z][a-z]" <<<"$screen"; then
+    elif LC_ALL=C grep -q "[A-Z][a-z]\+/[A-Z][a-z]" <<<"$screen"; then
       # The picker's list of zones, not a heading that names the step while
       # the guess is still being fetched: a Return sent then is lost.
       prompt=timezone
@@ -1245,7 +1247,7 @@ wait_for_install() {
     # Deferred-provisioning installs skip the celebration and reboot on their own
     # (no Reboot Now prompt); the first-boot greeter tagline appearing means the
     # install finished and rebooted into setup.
-    if $PROVISION && grep -qi "$GREETER_TEXT" <<<"$(OCR_THRESHOLD=$GREETER_OCR_THRESHOLD ocr_screen)"; then
+    if $PROVISION && grep -qi "Linux by DHH" <<<"$(ocr_screen)"; then
       log "Install finished and auto-rebooted into first-boot setup."
       capture_console "success-installer-15-autoreboot"
       return 0
@@ -1440,6 +1442,7 @@ establish_session() {
 create_free_space_disk() {
   local disk="$1" raw="$1.raw" populate="$RUN_DIR/.preserve"
   local esp_start_mib=1 esp_size_mib=512 data_end_mib=$((20 * 1024))
+  local gap_start_mib=$((20 * 1024)) gap_end_mib=$((28 * 1024)) more_end_mib=$((30 * 1024))
 
   rm -f "$disk" "$raw"
   truncate -s 96G "$raw"
@@ -1448,6 +1451,15 @@ create_free_space_disk() {
     mkpart WINDOWS_ESP fat32 "${esp_start_mib}MiB" "$((esp_start_mib + esp_size_mib))MiB" \
     set 1 esp on \
     mkpart WINDOWS_DATA ext4 "$((esp_start_mib + esp_size_mib))MiB" "${data_end_mib}MiB"
+
+  if $FREE_SPACE_GAP; then
+    # Mirror bin/omarchy-iso-test-windows-disk --gap: leave slot 3 free while
+    # slot 4 stays in use so parted creates Omarchy's partitions as 3 and 5.
+    parted --script "$raw" \
+      mkpart SCRATCH ext4 "${gap_start_mib}MiB" "${gap_end_mib}MiB" \
+      mkpart WINDOWS_MORE ext4 "${gap_end_mib}MiB" "${more_end_mib}MiB" \
+      rm 3
+  fi
 
   mkfs.fat -F32 -n WINDOWS_ESP -C "$RUN_DIR/.esp.img" $((esp_size_mib * 1024)) >/dev/null
   echo "Windows Boot Manager stand-in" >"$RUN_DIR/.bootmgfw.efi"
@@ -1470,6 +1482,15 @@ create_free_space_disk() {
     -E offset=$(( (esp_start_mib + esp_size_mib) * 1024 * 1024 )) \
     "$raw" "$(( (data_end_mib - esp_start_mib - esp_size_mib) * 1024 ))k"
   rm -rf "$populate"
+
+  if $FREE_SPACE_GAP; then
+    mkdir -p "$populate"
+    echo "This slot-4 partition must survive the Omarchy install." >"$populate/OMARCHY-MUST-NOT-TOUCH-4.txt"
+    mkfs.ext4 -q -F -L WINDOWS_MORE -d "$populate" \
+      -E offset=$(( gap_end_mib * 1024 * 1024 )) \
+      "$raw" "$(( (more_end_mib - gap_end_mib) * 1024 ))k"
+    rm -rf "$populate"
+  fi
 
   qemu-img convert -f raw -O qcow2 "$raw" "$disk"
   rm -f "$raw"
@@ -1540,6 +1561,33 @@ verify_preserved_partitions() {
     return 1
   fi
   log "WINDOWS_ESP and WINDOWS_DATA (with its marker file) are intact"
+
+  if $FREE_SPACE_GAP; then
+    if ! ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
+        blkid -L WINDOWS_MORE >/dev/null &&
+        mkdir -p /run/preserve4 && mount -o ro LABEL=WINDOWS_MORE /run/preserve4 &&
+        test -f /run/preserve4/OMARCHY-MUST-NOT-TOUCH-4.txt; rc=\$?; umount /run/preserve4 2>/dev/null; exit \$rc'"; then
+      capture_console "failure-free-space-gap-partition-lost"
+      echo "Slot-4 WINDOWS_MORE partition was not preserved; see $report" >&2
+      return 1
+    fi
+    local gap_layout
+    gap_layout=$(ssh_guest "echo $GUEST_PASSWORD | sudo -S -p '' sh -c '
+        boot_dev=\$(findmnt -no SOURCE /boot)
+        luks_dev=\$(blkid -t TYPE=crypto_LUKS -o device | head -n 1)
+        disk=/dev/\$(lsblk -no PKNAME \"\$boot_dev\")
+        nums=\$(lsblk -nrpo TYPE,KNAME \"\$disk\" | awk \"\\\$1 == \\\"part\\\" { print \\\$2 }\" | sed -E \"s/.*[^0-9]([0-9]+)\$/\\1/\" | sort -n | tr \"\\n\" \" \")
+        printf \"nums=%s\\nboot=%s\\nluks=%s\\n\" \"\$nums\" \"\$boot_dev\" \"\$luks_dev\"'") || gap_layout=""
+    printf '%s\n' "$gap_layout" >>"$report"
+    if ! grep -qx 'nums=1 2 3 4 5 ' <<<"$gap_layout" ||
+       ! grep -Eq '^boot=.*[^0-9]3$' <<<"$gap_layout" ||
+       ! grep -Eq '^luks=.*[^0-9]5$' <<<"$gap_layout"; then
+      capture_console "failure-free-space-gap-numbering"
+      echo "Gap free-space install did not create partitions 3 (/boot) and 5 (LUKS); see $report" >&2
+      return 1
+    fi
+    log "Gap layout verified: WINDOWS_MORE (slot 4) survived and Omarchy filled slots 3 (/boot) and 5 (LUKS)"
+  fi
 }
 
 # A systemd-boot install beside Windows puts systemd-boot on Windows' own ESP
@@ -1666,6 +1714,63 @@ verify_luks_sector_size() {
   log "The root's LUKS sectors are 4096 bytes on a $size-byte partition"
 }
 
+# Verify that every --fake-pci device appeared in sysfs and that NVIDIA display
+# devices triggered the matching driver packages, kernel module, modprobe/
+# mkinitcpio configs, and hybrid display detection (virtio-vga holds boot_vga=1).
+verify_fake_pci() {
+  ((${#FAKE_PCI[@]})) || return 0
+  log "Verifying fake PCI hardware detection in the installed system"
+  local report="$RUN_DIR/fake-pci-verify.txt"
+  local spec vendor device class nvidia_stack=""
+  : >"$report"
+  for spec in "${FAKE_PCI[@]}"; do
+    IFS=: read -r vendor device class <<<"$spec"
+    if ! ssh_guest "bash -euo pipefail -c '
+        for d in /sys/bus/pci/devices/*; do
+          (( \$(<\"\$d/vendor\") == 0x${vendor,,} && \$(<\"\$d/device\") == 0x${device,,} && \$(<\"\$d/class\") == 0x${class,,} )) && exit 0
+        done
+        exit 1'" >>"$report" 2>&1; then
+      capture_console "failure-fake-pci-missing"
+      echo "Fake PCI device $spec did not appear in /sys/bus/pci/devices; see $report" >&2
+      return 1
+    fi
+    printf 'present: %s\n' "$spec" >>"$report"
+    if (( 16#$vendor == 16#10de && (16#$class >> 16) == 16#03 )); then
+      if (( 16#$device >= 16#1e00 )); then
+        nvidia_stack=open
+      elif (( 16#$device >= 16#1340 )) && [[ $nvidia_stack != open ]]; then
+        nvidia_stack=580xx
+      fi
+    fi
+  done
+  if [[ -n $nvidia_stack ]]; then
+    local pkg_check expect_gsp=omarchy-hw-nvidia-gsp
+    if [[ $nvidia_stack == 580xx ]]; then
+      expect_gsp=omarchy-hw-nvidia-without-gsp
+      pkg_check='pacman -Q nvidia-580xx-utils nvidia-container-toolkit
+        pacman -Q linux-omarchy-nvidia-580xx || pacman -Q nvidia-580xx-dkms'
+    else
+      pkg_check='pacman -Q linux-omarchy-nvidia-open nvidia-utils libva-nvidia-driver nvidia-container-toolkit'
+    fi
+    if ! ssh_guest "PATH=/usr/share/omarchy/bin:\$PATH bash -euo pipefail -c '
+        omarchy-hw-nvidia
+        $expect_gsp
+        display_rc=0
+        omarchy-hw-nvidia-display || display_rc=\$?
+        (( display_rc == 1 ))
+        $pkg_check
+        grep -Eq \"^options +nvidia_drm .*modeset=1( |$)\" /etc/modprobe.d/nvidia.conf
+        grep -Eq \"^MODULES[+]?=\\(.*nvidia_drm[ )]\" /etc/mkinitcpio.conf.d/nvidia.conf
+        modinfo -k \"\$(uname -r)\" nvidia >/dev/null
+        echo nvidia-hybrid-ok'" >>"$report" 2>&1; then
+      capture_console "failure-fake-pci-nvidia"
+      echo "Hybrid NVIDIA setup ($nvidia_stack) failed verification; see $report" >&2
+      return 1
+    fi
+    log "Hybrid NVIDIA stack verified ($nvidia_stack, hybrid display mode)"
+  fi
+}
+
 install_phase() {
   log "Installing $(basename "$ISO") into a fresh VM (headless, driven via console)"
 
@@ -1708,6 +1813,7 @@ install_phase() {
   $FREE_SPACE && verify_boot_beside_windows
   $FREE_SPACE && verify_root_trimmed
   verify_luks_sector_size
+  verify_fake_pci
 
   # SSH can come up (console bootstrap logs in on a spare TTY) while
   # omarchy-provision-owner is still finalizing the user and re-keying LUKS. Saving

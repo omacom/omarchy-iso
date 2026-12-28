@@ -53,15 +53,15 @@ USB-readiness contract.
 
 ## USB-C on the live ISO
 
-USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go is the exception: its USB-C ports belong to its embedded controller.) The hook decides whether they reach the live system:
+USB-C needs Type-C notifications: they tell the combo PHY which way the plug is in, power and configure retimers, and give dual-role controllers their role. On X1/SC8280XP they come from the ADSP, through `pmic_glink`'s UCSI and altmode clients; on Glymur they come from the SOCCP. (The Matebook E Go and Samsung Galaxy Book4 Edge 14/16 are exceptions: their USB-C ports belong to their embedded controllers.) The hook decides whether they reach the live system:
 
 - **Glymur:** the hook attaches to the SOCCP that UEFI already runs, without firmware files, but Type-C registration still depends on the connector drivers.
 - **Early start:** an X1/SC8280XP board gets them when every file its ADSP node names in `firmware-name` is in the Qualcomm live initramfs; the hook then starts the ADSP before the disk search. That initramfs carries linux-firmware's ADSP images (the live root itself drops its qcom firmware) but none of the per-laptop firmware packages, so today that is the ThinkPad X13s and T14s Gen 6, the XPS 13 9345, the Yoga Slim 7x (X1E), and Qualcomm's X1 CRDs, X1E QCP and Hamoa IoT EVK. The build log names each missing file as `Qualcomm device-tree firmware unavailable`.
-- **Legacy path:** every other X1/SC8280XP board (and any medium-only firmware board booted in Ventoy normal mode) leaves the DSP driver blacklisted, so no notification comes for the whole live session.
+- **Legacy path:** every other X1/SC8280XP board (and any medium-only firmware board booted in Ventoy normal mode) leaves the DSP driver blacklisted, so no `pmic_glink` notification comes for the whole live session. Boards whose USB-C ports are driven by an embedded controller (`samsung-emuec` on the Galaxy Book4 Edge 14/16) do not depend on the ADSP: `samsung-emuec` still registers the Type-C ports, notifies the `ps883x` retimers, and switches their `usb-role-switch` controllers to host mode even when `qcom-startup` logs `keeping legacy startup`.
 
-On the legacy path, what a USB-C device gets follows from the board's tree:
+On the legacy path without an EC USB-C driver, what a USB-C device gets follows from the board's tree:
 
-- **Controllers:** every X1/SC8280XP laptop tree sets `dr_mode = "host"` on its USB-C controllers, so devices enumerate without a notification. A controller with `usb-role-switch` instead, like the X1E devkit's first USB-C port, starts in device mode and enumerates nothing.
+- **Controllers:** every `pmic_glink` X1/SC8280XP laptop tree sets `dr_mode = "host"` on its USB-C controllers, so devices enumerate without a notification. A controller with `usb-role-switch` instead, like the X1E devkit's first USB-C port, starts in device mode and enumerates nothing without its Type-C controller driver.
 - **No retimer:** nothing tells the PHY the orientation, so it keeps its default, and a USB 3 device runs at SuperSpeed in one plug orientation and at USB 2 in the other.
 - **PS8830 retimers** (`parade,ps8830` nodes, and `parade,ps8833` nodes, which list it as their fallback): since kernel 7.2 (commit b38fa168a848), `ps883x` powers the retimer off at probe until a notification, so every device on those ports, the boot stick included, runs at USB 2 in both orientations; only the USB 2 pins bypass the retimer. The Zenbook A14 (UX3407QA, UX3407RA) is one such board.
 

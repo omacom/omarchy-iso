@@ -30,9 +30,13 @@ refused() { # description, command...: it has to fail and say why
 planned() { "$plan" "$@" 2>/dev/null; }
 
 first=$(planned 2026.10.09 431 1 schedule v4.0.4 "")
-equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,stable"
+equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
 lane() { jq -r --arg c "$1" ".[] | select(.channel == \$c) | $2" <<<"$3"; }
-equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64"
+equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64,aarch64,x86_64"
+equal "the cloud-edge lane has the edge version" "$(lane cloud-edge .version "$first")" "2026.10.09.431"
+equal "the cloud-edge path" "$(lane cloud-edge .release "$first")" "cloud-edge/2026.10.09.431"
+equal "the cloud-edge-aarch64 lane has the edge version" "$(lane cloud-edge-aarch64 .version "$first")" "2026.10.09.431"
+equal "the cloud-edge-aarch64 path" "$(lane cloud-edge-aarch64 .release "$first")" "cloud-edge-aarch64/2026.10.09.431"
 equal "the aarch64 lane has the edge version" "$(lane edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the aarch64 path" "$(lane edge-aarch64 .release "$first")" "edge-aarch64/2026.10.09.431"
 equal "the Snapdragon lane has the edge version" "$(lane edge-snapdragon .version "$first")" "2026.10.09.431"
@@ -49,11 +53,11 @@ equal "a run started again has its own stable path" "$(lane stable .release "$ag
   fail "two attempts of one run share a path"
 
 equal "a published release is left out of a scheduled run" \
-  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon"
+  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64"
 equal "a new release is made on the next scheduled run" \
   "$(lane stable .version "$(planned 2026.10.09 432 1 schedule v4.0.5 4.0.4)")" "4.0.5"
 equal "a manual run makes a published release again" \
-  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,stable"
+  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
 
 refused "a release tag that is not a version" "$plan" 2026.10.09 431 1 schedule nightly ""
 refused "an empty release tag" "$plan" 2026.10.09 431 1 schedule "" ""
@@ -83,7 +87,7 @@ json=$tmp/out/edge/latest.json
 dir=$tmp/out/edge/2026.10.09.431
 field() { jq -r "$1" "$json"; }
 
-equal "edge: files published" "$(cd "$tmp/out" && find . -type f | sort | paste -sd' ')" \
+equal "edge: files published" "$(cd "$tmp/out" && find . -type f | LC_ALL=C sort | paste -sd' ')" \
   "./edge/2026.10.09.431/omarchy-edge-2026.10.09.431.iso ./edge/2026.10.09.431/omarchy-edge-2026.10.09.431.iso.sha256 ./edge/2026.10.09.431/omarchy-edge-2026.10.09.431.qcow2 ./edge/2026.10.09.431/omarchy-edge-2026.10.09.431.qcow2.sha256 ./edge/2026.10.09.431/unpacked/SHA256SUMS ./edge/2026.10.09.431/unpacked/cmdline ./edge/2026.10.09.431/unpacked/initrd ./edge/2026.10.09.431/unpacked/vm-boot ./edge/2026.10.09.431/unpacked/vmlinuz ./edge/latest.json"
 (cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "edge: a checksum file does not match the file it is for"
 equal "edge: the ISO and the image each have a checksum file" "$(cd "$dir" && ls ./*.sha256 | wc -l)" "2"
@@ -91,7 +95,7 @@ equal "edge: the image is the sealed disk" "$(cat "$dir/omarchy-edge-2026.10.09.
 (cd "$dir/unpacked" && sha256sum -c --quiet SHA256SUMS) || fail "edge: SHA256SUMS does not match the unpacked files"
 # shellcheck disable=SC2010 # names nightly-layout wrote
 equal "edge: SHA256SUMS covers every file beside it" \
-  "$(awk '{ print $2 }' "$dir/unpacked/SHA256SUMS" | sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | grep -v SHA256SUMS | sort | paste -sd' ')"
+  "$(awk '{ print $2 }' "$dir/unpacked/SHA256SUMS" | LC_ALL=C sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | grep -v SHA256SUMS | LC_ALL=C sort | paste -sd' ')"
 cmp -s "$dir/unpacked/vm-boot" "$ROOT/test/vm-image/vm-boot" || fail "edge: the published vm-boot is not the repository's"
 equal "edge: version" "$(field .version)" "2026.10.09.431"
 equal "edge: channel" "$(field .channel)" "edge"
@@ -107,7 +111,7 @@ equal "edge: image checksum is the image's" "$(field .vm.sha256)" "$(sha256sum "
 equal "edge: image size is the image's" "$(field .vm.size)" "$(stat -c %s "$dir/omarchy-edge-2026.10.09.431.qcow2")"
 equal "edge: the ISO and the image differ only in their ending" "$(field .url | sed 's/\.iso$//')" "$(field .vm.url | sed 's/\.qcow2$//')"
 equal "edge: unpacked folder" "$(field .vm.unpacked)" "https://nightly.example/edge/2026.10.09.431/unpacked/"
-equal "edge: every unpacked file listed is published" "$(field '.vm.unpacked_files[]' | sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | sort | paste -sd' ')"
+equal "edge: every unpacked file listed is published" "$(field '.vm.unpacked_files[]' | LC_ALL=C sort | paste -sd' ')" "$(cd "$dir/unpacked" && ls | LC_ALL=C sort | paste -sd' ')"
 [[ $(field .built_at) =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ ]] || fail "edge: built_at is '$(field .built_at)'"
 # What a consumer does with the ISO's name: the first run of three or more
 # dotted numbers is the version.
@@ -155,7 +159,7 @@ printf '%s\n' "omarchy-dev 4.0.0.r7026.g51bfd1d-1" "omarchy-dev 4.0.0.r7026.g51b
   - "$tmp/arm-packages" "$tmp/out" >/dev/null
 json=$tmp/out/edge-aarch64/latest.json
 dir=$tmp/out/edge-aarch64/2026.10.09.431
-equal "edge-aarch64: files published" "$(cd "$tmp/out" && find . -type f | sort | paste -sd' ')" \
+equal "edge-aarch64: files published" "$(cd "$tmp/out" && find . -type f | LC_ALL=C sort | paste -sd' ')" \
   "./edge-aarch64/2026.10.09.431/omarchy-edge-2026.10.09.431-aarch64.iso ./edge-aarch64/2026.10.09.431/omarchy-edge-2026.10.09.431-aarch64.iso.sha256 ./edge-aarch64/latest.json"
 (cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "edge-aarch64: the checksum file does not match the ISO"
 equal "edge-aarch64: url" "$(field .url)" "https://nightly.example/edge-aarch64/2026.10.09.431/omarchy-edge-2026.10.09.431-aarch64.iso"
@@ -176,7 +180,7 @@ echo "a snapdragon iso" >"$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edg
   - "$tmp/arm-packages" "$tmp/out" >/dev/null
 json=$tmp/out/edge-snapdragon/latest.json
 dir=$tmp/out/edge-snapdragon/2026.10.09.431
-equal "edge-snapdragon: files published" "$(cd "$tmp/out" && find . -type f | sort | paste -sd' ')" \
+equal "edge-snapdragon: files published" "$(cd "$tmp/out" && find . -type f | LC_ALL=C sort | paste -sd' ')" \
   "./edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso ./edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso.sha256 ./edge-snapdragon/latest.json"
 (cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "edge-snapdragon: the checksum file does not match the ISO"
 equal "edge-snapdragon: url" "$(field .url)" "https://nightly.example/edge-snapdragon/2026.10.09.431/omarchy-edge-2026.10.09.431-snapdragon.iso"
@@ -188,6 +192,41 @@ refused "a Snapdragon lane given a sealed image" "$layout" edge-snapdragon 2026.
   "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" "$tmp/sealed-edge" "$tmp/arm-packages" "$tmp/out8"
 refused "a channel nobody plans" "$layout" edge-riscv 2026.10.09.432 edge-riscv/2026.10.09.432 \
   "$tmp/release/omarchy-2026.10.09-aarch64-snapdragon-edge.iso" - "$tmp/arm-packages" "$tmp/out9"
+
+# cloud-edge and cloud-edge-aarch64: compressed qcow2 + raw.zst and latest.json.
+rm -rf "$tmp/out" "$tmp/cloud-x86"
+mkdir -p "$tmp/cloud-x86"
+echo "cloud x86 qcow2" >"$tmp/cloud-x86/omarchy-cloud-2026.10.09.431-x86_64.qcow2"
+echo "cloud x86 raw zst" >"$tmp/cloud-x86/omarchy-cloud-2026.10.09.431-x86_64.raw.zst"
+printf '%s\n' "omarchy-dev 4.0.0.r7100.ga1b2c3d-1" "6.18.71-2-lts" >"$tmp/cloud-packages"
+"$layout" cloud-edge 2026.10.09.431 cloud-edge/2026.10.09.431 "$tmp/cloud-x86" - "$tmp/cloud-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-edge/latest.json
+dir=$tmp/out/cloud-edge/2026.10.09.431
+equal "cloud-edge: files published" "$(cd "$tmp/out" && find . -type f | LC_ALL=C sort | paste -sd' ')" \
+  "./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2 ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2.sha256 ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst ./cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst.sha256 ./cloud-edge/latest.json"
+(cd "$dir" && sha256sum -c --quiet ./*.sha256) || fail "cloud-edge: checksum mismatch"
+equal "cloud-edge: channel" "$(field .channel)" "cloud-edge"
+equal "cloud-edge: arch" "$(field .arch)" "x86_64"
+equal "cloud-edge: url" "$(field .url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2"
+equal "cloud-edge: cloud.qcow2_url" "$(field .cloud.qcow2_url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.qcow2"
+equal "cloud-edge: cloud.raw_zst_url" "$(field .cloud.raw_zst_url)" "https://nightly.example/cloud-edge/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-x86_64.raw.zst"
+equal "cloud-edge: kernel" "$(field .kernel)" "6.18.71-2-lts"
+equal "cloud-edge: omarchy_commit" "$(field .omarchy_commit)" "a1b2c3d"
+equal "cloud-edge: no vm section" "$(field 'has("vm")')" "false"
+
+rm -rf "$tmp/out" "$tmp/cloud-arm"
+mkdir -p "$tmp/cloud-arm"
+echo "cloud arm qcow2" >"$tmp/cloud-arm/omarchy-cloud-2026.10.09.431-aarch64.qcow2"
+"$layout" cloud-edge-aarch64 2026.10.09.431 cloud-edge-aarch64/2026.10.09.431 "$tmp/cloud-arm" - "$tmp/arm-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-edge-aarch64/latest.json
+equal "cloud-edge-aarch64: arch" "$(field .arch)" "aarch64"
+equal "cloud-edge-aarch64: url" "$(field .url)" "https://nightly.example/cloud-edge-aarch64/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-aarch64.qcow2"
+equal "cloud-edge-aarch64: raw_zst omitted when absent" "$(field '.cloud | has("raw_zst_url")')" "false"
+mkdir -p "$tmp/cloud-empty"
+refused "a cloud lane without a qcow2" "$layout" cloud-edge 2026.10.09.432 cloud-edge/2026.10.09.432 "$tmp/cloud-empty" - "$tmp/cloud-packages" "$tmp/out10"
+mkdir -p "$tmp/cloud-bad"
+echo "x" >"$tmp/cloud-bad/a.qcow2"
+refused "a cloud lane given a sealed dir" "$layout" cloud-edge 2026.10.09.432 cloud-edge/2026.10.09.432 "$tmp/cloud-bad" "$tmp/sealed-edge" "$tmp/cloud-packages" "$tmp/out11"
 
 # Nothing half-made is described.
 sealed "$tmp/sealed-short"; rm "$tmp/sealed-short/initrd"
@@ -234,7 +273,7 @@ STUB
 
   : >"$tmp/fetch.log"
   fetched "$fetch" omacom/omarchy-iso 7 nightly-edge-7 "$tmp/fetched" >/dev/null
-  equal "fetch: the files of the artifact" "$(cd "$tmp/fetched" && find . -type f | sort | paste -sd' ')" "./edge/1/omarchy-edge-1.qcow2 ./edge/latest.json"
+  equal "fetch: the files of the artifact" "$(cd "$tmp/fetched" && find . -type f | LC_ALL=C sort | paste -sd' ')" "./edge/1/omarchy-edge-1.qcow2 ./edge/latest.json"
   grep -q "/artifacts/12/zip" "$tmp/fetch.log" || fail "fetch: of two artifacts with one name, the newer was not the one fetched"
   # shellcheck disable=SC2010 # names mktemp made
   equal "fetch: nothing left behind" "$(ls "$tmp" | grep -c 'nightly-fetch\.')" "0"
@@ -341,7 +380,7 @@ if grep -q '::warning::' "$tmp/rc/out"; then fail "rclone: a failed upload was r
 # rclone reads every RCLONE_<FLAG> variable as that flag: RCLONE_VERSION=v1.75.2
 # was "--version=v1.75.2" and stopped the publish before it uploaded anything.
 # Only its remote's settings, RCLONE_CONFIG_*, belong in a workflow's environment.
-flags=$(sed -nE 's/^[[:space:]]+(RCLONE_[A-Z0-9_]+):.*/\1/p' "$ROOT"/.github/workflows/*.yml | grep -v '^RCLONE_CONFIG_' | sort -u | paste -sd' ' || true)
+flags=$(LC_ALL=C sed -nE 's/^[[:space:]]+(RCLONE_[A-Z0-9_]+):.*/\1/p' "$ROOT"/.github/workflows/*.yml | grep -v '^RCLONE_CONFIG_' | sort -u | paste -sd' ' || true)
 [[ -z $flags ]] || fail "rclone: a workflow sets $flags, which rclone would read as flags"
 
 # ----------------------------------------------------------- nightly-check-cdn

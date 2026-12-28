@@ -553,12 +553,14 @@ echo "ok - verify_preserved_partitions checks slot-4 survival and 3/5 gap number
   (set -e; verify_fake_pci) 2>"$work/err" || fail "valid hybrid NVIDIA fake-pci check failed: $(cat "$work/err")"
   grep -q 'linux-omarchy-nvidia-open' "$RUN_DIR/pacman.args" || fail "GSP card did not require linux-omarchy-nvidia-open"
 
-  # Broken hybrid display detection (omarchy-hw-nvidia-display returns 0) MUST fail.
-  if DISPLAY_RC=0 verify_fake_pci 2>"$work/err"; then
-    fail "broken hybrid detection (omarchy-hw-nvidia-display returning 0) passed"
-  fi
-  grep -q "Hybrid NVIDIA setup (open) failed verification" "$work/err" \
-    || fail "broken hybrid detection gave wrong error: $(cat "$work/err")"
+  # Broken hybrid display detection (0 = non-hybrid, 2 = syntax error) MUST fail.
+  for bad_rc in 0 2; do
+    if DISPLAY_RC=$bad_rc verify_fake_pci 2>"$work/err"; then
+      fail "broken hybrid detection (omarchy-hw-nvidia-display returning $bad_rc) passed"
+    fi
+    grep -q "Hybrid NVIDIA setup (open) failed verification" "$work/err" \
+      || fail "broken hybrid detection ($bad_rc) gave wrong error: $(cat "$work/err")"
+  done
 
   # Missing sysfs device fails with exact error.
   if SYSFS_RC=1 verify_fake_pci 2>"$work/err"; then

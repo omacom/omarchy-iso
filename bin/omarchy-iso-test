@@ -1754,8 +1754,9 @@ verify_fake_pci() {
     if ! ssh_guest "PATH=/usr/share/omarchy/bin:\$PATH bash -euo pipefail -c '
         omarchy-hw-nvidia
         $expect_gsp
-        command -v omarchy-hw-nvidia-display >/dev/null
-        if omarchy-hw-nvidia-display; then exit 1; fi
+        display_rc=0
+        omarchy-hw-nvidia-display || display_rc=\$?
+        (( display_rc == 1 ))
         $pkg_check
         test -s /etc/modprobe.d/nvidia.conf
         test -s /etc/mkinitcpio.conf.d/nvidia.conf

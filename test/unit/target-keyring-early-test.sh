@@ -62,7 +62,7 @@ expected="--gpgdir $work/run/gnupg --init
 [[ $(cat "$work/calls") == "$expected" ]] || fail "init, then populate from the live keyrings: $(cat "$work/calls")"
 [[ -e $work/run/complete ]] || fail "a finished keyring is marked complete"
 finished=$(cat "$work/run/complete")
-now=${EPOCHREALTIME}
+now=$(LC_ALL=C; printf '%s\n' "$EPOCHREALTIME")
 [[ $finished =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v f="$finished" -v n="$now" 'BEGIN{exit !(f <= n && f > n - 60)}' ||
   fail "the marker holds the time it was finished and is never in the future: finished=$finished now=$now"
 [[ ! -e $work/run/complete.new ]] || fail "the marker is renamed into place"

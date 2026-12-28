@@ -123,7 +123,7 @@ for cfg in grub.cfg loopback.cfg; do
     # A placeholder nothing fills reaches the kernel's command line as
     # literal text. mkarchiso fills %INSTALL_DIR%, %ARCH% and %ARCHISO_UUID%;
     # build-iso.sh's sed fills the rest.
-    for placeholder in $(grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" | sort -u); do
+    for placeholder in $(LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" | sort -u); do
       case $placeholder in %INSTALL_DIR% | %ARCH% | %ARCHISO_UUID%) continue ;; esac
       grep -Fq -- "-e \"s|$placeholder|" "$ROOT/builder/build-iso.sh" ||
         fail "$cfg ($platform) has $placeholder, which build-iso.sh does not fill"
@@ -131,7 +131,7 @@ for cfg in grub.cfg loopback.cfg; do
     sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
       -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
       -e 's|%INSTALL_DIR%|arch|g' -e "s|%ARCH%|$platform|g" -e 's|%ARCHISO_UUID%|x|g' "$fixture/$platform-$cfg"
-    grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
+    LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
     if command -v grub-script-check >/dev/null; then
       grub-script-check "$fixture/$platform-$cfg" || fail "$cfg ($platform) is not valid GRUB script"
     fi
@@ -185,7 +185,7 @@ for cfg in grub.cfg loopback.cfg; do
   sed -i -e 's|%KERNEL%|linux-omarchy-cix|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
     -e 's|%KERNEL_OPTIONS%|console=tty0 acpi=nospcr initramfs_async=0|g' \
     -e 's|%INSTALL_DIR%|arch|g' -e 's|%ARCH%|aarch64|g' -e 's|%ARCHISO_UUID%|x|g' "$fixture/cix-$cfg"
-  grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
+  LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
   if command -v grub-script-check >/dev/null; then
     grub-script-check "$fixture/cix-$cfg" || fail "$cfg (cix) is not valid GRUB script"
   fi

@@ -1108,15 +1108,15 @@ drive_provision_owner() {
   while true; do
     screen=$(ocr_screen)
     prompt=""
-    if grep -qi "look right" <<<"$screen"; then
+    if LC_ALL=C grep -qi "look right" <<<"$screen"; then
       break
-    elif grep -qi "Conf *irm" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Conf *irm" <<<"$screen"; then
       prompt=confirmation
-    elif grep -qi "Password" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Password" <<<"$screen"; then
       prompt=password
-    elif grep -qi "Username" <<<"$screen"; then
+    elif LC_ALL=C grep -qi "Username" <<<"$screen"; then
       prompt=username
-    elif grep -q "[A-Z][a-z]\+/[A-Z][a-z]" <<<"$screen"; then
+    elif LC_ALL=C grep -q "[A-Z][a-z]\+/[A-Z][a-z]" <<<"$screen"; then
       # The picker's list of zones, not a heading that names the step while
       # the guess is still being fetched: a Return sent then is lost.
       prompt=timezone

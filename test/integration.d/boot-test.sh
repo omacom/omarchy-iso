@@ -2,7 +2,8 @@
 #
 # Everyday boot: boots the installed system a second time and records how
 # long it takes to answer SSH and what systemd-analyze reports, then asserts
-# that systemd finished starting with no failed units. CI reports these next
+# that systemd finished starting with no failed units, no coredumps, and no
+# unexpected kernel errors in dmesg. CI reports these next
 # to the install time, so a change that slows booting shows up in its PR.
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
@@ -38,6 +39,19 @@ printf '{"boot_to_ssh_ms": %d, "system_state": "%s"}\n' "$boot_ms" "$state" >"$R
 
 check "systemd reports the system running (got: ${state:-nothing})" test "$state" = running
 check "no failed units" test ! -s "$RUN_DIR/failed-units.txt"
+
+collect_guest_coredumps "$RUN_DIR/coredumps.txt"
+collect_guest_dmesg_errors "$RUN_DIR/dmesg-errors.raw.txt" "$RUN_DIR/dmesg-errors.txt"
+check "no coredumps" test ! -s "$RUN_DIR/coredumps.txt"
+if [[ -s $RUN_DIR/coredumps.txt ]]; then
+  echo "--- coredumps ---" >&2
+  cat "$RUN_DIR/coredumps.txt" >&2
+fi
+check "no unexpected kernel errors in dmesg" test ! -s "$RUN_DIR/dmesg-errors.txt"
+if [[ -s $RUN_DIR/dmesg-errors.txt ]]; then
+  echo "--- dmesg errors ---" >&2
+  cat "$RUN_DIR/dmesg-errors.txt" >&2
+fi
 # The installer encrypts in 4096-byte sectors, btrfs's own block size
 # (orchestrator/luks_calibration.py); a volume formatted with 512 keeps them.
 # A released ISO may predate how this tree's installer formats LUKS, so its

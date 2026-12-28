@@ -457,7 +457,7 @@ desk_test_out=$(
   log() { printf '%s\n' "$*"; }
   diagnose_login() { :; }
   capture_console() { echo "$1" >>"$RUN_DIR/shots"; }
-  ssh_session() { echo "mock-layers"; }
+  timeout() { echo "$*" >>"$RUN_DIR/timeouts"; command timeout "$@"; }
   eval "$observer_block"
   obs_out=$(observe_desktop_startup "10.00") || exit 11
   check_desktop_startup 0 "$obs_out" >/dev/null || exit 12
@@ -469,6 +469,7 @@ desk_test_out=$(
   grep -Fq "not ok - the desktop bar is visible and the startup cover is gone" "$RUN_DIR/unseen.out" || exit 17
   grep -qx "failure-desktop-visible" "$RUN_DIR/shots" || exit 19
   [[ -s "$RUN_DIR/desktop-visible.txt" ]] || exit 20
+  grep -q '^--foreground 15 ssh .*hyprctl .*layers' "$RUN_DIR/timeouts" || exit 21
   jq -e '.login_to_desktop_s == null and .login_to_settled_s == 4.3' "$RUN_DIR/desktop-timing.json" >/dev/null || exit 18
   if check_desktop_startup 0 "hypr_seen=1+\$(touch $work/pwned)" >/dev/null 2>&1; then
     exit 14

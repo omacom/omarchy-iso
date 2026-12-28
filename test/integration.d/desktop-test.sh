@@ -578,8 +578,8 @@ check_desktop_startup() {
     ((FAILURES += 1))
     failed=1
     capture_console "failure-desktop-visible"
-    ssh_session 'pgrep -af "[s]tartup-cover.qml|[h]yprlock"; timeout 5 hyprctl -j layers' \
-      >"$RUN_DIR/desktop-visible.txt" 2>&1 || true
+    ssh_guest_timed 15 'pgrep -af "[s]tartup-cover.qml|[h]yprlock"; timeout 5 hyprctl -i 0 -j layers' \
+      </dev/null >"$RUN_DIR/desktop-visible.txt" 2>&1 || true
   fi
   if [[ $settled_seen == 1 ]]; then
     printf 'ok - %s\n' "the desktop settles after the first login's setup"

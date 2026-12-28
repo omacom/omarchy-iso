@@ -894,17 +894,19 @@ grep -qxF "virtio-vga" "$work/qemu-system-x86_64.args" || fail "start_vm missing
 echo "ok - start_vm keeps qemu-system-x86_64 with q35/virtio-vga on x86_64"
 
 # NVMe target disk bus and custom owner username in build_cidata and start_vm.
-DISK_BUS=nvme GUEST_USER=alice HOST_ARCH=x86_64 build_cidata
+DISK_BUS=nvme
+eval "$(sed -n '/^case "\$DISK_BUS" in$/,/^esac$/p' "$harness")"
+GUEST_USER=alice build_cidata
 [[ $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg") == /dev/nvme0n1 ]] \
   || fail "nvme build_cidata wrote wrong device: $(jq -r '.disk_config.device_modifications[0].device' "$arm_cfg")"
 [[ $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json") == alice ]] \
   || fail "custom-user build_cidata wrote wrong username: $(jq -r '.users[0].username' "$BASE_DIR/cidata/user_credentials.json")"
-DISK_BUS=nvme HOST_ARCH=x86_64 start_vm "$work/d.qcow2" "$work/s.log"
+start_vm "$work/d.qcow2" "$work/s.log"
 grep -qxF "nvme,drive=drive0,serial=omarchy0,bootindex=1" "$work/qemu-system-x86_64.args" \
   || fail "start_vm with DISK_BUS=nvme did not attach -device nvme"
 ! grep -qxF "virtio-blk-pci,drive=drive0,bootindex=1" "$work/qemu-system-x86_64.args" \
   || fail "start_vm with DISK_BUS=nvme still attached virtio-blk-pci"
-DISK_BUS=virtio GUEST_USER=omarchy
+DISK_BUS=virtio TARGET_DISK=/dev/vda
 echo "ok - build_cidata and start_vm support NVMe (/dev/nvme0n1) and custom usernames"
 
 # ------------------------------------------ parallel Secure Boot wave runner

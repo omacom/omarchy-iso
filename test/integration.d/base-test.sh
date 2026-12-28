@@ -77,14 +77,8 @@ DISK_GB="${OMARCHY_INTEGRATION_DISK_GB:-40}"
 # p-separator partition names like /dev/nvme0n1p1 and NVMe LUKS/udev paths).
 DISK_BUS="${OMARCHY_INTEGRATION_DISK_BUS:-virtio}"
 case "$DISK_BUS" in
-  virtio)
-    # shellcheck disable=SC2034 # read by boot-test.sh and other scenarios
-    TARGET_DISK="/dev/vda"
-    ;;
-  nvme)
-    # shellcheck disable=SC2034 # read by boot-test.sh and other scenarios
-    TARGET_DISK="/dev/nvme0n1"
-    ;;
+  virtio) TARGET_DISK=/dev/vda ;;
+  nvme) TARGET_DISK=/dev/nvme0n1 ;;
   *)
     echo "OMARCHY_INTEGRATION_DISK_BUS=$DISK_BUS: expected virtio or nvme" >&2
     exit 2
@@ -940,9 +934,6 @@ EOF
             {"url": "https://geo.mirror.pkgbuild.com/$repo/os/$arch"}'
   fi
 
-  local target_disk="/dev/vda"
-  [[ ${DISK_BUS:-virtio} == nvme ]] && target_disk="/dev/nvme0n1"
-
   cat >"$dir/user_configuration.json" <<EOF
 {
     "app_config": null,
@@ -967,7 +958,7 @@ EOF
         "config_type": "default_layout",
         "device_modifications": [
             {
-                "device": "$target_disk",
+                "device": "${TARGET_DISK:-/dev/vda}",
                 "partitions": [
                     {
                         "btrfs": [],

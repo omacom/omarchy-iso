@@ -110,7 +110,7 @@ check_firmware_boot() {
     check "Limine BIOS stage is installed under /boot" \
       ssh_sudo "test -f /boot/limine/limine-bios.sys"
     check "Limine's boot code is in the disk's MBR" \
-      ssh_sudo "dd if=${TARGET_DISK:-/dev/vda} bs=512 count=2048 2>/dev/null | grep -qa -i limine"
+      ssh_sudo "dd if=$TARGET_DISK bs=512 count=2048 2>/dev/null | grep -qa -i limine"
   else
     check "booted in UEFI mode (EFI runtime present)" \
       ssh_guest "test -d /sys/firmware/efi"
@@ -143,8 +143,8 @@ check_firmware_boot
 if [[ ${DISK_BUS:-virtio} == nvme ]]; then
   boot_src=$(ssh_guest "findmnt -no SOURCE /boot" 2>/dev/null | tr -d '\r\n' || true)
   luks_dev=$(ssh_sudo 'blkid -t TYPE=crypto_LUKS -o device | head -n 1' 2>/dev/null | tr -d '\r\n' || true)
-  check "NVMe install mounted /boot from /dev/nvme0n1p1 (got: ${boot_src:-nothing})" test "$boot_src" = /dev/nvme0n1p1
-  check "NVMe install encrypted /dev/nvme0n1p2 (got: ${luks_dev:-nothing})" test "$luks_dev" = /dev/nvme0n1p2
+  check "NVMe install mounted /boot from ${TARGET_DISK}p1 (got: ${boot_src:-nothing})" test "$boot_src" = "${TARGET_DISK}p1"
+  check "NVMe install encrypted ${TARGET_DISK}p2 (got: ${luks_dev:-nothing})" test "$luks_dev" = "${TARGET_DISK}p2"
 fi
 if [[ $GUEST_USER != omarchy ]]; then
   got_user=$(ssh_guest 'id -un' 2>/dev/null | tr -d '\r\n' || true)

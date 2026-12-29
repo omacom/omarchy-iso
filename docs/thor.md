@@ -75,6 +75,20 @@ detector wrapper and package list are added.
 - **Initcpio hooks:** `raytone-thor-core` carries `fix-initcpio-l4t-modules.sh`
   (installed by the builder) to make the modules above optional for future
   kernel updates.
+- **in-tree btusb for Thor Bluetooth (raytone-thor-omarchy 0.1.0-29):**
+  the Realtek out-of-tree rtk_btusb that the NVIDIA BSP prefers fails to establish LE
+  links for some BLE HID keyboards (HCI 0x3E). The Thor package blacklists rtk_btusb,
+  comments out the BSP install btusb rule (kept commented again by an alpm hook),
+  runs the in-tree btusb + btrtl (rtl_bt/rtl8852bu_fw.bin), keeps the BT USB device and
+  its hub from autosuspending, and tells Omarchy's brightness path the Thor connectors
+  have no DDC channel (no ddcutil probing).
+- **Bluetooth recovery and silent module loads (raytone-thor-omarchy 0.1.0-30):**
+  the RTL8852BU Bluetooth half can keep a wedged state across a warm reboot, so the
+  next boot's btrtl firmware download times out ("hci0: command 0xfc20 tx timeout")
+  and bluetoothd has no controller; `raytone-thor-bt-recover.service` (enabled, best
+  effort, TimeoutStartSec=300) rebinds the USB device when no controller registers at
+  boot. The package also masks the `ntsync` and `pkcs8_key_parser` module loads, which
+  the L4T kernel does not provide.
 - **Clock and the PSEQ RTC:** the L4T `nvvrs-pseq-rtc` module registers as
   `rtc0` several seconds into boot and sets the system clock from the board RTC
   (often 1970 when unset), undoing the `/usr/lib/clock-epoch` seed. On the live

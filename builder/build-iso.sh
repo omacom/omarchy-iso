@@ -176,12 +176,34 @@ done
 # There, every pacman in this container (pacstrap's too) runs with
 # --disable-sandbox, which pacman provides for exactly this. A wrapper rather
 # than DisableSandbox in a config: pacman-offline.conf ships on the ISO.
-if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+# The LSM list is only served by securityfs, which a container leaves
+# unmounted: /sys/kernel/security is empty there even when the kernel has
+# Landlock, and every pacman would be wrapped for nothing. The build container
+# is privileged, so mount securityfs when the list is missing before asking.
+pacman_landlock() {
+  local lsm=/sys/kernel/security/lsm
+  if [[ ! -r $lsm ]] && command -v mount >/dev/null 2>&1; then
+    mount -t securityfs securityfs "${lsm%/lsm}" 2>/dev/null || true
+  fi
+  grep -qw landlock "$lsm" 2>/dev/null
+}
+# pacman_sandbox is set while pacman keeps its Landlock sandbox: without it
+# pacman runs a configured XferCommand unprivileged, and curl then cannot
+# write its output (the sync directory), so add_curl_xfer_command is only
+# used with the sandbox.
+pacman_sandbox=1
+if ! pacman_landlock; then
+  pacman_sandbox=
   echo "No Landlock in this kernel: pacman runs with --disable-sandbox in this container"
   printf '#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox "$@"\n' >/usr/local/bin/pacman
   chmod +x /usr/local/bin/pacman
   hash -r
 fi
+# The aarch64 build host's mirror link can stall mid-download, where pacman's
+# own downloader fails the transfer; curl retries and resumes the same file.
+add_curl_xfer_command() {
+  sed -i '/^\[options\]/a XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' "$1"
+}
 
 # Packages installed into the Arch container used to build the ISO.
 pacman-key --init
@@ -238,6 +260,12 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # packages come from the same place the ISO's do: Omarchy's mirror of them.
   channel_core_server "$online_pacman_conf" >/etc/pacman.d/mirrorlist || exit 1
   sed -i -E 's/^#?ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 16/' /etc/pacman.conf
+  # The container's own tool install syncs from the same Omarchy mirrors as the
+  # ISO's packages: both download through curl when the sandbox can run it.
+  if [[ -n $pacman_sandbox ]]; then
+    add_curl_xfer_command /etc/pacman.conf
+    add_curl_xfer_command "$online_pacman_conf"
+  fi
   pacman --noconfirm -Sy --needed archlinuxarm-keyring
   pacman-key --populate archlinuxarm
   # Arch Linux ARM does not publish archiso. Install its runtime dependencies

@@ -90,6 +90,138 @@ for channel in stable rc edge; do
     || fail "aarch64 $channel config differs from edge's in more than its servers"
 done
 grep -Fq 'sed -i "s|^Server = https://pkgs' "$ROOT/builder/build-iso.sh" && fail "an aarch64 build still rewrites its [omarchy] server"
+# --- build container: Landlock detection and curl downloads -------------------
+# A container leaves securityfs unmounted, so /sys/kernel/security/lsm reads as
+# absent although the kernel has Landlock; the builder mounts securityfs before
+# deciding whether pacman needs --disable-sandbox, and only with the sandbox
+# configures the curl XferCommand (without it pacman runs XferCommand
+# unprivileged, which cannot write the download).
+landlock_fn=$(sed -n '/^pacman_landlock() {$/,/^}$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $landlock_fn ]] || fail "the builder has no pacman_landlock function"
+xfer_fn=$(sed -n '/^add_curl_xfer_command() {$/,/^}$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $xfer_fn ]] || fail "the builder has no add_curl_xfer_command function"
+sysroot=$fixture/sys/kernel/security
+mkdir -p "$sysroot"
+mount_log=$fixture/mount.log
+landlock_rc() {      # pacman_landlock against the fixture's LSM list
+  (
+    eval "${landlock_fn//\/sys\/kernel\/security/$sysroot}"
+    pacman_landlock
+  ) >/dev/null 2>&1
+}
+
+# the kernel lists Landlock: usable, and securityfs is not touched
+printf 'lockdown,capability,landlock,yama\n' >"$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+landlock_rc || fail "Landlock in the kernel's LSM list is not detected"
+[[ ! -s $mount_log ]] || fail "securityfs is mounted although the LSM list is readable"
+
+# the list is unreadable and mounting securityfs reveals Landlock (the
+# privileged build container): usable
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; printf 'capability,landlock\n' >"$sysroot/lsm"; }
+: >"$mount_log"
+landlock_rc || fail "Landlock is not detected after mounting securityfs"
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not mounted once: $(cat "$mount_log")"
+
+# the list is unreadable and mounting securityfs fails: not usable, so the
+# --disable-sandbox wrapper (and no curl XferCommand) applies
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+if landlock_rc; then fail "Landlock is assumed although neither the list nor securityfs is readable"; fi
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not tried once: $(cat "$mount_log")"
+
+# a kernel without Landlock: not usable, and the readable list is not mounted over
+printf 'lockdown,capability,yama\n' >"$sysroot/lsm"
+: >"$mount_log"
+if landlock_rc; then fail "a kernel without Landlock is taken for one with it"; fi
+[[ ! -s $mount_log ]] || fail "securityfs is mounted although the LSM list is readable"
+unset -f mount
+
+# The wrapper and the XferCommand are wired to that decision: the wrapper to
+# the negative branch, the curl command only while pacman_sandbox is set.
+grep -Fq 'if ! pacman_landlock; then' "$ROOT/builder/build-iso.sh" || fail "the --disable-sandbox wrapper is not decided by pacman_landlock"
+grep -Fq 'if [[ -n $pacman_sandbox ]]; then' "$ROOT/builder/build-iso.sh" || fail "the curl XferCommand is not decided by pacman_sandbox"
+grep -Fq 'add_curl_xfer_command /etc/pacman.conf' "$ROOT/builder/build-iso.sh" || fail "the build container's pacman.conf gets no curl XferCommand"
+grep -Fq 'add_curl_xfer_command "$online_pacman_conf"' "$ROOT/builder/build-iso.sh" || fail "the aarch64 online configuration gets no curl XferCommand"
+
+# add_curl_xfer_command inserts the command into the [options] section
+eval "$xfer_fn"
+conf=$fixture/pacman.conf
+printf '[options]\nHoldPkg = pacman glibc\n\n[core]\nServer = https://example.invalid/\n' >"$conf"
+add_curl_xfer_command "$conf"
+[[ $(sed -n 2p "$conf") == 'XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' ]] \
+  || fail "add_curl_xfer_command did not put the XferCommand under [options]: $(head -3 "$conf")"
+[[ $(grep -c '^XferCommand' "$conf") == 1 ]] || fail "add_curl_xfer_command added the XferCommand more than once"
+
+# The sandbox decision and the injection are exercised together against fixture
+# paths: with Landlock pacman_sandbox stays set and both pacman configurations
+# get the curl XferCommand; without it (or when securityfs cannot be mounted)
+# the --disable-sandbox wrapper is installed and neither configuration changes.
+sandbox_block=$(sed -n '/^pacman_sandbox=1$/,/^fi$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $sandbox_block ]] || fail "the builder no longer derives pacman_sandbox from pacman_landlock"
+inject_block=$(sed -n '/^  if \[\[ -n \$pacman_sandbox \]\]; then$/,/^  fi$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $inject_block ]] || fail "the builder no longer gates the curl XferCommand on pacman_sandbox"
+wrapper=$fixture/usr/local/bin/pacman
+mkdir -p "$(dirname "$wrapper")"
+builder_pacman_conf=$fixture/etc/pacman.conf
+mkdir -p "$(dirname "$builder_pacman_conf")"
+online_conf=$fixture/online-pacman.conf
+reset_sandbox_fixture() {
+  rm -f "$wrapper"
+  printf '[options]\nHoldPkg = pacman glibc\n' >"$builder_pacman_conf"
+  printf '[options]\nHoldPkg = pacman glibc\n' >"$online_conf"
+}
+sandbox_apply() {   # the builder's decision block + injection, on fixture paths
+  # sandbox_apply runs in an `||` list, where errexit is off: a failing eval
+  # must exit the subshell itself instead of being masked by the printf below.
+  (
+    eval "${landlock_fn//\/sys\/kernel\/security/$sysroot}" || exit 1
+    eval "${sandbox_block//\/usr\/local\/bin\/pacman/$wrapper}" || exit 1
+    online_pacman_conf=$online_conf
+    eval "${inject_block//\/etc\/pacman.conf/$builder_pacman_conf}" || exit 1
+    printf 'sandbox=[%s]\n' "${pacman_sandbox:-}"
+  )
+}
+
+# Landlock available: no wrapper, and both configurations download through curl
+reset_sandbox_fixture
+printf 'capability,landlock\n' >"$sysroot/lsm"
+out=$(sandbox_apply) || fail "the sandbox decision or the injection fails with Landlock: $out"
+[[ $out == *'sandbox=[1]'* ]] || fail "pacman_sandbox is not set with Landlock: $out"
+[[ ! -e $wrapper ]] || fail "a --disable-sandbox wrapper is installed although Landlock is available"
+for conf in "$builder_pacman_conf" "$online_conf"; do
+  [[ $(sed -n 2p "$conf") == 'XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' ]] \
+    || fail "no curl XferCommand under [options] in $conf: $(head -3 "$conf")"
+  [[ $(grep -c '^XferCommand' "$conf") == 1 ]] || fail "$conf got the XferCommand more than once"
+done
+
+# no Landlock: wrapper installed, neither configuration gets the curl XferCommand
+reset_sandbox_fixture
+printf 'lockdown,capability,yama\n' >"$sysroot/lsm"
+out=$(sandbox_apply) || fail "the sandbox decision fails without Landlock: $out"
+[[ $out == *'sandbox=[]'* ]] || fail "pacman_sandbox stays set without Landlock: $out"
+[[ -x $wrapper ]] || fail "no executable --disable-sandbox wrapper without Landlock"
+[[ $(cat "$wrapper") == $'#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox "$@"' ]] \
+  || fail "the wrapper does not disable pacman's sandbox: $(cat "$wrapper")"
+for conf in "$builder_pacman_conf" "$online_conf"; do
+  [[ $(grep -c '^XferCommand' "$conf") == 0 ]] || fail "$conf gets a curl XferCommand without the sandbox"
+done
+
+# unreadable LSM list and a failed securityfs mount: the same fallback
+reset_sandbox_fixture
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+out=$(sandbox_apply) || fail "the sandbox decision fails when securityfs cannot be mounted: $out"
+unset -f mount
+[[ $out == *'sandbox=[]'* ]] || fail "pacman_sandbox stays set when securityfs cannot be mounted: $out"
+[[ -x $wrapper ]] || fail "no --disable-sandbox wrapper when securityfs cannot be mounted"
+[[ $(grep -c '^XferCommand' "$builder_pacman_conf") == 0 && $(grep -c '^XferCommand' "$online_conf") == 0 ]] \
+  || fail "a curl XferCommand is configured when securityfs cannot be mounted"
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not tried once when unreadable: $(cat "$mount_log")"
 grep -Fq 'repo-add -q "$bundle_index/platform.db.tar.gz"' "$ROOT/builder/build-iso.sh" || fail "bundle is not indexed as the [platform] repo"
 grep -Fq 'arch="${OMARCHY_ARCH:-x86_64}"' "$ROOT/configs/profiledef.sh" || fail "profiledef ignores OMARCHY_ARCH"
 # The live initramfs size gate looks where mkarchiso puts it for the build's

@@ -30,6 +30,11 @@ ExecStart=/bin/sh -c 'test -s /usr/share/omarchy-iso/offline-mirror.b3 && exec /
 # 8 GiB machines keep ~2 GiB free for LUKS Argon2id without evicting
 # omarchy-root.sfs.
 ExecStartPost=-/bin/sh -c 'f="/run/archiso/bootmnt/arch/$$(uname -m)/airootfs.sfs"; [ ! -f "$$f" ] || exec /usr/bin/fadvise -a dontneed "$$f"'
+# When the root image, hashed next, would leave less free RAM than Argon2id
+# needs (FREE_HEADROOM in luks_calibration.py, 1408 MiB), as on 8 GiB machines,
+# drop the mirror too. The install reads all of the image but only a few of
+# these packages, and formatting would otherwise evict part of the image.
+ExecStartPost=-/bin/sh -c 'i="/run/archiso/bootmnt/arch/$$(uname -m)/omarchy-root.sfs"; [ -f "$$i" ] || exit 0; while read -r k v u; do [ "$$k" != MemFree: ] || free=$$v; done </proc/meminfo; [ "$$free" -lt $$(($$(stat -c %%s "$$i") / 1024 + 1408 * 1024)) ] || exit 0; for p in *.pkg.tar.zst; do /usr/bin/fadvise -a dontneed "$$p"; done'
 # Background work: never compete with the console or anything interactive.
 Nice=19
 IOSchedulingClass=idle

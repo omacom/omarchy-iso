@@ -54,7 +54,7 @@ grep -q '^After=omarchy-greeter-ready\.service$' "$MIRROR_UNIT" \
 # 1a. Mirror verify drops the duplicate airootfs.sfs backing page cache once
 # hashing succeeds, leaving the decompressed mirror warm in squashfs without
 # wasting ~1.2 GiB of RAM that forces LUKS Argon2id to evict omarchy-root.sfs.
-post_line=$(grep -E '^ExecStartPost=-' "$MIRROR_UNIT" || true)
+post_line=$(grep -E '^ExecStartPost=-.*airootfs\.sfs' "$MIRROR_UNIT" || true)
 [[ -n $post_line ]] || fail "omarchy-mirror-verify.service missing ExecStartPost=- to drop airootfs.sfs cache"
 # Every $ in a systemd Exec* line must be escaped as $$ so systemd does not expand it.
 stripped=${post_line//\$\$/}
@@ -82,6 +82,34 @@ run_body=${run_body//\/usr\/bin\/fadvise/"\"$fixture/fadvise-bin/fadvise\""}
 rm -f "$expected_sfs" "$fixture/fadvise-args"
 /bin/sh -c "$run_body" || fail "ExecStartPost failed when airootfs.sfs is absent (copytoram/PXE)"
 [[ ! -e $fixture/fadvise-args ]] || fail "ExecStartPost invoked fadvise when airootfs.sfs is absent"
+
+# It drops the mirror as well when the root image would not leave Argon2id its
+# headroom, and keeps it where both fit.
+post_line=$(grep -E '^ExecStartPost=-.*omarchy-root\.sfs' "$MIRROR_UNIT" || true)
+stripped=${post_line//\$\$/}
+[[ -n $post_line && $stripped != *\$* ]] || fail "omarchy-mirror-verify.service must drop the mirror cache on small machines, with every \$ escaped: $post_line"
+post_body=${post_line#"ExecStartPost=-/bin/sh -c '"}
+post_body=${post_body%"'"}
+post_body=${post_body//\$\$/\$}
+post_body=${post_body//%%/%}
+run_body=${post_body//\/run\/archiso\/bootmnt/$fixture/fadvise-bootmnt}
+run_body=${run_body//\/usr\/bin\/fadvise/"\"$fixture/fadvise-bin/fadvise\""}
+run_body=${run_body//\/proc\/meminfo/$fixture/fadvise-meminfo}
+mkdir -p "$fixture/fadvise-mirror"
+: >"$fixture/fadvise-mirror/linux.pkg.tar.zst"
+truncate -s 4G "$fixture/fadvise-bootmnt/arch/$(uname -m)/omarchy-root.sfs"
+drops_mirror_with() {
+  rm -f "$fixture/fadvise-args"
+  printf 'MemTotal: 99999999 kB\nMemFree: %s kB\n' $(($1 * 1024)) >"$fixture/fadvise-meminfo"
+  (cd "$fixture/fadvise-mirror" && /bin/sh -c "$run_body") || fail "dropping the mirror cache failed with $1 MiB free"
+  [[ -f $fixture/fadvise-args ]]
+}
+drops_mirror_with 5400 || fail "mirror cache kept although the root image leaves only 1304 MiB free"
+[[ $(tail -n 1 "$fixture/fadvise-args") == linux.pkg.tar.zst ]] || fail "dropped something else than the mirror packages"
+! drops_mirror_with 5600 || fail "mirror cache dropped although the root image leaves 1504 MiB free"
+rm -f "$fixture/fadvise-bootmnt/arch/$(uname -m)/omarchy-root.sfs"
+! drops_mirror_with 100 || fail "mirror cache dropped without a root image on the medium"
+
 grep -q '^After=omarchy-greeter-ready\.service$' "$IMAGE_UNIT" \
   || fail "omarchy-root-image-verify.service must order after greeter-ready"
 

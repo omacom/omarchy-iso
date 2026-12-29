@@ -789,7 +789,8 @@ fi
 # machine which platform it is on and installs that platform's set, so the image
 # carries one list per platform and the plain aarch64 one for every other
 # machine. Apple Silicon is installed from macOS, never from this image, and a
-# Snapdragon laptop only from the Snapdragon one.
+# Snapdragon laptop only from the Snapdragon one. A Googlebook has no UEFI and
+# cannot boot any of these images, so none carries its set.
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   pkglist_dir=$(dirname "${base_pkg_lists[0]}")
   aarch64_default_set() {
@@ -806,6 +807,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   mkdir -p "$platform_base_dir"
   for platform_list in "$pkglist_dir"/omarchy-aarch64-*.packages; do
     [[ -f $platform_list && $platform_list != */omarchy-aarch64-apple.packages ]] || continue
+    [[ $platform_list != */omarchy-aarch64-googlebook.packages ]] || continue
     [[ -z ${OMARCHY_CIX:-} ]] || continue
     [[ -n ${OMARCHY_SNAPDRAGON:-} || $platform_list != */omarchy-aarch64-qualcomm.packages ]] || continue
     platform_lists+=("$platform_list")

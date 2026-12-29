@@ -492,6 +492,7 @@ printf '%s\n' '# x86_64 only' gliff superwhisper-bin >"$fixture/lists/omarchy-x8
 printf '%s\n' '# n1x' linux-omarchy rtkit >"$fixture/lists/omarchy-aarch64-n1x.packages"
 printf '%s\n' '# qualcomm' vulkan-freedreno >"$fixture/lists/omarchy-aarch64-qualcomm.packages"
 printf '%s\n' '# apple' asahi-audio >"$fixture/lists/omarchy-aarch64-apple.packages"
+printf '%s\n' '# googlebook' omarchy-googlebook-boot >"$fixture/lists/omarchy-aarch64-googlebook.packages"
 # shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists
 composed=$(
   base_pkg_lists=("$fixture/lists/omarchy-base.packages")
@@ -508,7 +509,7 @@ composed=$(
   printf '%s\n' "${platform_lists[@]##*/}"
 )
 [[ $composed == $'base-one\nbase-two\nzram-generator\nrtkit\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nlinux-omarchy\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nvulkan-freedreno\n--\nomarchy-base.aarch64-n1x.packages\nomarchy-base.aarch64-qualcomm.packages\n--\nomarchy-aarch64-n1x.packages\nomarchy-aarch64-qualcomm.packages' ]] \
-  || fail "aarch64 does not get the base list plus its architecture's additions, and one set per platform apart from Apple Silicon: $composed"
+  || fail "aarch64 does not get the base list plus its architecture's additions, and one set per platform apart from Apple Silicon and Googlebooks: $composed"
 # The plain aarch64 image installs no Snapdragon laptop, so it carries no
 # Qualcomm set and none of the firmware that set pulls into the mirror.
 composed=$(
@@ -520,7 +521,7 @@ composed=$(
   printf '%s\n' "${platform_lists[@]##*/}"
 )
 [[ $composed == $'omarchy-base.aarch64-n1x.packages\n--\nomarchy-aarch64-n1x.packages' ]] \
-  || fail "the plain aarch64 image carries the Snapdragon set: $composed"
+  || fail "the plain aarch64 image carries the Snapdragon or Googlebook set: $composed"
 # The --cix image installs CIX Sky1 boards only, so it omits N1x/GB10/Qualcomm
 # platform sets while keeping omarchy-aarch64.packages and omarchy-other-aarch64.packages.
 # shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists

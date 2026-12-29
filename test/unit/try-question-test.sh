@@ -1009,17 +1009,20 @@ grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" ||
   fail "applesmc was not modprobed on an Apple T2 Mac: $(cat "$work/reprobe-mod-calls")"
 pass "omarchy-try-reprobe loads applesmc on Apple T2 Macs only"
 
-# VirtIO GPUs live on /sys/bus/virtio/devices while their PCI transport is
-# already bound to virtio-pci. When loading the native KMS driver evicts
+# VirtIO and Hyper-V VMBus GPUs live on /sys/bus/virtio/devices and
+# /sys/bus/vmbus/devices. When loading the native KMS driver evicts
 # simple-framebuffer, omarchy-try-reprobe settles udev and replays the Try
 # starting screen onto tty1 so Hyprland can adopt it without racing udev.
 reprobe_gpu="$work/sys-virtio-handover"
 mkdir -p \
   "$reprobe_gpu/bus/virtio/devices/virtio0" \
+  "$reprobe_gpu/bus/vmbus/devices/vmbus0" \
   "$reprobe_gpu/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0" \
   "$work/reprobe-gpu-bin"
 echo "virtio:d00000010v00001AF4" >"$reprobe_gpu/bus/virtio/devices/virtio0/modalias"
+echo "vmbus:02780ada77e3ac4a8e770558eb1073f8" >"$reprobe_gpu/bus/vmbus/devices/vmbus0/modalias"
 : >"$reprobe_gpu/bus/virtio/drivers_probe"
+: >"$reprobe_gpu/bus/vmbus/drivers_probe"
 printf 'TRY-SCREEN' >"$work/try-console"
 : >"$work/try-tty1"
 : >"$work/try-adopt"
@@ -1030,6 +1033,8 @@ printf 'modprobe %s\n' "$*" >>"$REPROBE_GPU_LOG"
 if [[ $* == *virtio:d00000010* ]]; then
   mkdir -p "$OMARCHY_SYSFS/bus/virtio/devices/virtio0/driver"
   rm -rf "$OMARCHY_SYSFS/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0"
+elif [[ $* == *vmbus:02780ada* ]]; then
+  mkdir -p "$OMARCHY_SYSFS/bus/vmbus/devices/vmbus0/driver"
 fi
 MOCK
 cat >"$work/reprobe-gpu-bin/udevadm" <<'MOCK'
@@ -1051,6 +1056,8 @@ REPROBE_GPU_LOG="$work/reprobe-gpu-calls" \
   bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe virtio handover failed"
 grep -Fxq "modprobe -qb virtio:d00000010v00001AF4" "$work/reprobe-gpu-calls" ||
   fail "virtio GPU modalias not loaded: $(cat "$work/reprobe-gpu-calls")"
+grep -Fxq "modprobe -qb vmbus:02780ada77e3ac4a8e770558eb1073f8" "$work/reprobe-gpu-calls" ||
+  fail "vmbus GPU modalias not loaded: $(cat "$work/reprobe-gpu-calls")"
 grep -Fxq "udevadm settle --timeout=10" "$work/reprobe-gpu-calls" ||
   fail "udevadm settle did not run after simple-framebuffer eviction: $(cat "$work/reprobe-gpu-calls")"
 grep -Fxq "kdmode $work/try-tty1 text" "$work/reprobe-gpu-calls" ||

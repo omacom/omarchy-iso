@@ -44,7 +44,7 @@ reprobe_device() {
   fi
 }
 
-for device in "$sysfs"/bus/pci/devices/* "$sysfs"/bus/usb/devices/* "$sysfs"/bus/virtio/devices/*; do
+for device in "$sysfs"/bus/pci/devices/* "$sysfs"/bus/usb/devices/* "$sysfs"/bus/virtio/devices/* "$sysfs"/bus/vmbus/devices/*; do
   reprobe_device "$device"
 done
 

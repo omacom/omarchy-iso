@@ -72,21 +72,23 @@ configure_live_kms() {
     done
     [ "$found" -eq 1 ] || return 0
 
-    mkdir -p "$target_root/etc/modprobe.d"
+    mkdir -p "$target_root/etc/modprobe.d" || return 1
     {
         echo "# Generated in initramfs for the live UEFI installer; dropped on Try soft-reboot."
-        for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200; do
+        for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200 hyperv_drm; do
             printf 'blacklist %s\ninstall %s /bin/false\n' "$mod" "$mod"
         done
-    } >"$target_root/etc/modprobe.d/omarchy-live-kms.conf"
+    } >"$target_root/etc/modprobe.d/omarchy-live-kms.conf" || return 1
 }
 
 run_earlyhook() {
     local initrd_root="${OMARCHY_LIVE_KMS_INITRD_ROOT:-}"
-    configure_live_kms "$initrd_root"
+    configure_live_kms "$initrd_root" || boot_failed "could not write the live KMS blacklist"
+    # shellcheck disable=SC2154
+    # udevd_running is set by init (0) and hooks/udev run_earlyhook (1).
     if [ -f "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" ] &&
-        command -v udevadm >/dev/null 2>&1; then
-        udevadm control --reload 2>/dev/null || true
+        [ "${udevd_running:-0}" -eq 1 ]; then
+        udevadm control --reload || boot_failed "could not reload udev after writing the live KMS blacklist"
     fi
 }
 
@@ -107,8 +109,9 @@ run_latehook() {
                 /new_root || boot_failed "could not mount the live system over the root image"
     fi
     if [ -f "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" ]; then
-        mkdir -p "$new_root/etc/modprobe.d"
-        cp "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" \
-            "$new_root/etc/modprobe.d/omarchy-live-kms.conf"
+        mkdir -p "$new_root/etc/modprobe.d" &&
+            cp "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" \
+                "$new_root/etc/modprobe.d/omarchy-live-kms.conf" ||
+            boot_failed "could not copy the live KMS blacklist into the new root"
     fi
 }

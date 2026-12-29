@@ -21,9 +21,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 run_early_and_late() {
-  local arch=$1 efi=$2 fb=$3 initrd=$4 root_dir=$5
+  local arch=$1 efi=$2 fb=$3 initrd=$4 root_dir=$5 udev_rc=${6:-0}
   mkdir -p "$work/stub-bin"
-  printf '#!/bin/sh\necho "udevadm $*" >>"%s/udev.log"\n' "$work" >"$work/stub-bin/udevadm"
+  printf '#!/bin/sh\necho "udevadm $*" >>"%s/udev.log"\nexit %s\n' "$work" "$udev_rc" >"$work/stub-bin/udevadm"
   chmod +x "$work/stub-bin/udevadm"
   PATH="$work/stub-bin:$PATH" \
     OMARCHY_LIVE_KMS_ARCH="$arch" \
@@ -31,7 +31,7 @@ run_early_and_late() {
     OMARCHY_LIVE_KMS_SIMPLEFB_DIR="$fb" \
     OMARCHY_LIVE_KMS_INITRD_ROOT="$initrd" \
     OMARCHY_LIVE_KMS_ROOT="$root_dir" \
-    sh -c '. "$1"; run_earlyhook; run_latehook' _ "$HOOK"
+    sh -c '. "$1"; boot_failed() { echo "boot_failed: $1" >&2; exit 42; }; udevd_running=1; run_earlyhook; run_latehook' _ "$HOOK"
 }
 
 # 1. x86_64 UEFI with simple-framebuffer writes the blacklist in run_earlyhook
@@ -45,10 +45,17 @@ conf="$work/uefi/root/etc/modprobe.d/omarchy-live-kms.conf"
 [[ -f $conf ]] || fail "run_latehook did not copy $conf"
 cmp -s "$initrd_conf" "$conf" || fail "initrd and /new_root blacklist files differ"
 grep -qx "udevadm control --reload" "$work/udev.log" || fail "run_earlyhook did not reload udevadm"
-for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200; do
+for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200 hyperv_drm; do
   grep -qx "blacklist $mod" "$conf" || fail "$conf missing 'blacklist $mod'"
   grep -qx "install $mod /bin/false" "$conf" || fail "$conf missing 'install $mod /bin/false'"
 done
+
+# 1b. A failed udevadm reload stops via boot_failed instead of masking the error.
+mkdir -p "$work/reload-fail/initrd" "$work/reload-fail/root"
+rc=0
+run_early_and_late x86_64 "$work/uefi/efi" "$work/uefi/simplefb" "$work/reload-fail/initrd" "$work/reload-fail/root" 1 2>"$work/reload-fail.err" || rc=$?
+(( rc == 42 )) && grep -q "could not reload udev" "$work/reload-fail.err" ||
+  fail "failed udevadm reload did not call boot_failed (rc=$rc, err=$(cat "$work/reload-fail.err"))"
 
 # 2. Legacy BIOS (no /sys/firmware/efi) writes nothing so native KMS stays active.
 mkdir -p "$work/bios/simplefb/simple-framebuffer.0" "$work/bios/initrd" "$work/bios/root"

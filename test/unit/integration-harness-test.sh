@@ -628,6 +628,31 @@ for non_luks in "omarchy-test login:" "login:" "Reboot Now" "Booting"; do
 done
 echo "ok - wait_for_ssh never types into login, reboot, or boot screens"
 
+# An unattended first login must close Welcome once it is visible, then wait
+# for first-run to finish and the menu to answer as on images without Welcome.
+(
+  take_from "$ROOT/test/integration.d/desktop-test.sh" settled_now
+  pgrep() { return "$first_run_rc"; }
+  omarchy-provision-first-run() { :; }
+  omarchy-launch-welcome() { :; }
+  timeout() {
+    case "$*" in
+      *"call omarchy.welcome state"*) echo "$tour" ;;
+      *"hide omarchy.welcome") touch "$work/closed" ;;
+      *"call omarchy.menu ping"*) echo "$menu" ;;
+    esac
+  }
+  first_run_rc=0 tour=opening menu=ok
+  if settled_now || [[ -e $work/closed ]]; then fail "interrupted Welcome before it was shown"; fi
+  tour=shown
+  if settled_now || [[ ! -e $work/closed ]]; then fail "did not close Welcome and keep waiting for setup"; fi
+  first_run_rc=1 menu=busy
+  if settled_now; then fail "settled before the menu answered"; fi
+  menu=ok
+  settled_now || fail "desktop did not settle after setup"
+)
+echo "ok - the desktop observer dismisses Welcome and waits for setup and the menu"
+
 # ------------------------------------------ --reuse-base and the settings
 #
 # --reuse-base boots the base image a saved install left in BASE_DIR, so

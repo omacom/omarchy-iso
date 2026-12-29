@@ -75,7 +75,7 @@ configure_live_kms() {
     mkdir -p "$target_root/etc/modprobe.d" || return 1
     {
         echo "# Generated in initramfs for the live UEFI installer; dropped on Try soft-reboot."
-        for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200 hyperv_drm; do
+        for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs cirrus_qemu qxl vboxvideo vmwgfx ast mgag200 hyperv_drm; do
             printf 'blacklist %s\ninstall %s /bin/false\n' "$mod" "$mod"
         done
     } >"$target_root/etc/modprobe.d/omarchy-live-kms.conf" || return 1

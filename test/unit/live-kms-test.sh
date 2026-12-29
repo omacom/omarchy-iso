@@ -45,7 +45,7 @@ conf="$work/uefi/root/etc/modprobe.d/omarchy-live-kms.conf"
 [[ -f $conf ]] || fail "run_latehook did not copy $conf"
 cmp -s "$initrd_conf" "$conf" || fail "initrd and /new_root blacklist files differ"
 grep -qx "udevadm control --reload" "$work/udev.log" || fail "run_earlyhook did not reload udevadm"
-for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200 hyperv_drm; do
+for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs cirrus_qemu qxl vboxvideo vmwgfx ast mgag200 hyperv_drm; do
   grep -qx "blacklist $mod" "$conf" || fail "$conf missing 'blacklist $mod'"
   grep -qx "install $mod /bin/false" "$conf" || fail "$conf missing 'install $mod /bin/false'"
 done

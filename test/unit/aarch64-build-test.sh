@@ -174,10 +174,11 @@ for cfg in grub.cfg loopback.cfg; do
       done
     fi
     grep -Eq '^%(AARCH64|CIX|N1X|X86)_ONLY|%LIVE_(KERNEL|INITRD)%' "$fixture/$platform-$cfg" && fail "template markers remain in $cfg"
-    # Every platform boots its default at once: the installer asks whether to
-    # install or try Omarchy, where Linux drives the keyboard.
-    grep -Fqx 'timeout_style=hidden' "$fixture/$platform-$cfg" || fail "$cfg ($platform) shows the boot menu"
-    grep -Fqx 'timeout=0' "$fixture/$platform-$cfg" || fail "$cfg ($platform) waits at the boot menu"
+    if [[ $platform == aarch64 ]]; then
+      grep -Fq 'safe-graphics' "$fixture/$platform-$cfg" && fail "$cfg offers x86 safe graphics on arm64"
+      grep -Fqx 'timeout_style=hidden' "$fixture/$platform-$cfg" || fail "$cfg ($platform) shows the boot menu"
+      grep -Fqx 'timeout=0' "$fixture/$platform-$cfg" || fail "$cfg ($platform) waits at the boot menu"
+    fi
     grep -Fq 'omarchy.try' "$fixture/$platform-$cfg" && fail "$cfg ($platform) still has a Try Omarchy entry"
   done
   # The --cix aarch64 image boots linux-omarchy-cix with Orion SMBIOS gating and

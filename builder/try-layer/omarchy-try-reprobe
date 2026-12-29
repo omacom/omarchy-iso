@@ -19,6 +19,17 @@
 
 sysfs=${OMARCHY_SYSFS:-/sys}
 
+has_simplefb() {
+  local fb
+  for fb in "$sysfs"/bus/platform/drivers/simple-framebuffer/simple-framebuffer.*; do
+    [[ -e $fb ]] && return 0
+  done
+  return 1
+}
+
+had_simplefb=0
+has_simplefb && had_simplefb=1
+
 reprobe_device() {
   local device=$1 bus=${1%/devices/*} modalias=${2-}
   [[ -e $device && ! -e $device/driver ]] || return 0
@@ -33,7 +44,7 @@ reprobe_device() {
   fi
 }
 
-for device in "$sysfs"/bus/pci/devices/* "$sysfs"/bus/usb/devices/*; do
+for device in "$sysfs"/bus/pci/devices/* "$sysfs"/bus/usb/devices/* "$sysfs"/bus/virtio/devices/*; do
   reprobe_device "$device"
 done
 
@@ -64,4 +75,21 @@ for device in "$sysfs"/bus/pci/devices/*; do
     0x1801 | 0x1802) modprobe -qb applesmc 2>/dev/null || true; break ;;
   esac
 done
+# If a newly loaded KMS driver just evicted simpledrm, let udev finish tagging
+# the new DRM card before greetd starts and replay the Try starting screen onto
+# the new driver's fbcon so Hyprland can still adopt it.
+if (( had_simplefb )) && ! has_simplefb; then
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 2>/dev/null || true
+  fi
+  kdmode=${OMARCHY_TRY_KDMODE:-/usr/local/lib/omarchy-try/omarchy-try-kdmode}
+  console=${OMARCHY_TRY_CONSOLE:-/run/omarchy-try/console}
+  tty1=${OMARCHY_TRY_TTY1:-/dev/tty1}
+  if [[ -e ${OMARCHY_SPLASH_ADOPT:-/run/omarchy-splash-hold/adopt} && -r $console && -x $kdmode ]]; then
+    if "$kdmode" "$tty1" text 2>/dev/null; then
+      cat "$console" >"$tty1" 2>/dev/null || true
+      "$kdmode" "$tty1" graphics 2>/dev/null || true
+    fi
+  fi
+fi
 exit 0

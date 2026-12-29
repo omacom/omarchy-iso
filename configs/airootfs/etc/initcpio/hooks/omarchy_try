@@ -50,17 +50,65 @@ mount_image() {
     fi
 }
 
+# Keep x86_64 UEFI live installer boots on simpledrm (UEFI GOP), like Windows
+# Setup's BasicDisplay, so GPU KMS bugs or passive-adapter EDID failures cannot
+# black-screen the TUI installer. Run in run_earlyhook before udev coldplug
+# (which can otherwise load initramfs-bundled GPU modules like virtio-gpu and
+# evict simpledrm before run_latehook), then copy into /new_root/etc/modprobe.d
+# before switch_root so Try Omarchy's soft reboot into omarchy-root drops it
+# cleanly and omarchy-try-reprobe loads the real GPU driver. Legacy BIOS (no
+# EFI), headless UEFI (no simple-framebuffer), and aarch64 keep native KMS.
+configure_live_kms() {
+    local arch="${OMARCHY_LIVE_KMS_ARCH:-$(uname -m)}"
+    local efi_dir="${OMARCHY_LIVE_KMS_EFI_DIR:-/sys/firmware/efi}"
+    local simplefb_dir="${OMARCHY_LIVE_KMS_SIMPLEFB_DIR:-/sys/bus/platform/drivers/simple-framebuffer}"
+    local target_root="${1-}"
+    local fb found=0 mod
+
+    [ "$arch" = x86_64 ] || return 0
+    [ -d "$efi_dir" ] || return 0
+    for fb in "$simplefb_dir"/simple-framebuffer.*; do
+        [ -e "$fb" ] && { found=1; break; }
+    done
+    [ "$found" -eq 1 ] || return 0
+
+    mkdir -p "$target_root/etc/modprobe.d"
+    {
+        echo "# Generated in initramfs for the live UEFI installer; dropped on Try soft-reboot."
+        for mod in amdgpu radeon i915 xe nouveau nova_core virtio_gpu bochs qxl vmwgfx ast mgag200; do
+            printf 'blacklist %s\ninstall %s /bin/false\n' "$mod" "$mod"
+        done
+    } >"$target_root/etc/modprobe.d/omarchy-live-kms.conf"
+}
+
+run_earlyhook() {
+    local initrd_root="${OMARCHY_LIVE_KMS_INITRD_ROOT:-}"
+    configure_live_kms "$initrd_root"
+    if [ -f "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" ] &&
+        command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload 2>/dev/null || true
+    fi
+}
+
 run_latehook() {
     local sfs
-    [ -e /run/archiso/airootfs/etc/omarchy-iso-live-over-image ] || return 0
-    # shellcheck disable=SC2154
-    # archisobasedir comes from the command line (parse_cmdline in init).
-    sfs="/run/archiso/bootmnt/${archisobasedir:-arch}/$(uname -m)/omarchy-root.sfs"
-    mount_image "$sfs" || boot_failed "the live system needs $sfs, which could not be mounted"
-    # shellcheck disable=SC2154
-    # cow_directory is archiso's (its run_hook), as are the directories.
-    umount /new_root &&
-        mount -t overlay airootfs \
-            -o "lowerdir=/run/archiso/airootfs:/run/omarchy-root/image,upperdir=/run/archiso/cowspace/${cow_directory}/upperdir,workdir=/run/archiso/cowspace/${cow_directory}/workdir,index=off" \
-            /new_root || boot_failed "could not mount the live system over the root image"
+    local initrd_root="${OMARCHY_LIVE_KMS_INITRD_ROOT:-}"
+    local new_root="${OMARCHY_LIVE_KMS_ROOT:-/new_root}"
+    if [ -e /run/archiso/airootfs/etc/omarchy-iso-live-over-image ]; then
+        # shellcheck disable=SC2154
+        # archisobasedir comes from the command line (parse_cmdline in init).
+        sfs="/run/archiso/bootmnt/${archisobasedir:-arch}/$(uname -m)/omarchy-root.sfs"
+        mount_image "$sfs" || boot_failed "the live system needs $sfs, which could not be mounted"
+        # shellcheck disable=SC2154
+        # cow_directory is archiso's (its run_hook), as are the directories.
+        umount /new_root &&
+            mount -t overlay airootfs \
+                -o "lowerdir=/run/archiso/airootfs:/run/omarchy-root/image,upperdir=/run/archiso/cowspace/${cow_directory}/upperdir,workdir=/run/archiso/cowspace/${cow_directory}/workdir,index=off" \
+                /new_root || boot_failed "could not mount the live system over the root image"
+    fi
+    if [ -f "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" ]; then
+        mkdir -p "$new_root/etc/modprobe.d"
+        cp "$initrd_root/etc/modprobe.d/omarchy-live-kms.conf" \
+            "$new_root/etc/modprobe.d/omarchy-live-kms.conf"
+    fi
 }

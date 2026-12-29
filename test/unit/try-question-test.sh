@@ -1008,3 +1008,67 @@ REPROBE_MOD_LOG="$work/reprobe-mod-calls" PATH="$work/reprobe-mod-bin:$PATH" OMA
 grep -Fxq -- "-qb applesmc" "$work/reprobe-mod-calls" ||
   fail "applesmc was not modprobed on an Apple T2 Mac: $(cat "$work/reprobe-mod-calls")"
 pass "omarchy-try-reprobe loads applesmc on Apple T2 Macs only"
+
+# VirtIO GPUs live on /sys/bus/virtio/devices while their PCI transport is
+# already bound to virtio-pci. When loading the native KMS driver evicts
+# simple-framebuffer, omarchy-try-reprobe settles udev and replays the Try
+# starting screen onto tty1 so Hyprland can adopt it without racing udev.
+reprobe_gpu="$work/sys-virtio-handover"
+mkdir -p \
+  "$reprobe_gpu/bus/virtio/devices/virtio0" \
+  "$reprobe_gpu/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0" \
+  "$work/reprobe-gpu-bin"
+echo "virtio:d00000010v00001AF4" >"$reprobe_gpu/bus/virtio/devices/virtio0/modalias"
+: >"$reprobe_gpu/bus/virtio/drivers_probe"
+printf 'TRY-SCREEN' >"$work/try-console"
+: >"$work/try-tty1"
+: >"$work/try-adopt"
+: >"$work/reprobe-gpu-calls"
+cat >"$work/reprobe-gpu-bin/modprobe" <<'MOCK'
+#!/bin/bash
+printf 'modprobe %s\n' "$*" >>"$REPROBE_GPU_LOG"
+if [[ $* == *virtio:d00000010* ]]; then
+  mkdir -p "$OMARCHY_SYSFS/bus/virtio/devices/virtio0/driver"
+  rm -rf "$OMARCHY_SYSFS/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0"
+fi
+MOCK
+cat >"$work/reprobe-gpu-bin/udevadm" <<'MOCK'
+#!/bin/bash
+printf 'udevadm %s\n' "$*" >>"$REPROBE_GPU_LOG"
+MOCK
+cat >"$work/reprobe-gpu-bin/kdmode" <<'MOCK'
+#!/bin/bash
+printf 'kdmode %s\n' "$*" >>"$REPROBE_GPU_LOG"
+MOCK
+chmod +x "$work/reprobe-gpu-bin"/*
+REPROBE_GPU_LOG="$work/reprobe-gpu-calls" \
+  PATH="$work/reprobe-gpu-bin:$PATH" \
+  OMARCHY_SYSFS="$reprobe_gpu" \
+  OMARCHY_TRY_KDMODE="$work/reprobe-gpu-bin/kdmode" \
+  OMARCHY_TRY_CONSOLE="$work/try-console" \
+  OMARCHY_TRY_TTY1="$work/try-tty1" \
+  OMARCHY_SPLASH_ADOPT="$work/try-adopt" \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe virtio handover failed"
+grep -Fxq "modprobe -qb virtio:d00000010v00001AF4" "$work/reprobe-gpu-calls" ||
+  fail "virtio GPU modalias not loaded: $(cat "$work/reprobe-gpu-calls")"
+grep -Fxq "udevadm settle --timeout=10" "$work/reprobe-gpu-calls" ||
+  fail "udevadm settle did not run after simple-framebuffer eviction: $(cat "$work/reprobe-gpu-calls")"
+grep -Fxq "kdmode $work/try-tty1 text" "$work/reprobe-gpu-calls" ||
+  fail "kdmode did not switch tty1 to text to repaint: $(cat "$work/reprobe-gpu-calls")"
+grep -Fxq "kdmode $work/try-tty1 graphics" "$work/reprobe-gpu-calls" ||
+  fail "kdmode did not return tty1 to graphics: $(cat "$work/reprobe-gpu-calls")"
+[[ $(<"$work/try-tty1") == "TRY-SCREEN" ]] ||
+  fail "Try starting screen was not replayed onto tty1: '$(<"$work/try-tty1")'"
+# A second run (after simple-framebuffer is gone) must not touch tty1.
+: >"$work/reprobe-gpu-calls"
+REPROBE_GPU_LOG="$work/reprobe-gpu-calls" \
+  PATH="$work/reprobe-gpu-bin:$PATH" \
+  OMARCHY_SYSFS="$reprobe_gpu" \
+  OMARCHY_TRY_KDMODE="$work/reprobe-gpu-bin/kdmode" \
+  OMARCHY_TRY_CONSOLE="$work/try-console" \
+  OMARCHY_TRY_TTY1="$work/try-tty1" \
+  OMARCHY_SPLASH_ADOPT="$work/try-adopt" \
+  bash "$LAYER_SCRIPTS/omarchy-try-reprobe" || fail "omarchy-try-reprobe second run failed"
+[[ ! -s $work/reprobe-gpu-calls ]] ||
+  fail "reprobe touched tty1 or udevadm after simple-framebuffer was already gone: $(cat "$work/reprobe-gpu-calls")"
+pass "omarchy-try-reprobe probes virtio devices and replays the Try screen on simpledrm handover"

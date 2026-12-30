@@ -155,6 +155,20 @@ draw_screen() {
 
 # Where Just try starts from: media that carry the Try layer offer it.
 TRY_LAYER="${TRY_LAYER:-/run/archiso/bootmnt/arch/$(uname -m)/omarchy-try.sfs}"
+# The live platform detector: the --thor wrapper answers aarch64-thor on a
+# Jetson AGX Thor and delegates every other board to the upstream detector.
+LIVE_HW_PLATFORM="${LIVE_HW_PLATFORM:-/usr/share/omarchy-iso/omarchy-hw-platform}"
+
+# Try Omarchy runs the live kernel over the generic root image. On a Jetson
+# AGX Thor that image carries neither the Thor firmware nor the graphics
+# userspace (raytone-thor-graphics) the L4T desktop needs, so the medium
+# offers Install only there.
+try_available() {
+  [[ -f $TRY_LAYER ]] || return 1
+  [[ -f $LIVE_HW_PLATFORM ]] &&
+    [[ $(/bin/bash -p "$LIVE_HW_PLATFORM" 2>/dev/null) == aarch64-thor ]] && return 1
+  return 0
+}
 
 # The welcome's choices, centered from row $1 of a $2-column screen, with
 # choice $3 (0 Start Install, 1 Just try) highlighted: Start Install, and
@@ -165,7 +179,7 @@ TRY_LAYER="${TRY_LAYER:-/run/archiso/bootmnt/arch/$(uname -m)/omarchy-try.sfs}"
 greeter_choices() {
   local row=$1 cols=$2 selected=${3:-0} text pad i
   local -a texts=("$(t greeter.hint)") styles=('\033[0m' '\033[90m')
-  [[ -f $TRY_LAYER ]] && texts+=("$(t greeter.try)")
+  try_available && texts+=("$(t greeter.try)")
   for i in "${!texts[@]}"; do
     text=${texts[i]}
     pad=$(((cols - $(display_width "$text")) / 2)); (( pad < 0 )) && pad=0
@@ -189,7 +203,7 @@ greeter() {
   local rows logo_h content_h top cols logo_row tagline_row hint_row
   local tagline anim size status resized key rest selected=0 last=0
 
-  [[ -f $TRY_LAYER ]] && last=1
+  try_available && last=1
 
   # Drawn again whenever the console changes size while it waits: the screen
   # is laid out for the size it had, and a console that grows afterwards (KMS
@@ -990,8 +1004,8 @@ detect_kernel() {
   if [[ $iso_arch == aarch64 ]]; then
     # Jetson AGX Thor: the unified image installs the Thor port's L4T kernel on
     # a Jetson AGX Thor and keeps the image kernel (linux-omarchy) elsewhere.
-    if [[ -f /usr/share/omarchy-iso/omarchy-hw-platform ]] &&
-      [[ $(/bin/bash -p /usr/share/omarchy-iso/omarchy-hw-platform 2>/dev/null) == aarch64-thor ]]; then
+    if [[ -f $LIVE_HW_PLATFORM ]] &&
+      [[ $(/bin/bash -p "$LIVE_HW_PLATFORM" 2>/dev/null) == aarch64-thor ]]; then
       echo "raytone-thor-linux"
       return
     fi

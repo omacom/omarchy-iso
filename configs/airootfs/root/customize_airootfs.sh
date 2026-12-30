@@ -67,7 +67,8 @@ rm -f /etc/udev/rules.d/60-omarchy-io-scheduler.rules
 # everything a machine may need to show the installer and speak it: GPU
 # firmware (a GPU driver that fails for want of firmware has already taken the
 # screen from the firmware framebuffer, and nouveau needs nvidia/ for GSP),
-# audio, microcode, and wired NICs.
+# audio, microcode, and wired NICs. A --thor live root keeps the Tegra firmware
+# its L4T kernel runs with, and unpacks the NVIDIA package's firmware below.
 # Under qcom/, keep only the top-level Adreno GPU microcode blobs (~2.4 MiB
 # uncompressed across Adreno generations) and the tiny per-board GPU zap shaders
 # (qcdxkmsuc*.mbn*, gen*_zap.mbn*; ~2-12 KiB each), dropping the large
@@ -81,6 +82,11 @@ rm -f /etc/udev/rules.d/60-omarchy-io-scheduler.rules
 fw=/usr/lib/firmware
 if [[ -d $fw ]]; then
   before=$(du -sm "$fw" | cut -f1)
+  # Jetson AGX Thor: a --thor live root carries raytone-thor-linux and, with
+  # it, raytone-thor-firmware (nvidia/tegra264/vic.bin for the running L4T
+  # kernel); that firmware is in use and stays. Other images drop it all.
+  tegra_fw=("$fw"/nvidia/tegra*)
+  [[ -f /usr/share/omarchy-iso/linux-firmware-splits ]] && tegra_fw=()
   rm -rf "$fw"/intel/iwlwifi "$fw"/intel/ibt-* "$fw"/iwlwifi-* \
     "$fw"/mediatek "$fw"/mrvl "$fw"/ath[0-9]* "$fw"/ar3k "$fw"/brcm "$fw"/cypress \
     "$fw"/rtw88 "$fw"/rtw89 "$fw"/rtlwifi "$fw"/rtl_bt "$fw"/ti-connectivity "$fw"/qca \
@@ -89,7 +95,7 @@ if [[ -d $fw ]]; then
     "$fw"/dpaa2 "$fw"/cxgb3 "$fw"/cxgb4 "$fw"/mellanox "$fw"/netronome "$fw"/liquidio \
     "$fw"/qed "$fw"/cavium "$fw"/intel/ice \
     "$fw"/dvb-* "$fw"/v4l-* "$fw"/intel/ipu* "$fw"/intel/vsc "$fw"/intel/irci* \
-    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/powervr "$fw"/nvidia/tegra* \
+    "$fw"/imx "$fw"/meson "$fw"/rockchip "$fw"/powervr "${tegra_fw[@]}" \
     "$fw"/amlogic "$fw"/cnm "$fw"/cadence "$fw"/ti-keystone "$fw"/microchip
   if [[ -d $fw/arm ]]; then
     # On --cix images (linux-omarchy-cix), keep arm/mali so panthor can load
@@ -121,6 +127,26 @@ if [[ -d $fw ]]; then
     find "$fw/qcom" -mindepth 1 -depth -type d -empty -delete
   fi
   echo "Live firmware: ${before} MB -> $(du -sm "$fw" | cut -f1) MB (no radio, datacenter NIC, camera or SoC firmware)."
+fi
+
+# Jetson AGX Thor: the --thor live list takes linux-firmware's splits without
+# linux-firmware-nvidia, which cannot be installed next to
+# raytone-thor-firmware (both own usr/lib/firmware/nvidia/tegra264/vic.bin).
+# The other boards this image boots (GB10, RTX Spark) still need nouveau's
+# NVIDIA firmware: unpack it from the package file build-iso.sh staged in
+# /usr/share/omarchy-iso, leaving the Tegra firmware to raytone-thor-firmware.
+if [[ -f /usr/share/omarchy-iso/linux-firmware-splits ]]; then
+  nvidia_extracted=0
+  for nvidia_pkg in /usr/share/omarchy-iso/linux-firmware-nvidia-[0-9]*.pkg.tar.*; do
+    [[ -f $nvidia_pkg ]] || continue
+    tar -xf "$nvidia_pkg" -C / --exclude='usr/lib/firmware/nvidia/tegra*' usr/lib/firmware/nvidia
+    rm -f "$nvidia_pkg"
+    nvidia_extracted=1
+  done
+  if (( ! nvidia_extracted )); then
+    echo "ERROR: --thor live root: build-iso.sh staged no linux-firmware-nvidia package in /usr/share/omarchy-iso" >&2
+    exit 1
+  fi
 fi
 
 # Nobody reads documentation or compiles against headers in the installer, and

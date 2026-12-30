@@ -840,6 +840,76 @@ printf 'linux-omarchy-cix\n' >"$fixture/kernel-cix"
 (fw="$fixture/fw-cix" OMARCHY_ISO_KERNEL_FILE="$fixture/kernel-cix"; eval "$arm_fw_block")
 [[ -f "$fixture/fw-cix/arm/mali/arch12.8/mali_csffw.bin" && ! -e "$fixture/fw-cix/arm/other" ]] \
   || fail "--cix live firmware pruning did not preserve arm/mali while dropping other arm/ blobs"
+
+# A --thor live root carries raytone-thor-linux and its raytone-thor-firmware
+# (nvidia/tegra264/vic.bin): the firmware pruning keeps the Tegra firmware there
+# (marker /usr/share/omarchy-iso/linux-firmware-splits) and drops it on plain
+# images.
+fw_prune_block=$(sed -n '/^if \[\[ -d \$fw \]\]; then$/,/^fi$/p' "$ROOT/configs/airootfs/root/customize_airootfs.sh")
+[[ -n $fw_prune_block ]] || fail "could not find the firmware pruning block in customize_airootfs.sh"
+for variant in plain thor; do
+  fw="$fixture/fw-nv-$variant"
+  mkdir -p "$fw/nvidia/tegra264" "$fw/nvidia/gb100/gsp" "$fw/intel/iwlwifi"
+  : >"$fw/nvidia/tegra264/vic.bin"
+  : >"$fw/nvidia/gb100/gsp/gsp.bin"
+  : >"$fw/intel/iwlwifi/iwlwifi.bin"
+  marker="$fixture/splits-marker-$variant"
+  if [[ $variant == thor ]]; then : >"$marker"; fi
+  # shellcheck disable=SC2034 # fw is read by the pruning block run through eval
+  (fw="$fw"; eval "${fw_prune_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$marker}") >/dev/null
+  [[ ! -e "$fw/intel/iwlwifi" && -f "$fw/nvidia/gb100/gsp/gsp.bin" ]] \
+    || fail "firmware pruning ($variant) kept radio firmware or dropped GPU firmware"
+  if [[ $variant == thor ]]; then
+    [[ -f "$fw/nvidia/tegra264/vic.bin" ]] \
+      || fail "--thor live firmware pruning removed raytone-thor-firmware's Tegra firmware"
+  else
+    [[ ! -e "$fw/nvidia/tegra264" ]] || fail "plain live firmware pruning kept Tegra firmware"
+  fi
+done
+
+# The --thor live root cannot install linux-firmware-nvidia next to
+# raytone-thor-firmware (both own nvidia/tegra264/vic.bin), so build-iso.sh
+# stages the package in the live airootfs and customize_airootfs.sh unpacks its
+# NVIDIA firmware there, leaving the Tegra paths to raytone-thor-firmware.
+nvidia_fw_block=$(sed -n '/^if \[\[ -f \/usr\/share\/omarchy-iso\/linux-firmware-splits \]\]; then$/,/^fi$/p' "$ROOT/configs/airootfs/root/customize_airootfs.sh")
+[[ -n $nvidia_fw_block ]] || fail "could not find the --thor NVIDIA firmware unpacking block in customize_airootfs.sh"
+mkdir -p "$fixture/nv-stage" "$fixture/nv-root/usr/lib/firmware/nvidia/tegra264" \
+  "$fixture/nv-src/usr/lib/firmware/nvidia/tegra264" "$fixture/nv-src/usr/lib/firmware/nvidia/gb100/gsp"
+printf 'keep\n' >"$fixture/nv-root/usr/lib/firmware/nvidia/tegra264/vic.bin"
+: >"$fixture/nv-src/usr/lib/firmware/nvidia/tegra264/vic.bin"
+printf 'gsp\n' >"$fixture/nv-src/usr/lib/firmware/nvidia/gb100/gsp/gsp.bin"
+nv_pkg="$fixture/nv-stage/linux-firmware-nvidia-20261124-1-any.pkg.tar.xz"
+tar -cJf "$nv_pkg" -C "$fixture/nv-src" usr/lib/firmware/nvidia
+: >"$fixture/nv-marker"
+nv_block=${nvidia_fw_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$fixture/nv-marker}
+nv_block=${nv_block//\/usr\/share\/omarchy-iso\/linux-firmware-nvidia-/$fixture\/nv-stage\/linux-firmware-nvidia-}
+nv_block=${nv_block//-C \//-C $fixture/nv-root}
+(eval "$nv_block") || fail "the --thor NVIDIA firmware unpacking failed"
+[[ -f "$fixture/nv-root/usr/lib/firmware/nvidia/gb100/gsp/gsp.bin" ]] \
+  || fail "the --thor live root got no nouveau NVIDIA firmware from the staged package"
+[[ $(cat "$fixture/nv-root/usr/lib/firmware/nvidia/tegra264/vic.bin") == keep ]] \
+  || fail "the --thor NVIDIA firmware unpacking overwrote raytone-thor-firmware's Tegra firmware"
+[[ ! -e $nv_pkg ]] || fail "the staged linux-firmware-nvidia package was not removed from the live root"
+mkdir -p "$fixture/nv-empty-stage"
+nv_empty=${nvidia_fw_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$fixture/nv-marker}
+nv_empty=${nv_empty//\/usr\/share\/omarchy-iso\/linux-firmware-nvidia-/$fixture\/nv-empty-stage\/linux-firmware-nvidia-}
+nv_empty=${nv_empty//-C \//-C $fixture/nv-root}
+if (eval "$nv_empty") >/dev/null 2>&1; then
+  fail "the --thor NVIDIA firmware unpacking did not fail when no package was staged"
+fi
+
+# build-iso.sh stages the package into the live airootfs after the offline
+# mirror is downloaded and before mkarchiso runs, so both the overlap and the
+# plain mkarchiso path carry it.
+stage_line=$(grep -n '^  install -Dm0644 "\$nvidia_firmware_pkg" "\$build_cache_dir/airootfs/usr/share/omarchy-iso/' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+[[ -n $stage_line ]] || fail "build-iso.sh does not stage linux-firmware-nvidia into the live airootfs"
+overlap_line=$(grep -n '^if (( overlap_mkarchiso )); then$' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+download_line=$(grep -n '^if ! download_offline_packages -Sw; then$' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+[[ -n $overlap_line && -n $download_line ]] || fail "build-iso.sh no longer downloads the offline mirror or runs mkarchiso through overlap_mkarchiso"
+(( download_line < stage_line && stage_line < overlap_line )) \
+  || fail "the linux-firmware-nvidia staging ($stage_line) is not between the offline mirror download ($download_line) and mkarchiso ($overlap_line)"
+grep -Fq 'if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then' <(sed -n "$((stage_line - 8)),$((stage_line))p" "$ROOT/builder/build-iso.sh") \
+  || fail "the linux-firmware-nvidia staging is not limited to --thor aarch64 builds"
 mkdir -p "$fixture/buildroot"
 if [[ -f /usr/lib/initcpio/init_functions ]]; then
   cp /usr/lib/initcpio/init_functions "$fixture/buildroot/init_functions"

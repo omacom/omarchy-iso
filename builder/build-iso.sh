@@ -1972,6 +1972,21 @@ if grep -Fq '_run_once _prepare_airootfs_image' "$mkarchiso_path" &&
   overlap_mkarchiso=1
 fi
 
+# Jetson AGX Thor: the live root cannot install linux-firmware-nvidia next to
+# raytone-thor-firmware (both own usr/lib/firmware/nvidia/tegra264/vic.bin),
+# so stage the package file in the live airootfs for customize_airootfs.sh,
+# which unpacks its NVIDIA firmware (nouveau's GSP files for GB10 / RTX Spark)
+# there before the live root is squashed. Staged here, before mkarchiso runs,
+# so both the overlap and the plain path carry it.
+if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
+  nvidia_firmware_pkg=$(find "$offline_mirror_dir" -maxdepth 1 -name 'linux-firmware-nvidia-[0-9]*.pkg.tar.*' ! -name '*.sig' | head -1)
+  if [[ -z $nvidia_firmware_pkg ]]; then
+    echo "ERROR: --thor build: linux-firmware-nvidia is missing from the offline mirror" >&2
+    exit 1
+  fi
+  install -Dm0644 "$nvidia_firmware_pkg" "$build_cache_dir/airootfs/usr/share/omarchy-iso/${nvidia_firmware_pkg##*/}"
+fi
+
 # Build the ISO into a fresh staging directory on /out/ (same filesystem, so
 # mv is an instant rename) so the size gate checks only the ISO this build
 # produced, never pre-existing foreign-arch ISOs sharing /out/

@@ -230,7 +230,8 @@ setup_try() {
   printf '#!/bin/bash\n[[ ${@: -1} == "$WORK/t/image" ]]\n' >"$work/t/bin/mountpoint"
   printf '#!/bin/bash\ncase $1 in -r) echo "${KVER:-7.2.15}" ;; -m) echo x86_64 ;; esac\n' >"$work/t/bin/uname"
   printf '#!/bin/bash\nexit "${GSP:-1}"\n' >"$work/t/omarchy/bin/omarchy-hw-nvidia-gsp"
-  chmod +x "$work/t/bin/"* "$work/t/omarchy/bin/"*
+  printf '#!/bin/bash\necho "${LIVE_PLATFORM:-x86_64}"\n' >"$work/t/hw-platform"
+  chmod +x "$work/t/bin/"* "$work/t/omarchy/bin/"* "$work/t/hw-platform"
 }
 
 run_try() {
@@ -240,6 +241,7 @@ run_try() {
     OMARCHY_PCI_DEVICES_PATH="$work/t/pci" OMARCHY_TRY_LIVE_MODULES="$work/t/live-modules" \
     OMARCHY_SYSFS="$work/t/sys" OMARCHY_TRY_OFFLINE_MIRROR="$work/t/no-mirror" \
     OMARCHY_TRY_PACMAN_CONF="$work/t/pacman.conf" \
+    OMARCHY_TRY_HW_PLATFORM="$work/t/hw-platform" \
     OMARCHY_PATH="$work/t/omarchy" "$@" bash "$TRY" >"$work/t/out" 2>"$work/t/err"
 }
 
@@ -262,6 +264,17 @@ $(cat "$work/t/calls")"
 grep -Eq 'kexec|systemctl (reboot|kexec)' < <(grep -v '^\s*#' "$TRY") && fail "omarchy-try reboots another way than a soft reboot"
 [[ ! -s $work/t/err ]] || fail "an empty PCI bus printed: $(cat "$work/t/err")"
 pass "the Try layer and a tmpfs go over the image at /run/nextroot, the installer's background work stops, and the soft reboot starts it"
+
+# Jetson AGX Thor: the live detector's aarch64-thor refuses Try before anything
+# is mounted; the generic root image has no Thor firmware or graphics userspace.
+setup_try
+run_try LIVE_PLATFORM=aarch64-thor
+status=$?
+((status != 0)) || fail "omarchy-try started on a Jetson AGX Thor"
+grep -Fq 'Try Omarchy is not supported on the NVIDIA Jetson AGX Thor' "$work/t/err" ||
+  fail "omarchy-try did not say Try is unsupported on Thor: $(cat "$work/t/err")"
+[[ ! -s $work/t/calls ]] || fail "omarchy-try mounted something before refusing on Thor: $(cat "$work/t/calls")"
+pass "omarchy-try refuses a Jetson AGX Thor before touching the medium"
 
 # The session's hardware setup takes its packages where an install does: the
 # stick's offline repository, read-only, through the live pacman.conf, with the

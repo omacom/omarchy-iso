@@ -65,13 +65,23 @@ detector wrapper and package list are added.
   request `linux-firmware-nvidia` explicitly. `builder/thor/linux-firmware-splits`
   is installed into the image and is the only signal the installer's base delta
   uses to stand those splits in for the `linux-firmware` meta package; plain
-  images have no such marker and keep upstream behaviour.
+  images have no such marker and keep upstream behaviour. The live root cannot
+  install `linux-firmware-nvidia` next to `raytone-thor-firmware`, so on
+  `--thor` images `build-iso.sh` stages the package file in the live airootfs
+  and `customize_airootfs.sh` unpacks its NVIDIA firmware (nouveau's GSP files
+  for GB10 / RTX Spark) from it, leaving the Tegra firmware `raytone-thor-firmware`
+  brings for the running L4T kernel.
 - **Initramfs and squashfs:** the L4T kernel has no `cdrom`, `dm_snapshot`,
   `dm_integrity` modules and no `SQUASHFS_ZSTD`; `--thor` makes those
   mkinitcpio modules optional and builds the live, root and Try layers as xz
   squashfs. The root image is mounted/installed from the sfs rather than
   sealed zstd image. xz builds take more CPU time and temporary space than the
   zstd path.
+- **Try Omarchy:** the `--thor` medium still carries the xz Try layer for the
+  other boards, but the welcome offers Install only on a Thor. The Try session
+  runs the live L4T kernel over the generic root image, which carries neither
+  the Thor firmware nor the graphics userspace (`raytone-thor-graphics`) the
+  desktop needs; `omarchy-try` refuses a Thor with that reason.
 - **Initcpio hooks:** `raytone-thor-core` carries `fix-initcpio-l4t-modules.sh`
   (installed by the builder) to make the modules above optional for future
   kernel updates.

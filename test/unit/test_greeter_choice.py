@@ -39,6 +39,7 @@ LOGO_WIDTH=10
 gum() {{ echo "LOGO"; }}
 ttfx() {{ sleep 30; }}
 {function('measure_terminal')}
+{function('try_available')}
 {function('greeter_choices')}
 {function('greeter')}
 greeter
@@ -60,6 +61,7 @@ class GreeterChoiceTest(unittest.TestCase):
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
             os.environ["LOGO_PATH"] = str(self.dir / "logo.txt")
             os.environ["TRY_LAYER"] = str(self.layer)
+            os.environ["LIVE_HW_PLATFORM"] = str(self.dir / "hw-platform")
             os.environ["OMARCHY_GREETER_READY_FILE"] = str(self.dir / "greeter-ready")
             if extra_env:
                 os.environ.update(extra_env)
@@ -132,6 +134,22 @@ class GreeterChoiceTest(unittest.TestCase):
         choice, seen = self.run_greeter([b" ", DOWN, b"\n"], layer=False)
         self.assertEqual(choice, "install")
         self.assertNotIn(b"Space", seen)
+
+    def detector(self, platform):
+        script = self.dir / "hw-platform"
+        script.write_text(f"#!/bin/bash\necho {platform}\n")
+        script.chmod(0o755)
+        return {"LIVE_HW_PLATFORM": str(script)}
+
+    def test_thor_medium_offers_only_install(self):
+        # Try's root image has none of the Thor firmware or graphics userspace.
+        choice, seen = self.run_greeter([b" ", DOWN, b"\n"], extra_env=self.detector("aarch64-thor"))
+        self.assertEqual(choice, "install")
+        self.assertNotIn(b"Space", seen)
+
+    def test_other_boards_keep_the_try_offer(self):
+        choice, _ = self.run_greeter([b" "], extra_env=self.detector("aarch64"))
+        self.assertEqual(choice, "try")
 
 
     def test_greeter_signals_ready_marker_after_drawing_logo(self):

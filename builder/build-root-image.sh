@@ -1020,6 +1020,22 @@ rebuild_icon_caches() {
   done
 }
 
+# Arch's fontconfig post_install scriptlet runs fc-cache -rs mid-transaction,
+# before later font packages unpack. With SOURCE_DATE_EPOCH exported, fontconfig
+# clamps /usr/share/fonts's cache checksum to SOURCE_DATE_EPOCH, so the
+# post-transaction fontconfig.hook (fc-cache -s without -f) sees a matching
+# checksum and skips rescanning, leaving a stale cache missing every later font
+# directory. Clamp /usr/share/fonts directory mtimes to SOURCE_DATE_EPOCH so
+# they match the clamped cache headers after boot, then force-rebuild.
+rebuild_fontconfig_cache() {
+  local target_root=$1
+  [[ -d $target_root/usr/share/fonts && -x $target_root/usr/bin/fc-cache ]] || return 0
+  if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+    find "$target_root/usr/share/fonts" -type d -exec touch -m -d "@$SOURCE_DATE_EPOCH" {} +
+  fi
+  arch-chroot "$target_root" fc-cache -rs
+}
+
 # Normalize build-host details in the root image's pacman.log (timestamps,
 # temp paths, Landlock wrapper argv, and kernel-modules-hook's uname -r trace)
 # so builds on different host kernels produce identical logs.
@@ -1236,6 +1252,7 @@ sanitize_pacman_log "$root/var/log/pacman.log" "$work"
 rm -rf "$root/var/cache/pacman/pkg"/* "$root/etc/resolv.conf" "$root/var/cache/ldconfig/aux-cache"
 
 rebuild_icon_caches "$root"
+rebuild_fontconfig_cache "$root"
 
 if [[ -n ${OMARCHY_IMAGE_LOCALDB_COPY:-} ]]; then
   rm -rf "$OMARCHY_IMAGE_LOCALDB_COPY"

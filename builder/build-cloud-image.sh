@@ -490,8 +490,14 @@ printf 'default omarchy-cloud.conf\ntimeout 0\nconsole-mode max\neditor no\n' >"
 printf 'title   Omarchy Cloud\nlinux   /vmlinuz-%s\ninitrd  /initramfs-%s.img\noptions %s\n' \
   "$image_pkgbase" "$image_pkgbase" "$kernel_cmdline" >"$mount_root/boot/loader/entries/omarchy-cloud.conf"
 
-# Pre-build ld.so.cache and scrub all per-instance state/secrets.
+# Pre-build ld.so.cache, force-rebuild fontconfig caches (clamping font
+# directory mtimes to SOURCE_DATE_EPOCH so headers match after boot), and scrub
+# all per-instance state/secrets.
 arch-chroot "$mount_root" ldconfig
+if [[ -d $mount_root/usr/share/fonts && -x $mount_root/usr/bin/fc-cache ]]; then
+  find "$mount_root/usr/share/fonts" -type d -exec touch -m -d "@$SOURCE_DATE_EPOCH" {} +
+  arch-chroot "$mount_root" fc-cache -rs
+fi
 stop_image_gpg_agents
 rm -rf "$mount_root/etc/pacman.d/gnupg" "$mount_root/etc/ssh/ssh_host_"* "$mount_root/boot/loader/random-seed" \
   "$mount_root/var/lib/dbus/machine-id" "$mount_root/var/lib/systemd/random-seed" "$mount_root/var/lib/tailscale"/* \

@@ -566,3 +566,46 @@ awk '
   [[ $(stat -c %Y "$stage/usr/lib") == "$EPOCH" ]] || exit 6
 ) || fail "stamp_clock_epoch did not write a deterministic 0644 /usr/lib/clock-epoch"
 echo "ok - build-root-image.sh stamps deterministic /usr/lib/clock-epoch"
+
+# 18. builder/build-root-image.sh rebuild_fontconfig_cache() clamps font
+# directory mtimes to SOURCE_DATE_EPOCH before force-rebuilding with fc-cache -rs
+# so caches include every font installed after fontconfig's mid-transaction hook
+# and stay valid after boot.
+grep -qF 'rebuild_fontconfig_cache "$root"' "$ROOT/builder/build-root-image.sh" ||
+  fail "build-root-image.sh must call rebuild_fontconfig_cache on \$root"
+mkdir -p "$work/fc-root/usr/bin" \
+  "$work/fc-root/usr/share/fonts/Adwaita" \
+  "$work/fc-root/usr/share/fonts/omarchy"
+printf '#!/bin/bash\n' >"$work/fc-root/usr/bin/fc-cache"
+chmod +x "$work/fc-root/usr/bin/fc-cache"
+touch -m -d '@1800000000' \
+  "$work/fc-root/usr/share/fonts/Adwaita" \
+  "$work/fc-root/usr/share/fonts/omarchy" \
+  "$work/fc-root/usr/share/fonts"
+cat >"$work/stubs/arch-chroot" <<'STUB'
+#!/bin/bash
+printf '%s %s %s %s\n' \
+  "$*" \
+  "$(stat -c %Y "$1/usr/share/fonts")" \
+  "$(stat -c %Y "$1/usr/share/fonts/Adwaita")" \
+  "$(stat -c %Y "$1/usr/share/fonts/omarchy")" >>"$TEST_FC_LOG"
+STUB
+chmod +x "$work/stubs/arch-chroot"
+export TEST_FC_LOG="$work/fc-cache.log"
+: >"$TEST_FC_LOG"
+(
+  fn_body=$(sed -n '/^rebuild_fontconfig_cache() {$/,/^}$/p' "$ROOT/builder/build-root-image.sh")
+  [[ -n $fn_body ]] || exit 1
+  eval "$fn_body"
+  (unset SOURCE_DATE_EPOCH; PATH="$work/stubs:$PATH" rebuild_fontconfig_cache "$work/fc-root")
+  SOURCE_DATE_EPOCH="$EPOCH" PATH="$work/stubs:$PATH" rebuild_fontconfig_cache "$work/fc-root"
+  mkdir -p "$work/fc-empty/usr/share/fonts"
+  SOURCE_DATE_EPOCH="$EPOCH" PATH="$work/stubs:$PATH" rebuild_fontconfig_cache "$work/fc-empty"
+) || fail "rebuild_fontconfig_cache failed or is missing"
+[[ $(wc -l <"$TEST_FC_LOG") == 2 ]] ||
+  fail "rebuild_fontconfig_cache invoked arch-chroot unexpected number of times"
+grep -qxF "$work/fc-root fc-cache -rs 1800000000 1800000000 1800000000" "$TEST_FC_LOG" ||
+  fail "rebuild_fontconfig_cache altered font dir mtimes when SOURCE_DATE_EPOCH was unset"
+grep -qxF "$work/fc-root fc-cache -rs $EPOCH $EPOCH $EPOCH" "$TEST_FC_LOG" ||
+  fail "rebuild_fontconfig_cache did not clamp font dir mtimes before running fc-cache -rs"
+echo "ok - rebuild_fontconfig_cache clamps font dir mtimes and force-rebuilds fontconfig cache"

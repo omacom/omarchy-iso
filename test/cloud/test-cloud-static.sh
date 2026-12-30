@@ -101,6 +101,8 @@ assert_grep "builder locks root and verifies /etc/shadow" 'passwd -l root' "$BUI
 assert_grep "builder checks omarchy-apply-system inside target chroot" 'arch-chroot "[$]mount_root" test -x /usr/share/omarchy/bin/omarchy-apply-system' "$BUILD_SH"
 assert_grep "builder runs omarchy-apply-system --defer-provisioning" 'omarchy-apply-system --defer-provisioning' "$BUILD_SH"
 assert_grep "builder stamps /etc/.updated and /var/.updated" '"[$]mount_root/etc/\.updated" "[$]mount_root/var/\.updated"' "$BUILD_SH"
+assert_grep "builder clamps /usr/share/fonts mtimes to SOURCE_DATE_EPOCH before fc-cache" 'find "[$]mount_root/usr/share/fonts" -type d -exec touch -m -d "@[$]SOURCE_DATE_EPOCH" \{\} \+' "$BUILD_SH"
+assert_grep "builder force-rebuilds fontconfig caches with fc-cache -rs" 'arch-chroot "[$]mount_root" fc-cache -rs' "$BUILD_SH"
 assert_grep "builder installs UEFI fallbacks BOOTX64.EFI & BOOTAA64.EFI" 'BOOTX64\.EFI' "$BUILD_SH"
 assert_grep "builder supports aarch64 BOOTAA64.EFI & dual serial consoles" 'console=ttyAMA0,115200n8 console=ttyS0,115200n8' "$BUILD_SH"
 assert_grep "builder enforces fatal required cloud driver matrix" 'required_cloud_modules=.*nvme.*ena.*gve.*hv_vmbus.*hv_storvsc.*hv_netvsc.*vkms' "$BUILD_SH"

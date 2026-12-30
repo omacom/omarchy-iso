@@ -66,6 +66,7 @@ from archinstall.lib.models.users import User
 
 from . import disk_udev
 from .command import capture
+from .context import hw_platform
 from .ui import info
 
 # The archinstall this adapter is written and tested against. luks_tuning and
@@ -742,11 +743,13 @@ def install_base_delta(
 
     with _time_step("DELTA.package_delta"):
         # A --thor image ships linux-firmware's splits without linux-firmware-nvidia
-        # (raytone-thor-firmware owns tegra264/vic.bin) and no linux-firmware meta
-        # package, while archinstall's base list still names the meta. Its build
-        # declares the split list at this path; only then stand the splits in for
-        # the meta and install any missing ones by name. Plain images keep the
-        # upstream behaviour.
+        # and no linux-firmware meta package, while archinstall's base list still
+        # names the meta. Its build declares the split list at this path; only then
+        # stand the splits in for the meta and install any missing ones by name.
+        # Plain images keep the upstream behaviour. Only a Jetson AGX Thor target
+        # has raytone-thor-firmware, which owns nvidia/tegra264/vic.bin and
+        # conflicts with linux-firmware-nvidia; every other board installed from
+        # the image keeps that package, the NVIDIA firmware the meta brought.
         base_packages = list(installer._base_packages)
         if (
             "linux-firmware" in base_packages
@@ -758,6 +761,8 @@ def install_base_delta(
                 line = line.strip()
                 if line and not line.startswith("#"):
                     firmware_splits.append(line)
+            if hw_platform() != "aarch64-thor" and "linux-firmware-nvidia" not in firmware_splits:
+                firmware_splits.append("linux-firmware-nvidia")
             missing_firmware = target_missing_packages(installer.target, firmware_splits)
             base_packages = [
                 pkg for pkg in base_packages if pkg != "linux-firmware"

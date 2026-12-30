@@ -253,7 +253,9 @@ class InstallApplicationsBeforeStrapTest(unittest.TestCase):
 
 class ThorFirmwareSplitsTest(unittest.TestCase):
     """Only a --thor image's marker makes linux-firmware's splits stand in for
-    the meta package; plain images keep archinstall's base list."""
+    the meta package; plain images keep archinstall's base list. A Thor target
+    leaves out linux-firmware-nvidia, which raytone-thor-firmware conflicts
+    with; every other board installed from the image keeps it."""
 
     SPLITS = ["linux-firmware-amd", "linux-firmware-intel", "linux-firmware-other"]
 
@@ -262,7 +264,7 @@ class ThorFirmwareSplitsTest(unittest.TestCase):
         path.write_text(text)
         return path
 
-    def run_delta(self, base_packages, marker, installed):
+    def run_delta(self, base_packages, marker, installed, platform="aarch64-thor"):
         arch = self.enterContext(adapter({"archinstall.lib.pacman.config": {"PacmanConfig": PacmanConfig}}, version="4.5"))
         target = Path(self.enterContext(TemporaryDirectory()))
         installer = Installer45(target, [])
@@ -270,6 +272,7 @@ class ThorFirmwareSplitsTest(unittest.TestCase):
         timer = types.SimpleNamespace(_time_step=lambda name: nullcontext())
         self.enterContext(mock.patch.dict(sys.modules, {"orchestrator.phases_impl": timer}))
         self.enterContext(mock.patch.object(arch, "FIRMWARE_SPLITS_FILE", marker))
+        self.enterContext(mock.patch.object(arch, "hw_platform", return_value=platform))
 
         def missing(_target, names):
             return [name for name in names if name not in installed]
@@ -290,6 +293,30 @@ class ThorFirmwareSplitsTest(unittest.TestCase):
         )
         strapped = self.run_delta(["base", "linux-firmware", "linux"], marker, {"base", "linux"})
         self.assertEqual(strapped, [self.SPLITS])
+
+    def test_non_thor_boards_keep_the_nvidia_firmware_the_meta_brought(self):
+        for platform in ("", "aarch64", "aarch64-n1x", "aarch64-gb10"):
+            with self.subTest(platform=platform):
+                marker = self.marker("\n".join(self.SPLITS) + "\n")
+                strapped = self.run_delta(
+                    ["base", "linux-firmware", "linux"], marker, {"base", "linux"}, platform=platform
+                )
+                self.assertEqual(strapped, [[*self.SPLITS, "linux-firmware-nvidia"]])
+
+    def test_non_thor_board_with_the_nvidia_firmware_installed_adds_nothing(self):
+        marker = self.marker("\n".join(self.SPLITS) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker,
+            {"base", "linux", *self.SPLITS, "linux-firmware-nvidia"}, platform="aarch64-n1x",
+        )
+        self.assertEqual(strapped, [])
+
+    def test_non_thor_board_does_not_list_an_already_present_nvidia_split(self):
+        marker = self.marker("\n".join([*self.SPLITS, "linux-firmware-nvidia"]) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker, {"base", "linux"}, platform="aarch64-n1x"
+        )
+        self.assertEqual(strapped, [[*self.SPLITS, "linux-firmware-nvidia"]])
 
     def test_without_a_marker_the_meta_stays(self):
         marker = Path(self.enterContext(TemporaryDirectory())) / "linux-firmware-splits"

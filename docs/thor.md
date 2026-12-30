@@ -53,7 +53,9 @@ detector wrapper and package list are added.
 - **Installation:** `raytone-omarchy-apply-system` runs Omarchy's system setup
   with the Thor overrides when present; on a Thor target the installer fails
   early if the target has no `/usr/bin/raytone-omarchy-apply-system` instead of
-  silently falling back to the upstream setup. The installed system boots
+  silently falling back to the upstream setup, and also if the target lacks
+  the PSEQ RTC blacklist and cmdline drop-in that `raytone-thor-omarchy`
+  0.1.0-22+ ships (see the PSEQ RTC bullet). The installed system boots
   `raytone-thor-linux` through systemd-boot UKIs. The port's
   `raytone-thor-omarchy` package enables the `raytone-thor-core` display, GPU,
   fan and power units (`nv-load-display-modules`, `nv-load-gpu-libs`,
@@ -65,7 +67,12 @@ detector wrapper and package list are added.
   request `linux-firmware-nvidia` explicitly. `builder/thor/linux-firmware-splits`
   is installed into the image and is the only signal the installer's base delta
   uses to stand those splits in for the `linux-firmware` meta package; plain
-  images have no such marker and keep upstream behaviour. The live root cannot
+  images have no such marker and keep upstream behaviour. The base delta adds
+  `linux-firmware-nvidia` back on every target that is not a Thor (the other
+  boards installed from the `--thor` image have no `raytone-thor-firmware` to
+  conflict with, and a generic aarch64 board with an NVIDIA GPU needs its
+  Nouveau firmware); only a Jetson AGX Thor target takes the splits without
+  it. The live root cannot
   install `linux-firmware-nvidia` next to `raytone-thor-firmware`, so on
   `--thor` images `build-iso.sh` stages the package file in the live airootfs
   and `customize_airootfs.sh` unpacks its NVIDIA firmware (nouveau's GSP files
@@ -106,8 +113,11 @@ detector wrapper and package list are added.
   installer's per-machine pacman keyring fails. `--thor` GRUB entries pass
   `module_blacklist=nvvrs-pseq-rtc,nvvrs_pseq_rtc` and the live root ships
   `/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf`; the target-side blacklist
-  and `/etc/cmdline.d/99-raytone-thor-rtc.conf` come from
-  `raytone-thor-omarchy` 0.1.0-22.
+  (`/etc/modprobe.d/99-raytone-thor-rtc.conf`) and
+  `/etc/cmdline.d/99-raytone-thor-rtc.conf` come from
+  `raytone-thor-omarchy` 0.1.0-22, so the installer's system finalizer refuses
+  a Thor target that lacks them (an older bundle whose installed system would
+  reset its clock to 1970 on reboot).
 - **Hardware detection:** the live image's
   `/usr/share/omarchy-iso/omarchy-hw-platform` wrapper returns `aarch64-thor`
   for a device tree naming `nvidia,tegra264` and delegates all other boards to
@@ -125,8 +135,9 @@ Thor or the port's `raytone-thor-omarchy` package provides a target-side
 the target, does not depend on `/usr/share/omarchy-iso/omarchy-hw-platform-core`
 existing there, and does not have two packages own the same detector file.
 Verified with the port package `raytone-thor-omarchy 0.1.0-20`; the installer
-checks that the helper exists, not a package version, so the build does not
-reject an older bundle that brings it.
+checks that the detector helper exists, not a package version, so the build
+does not reject an older bundle that brings it (the system finalizer separately
+requires the PSEQ RTC files added in 0.1.0-22, see above).
 
 ## USB boot
 
@@ -149,6 +160,10 @@ entry is available if kmscon does not repaint.
   `/etc/X11/xorg.conf.pci` is absent (`nv-graphics.sh` copies it for X11).
   It does not affect the Wayland desktop; the port should conditionalise or
   disable that unit.
+- That bundle predates the target-side PSEQ RTC files added in
+  `raytone-thor-omarchy` 0.1.0-22: the system finalizer now refuses a Thor
+  target that lacks them (see the PSEQ RTC bullet) instead of installing a
+  system that would reboot to a 1970 clock. Use a 0.1.0-22+ bundle.
 - The root and Try layers are xz squashfs and the root image is not sealed as
   zstd; expect a longer build than a plain aarch64 ISO.
 

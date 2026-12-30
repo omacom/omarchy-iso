@@ -3989,6 +3989,24 @@ def run_system_finalizer(ctx: InstallContext) -> None:
                 "Jetson AGX Thor target has no /usr/bin/raytone-omarchy-apply-system; "
                 "install from a --thor bundle whose raytone-thor-omarchy ships it (verified with 0.1.0-20)"
             )
+        # The installed system's PSEQ RTC blacklist and cmdline drop-in come
+        # from raytone-thor-omarchy 0.1.0-22; GRUB only covers the live boot.
+        # Without them nvvrs-pseq-rtc resets the installed clock to 1970.
+        missing_rtc = [
+            path
+            for path in (
+                "etc/modprobe.d/99-raytone-thor-rtc.conf",
+                "etc/cmdline.d/99-raytone-thor-rtc.conf",
+            )
+            if not (ctx.target / path).is_file()
+        ]
+        if missing_rtc:
+            raise RuntimeError(
+                "Jetson AGX Thor target has no " + ", ".join(f"/{path}" for path in missing_rtc)
+                + "; its raytone-thor-omarchy predates 0.1.0-22, whose PSEQ RTC blacklist keeps "
+                "the installed system's clock from resetting to 1970. Install from a --thor "
+                "bundle whose raytone-thor-omarchy ships them (0.1.0-22+)"
+            )
         apply_system = "/usr/bin/raytone-omarchy-apply-system"
     if ctx.defer_provisioning:
         cmd = [apply_system, "--defer-provisioning", "--first-install"]

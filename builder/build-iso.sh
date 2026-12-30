@@ -834,7 +834,8 @@ if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
 
   # The shared root and live lists take the linux-firmware splits without the
   # nvidia one (raytone-thor-firmware owns usr/lib/firmware/nvidia/tegra264/vic.bin),
-  # so the two NVIDIA boards ask for linux-firmware-nvidia on their own lists.
+  # so the two NVIDIA boards ask for linux-firmware-nvidia on their own lists;
+  # the installer's base delta adds it back on every other non-Thor target.
   thor_install_dir=/tmp/omarchy-pkglists/usr/share/omarchy/install
   for gpu_board_list in "$thor_install_dir/omarchy-aarch64-n1x.packages" \
                        "$thor_install_dir/omarchy-aarch64-gb10.packages"; do

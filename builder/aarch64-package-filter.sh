@@ -49,7 +49,8 @@ filter_aarch64_packages() {
       linux-firmware-nvidia)
         # Jetson AGX Thor: the shared root/live lists swap linux-firmware for the
         # splits without this one; the n1x and gb10 platform lists name it
-        # explicitly so the NVIDIA boards still get their GPU firmware.
+        # explicitly, and the installer's base delta adds it back on every
+        # non-Thor target, so the other boards still get their GPU firmware.
         printf '%s\n' "$package"
         ;;
       nvim)

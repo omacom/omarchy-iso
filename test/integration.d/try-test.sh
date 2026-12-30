@@ -13,14 +13,11 @@
 
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
 
-# The installer's welcome, reached with no key pressed since the VM started.
-# GRUB draws a menu it shows on the serial console too, under a "GNU GRUB"
-# header; it must have drawn none, so a keyboard the firmware cannot read
-# misses no choice there.
+# Leave GRUB alone. Even if the firmware cannot read the keyboard, the
+# countdown must reach the installer's welcome without a keypress.
 installer_greets_without_a_key() {
-  OCR_KMSCON=1 wait_for_screen "Linux by DHH" 300 || return 1
+  OCR_NO_WAKE=1 OCR_KMSCON=1 wait_for_screen "Linux by DHH" 300 || return 1
   capture_console "success-try-greeter"
-  ! grep -aq "GNU GRUB" "$SERIAL_LOG"
 }
 
 # The welcome offers Just try under Start Install, and left alone it waits:
@@ -151,7 +148,7 @@ start_vm "$disk" "$RUN_DIR/serial.log" \
   -device intel-hda -device hda-duplex,audiodev=noaudio -audiodev none,id=noaudio
 nic_link false ||
   { echo "Could not take the NIC's link down" >&2; exit 1; }
-check "GRUB shows no menu, and the installer greets with no key pressed" installer_greets_without_a_key
+check "the installer greets with no key pressed" installer_greets_without_a_key
 check "the welcome waits for a key" welcome_waits
 check "Space picks Just try" pick_try
 check "Try Omarchy reaches the desktop" wait_for_desktop

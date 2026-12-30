@@ -9,8 +9,8 @@ The Omarchy ISO is the supported way to install Omarchy on x86_64 and non-Apple 
 1. [Download the ISO](https://omarchy.org).
 2. Write it to a USB stick. Use [balenaEtcher](https://etcher.balena.io/) on Mac or Windows, or [caligula](https://github.com/ifd3f/caligula) on Linux.
 3. Turn off Secure Boot in the BIOS (leave TPM 2.0 enabled for automatic hardware-bound disk unlock).
-4. Boot from the stick.
-5. Press Return to start the install (or Space on x86_64 to try Omarchy live), then answer the configuration questions and select a drive.
+4. Boot from the stick. On x86_64 UEFI systems, let GRUB start **Install** automatically after three seconds. If the screen goes black, boot from the stick again, select **Safe graphics** with the arrow keys and press Return. Both entries lead to the installer welcome screen.
+5. Wait for the Omarchy welcome screen before pressing Space to **Just try** Omarchy on x86_64. To install instead, press Return, answer the configuration questions and select a drive.
 
 The install takes seconds on fast modern hardware and up to 5 minutes on an older computer.
 

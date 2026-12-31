@@ -243,6 +243,104 @@ class LuksPrebakeTest(unittest.TestCase):
                       "orchestrator.luks_calibration prebake", "orchestrator.luks_calibration prebake-cleanup"):
             self.assertIn(token, src)
 
+    def test_prebake_rejects_corrupted_slot0_and_tampered_header_bytes(self):
+        if not shutil.which("cryptsetup"):
+            self.skipTest("cryptsetup not installed")
+        passphrase = b"real-wizard-passphrase"
+
+        # 1. If luksFormat writes a slot-0 keyslot wrapped with a corrupted
+        # derived key (e.g. a 1-bit Argon2id DRAM error), prebake_luks_header
+        # catches it via open --test-passphrase before committing meta.json.
+        real_popen = luks.subprocess.Popen
+
+        def corrupt_format_popen(cmd, **kwargs):
+            proc = real_popen(cmd, **kwargs)
+            if "luksFormat" in cmd:
+                orig_comm = proc.communicate
+                proc.communicate = lambda input=None: orig_comm(input=b"scrambled-argon2id-key")
+            return proc
+
+        with mock.patch.object(luks.subprocess, "Popen", side_effect=corrupt_format_popen):
+            self.assertFalse(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        self.assertFalse(self.prebake_dir.exists())
+
+        # 2. If a bit flips in tmpfs header.bin after prebake_luks_header
+        # commits, apply_prebaked_header rejects the SHA-256 mismatch instead
+        # of writing a damaged header to the target partition.
+        self.assertTrue(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        hdr = bytearray((self.prebake_dir / "header.bin").read_bytes())
+        hdr[290816] ^= 0x01
+        (self.prebake_dir / "header.bin").write_bytes(hdr)
+
+        target = self._make_target("tampered.img")
+        vk = luks.new_volume_key()
+        self.addCleanup(lambda: vk.unlink(missing_ok=True))
+        self.assertFalse(luks.apply_prebaked_header(str(target), passphrase, vk))
+        self.assertFalse(self.prebake_dir.exists())
+        with target.open("rb") as fh:
+            self.assertNotEqual(fh.read(6), b"LUKS\xba\xbe")
+
+        # Non-ASCII corruption in meta.json must return False cleanly rather
+        # than raising ValueError from hmac.compare_digest.
+        self.assertTrue(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        meta = json.loads((self.prebake_dir / "meta.json").read_text())
+        meta["header_sha256"] = "\u00e4"
+        (self.prebake_dir / "meta.json").write_text(json.dumps(meta))
+        self.assertFalse(luks.apply_prebaked_header(str(target), passphrase, vk))
+        self.assertFalse(self.prebake_dir.exists())
+
+        # A FIFO or oversized header.bin must be rejected immediately without
+        # blocking on open/read or allocating unbounded memory.
+        self.assertTrue(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        (self.prebake_dir / "header.bin").unlink()
+        os.mkfifo(self.prebake_dir / "header.bin", 0o600)
+        self.assertFalse(luks.apply_prebaked_header(str(target), passphrase, vk))
+        self.assertFalse(self.prebake_dir.exists())
+
+        self.assertTrue(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        with (self.prebake_dir / "header.bin").open("r+b") as fh:
+            fh.truncate(luks.PREBAKE_HEADER_SIZE + 4096)
+        self.assertFalse(luks.apply_prebaked_header(str(target), passphrase, vk))
+        self.assertFalse(self.prebake_dir.exists())
+
+        # 3. Interrupting prebake_luks_header while open --test-passphrase is
+        # running kills the verification subprocess and publishes no artifacts.
+        real_popen = luks.subprocess.Popen
+        verify_started = threading.Event()
+        killed = threading.Event()
+
+        class BlockingVerifyPopen:
+            def __init__(self, cmd, **_kwargs):
+                self._real = None if "--test-passphrase" in cmd else real_popen(cmd, **_kwargs)
+                self.returncode = None
+
+            def poll(self):
+                return self._real.poll() if self._real is not None else self.returncode
+
+            def kill(self):
+                if self._real is not None:
+                    self._real.kill()
+                else:
+                    self.returncode = -9
+                    killed.set()
+
+            def wait(self):
+                return self._real.wait() if self._real is not None else self.returncode
+
+            def communicate(self, input=None):
+                if self._real is not None:
+                    out = self._real.communicate(input=input)
+                    self.returncode = self._real.returncode
+                    return out
+                verify_started.set()
+                raise OSError("interrupted during verification")
+
+        with mock.patch.object(luks.subprocess, "Popen", BlockingVerifyPopen):
+            self.assertFalse(luks.prebake_luks_header(passphrase, wait_for_calibration=False))
+        self.assertTrue(verify_started.is_set())
+        self.assertTrue(killed.is_set())
+        self.assertFalse(self.prebake_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

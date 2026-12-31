@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import fcntl
+import hashlib
 import hmac
 import json
 import mmap
@@ -562,8 +563,18 @@ def deferred_format_command(
     return fast_cmd, enroll_cmd, kill_cmd
 
 
+def verify_keyslot_command(device: str) -> list[str]:
+    """Verify that keyslot 0 on `device` unlocks to the LUKS2 volume-key digest
+    with the passphrase piped on binary stdin."""
+    return [
+        "cryptsetup", "--batch-mode", "open", "--test-passphrase",
+        "--key-slot", "0", "--key-file", "-", device,
+    ]
+
+
 class DeferredKeyslot:
-    """Background Argon2id slot-0 enrollment paired with slot-1 removal.
+    """Background Argon2id slot-0 enrollment, passphrase verification, and
+    slot-1 removal.
 
     Always removes both temporary key files from /run in its finally path,
     whether enrollment succeeded, failed, or was aborted.
@@ -630,6 +641,19 @@ class DeferredKeyslot:
             pass
         return ""
 
+    def _run_on_enroll_cpus(self, cmd: list[str]) -> tuple[int, str]:
+        all_cpus = os.environ.get("OMARCHY_INSTALLER_ALL_CPUS")
+        atom = self._online_atom_cpus(self.enroll_cmd, all_cpus) if all_cpus else ""
+        if atom:
+            rc, out = self._run_step(["taskset", "-c", atom, *cmd], input_data=self._passphrase)
+            if rc != 0 and "affinity" in out.lower():
+                rc, out = self._run_step(["taskset", "-c", all_cpus, *cmd], input_data=self._passphrase)
+            return rc, out
+        return self._run_step(
+            ["taskset", "-c", all_cpus, *cmd] if all_cpus else cmd,
+            input_data=self._passphrase,
+        )
+
     def _worker(self) -> None:
         # On a hybrid CPU omarchy-iso-install pins the installer to performance
         # cores and records the original mask in OMARCHY_INSTALLER_ALL_CPUS.
@@ -637,19 +661,16 @@ class DeferredKeyslot:
         # online) keeps P-cores free for image write and setup; otherwise fall
         # back to all installer CPUs (and retry there if taskset fails affinity).
         try:
-            all_cpus = os.environ.get("OMARCHY_INSTALLER_ALL_CPUS")
-            atom = self._online_atom_cpus(self.enroll_cmd, all_cpus) if all_cpus else ""
-            if atom:
-                rc, out = self._run_step(["taskset", "-c", atom, *self.enroll_cmd], input_data=self._passphrase)
-                if rc != 0 and "affinity" in out.lower():
-                    rc, out = self._run_step(["taskset", "-c", all_cpus, *self.enroll_cmd], input_data=self._passphrase)
-            else:
-                rc, out = self._run_step(
-                    ["taskset", "-c", all_cpus, *self.enroll_cmd] if all_cpus else self.enroll_cmd,
-                    input_data=self._passphrase,
-                )
+            rc, out = self._run_on_enroll_cpus(self.enroll_cmd)
             if rc != 0:
                 self.error = f"cryptsetup luksAddKey failed (exit {rc}): {out}"
+                return
+            # luksAddKey --volume-key-file never decrypts the keyslot it just
+            # wrote, so a transient DRAM bit error inside Argon2id's 1 GiB arena
+            # exits 0 with an un-unlockable slot 0 (omacom/omarchy-iso#788).
+            rc, out = self._run_on_enroll_cpus(verify_keyslot_command(self.device))
+            if rc != 0:
+                self.error = f"cryptsetup luksAddKey passphrase verification failed (exit {rc}): {out}"
                 return
             rc, out = self._run_step(self.kill_cmd)
             if rc != 0:
@@ -798,6 +819,21 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
         if proc.returncode != 0:
             return False
 
+        # Digest the 16 MiB header before test-unlocking so a bit flip between
+        # verification and publication cannot become part of the accepted hash.
+        with header_tmp.open("rb") as hdr_fh:
+            header_sha256 = hashlib.sha256(hdr_fh.read(PREBAKE_HEADER_SIZE)).hexdigest()
+
+        proc = subprocess.Popen(
+            verify_keyslot_command(str(header_tmp)),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc.communicate(input=passphrase_bytes)
+        if proc.returncode != 0:
+            return False
+
         os.truncate(header_tmp, PREBAKE_HEADER_SIZE)
         os.replace(header_tmp, PREBAKE_DIR / "header.bin")
         os.replace(vk_tmp, PREBAKE_DIR / "volume-key")
@@ -807,6 +843,7 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
             "key_size": key_bits,
             "salt": salt.hex(),
             "hmac": hmac.new(salt, passphrase_bytes, "sha256").hexdigest(),
+            "header_sha256": header_sha256,
         }
         meta_tmp = PREBAKE_DIR / ".meta.tmp"
         _write_0600(meta_tmp, (json.dumps(meta) + "\n").encode())
@@ -822,6 +859,21 @@ def prebake_luks_header(passphrase: bytes, *, wait_for_calibration: bool = True)
         if not committed:
             shutil.rmtree(PREBAKE_DIR, ignore_errors=True)
         os.close(lock_fd)
+
+
+def _read_bounded_regular(path: Path, max_bytes: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError("not a bounded regular file")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            data = fh.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError("file exceeds max_bytes")
+    return data
 
 
 def apply_prebaked_header(device: str, passphrase: bytes, volume_key: Path) -> bool:
@@ -841,35 +893,35 @@ def apply_prebaked_header(device: str, passphrase: bytes, volume_key: Path) -> b
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         expected_bits = volume_key_size()
         try:
-            meta = json.loads((PREBAKE_DIR / "meta.json").read_text())
+            meta = json.loads(_read_bounded_regular(PREBAKE_DIR / "meta.json", 4096).decode())
             salt = bytes.fromhex(meta["salt"])
-            vk_bytes = (PREBAKE_DIR / "volume-key").read_bytes()
-            header_path = PREBAKE_DIR / "header.bin"
-            hdr_size = header_path.stat().st_size
-        except (OSError, ValueError, KeyError, TypeError):
+            got_hmac = bytes.fromhex(meta["hmac"])
+            got_sha256 = bytes.fromhex(meta["header_sha256"])
+            vk_bytes = _read_bounded_regular(PREBAKE_DIR / "volume-key", 64)
+            header_bytes = _read_bounded_regular(PREBAKE_DIR / "header.bin", PREBAKE_HEADER_SIZE)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
 
         if (
             meta.get("cipher") != _expected_cipher()
             or meta.get("key_size") != expected_bits
-            or not isinstance(meta.get("hmac"), str)
-            or not hmac.compare_digest(meta["hmac"], hmac.new(salt, bytes(passphrase), "sha256").hexdigest())
+            or len(got_hmac) != 32
+            or not hmac.compare_digest(got_hmac, hmac.new(salt, bytes(passphrase), "sha256").digest())
+            or len(got_sha256) != 32
             or len(vk_bytes) != expected_bits // 8
-            or hdr_size != PREBAKE_HEADER_SIZE
+            or len(header_bytes) != PREBAKE_HEADER_SIZE
+            or header_bytes[:6] != b"LUKS\xba\xbe"
+            or not hmac.compare_digest(got_sha256, hashlib.sha256(header_bytes).digest())
         ):
             return False
 
         dev_size = _device_size(device)
         if dev_size < PREBAKE_IMAGE_SIZE or dev_size % SECTOR_SIZE != 0:
             return False
-        with header_path.open("rb") as src_hdr:
-            if src_hdr.read(6) != b"LUKS\xba\xbe":
-                return False
-            src_hdr.seek(0)
-            with open(device, "r+b") as dst_dev:
-                shutil.copyfileobj(src_hdr, dst_dev, 1024 * 1024)
-                dst_dev.flush()
-                os.fsync(dst_dev.fileno())
+        with open(device, "r+b") as dst_dev:
+            dst_dev.write(header_bytes)
+            dst_dev.flush()
+            os.fsync(dst_dev.fileno())
 
         _write_0600(volume_key, vk_bytes)
         print("Applied pre-baked 16 MiB LUKS2 header", file=sys.stderr)

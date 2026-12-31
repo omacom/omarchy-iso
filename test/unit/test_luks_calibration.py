@@ -3,10 +3,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -517,7 +519,7 @@ class DeferredArgon2Keyslot(unittest.TestCase):
             self.assertIsNone(luks.deferred_format_command(COMMAND, vk, tk))
         self.assertIsNone(luks.deferred_format_command(COMMAND + ['/tmp/keyfile'], vk, tk))
 
-    def test_deferred_keyslot_enrolls_kills_slot1_and_cleans_up_files(self):
+    def test_deferred_keyslot_enrolls_verifies_kills_slot1_and_cleans_up_files(self):
         vk = self.directory / 'vk'
         tk = self.directory / 'tk'
         vk.write_bytes(b'v' * 64)
@@ -531,12 +533,72 @@ class DeferredArgon2Keyslot(unittest.TestCase):
                 seen.append((self.cmd, input, vk.exists(), tk.exists()))
                 return b'', None
         entry = luks.DeferredKeyslot('/dev/vda2', vk, tk, ['enroll'], ['kill'], b'secret')
+        expected_verify = [
+            'cryptsetup', '--batch-mode', 'open', '--test-passphrase',
+            '--key-slot', '0', '--key-file', '-', '/dev/vda2',
+        ]
         with mock.patch.object(luks.subprocess, 'Popen', FakePopen):
             entry.start()
             entry.join()
-        self.assertEqual([s[0] for s in seen], [['enroll'], ['kill']])
+        self.assertEqual([s[0] for s in seen], [['enroll'], expected_verify, ['kill']])
         self.assertEqual(seen[0][1], b'secret')
-        self.assertTrue(seen[0][2] and seen[0][3])
+        self.assertEqual(seen[1][1], b'secret')
+        self.assertTrue(seen[0][2] and seen[0][3] and seen[1][2] and seen[1][3])
+        self.assertFalse(vk.exists() or tk.exists())
+
+    def test_deferred_keyslot_abort_during_verification_terminates_child_and_skips_kill(self):
+        vk = self.directory / 'vk'
+        tk = self.directory / 'tk'
+        vk.write_bytes(b'v' * 64)
+        tk.write_bytes(b't' * 32)
+        started_verify = threading.Event()
+        terminated = threading.Event()
+        seen = []
+
+        class BlockingVerifyPopen:
+            def __init__(self, cmd, **_kwargs):
+                self.cmd = cmd
+                self.returncode = 0
+                seen.append(list(cmd))
+
+            def terminate(self):
+                self.returncode = -15
+                terminated.set()
+
+            def communicate(self, input=None):
+                if '--test-passphrase' in self.cmd:
+                    started_verify.set()
+                    terminated.wait(timeout=5)
+                return b'', None
+
+        entry = luks.DeferredKeyslot('/dev/vda2', vk, tk, ['enroll'], ['kill'], b'secret')
+        with mock.patch.object(luks.subprocess, 'Popen', BlockingVerifyPopen):
+            entry.start()
+            self.assertTrue(started_verify.wait(timeout=5))
+            entry.abort()
+        self.assertTrue(terminated.is_set())
+        self.assertEqual(seen, [['enroll'], luks.verify_keyslot_command('/dev/vda2')])
+        self.assertFalse(vk.exists() or tk.exists())
+
+    def test_deferred_keyslot_verification_failure_preserves_slot1_and_raises(self):
+        vk = self.directory / 'vk'
+        tk = self.directory / 'tk'
+        vk.write_bytes(b'v' * 64)
+        tk.write_bytes(b't' * 32)
+        seen = []
+        class VerifyFailPopen:
+            def __init__(self, cmd, **_kwargs):
+                self.cmd = cmd
+                self.returncode = 2 if '--test-passphrase' in cmd else 0
+            def communicate(self, input=None):
+                seen.append(self.cmd)
+                return (b'No key available with this passphrase.' if self.returncode else b''), None
+        entry = luks.DeferredKeyslot('/dev/vda2', vk, tk, ['enroll'], ['kill'], b'secret')
+        with mock.patch.object(luks.subprocess, 'Popen', VerifyFailPopen):
+            entry.start()
+            with self.assertRaisesRegex(RuntimeError, 'passphrase verification failed.*No key available'):
+                entry.join()
+        self.assertEqual(seen, [['enroll'], luks.verify_keyslot_command('/dev/vda2')])
         self.assertFalse(vk.exists() or tk.exists())
 
     def test_deferred_keyslot_failure_raises_and_cleans_up(self):
@@ -640,6 +702,51 @@ class DeferredArgon2Keyslot(unittest.TestCase):
             ['cryptsetup', 'open', '--test-passphrase', str(image)],
             input=b'test-passphrase', check=True, capture_output=True)
 
+    def test_real_cryptsetup_deferred_keyslot_rejects_corrupted_slot0_before_killing_slot1(self):
+        if not shutil.which('cryptsetup'):
+            self.skipTest('cryptsetup not installed')
+        image = self.directory / 'corrupted-slot0.img'
+        with image.open('wb') as stream:
+            stream.truncate(32 * 1024 * 1024)
+        vk = self.directory / 'vk'
+        tk = self.directory / 'tk'
+        vk.write_bytes(os.urandom(64))
+        # Give slot 1 the exact verification passphrase so omitting --key-slot 0
+        # would unlock slot 1 and mask the broken slot 0.
+        tk.write_bytes(b'test-passphrase')
+        vk.chmod(0o600)
+        tk.chmod(0o600)
+        command = COMMAND[:-1] + [str(image)]
+        with mock.patch.object(luks, 'cached_options', return_value=[
+            '--pbkdf-force-iterations', '4', '--pbkdf-memory', '65536', '--pbkdf-parallel', '2',
+        ]):
+            split = luks.deferred_format_command(command, vk, tk)
+        self.assertIsNotNone(split)
+        fast_cmd, enroll_cmd, kill_cmd = split
+        subprocess.run(fast_cmd, check=True, capture_output=True)
+
+        # Simulate a transient 1-bit DRAM error during luksAddKey Argon2id key
+        # derivation: luksAddKey wraps the real volume key under a scrambled
+        # derived key and exits 0 without ever decrypting slot 0.
+        corrupt_wrapper = self.directory / 'corrupt_enroll.py'
+        corrupt_wrapper.write_text(
+            "import subprocess, sys\n"
+            "sys.stdin.buffer.read()\n"
+            f"rc = subprocess.run({enroll_cmd!r}, input=b'scrambled-argon2id-key').returncode\n"
+            "raise SystemExit(rc)\n"
+        )
+        entry = luks.DeferredKeyslot(
+            str(image), vk, tk, [sys.executable, str(corrupt_wrapper)], kill_cmd, b'test-passphrase',
+        )
+        entry.start()
+        with self.assertRaisesRegex(RuntimeError, 'passphrase verification failed'):
+            entry.join()
+        self.assertFalse(vk.exists() or tk.exists())
+        dump = json.loads(subprocess.check_output(
+            ['cryptsetup', 'luksDump', '--dump-json-metadata', str(image)]))
+        # Slot 1 was NOT killed because slot 0 failed passphrase verification.
+        self.assertIn('1', dump['keyslots'])
+
 
 
 class KeyslotEnrollmentCpusTest(unittest.TestCase):
@@ -665,7 +772,11 @@ class KeyslotEnrollmentCpusTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"OMARCHY_INSTALLER_ALL_CPUS": "0-15"}):
             entry, steps = self.entry(tmp)
             entry._worker()
-        self.assertEqual(steps, [["taskset", "-c", "0-15", "enroll"], ["kill"]])
+        self.assertEqual(steps, [
+            ["taskset", "-c", "0-15", "enroll"],
+            ["taskset", "-c", "0-15", *luks.verify_keyslot_command("/dev/vda2")],
+            ["kill"],
+        ])
 
     def test_hybrid_cpu_with_enough_e_cores_pins_enrollment_to_e_cores(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -680,6 +791,7 @@ class KeyslotEnrollmentCpusTest(unittest.TestCase):
                 entry.enroll_cmd = ["cryptsetup", "luksAddKey", "--pbkdf-parallel", "4"]
                 entry._worker()
         self.assertEqual(steps[0], ["taskset", "-c", "4-15", "cryptsetup", "luksAddKey", "--pbkdf-parallel", "4"])
+        self.assertEqual(steps[1], ["taskset", "-c", "4-15", *luks.verify_keyslot_command("/dev/vda2")])
 
     def test_hybrid_cpu_with_fewer_e_cores_than_threads_falls_back_to_all_cpus(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -752,7 +864,7 @@ class KeyslotEnrollmentCpusTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True):
             entry, steps = self.entry(tmp)
             entry._worker()
-        self.assertEqual(steps, [["enroll"], ["kill"]])
+        self.assertEqual(steps, [["enroll"], luks.verify_keyslot_command("/dev/vda2"), ["kill"]])
 
 
 class UnifiedLuksFormatTest(unittest.TestCase):

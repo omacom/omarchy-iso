@@ -42,12 +42,14 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
@@ -347,13 +349,85 @@ def _install_disk(ctx: InstallContext) -> str | None:
 # from the target's limine package.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# The target files the Thor system finalizer requires and the offline mirror's
+# raytone-thor-omarchy package must therefore ship: the port's apply-system
+# helper (0.1.0-20+) and the PSEQ RTC blacklist and cmdline drop-in (0.1.0-22+).
+THOR_TARGET_FILES = (
+    "usr/bin/raytone-omarchy-apply-system",
+    "etc/modprobe.d/99-raytone-thor-rtc.conf",
+    "etc/cmdline.d/99-raytone-thor-rtc.conf",
+)
+
+
+def _package_members(archive: Path) -> set[str]:
+    """The paths a package installs as regular files, symlinks resolved
+    within the package, without a leading ./ or / (what the target's is_file
+    sees once the package is unpacked)."""
+    with tarfile.open(archive, "r:*") as package:
+        members = {
+            member.name.removeprefix("./").removeprefix("/"): member
+            for member in package.getmembers()
+            if not member.isdir()
+        }
+    files: set[str] = set()
+    for path, member in members.items():
+        name, seen = path, {path}
+        while member.issym():
+            name = posixpath.normpath(posixpath.join(posixpath.dirname(name), member.linkname))
+            name = name.removeprefix("./").removeprefix("/")
+            if name in seen or name not in members:
+                member = None
+                break
+            seen.add(name)
+            member = members[name]
+        if member is not None and member.isfile():
+            files.add(path)
+    return files
+
+
+def verify_thor_target_packages(mirror: Path = OFFLINE_MIRROR) -> None:
+    """Jetson AGX Thor: the image's raytone-thor-omarchy package must carry
+    the target files the system finalizer requires. Checked here, before the
+    disk is touched, rather than only in the finalizer after
+    arch_install_system has repartitioned and written the root image: a
+    bundle whose package lacks them would otherwise stop the install with the
+    disk already wiped."""
+    if hw_platform() != "aarch64-thor":
+        return
+    archives = [
+        archive
+        for archive in sorted(mirror.glob("raytone-thor-omarchy-[0-9]*.pkg.tar.*"))
+        if not archive.name.endswith(".sig")
+    ]
+    if not archives:
+        raise RuntimeError(
+            f"Jetson AGX Thor: {mirror} has no raytone-thor-omarchy package; "
+            "install from a --thor image built with a bundle that ships it"
+        )
+    for archive in archives:
+        try:
+            members = _package_members(archive)
+        except (tarfile.TarError, OSError) as exc:
+            raise RuntimeError(f"Jetson AGX Thor: could not read {archive.name}: {exc}") from exc
+        missing = [name for name in THOR_TARGET_FILES if name not in members]
+        if not missing:
+            return
+    raise RuntimeError(
+        "Jetson AGX Thor: the image's raytone-thor-omarchy package lacks "
+        + ", ".join(f"/{name}" for name in missing)
+        + "; install from a --thor image built with a raytone-thor-omarchy 0.1.0-22+ bundle "
+        "(its PSEQ RTC blacklist keeps the installed system's clock from resetting to 1970)"
+    )
+
+
 def prepare_install_target(ctx: InstallContext) -> None:
     """Everything that can fail before the disk is touched. The next phase
     partitions, formats and encrypts as its first step, and a failure after
     that leaves a wiped and encrypted disk with no system on it: so the
-    image, its checksum, a layout the image can land on and its encryption
-    are all checked here, where failing costs nothing. The disk is released
-    last."""
+    image, its checksum, a layout the image can land on, its encryption and
+    the Thor target package are all checked here, where failing costs
+    nothing. The disk is released last."""
+    verify_thor_target_packages()
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
@@ -3989,9 +4063,12 @@ def run_system_finalizer(ctx: InstallContext) -> None:
                 "Jetson AGX Thor target has no /usr/bin/raytone-omarchy-apply-system; "
                 "install from a --thor bundle whose raytone-thor-omarchy ships it (verified with 0.1.0-20)"
             )
-        # The installed system's PSEQ RTC blacklist and cmdline drop-in come
-        # from raytone-thor-omarchy 0.1.0-22; GRUB only covers the live boot.
-        # Without them nvvrs-pseq-rtc resets the installed clock to 1970.
+        # verify_thor_target_packages already refused an image whose package
+        # lacks these before the disk was touched; check the installed target
+        # itself too (the installed system's PSEQ RTC blacklist and cmdline
+        # drop-in come from raytone-thor-omarchy 0.1.0-22; GRUB only covers
+        # the live boot, and without them nvvrs-pseq-rtc resets the installed
+        # clock to 1970).
         missing_rtc = [
             path
             for path in (

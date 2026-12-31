@@ -54,6 +54,7 @@ class InstallDiskReleaseTest(unittest.TestCase):
             mock.patch.object(phases_impl, "_stage_qualcomm_firmware"),
             mock.patch.object(phases_impl, "_start_target_keyring_init"),
             mock.patch.object(phases_impl, "verify_install_medium", self.verify),
+            mock.patch.object(phases_impl, "verify_thor_target_packages"),
             mock.patch.object(phases_impl, "verify_root_image_layout"),
         ]
         for patch in patches:

@@ -2,9 +2,12 @@
 
 """The Thor system finalizer runs the port's apply-system helper and fails
 early when a Thor target lacks it, or the PSEQ RTC blacklist it ships from
-0.1.0-22, instead of falling back to the upstream one."""
+0.1.0-22, instead of falling back to the upstream one; the image's package is
+checked before the disk is touched."""
 
+import io
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -18,6 +21,7 @@ sys.modules.setdefault("orchestrator.archinstall_adapter", types.ModuleType("orc
 from orchestrator import phases_impl  # noqa: E402
 
 RTC_FILES = ("etc/modprobe.d/99-raytone-thor-rtc.conf", "etc/cmdline.d/99-raytone-thor-rtc.conf")
+HELPER = "usr/bin/raytone-omarchy-apply-system"
 
 
 class ThorFinalizerTest(unittest.TestCase):
@@ -98,6 +102,103 @@ class ThorFinalizerTest(unittest.TestCase):
     def test_other_platforms_run_the_upstream_helper(self):
         commands = self.run_finalizer("aarch64", helper=True)
         self.assertEqual(commands[0][0], "/usr/bin/omarchy-apply-system")
+
+
+class ThorTargetPackagesPreflightTest(unittest.TestCase):
+    """verify_thor_target_packages inspects the image's raytone-thor-omarchy
+    package before the disk is touched, so a bundle older than 0.1.0-22 stops
+    there instead of in the finalizer after the disk has been wiped."""
+
+    def mirror(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "offline"
+        path.mkdir()
+        return path
+
+    def write_package(self, mirror, members, symlinks=None, name="raytone-thor-omarchy-0.1.0-30-any.pkg.tar.gz"):
+        with tarfile.open(mirror / name, "w:gz") as package:
+            for member in members:
+                data = b"x\n"
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                package.addfile(info, io.BytesIO(data))
+            for link, target in (symlinks or {}).items():
+                info = tarfile.TarInfo(link)
+                info.type = tarfile.SYMTYPE
+                info.linkname = target
+                package.addfile(info)
+        return mirror / name
+
+    def check(self, platform, mirror):
+        with mock.patch.object(phases_impl, "hw_platform", return_value=platform):
+            phases_impl.verify_thor_target_packages(mirror)
+
+    def test_thor_with_a_complete_package_passes(self):
+        mirror = self.mirror()
+        self.write_package(mirror, ["usr/", HELPER, *RTC_FILES])
+        self.check("aarch64-thor", mirror)
+
+    def test_symlinked_members_must_resolve_to_a_packaged_file(self):
+        mirror = self.mirror()
+        self.write_package(
+            mirror, [HELPER, RTC_FILES[0], "etc/cmdline.d/real.conf"],
+            symlinks={RTC_FILES[1]: "real.conf"},
+        )
+        self.check("aarch64-thor", mirror)
+
+        mirror = self.mirror()
+        self.write_package(
+            mirror, [HELPER, RTC_FILES[0]], symlinks={RTC_FILES[1]: "missing.conf"}
+        )
+        with self.assertRaisesRegex(RuntimeError, RTC_FILES[1]):
+            self.check("aarch64-thor", mirror)
+
+    def test_thor_package_older_than_0_1_0_22_fails_before_the_disk(self):
+        for members in ((HELPER,), (HELPER, RTC_FILES[0]), (HELPER, RTC_FILES[1])):
+            with self.subTest(members=members):
+                mirror = self.mirror()
+                self.write_package(mirror, list(members))
+                with self.assertRaisesRegex(RuntimeError, "0.1.0-22") as error:
+                    self.check("aarch64-thor", mirror)
+                for name in set(RTC_FILES) - set(members):
+                    self.assertIn(f"/{name}", str(error.exception))
+
+    def test_thor_package_without_the_helper_fails_before_the_disk(self):
+        mirror = self.mirror()
+        self.write_package(mirror, list(RTC_FILES))
+        with self.assertRaisesRegex(RuntimeError, HELPER):
+            self.check("aarch64-thor", mirror)
+
+    def test_thor_image_without_the_package_fails_before_the_disk(self):
+        with self.assertRaisesRegex(RuntimeError, "no raytone-thor-omarchy package"):
+            self.check("aarch64-thor", self.mirror())
+
+    def test_other_platforms_are_not_checked(self):
+        for platform in ("", "aarch64", "aarch64-n1x", "aarch64-gb10"):
+            with self.subTest(platform=platform):
+                self.check(platform, self.mirror())
+
+    def test_prepare_install_target_runs_the_preflight_first(self):
+        ctx = types.SimpleNamespace(
+            is_protected=False,
+            target=Path("/mnt"),
+            omarchy_install={},
+            user_configuration={"disk_config": {}},
+            user_credentials={},
+        )
+        events = []
+
+        def medium(_ctx):
+            events.append("medium")
+            raise RuntimeError("medium check failed")
+
+        with mock.patch.object(phases_impl, "verify_thor_target_packages", side_effect=lambda *a: events.append("preflight")), \
+             mock.patch.object(phases_impl, "free_space_plan", return_value=object()), \
+             mock.patch.object(phases_impl, "verify_install_medium", side_effect=medium), \
+             mock.patch.object(phases_impl, "validate_free_space_plan") as plan, \
+             self.assertRaisesRegex(RuntimeError, "medium check failed"):
+            phases_impl.prepare_install_target(ctx)
+        self.assertEqual(events, ["preflight", "medium"])
+        plan.assert_not_called()
 
 
 if __name__ == "__main__":

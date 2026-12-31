@@ -375,6 +375,11 @@ class PrepareInstallTargetTest(unittest.TestCase):
         )
         patch.start()
         self.addCleanup(patch.stop)
+        # The Thor package preflight reads the live detector and offline mirror;
+        # test_thor_finalizer covers it, here it stays out of self.calls.
+        patch = mock.patch.object(phases_impl, "verify_thor_target_packages")
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def full_disk(self, disk_encryption, user_credentials):
         return types.SimpleNamespace(

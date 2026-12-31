@@ -55,7 +55,10 @@ detector wrapper and package list are added.
   early if the target has no `/usr/bin/raytone-omarchy-apply-system` instead of
   silently falling back to the upstream setup, and also if the target lacks
   the PSEQ RTC blacklist and cmdline drop-in that `raytone-thor-omarchy`
-  0.1.0-22+ ships (see the PSEQ RTC bullet). The installed system boots
+  0.1.0-22+ ships (see the PSEQ RTC bullet). The same three files are checked
+  in the image's `raytone-thor-omarchy` package in the offline mirror before
+  the disk is touched, so an older bundle stops the install there rather than
+  in the system finalizer after the disk has been repartitioned. The installed system boots
   `raytone-thor-linux` through systemd-boot UKIs. The port's
   `raytone-thor-omarchy` package enables the `raytone-thor-core` display, GPU,
   fan and power units (`nv-load-display-modules`, `nv-load-gpu-libs`,
@@ -115,9 +118,11 @@ detector wrapper and package list are added.
   `/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf`; the target-side blacklist
   (`/etc/modprobe.d/99-raytone-thor-rtc.conf`) and
   `/etc/cmdline.d/99-raytone-thor-rtc.conf` come from
-  `raytone-thor-omarchy` 0.1.0-22, so the installer's system finalizer refuses
-  a Thor target that lacks them (an older bundle whose installed system would
-  reset its clock to 1970 on reboot).
+  `raytone-thor-omarchy` 0.1.0-22, so the installer refuses a Thor target that
+  lacks them (an older bundle whose installed system would reset its clock to
+  1970 on reboot): the preflight checks the image's `raytone-thor-omarchy`
+  package in the offline mirror before the disk is touched, and the system
+  finalizer re-checks the installed target.
 - **Hardware detection:** the live image's
   `/usr/share/omarchy-iso/omarchy-hw-platform` wrapper returns `aarch64-thor`
   for a device tree naming `nvidia,tegra264` and delegates all other boards to

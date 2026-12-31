@@ -268,6 +268,46 @@ class ThorTargetPackagesPreflightTest(unittest.TestCase):
                 phases_impl.verify_thor_target_packages(self.mirror())
         self.assertLess(time.monotonic() - began, 5)
 
+    def test_a_reader_that_never_starts_fails_at_the_deadline(self):
+        # Popen waits for the child's exec; an interpreter page read stuck on
+        # a dead medium must not hold preparing the install target. Once the
+        # start returns after the installer gave up, the worker is stopped.
+        import threading
+
+        release = threading.Event()
+        workers = []
+        made = []
+        real_thread = threading.Thread
+
+        class RecordingThread(real_thread):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+
+        def slow_popen(*_args, **_kwargs):
+            release.wait(10)
+            worker = mock.Mock()
+            worker.returncode = 0
+            worker.communicate.return_value = ("", "")
+            workers.append(worker)
+            return worker
+
+        began = time.monotonic()
+        with mock.patch.object(phases_impl, "THOR_PACKAGE_READ_TIMEOUT", 0.3), \
+             mock.patch.object(phases_impl, "THOR_PACKAGE_SPAWN_GRACE", 0.3), \
+             mock.patch.object(phases_impl.subprocess, "Popen", side_effect=slow_popen), \
+             mock.patch.object(threading, "Thread", RecordingThread):
+            with self.assertRaisesRegex(RuntimeError, "install medium stopped responding"):
+                phases_impl.verify_thor_target_packages(self.mirror())
+            elapsed = time.monotonic() - began
+            release.set()
+            for thread in made:
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 5)
+        self.assertEqual(len(workers), 1)
+        workers[0].kill.assert_called_once_with()
+
     def test_an_unkillable_reader_is_not_waited_on(self):
         # A read stuck in the kernel does not exit on SIGKILL: after the kill
         # and a bounded grace the installer closes the pipes and fails.

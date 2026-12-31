@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -367,7 +368,30 @@ THOR_TARGET_FILES = (
 # deadline) instead of the installer's main thread.
 THOR_PACKAGE_READER = Path(__file__).resolve().with_name("thor_package_files.py")
 THOR_PACKAGE_READ_TIMEOUT = 30.0
+# Time the installer waits past the worker's own deadline: the worker spends
+# up to THOR_PACKAGE_STOP_GRACE of it exiting after the kill, and Popen itself
+# waits for the child's exec (an uncached interpreter page on a stalled
+# medium can hold it). Both run in a helper thread; the installer's wait is
+# bounded by the sum below whatever the worker does.
+THOR_PACKAGE_SPAWN_GRACE = 5.0
+THOR_PACKAGE_STOP_GRACE = 2.0
 THOR_PLATFORM_DETECTOR = HW_PLATFORM_DETECTOR
+
+
+def _stop_thor_worker(worker: subprocess.Popen[str]) -> None:
+    """Kill the worker and give it a bounded grace to exit; an I/O stuck in
+    the kernel (a dead USB stick) can keep it unkillable, so never wait on it
+    indefinitely."""
+    worker.kill()
+    try:
+        worker.communicate(timeout=THOR_PACKAGE_STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        for pipe in (worker.stdout, worker.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 def _thor_package_files(mirror: Path) -> dict[str, object]:
@@ -375,40 +399,62 @@ def _thor_package_files(mirror: Path) -> dict[str, object]:
     a Thor, {"archives": [...]} (each raytone-thor-omarchy package with its
     regular files or an error); {"error": ...} when it could not finish.
 
-    A medium that stopped answering stalls a read in the kernel; the worker
-    is killed at the deadline and never waited on beyond a short grace, so
-    the dashboard reports the stall instead of freezing."""
-    try:
-        worker = subprocess.Popen(
-            [sys.executable, str(THOR_PACKAGE_READER), str(mirror), str(THOR_PLATFORM_DETECTOR)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-    except OSError as exc:
-        raise RuntimeError(f"could not start the Thor package reader: {exc}") from exc
-    try:
-        stdout, stderr = worker.communicate(timeout=THOR_PACKAGE_READ_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        worker.kill()
+    Starting and talking to the worker both run in a daemon thread and the
+    caller waits on its outcome with a deadline: a medium that stopped
+    answering stalls a read in the kernel, whether in Popen's exec or in the
+    worker's own reads, and the dashboard reports the stall instead of
+    freezing. The worker is killed at its deadline and never waited on beyond
+    a short grace."""
+    outcome: queue.Queue = queue.Queue()
+    cancelled = threading.Event()
+
+    def read() -> None:
         try:
-            worker.communicate(timeout=2)
+            worker = subprocess.Popen(
+                [sys.executable, str(THOR_PACKAGE_READER), str(mirror), str(THOR_PLATFORM_DETECTOR)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            outcome.put(("error", f"could not start the Thor package reader: {exc}"))
+            return
+        if cancelled.is_set():
+            # The caller already gave up on the start; do not leave it running.
+            _stop_thor_worker(worker)
+            return
+        try:
+            stdout, stderr = worker.communicate(timeout=THOR_PACKAGE_READ_TIMEOUT)
         except subprocess.TimeoutExpired:
-            # An I/O stuck in the kernel (an unplugged or dead USB stick) can
-            # keep the worker unkillable; give up on it rather than hang.
-            for pipe in (worker.stdout, worker.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
+            _stop_thor_worker(worker)
+            outcome.put(("stalled", None))
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced to the installer
+            _stop_thor_worker(worker)
+            outcome.put(("error", f"the Thor package reader failed: {exc}"))
+            return
+        outcome.put(("done", (worker.returncode, stdout, stderr)))
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        kind, payload = outcome.get(timeout=THOR_PACKAGE_READ_TIMEOUT + THOR_PACKAGE_SPAWN_GRACE)
+    except queue.Empty:
+        cancelled.set()
+        raise RuntimeError(
+            "install medium stopped responding: starting the raytone-thor-omarchy reader made no progress; "
+            "try another USB stick or port"
+        ) from None
+    if kind == "error":
+        raise RuntimeError(str(payload))
+    if kind == "stalled":
         raise RuntimeError(
             "install medium stopped responding: reading raytone-thor-omarchy made no progress; "
             "try another USB stick or port"
         )
-    if worker.returncode != 0:
+    returncode, stdout, stderr = payload
+    if returncode != 0:
         raise RuntimeError(
-            f"the Thor package reader failed ({worker.returncode}): {stderr.strip() or 'no error output'}"
+            f"the Thor package reader failed ({returncode}): {stderr.strip() or 'no error output'}"
         )
     try:
         result = json.loads(stdout)

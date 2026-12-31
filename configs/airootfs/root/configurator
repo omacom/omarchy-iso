@@ -1206,7 +1206,7 @@ run_partition_decide() {
   local free_space_heading
   free_space_heading="$(t freeSpace.title "$(to_gb "$INSTALL_MAX_B")")"
   if [[ -n "$detected_win_esp" ]]; then
-    free_space_heading+=$'\n\n'"$(t esp.windows "$detected_win_esp")"$'\n'"  - $(t esp.shared)"$'\n'"  - $(t esp.otherwise)"
+    free_space_heading+=$'\n\n'"$(t esp.windows "$detected_win_esp")"$'\n\n'"  - $(t esp.shared)"$'\n'"  - $(t esp.otherwise)"
   else
     free_space_heading+=$'\n\n'"$(t esp.new)"
   fi

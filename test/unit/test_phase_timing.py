@@ -234,7 +234,7 @@ class ConditionalBuildPhasesTest(unittest.TestCase):
         defaults.update(overrides)
         return types.SimpleNamespace(**defaults)
 
-    def test_disk_config_is_checked_before_the_target_is_released(self):
+    def test_prepare_live_precedes_prepare_install_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self._make_ctx(Path(tmp))
             steps = [fn for _, fn in orchestrator_main.build_phases(ctx)]

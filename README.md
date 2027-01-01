@@ -136,6 +136,15 @@ Scenarios in `test/integration.d/` install the ISO once (unattended via cidata) 
 - `secure-boot` boots under SMM-enforced OVMF (`OVMF_CODE.secboot.4m.fd`), `swtpm` TPM 2.0, and Intel IOMMU to test `omarchy-boot-secure` Setup Mode, User Mode append, unsigned-kernel rejection, `sbctl` untracking, snapshots under Secure Boot, Windows ESP preservation, and teardown.
 - `corrupt-image` flips one byte inside `omarchy-root.sfs` (located via `xorriso`) and checks that a failed `omarchy-root-image-verify.service` halts pre-flight with "re-flash" and leaves a disk containing an existing filesystem byte-for-byte unchanged (runs standalone with `OMARCHY_INTEGRATION_ISO`).
 
+### Docker to Podman migration
+
+This scenario needs an ISO built with the matching Podman runtime and settings, not the published Docker image. It runs in a disposable guest with Redis, PostgreSQL and a custom unprivileged worker. It checks that unsupported workloads abort preflight before any transfer, then verifies data, hard links, ACLs, resource limits, firewall backups and restart behavior. Run it explicitly against the local build:
+
+```bash
+./bin/omarchy-iso-make --local-source ../omarchy ../omarchy-pkgs --no-boot-offer
+./test/integration release/omarchy-*-x86_64-local.iso local-source/podman-migration --no-preview
+```
+
 ### Upgrade testing
 
 `test/upgrade-test` types the disk passphrase at the installed system's first boot, turns on Passwordless Login (before the update, or after it when only the target channel has it), switches the system to another channel via `omarchy-channel-set`, reboots, and checks exit status, skipped migrations, channel and Omarchy package updates, booted kernel, failed units, desktop/shell theme, wallpaper, and `systemd-boot` or Limine boot config, writing `report.md` and before/after screenshots to the evidence folder.

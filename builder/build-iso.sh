@@ -166,7 +166,12 @@ for local_package_name in "${local_packages[@]}"; do
   case $local_package_name in
     "$OMARCHY_RUNTIME_PACKAGE" | "$OMARCHY_SETTINGS_PACKAGE" | "$OMARCHY_NVIM_PACKAGE") ;;
     omarchy-boot | omarchy-boot-systemd) [[ " $boot_stack_packages " == *" $local_package_name "* ]] || { echo "ERROR: this $OMARCHY_ARCH build can't build $local_package_name" >&2; exit 1; } ;;
-    *) echo "ERROR: OMARCHY_LOCAL_PACKAGES names $local_package_name, which this build does not install" >&2; exit 1 ;;
+    *)
+      [[ -d /omarchy-pkgs/pkgbuilds/$local_package_name ]] || {
+        echo "ERROR: local package recipe not found: $local_package_name" >&2
+        exit 1
+      }
+      ;;
   esac
 done
 
@@ -584,7 +589,7 @@ fi
 # trees and drop them in the offline mirror. Otherwise pacman -Syw below
 # downloads the published versions from the omarchy network mirror.
 if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
-  bash /builder/build-omarchy-packages.sh "$offline_mirror_dir"
+  bash /builder/build-omarchy-packages.sh "$offline_mirror_dir" "$online_pacman_conf"
   LOCAL_OMARCHY_BUILD=1
   # A rebuild of the same revision produces the same filename with different
   # bytes. pacman consults /var/cache/pacman/pkg (the host's cache, kept across

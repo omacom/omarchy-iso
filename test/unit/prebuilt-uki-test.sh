@@ -448,13 +448,11 @@ grep -Fq 'bash /builder/build-try-layer.sh "$root" "$OMARCHY_TRY_LAYER" "${OMARC
   fail "build-root-image.sh must pass effective_pacman_conf (with boot hooks masked) to build-try-layer.sh"
 echo "ok - build-root-image.sh writes no orphaned UKI preset and masks boot hooks for build-try-layer.sh"
 
-# Every Omarchy boot-image rebuild pacman hook must be masked in build-root-image.sh's
-# deferred_boot_hooks so pacstrap never tries to rebuild UKIs or Limine entries
-# inside the ESP-less root-image chroot.
-deferred_block=$(sed -n '/^deferred_boot_hooks=(/,/^)/p' "$builder")
-for hook in 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook; do
-  grep -Eq "^[[:space:]]+${hook//./\.}([[:space:]]|$)" <<<"$deferred_block" ||
-    fail "build-root-image.sh deferred_boot_hooks must mask $hook"
+# The Apple hook can see the builder's device tree through the chroot.
+eval "$(sed -n '/^deferred_boot_hooks=(/,/^)/p' "$builder")"
+stage_parent="$work/rootdir" eval "$(sed -n '/^mkdir -p "\$work\/hooks"/,/^done$/p' "$builder")"
+for hook in 90-mkinitcpio-apple-install.hook 90-omarchy-boot-splash.hook 91-omarchy-initcpio-rebuild.hook; do
+  [[ $(readlink "$work/hooks/$hook") == "/dev/null" ]] || fail "root image pacstrap must mask $hook"
 done
 echo "ok - build-root-image.sh masks Omarchy boot-image rebuild pacman hooks"
 

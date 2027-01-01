@@ -91,18 +91,55 @@ def _block_device_size(disk: str) -> int:
 
 
 def _boot_medium_disk() -> Path | None:
-    """Whole block device backing /run/archiso/bootmnt, if mounted from a block device."""
-    res = capture(["findmnt", "-no", "SOURCE", str(BOOT_MEDIUM_MOUNT)])
-    source = res.stdout.strip() if res.returncode == 0 else ""
+    """Return the installer disk, or None for PXE or an absent mount."""
+    # As in disk_form, reject multiple rows before checking for NFS.
+    res = capture(["findmnt", "-nro", "FSTYPE,SOURCE", "--nofsroot", "--mountpoint", str(BOOT_MEDIUM_MOUNT)])
+    # findmnt also returns 1 for no match, without an error message.
+    if res.returncode == 1 and not res.stdout and not res.stderr:
+        return None
+    rows = res.stdout.splitlines()
+    if res.returncode or len(rows) != 1:
+        raise RuntimeError("could not identify a single boot medium mount")
+    fstype, _, source = rows[0].partition(" ")
+    if fstype in ("nfs", "nfs4") and source:
+        return None
     if not source.startswith("/dev/"):
-        return None
-    pk = capture(["lsblk", "-no", "PKNAME", source])
-    pkname = pk.stdout.strip().splitlines()[0].strip() if pk.returncode == 0 and pk.stdout.strip() else ""
-    candidate = Path("/dev") / pkname if pkname else Path(source)
-    try:
-        return candidate.resolve(strict=True)
-    except OSError:
-        return None
+        raise RuntimeError(f"could not identify the boot medium source: {source}")
+    device = Path(source)
+    seen = set()
+    while True:
+        try:
+            device = device.resolve(strict=True)
+        except OSError as exc:
+            raise RuntimeError(f"could not resolve boot medium {device}") from exc
+        if device.parent != Path("/dev") or device in seen:
+            break
+        seen.add(device)
+        # Match the picker: inverse dependencies include Ventoy's device-mapper slaves.
+        ancestry = capture(["lsblk", "-srno", "TYPE,PATH", "--", str(device)])
+        if ancestry.returncode:
+            break
+        roots = {
+            (kind, path)
+            for kind, _, path in (row.partition(" ") for row in ancestry.stdout.splitlines())
+            if kind in ("disk", "rom", "loop")
+        }
+        if len(roots) != 1:
+            break
+        kind, path = roots.pop()
+        root = Path(path)
+        if root.parent != Path("/dev"):
+            break
+        if kind != "loop":
+            return root
+        # Cross from a file-backed loop to its backing filesystem's block device.
+        backing = capture(["losetup", "--list", "--noheadings", "--raw", "--output",
+                           "BACK-MAJ:MIN", "--", str(root)])
+        number = backing.stdout.strip()
+        if backing.returncode or not re.fullmatch(r"[0-9]+:[0-9]+", number):
+            break
+        device = Path("/dev/block") / number
+    raise RuntimeError(f"could not identify the boot medium disk for {source}")
 
 
 def _parse_sfdisk_dump(disk: str, output: str) -> tuple[str, list[tuple[int, int, int]]]:

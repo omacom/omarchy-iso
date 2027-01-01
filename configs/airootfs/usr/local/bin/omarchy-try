@@ -40,6 +40,7 @@ offline_mirror=${OMARCHY_TRY_OFFLINE_MIRROR:-/var/cache/omarchy/mirror/offline}
 live_pacman_conf=${OMARCHY_TRY_PACMAN_CONF:-/etc/pacman.conf}
 tty1=${OMARCHY_TRY_TTY1:-/dev/tty1}
 adopt=${OMARCHY_TRY_ADOPT:-/run/omarchy-splash-hold/adopt}
+hw_platform=${OMARCHY_TRY_HW_PLATFORM:-/usr/share/omarchy-iso/omarchy-hw-platform}
 
 mounted=()
 started=false
@@ -66,6 +67,13 @@ fail() {
   echo "$1" >&2
   exit 1
 }
+
+# Jetson AGX Thor: the session runs the live L4T kernel over the generic root
+# image, which carries neither the Thor firmware nor the graphics userspace
+# (raytone-thor-graphics) its desktop needs; the medium installs instead.
+if [[ -f $hw_platform ]] && [[ $(/bin/bash -p "$hw_platform" 2>/dev/null) == aarch64-thor ]]; then
+  fail "Try Omarchy is not supported on the NVIDIA Jetson AGX Thor; use Install to set up the Thor"
+fi
 
 # Recorded before it is made: a signal between the two must not leave a
 # mount cleanup does not know of. Unmounting one that never came is harmless.

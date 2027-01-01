@@ -29,7 +29,8 @@ bash -n "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
   "$ROOT/builder/archiso-aarch64-mkinitcpio.sh" "$ROOT/builder/archiso-aarch64-grub-modules.sh" \
   "$ROOT/builder/node-release.sh" "$ROOT/builder/arm64-kernel-image.sh" \
   "$ROOT/builder/radxa/live-display-install" \
-  "$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh" "$ROOT/configs/airootfs/root/.automated_script.sh"
+  "$ROOT/builder/n1x-dev-ssh/omarchy-n1x-dev-ssh" "$ROOT/configs/airootfs/root/.automated_script.sh" \
+  "$ROOT/builder/thor/omarchy-hw-platform" "$ROOT/builder/thor/fix-initcpio-l4t-modules.sh"
 
 grep -Eq '^ *CONTAINER_IMAGE=ghcr\.io/menci/archlinuxarm@sha256:[0-9a-f]{64}$' "$ROOT/bin/omarchy-iso-make" || fail "aarch64 container is not pinned by digest on ghcr.io"
 grep -Eq 'requires? (--package-dir DIR|the package bundle)' "$ROOT/bin/omarchy-iso-make" "$ROOT/builder/build-iso.sh" \
@@ -53,6 +54,7 @@ grep -Fq 'sha256sum --check --strict --quiet SHA256SUMS' "$ROOT/bin/omarchy-iso-
 grep -Fq -- '-v "$PACKAGE_DIR:/packages:ro"' "$ROOT/bin/omarchy-iso-make" || fail "bundle is not mounted read-only at /packages"
 grep -Fq '/var/cache/pacman/pkg:/var/cache/pacman/pkg' "$ROOT/bin/omarchy-iso-make" && fail "host pacman cache would leak into builds"
 grep -Fq 'builder_pkg_${OMARCHY_MIRROR}_${OMARCHY_ARCH}' "$ROOT/bin/omarchy-iso-make" || fail "builder package cache is not isolated by channel and arch"
+grep -Fq 'OFFLINE_REPO_BUILD_CACHE_DIR="$HOME/.cache/omarchy/iso_${OMARCHY_MIRROR}_${OMARCHY_ARCH}${SNAPDRAGON:+_snapdragon}${CIX:+_cix}${THOR:+_thor}/airootfs/var/cache/omarchy"' "$ROOT/bin/omarchy-iso-make" || fail "the Thor build shares its offline cache with the other aarch64 builds"
 grep -Fq 'aarch64 builds use the stable, rc or edge channel' "$ROOT/builder/build-iso.sh" || fail "an aarch64 build accepts a channel it has no config for"
 grep -Fq 'OMARCHY_KERNEL=linux-omarchy' "$ROOT/bin/omarchy-iso-make" || fail "an aarch64 image does not boot linux-omarchy"
 grep -Fq -- '--kernel' "$ROOT/bin/omarchy-iso-make" && fail "an aarch64 build still offers a choice of kernel"
@@ -88,6 +90,138 @@ for channel in stable rc edge; do
     || fail "aarch64 $channel config differs from edge's in more than its servers"
 done
 grep -Fq 'sed -i "s|^Server = https://pkgs' "$ROOT/builder/build-iso.sh" && fail "an aarch64 build still rewrites its [omarchy] server"
+# --- build container: Landlock detection and curl downloads -------------------
+# A container leaves securityfs unmounted, so /sys/kernel/security/lsm reads as
+# absent although the kernel has Landlock; the builder mounts securityfs before
+# deciding whether pacman needs --disable-sandbox, and only with the sandbox
+# configures the curl XferCommand (without it pacman runs XferCommand
+# unprivileged, which cannot write the download).
+landlock_fn=$(sed -n '/^pacman_landlock() {$/,/^}$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $landlock_fn ]] || fail "the builder has no pacman_landlock function"
+xfer_fn=$(sed -n '/^add_curl_xfer_command() {$/,/^}$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $xfer_fn ]] || fail "the builder has no add_curl_xfer_command function"
+sysroot=$fixture/sys/kernel/security
+mkdir -p "$sysroot"
+mount_log=$fixture/mount.log
+landlock_rc() {      # pacman_landlock against the fixture's LSM list
+  (
+    eval "${landlock_fn//\/sys\/kernel\/security/$sysroot}"
+    pacman_landlock
+  ) >/dev/null 2>&1
+}
+
+# the kernel lists Landlock: usable, and securityfs is not touched
+printf 'lockdown,capability,landlock,yama\n' >"$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+landlock_rc || fail "Landlock in the kernel's LSM list is not detected"
+[[ ! -s $mount_log ]] || fail "securityfs is mounted although the LSM list is readable"
+
+# the list is unreadable and mounting securityfs reveals Landlock (the
+# privileged build container): usable
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; printf 'capability,landlock\n' >"$sysroot/lsm"; }
+: >"$mount_log"
+landlock_rc || fail "Landlock is not detected after mounting securityfs"
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not mounted once: $(cat "$mount_log")"
+
+# the list is unreadable and mounting securityfs fails: not usable, so the
+# --disable-sandbox wrapper (and no curl XferCommand) applies
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+if landlock_rc; then fail "Landlock is assumed although neither the list nor securityfs is readable"; fi
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not tried once: $(cat "$mount_log")"
+
+# a kernel without Landlock: not usable, and the readable list is not mounted over
+printf 'lockdown,capability,yama\n' >"$sysroot/lsm"
+: >"$mount_log"
+if landlock_rc; then fail "a kernel without Landlock is taken for one with it"; fi
+[[ ! -s $mount_log ]] || fail "securityfs is mounted although the LSM list is readable"
+unset -f mount
+
+# The wrapper and the XferCommand are wired to that decision: the wrapper to
+# the negative branch, the curl command only while pacman_sandbox is set.
+grep -Fq 'if ! pacman_landlock; then' "$ROOT/builder/build-iso.sh" || fail "the --disable-sandbox wrapper is not decided by pacman_landlock"
+grep -Fq 'if [[ -n $pacman_sandbox ]]; then' "$ROOT/builder/build-iso.sh" || fail "the curl XferCommand is not decided by pacman_sandbox"
+grep -Fq 'add_curl_xfer_command /etc/pacman.conf' "$ROOT/builder/build-iso.sh" || fail "the build container's pacman.conf gets no curl XferCommand"
+grep -Fq 'add_curl_xfer_command "$online_pacman_conf"' "$ROOT/builder/build-iso.sh" || fail "the aarch64 online configuration gets no curl XferCommand"
+
+# add_curl_xfer_command inserts the command into the [options] section
+eval "$xfer_fn"
+conf=$fixture/pacman.conf
+printf '[options]\nHoldPkg = pacman glibc\n\n[core]\nServer = https://example.invalid/\n' >"$conf"
+add_curl_xfer_command "$conf"
+[[ $(sed -n 2p "$conf") == 'XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' ]] \
+  || fail "add_curl_xfer_command did not put the XferCommand under [options]: $(head -3 "$conf")"
+[[ $(grep -c '^XferCommand' "$conf") == 1 ]] || fail "add_curl_xfer_command added the XferCommand more than once"
+
+# The sandbox decision and the injection are exercised together against fixture
+# paths: with Landlock pacman_sandbox stays set and both pacman configurations
+# get the curl XferCommand; without it (or when securityfs cannot be mounted)
+# the --disable-sandbox wrapper is installed and neither configuration changes.
+sandbox_block=$(sed -n '/^pacman_sandbox=1$/,/^fi$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $sandbox_block ]] || fail "the builder no longer derives pacman_sandbox from pacman_landlock"
+inject_block=$(sed -n '/^  if \[\[ -n \$pacman_sandbox \]\]; then$/,/^  fi$/p' "$ROOT/builder/build-iso.sh")
+[[ -n $inject_block ]] || fail "the builder no longer gates the curl XferCommand on pacman_sandbox"
+wrapper=$fixture/usr/local/bin/pacman
+mkdir -p "$(dirname "$wrapper")"
+builder_pacman_conf=$fixture/etc/pacman.conf
+mkdir -p "$(dirname "$builder_pacman_conf")"
+online_conf=$fixture/online-pacman.conf
+reset_sandbox_fixture() {
+  rm -f "$wrapper"
+  printf '[options]\nHoldPkg = pacman glibc\n' >"$builder_pacman_conf"
+  printf '[options]\nHoldPkg = pacman glibc\n' >"$online_conf"
+}
+sandbox_apply() {   # the builder's decision block + injection, on fixture paths
+  # sandbox_apply runs in an `||` list, where errexit is off: a failing eval
+  # must exit the subshell itself instead of being masked by the printf below.
+  (
+    eval "${landlock_fn//\/sys\/kernel\/security/$sysroot}" || exit 1
+    eval "${sandbox_block//\/usr\/local\/bin\/pacman/$wrapper}" || exit 1
+    online_pacman_conf=$online_conf
+    eval "${inject_block//\/etc\/pacman.conf/$builder_pacman_conf}" || exit 1
+    printf 'sandbox=[%s]\n' "${pacman_sandbox:-}"
+  )
+}
+
+# Landlock available: no wrapper, and both configurations download through curl
+reset_sandbox_fixture
+printf 'capability,landlock\n' >"$sysroot/lsm"
+out=$(sandbox_apply) || fail "the sandbox decision or the injection fails with Landlock: $out"
+[[ $out == *'sandbox=[1]'* ]] || fail "pacman_sandbox is not set with Landlock: $out"
+[[ ! -e $wrapper ]] || fail "a --disable-sandbox wrapper is installed although Landlock is available"
+for conf in "$builder_pacman_conf" "$online_conf"; do
+  [[ $(sed -n 2p "$conf") == 'XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' ]] \
+    || fail "no curl XferCommand under [options] in $conf: $(head -3 "$conf")"
+  [[ $(grep -c '^XferCommand' "$conf") == 1 ]] || fail "$conf got the XferCommand more than once"
+done
+
+# no Landlock: wrapper installed, neither configuration gets the curl XferCommand
+reset_sandbox_fixture
+printf 'lockdown,capability,yama\n' >"$sysroot/lsm"
+out=$(sandbox_apply) || fail "the sandbox decision fails without Landlock: $out"
+[[ $out == *'sandbox=[]'* ]] || fail "pacman_sandbox stays set without Landlock: $out"
+[[ -x $wrapper ]] || fail "no executable --disable-sandbox wrapper without Landlock"
+[[ $(cat "$wrapper") == $'#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox "$@"' ]] \
+  || fail "the wrapper does not disable pacman's sandbox: $(cat "$wrapper")"
+for conf in "$builder_pacman_conf" "$online_conf"; do
+  [[ $(grep -c '^XferCommand' "$conf") == 0 ]] || fail "$conf gets a curl XferCommand without the sandbox"
+done
+
+# unreadable LSM list and a failed securityfs mount: the same fallback
+reset_sandbox_fixture
+rm -f "$sysroot/lsm"
+mount() { echo mount >>"$mount_log"; return 1; }
+: >"$mount_log"
+out=$(sandbox_apply) || fail "the sandbox decision fails when securityfs cannot be mounted: $out"
+unset -f mount
+[[ $out == *'sandbox=[]'* ]] || fail "pacman_sandbox stays set when securityfs cannot be mounted: $out"
+[[ -x $wrapper ]] || fail "no --disable-sandbox wrapper when securityfs cannot be mounted"
+[[ $(grep -c '^XferCommand' "$builder_pacman_conf") == 0 && $(grep -c '^XferCommand' "$online_conf") == 0 ]] \
+  || fail "a curl XferCommand is configured when securityfs cannot be mounted"
+[[ $(grep -c . "$mount_log") == 1 ]] || fail "securityfs was not tried once when unreadable: $(cat "$mount_log")"
 grep -Fq 'repo-add -q "$bundle_index/platform.db.tar.gz"' "$ROOT/builder/build-iso.sh" || fail "bundle is not indexed as the [platform] repo"
 grep -Fq 'arch="${OMARCHY_ARCH:-x86_64}"' "$ROOT/configs/profiledef.sh" || fail "profiledef ignores OMARCHY_ARCH"
 # The live initramfs size gate looks where mkarchiso puts it for the build's
@@ -152,6 +286,8 @@ for cfg in grub.cfg loopback.cfg; do
         grep -Fq 'initrd /arch/boot/aarch64/initramfs-linux-omarchy-qcom.img' "$fixture/$platform-$cfg" \
           || fail "the aarch64 $cfg Snapdragon entry does not load its literal Qualcomm initramfs for Ventoy"
       fi
+      grep -Eq 'raytone-thor-linux|archlinux-thor|NVIDIA Jetson AGX Thor' "$fixture/$platform-$cfg" \
+        && fail "Thor kernel entries leaked into plain aarch64 $cfg"
     else
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" && fail "recovery entry leaked into the $platform $cfg"
       grep -Fq 'orion' "$fixture/$platform-$cfg" && fail "Orion boot logic leaked into the $platform $cfg"
@@ -203,6 +339,43 @@ for cfg in grub.cfg loopback.cfg; do
   grep -Fq 'omarchy-live.efi' "$fixture/cix-$cfg" && fail "Snapdragon UKI leaked into the --cix $cfg"
 done
 
+# The --thor image keeps the Thor kernel entries, shows the boot menu for a few
+# seconds and offers both the generic Install entry and a forced L4T entry.
+for cfg in grub.cfg loopback.cfg; do
+  src="$ROOT/configs/grub/$cfg"
+  cp "$src" "$fixture/thor-$cfg"
+  ( export OMARCHY_THOR=1; configure_grub_platform "$fixture/thor-$cfg" aarch64 )
+  sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
+    -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
+    -e 's|%INSTALL_DIR%|arch|g' -e 's|%ARCH%|aarch64|g' -e 's|%ARCHISO_UUID%|x|g' "$fixture/thor-$cfg"
+  grep -Eo '%[A-Z_]+%' "$fixture/thor-$cfg" && fail "$cfg (--thor) keeps an unfilled placeholder"
+  if command -v grub-script-check >/dev/null; then
+    grub-script-check "$fixture/thor-$cfg" || fail "$cfg (--thor) is not valid GRUB script"
+  fi
+  grep -Fq "regexp 'NVIDIA Jetson AGX Thor'" "$fixture/thor-$cfg" || fail "$cfg (--thor) does not match the measured Thor SMBIOS string"
+  grep -Fq "menuentry \"Install\" " "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the generic Install entry"
+  grep -Fq 'vmlinuz-linux-omarchy ' "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the generic linux-omarchy fallback"
+  grep -Fq "menuentry \"Install (Jetson AGX Thor L4T kernel)\"" "$fixture/thor-$cfg" \
+    || fail "$cfg (--thor) has no forced L4T kernel entry"
+  grep -Fq -- "--id 'archlinux-thor'" "$fixture/thor-$cfg" || fail "$cfg (--thor) forced entry has the wrong id"
+  grep -Fq 'vmlinuz-raytone-thor-linux ' "$fixture/thor-$cfg" || fail "$cfg (--thor) forced entry does not boot raytone-thor-linux"
+  grep -Fq 'initrd /arch/boot/aarch64/initramfs-raytone-thor-linux.img' "$fixture/thor-$cfg" \
+    || fail "$cfg (--thor) forced entry does not load the L4T initramfs"
+  grep -Fq -- "--id 'archlinux-console'" "$fixture/thor-$cfg" || fail "$cfg (--thor) lost the console entry"
+  grep -Fqx 'timeout=5' "$fixture/thor-$cfg" || fail "$cfg (--thor) does not show the boot menu for 5 s"
+  grep -Fqx 'timeout_style=menu' "$fixture/thor-$cfg" || fail "$cfg (--thor) keeps the boot menu hidden"
+  # Every Thor entry blacklists the PSEQ RTC: its driver registers rtc0 about
+  # 12 s into boot and sets the clock from the unset RTC (1970).
+  while IFS= read -r thor_line; do
+    [[ $thor_line == *'module_blacklist=nvvrs-pseq-rtc,nvvrs_pseq_rtc'* ]] \
+      || fail "$cfg (--thor) Thor kernel entry does not blacklist the PSEQ RTC"
+  done < <(grep -F 'vmlinuz-raytone-thor-linux ' "$fixture/thor-$cfg")
+done
+[[ -f "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" ]] \
+  || fail "the live root does not ship the PSEQ RTC blacklist"
+grep -qx 'blacklist nvvrs-pseq-rtc' "$ROOT/configs/airootfs/etc/modprobe.d/blacklist-nvvrs-pseq-rtc.conf" \
+  || fail "the live PSEQ RTC blacklist does not name nvvrs-pseq-rtc"
+
 # --- arm64 archiso patch still applies to the pinned submodule ---------------
 if have_archiso; then
   cp "$ROOT/archiso/archiso/mkarchiso" "$fixture/mkarchiso"
@@ -236,6 +409,37 @@ result=$(filter_aarch64_packages linux-omarchy-cix linux-omarchy linux-omarchy-h
 result=$(filter_aarch64_packages linux-omarchy linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support 2>/dev/null | paste -sd' ')
 [[ $result == "linux-omarchy-nvidia-open linux-omarchy-v4l2loopback microsoft-surface-laptop-8-support" ]] \
   || fail "plain aarch64 manifest filter dropped linux-omarchy packages: $result"
+
+# Jetson AGX Thor: a --thor image swaps linux-firmware for the splits without
+# linux-firmware-nvidia, while the NVIDIA platform lists keep naming it.
+expected_splits="linux-firmware-amd linux-firmware-amdgpu linux-firmware-atheros linux-firmware-broadcom linux-firmware-cirrus linux-firmware-intel linux-firmware-mediatek linux-firmware-other linux-firmware-radeon linux-firmware-realtek linux-firmware-ti linux-firmware-whence"
+splits_file=$(grep -Ev '^[[:space:]]*(#|$)' "$ROOT/builder/thor/linux-firmware-splits" | paste -sd' ')
+[[ $splits_file == "$expected_splits" ]] || fail "builder/thor/linux-firmware-splits changed: $splits_file"
+result=$(filter_aarch64_packages linux-omarchy linux-firmware 2>/dev/null | paste -sd' ')
+[[ $result == "linux-firmware" ]] || fail "plain aarch64 manifest filter changed linux-firmware: $result"
+result=$(OMARCHY_THOR=1 filter_aarch64_packages linux-omarchy linux-firmware linux-firmware-nvidia 2>/dev/null | paste -sd' ')
+[[ $result == "$expected_splits linux-firmware-nvidia" ]] || fail "Thor manifest filter produced: $result"
+result=$(filter_aarch64_packages raytone-thor-linux linux linux-headers linux-firmware linux-omarchy-nvidia-open 2>/dev/null | paste -sd' ')
+[[ $result == "raytone-thor-linux $expected_splits" ]] || fail "Thor kernel manifest filter produced: $result"
+grep -Fq -- "install -Dm0644 /builder/thor/linux-firmware-splits" "$ROOT/builder/build-iso.sh" \
+  || fail "the --thor build does not stage the linux-firmware splits marker"
+grep -Fq 'FIRMWARE_SPLITS_FILE = Path("/usr/share/omarchy-iso/linux-firmware-splits")' \
+  "$ROOT/configs/airootfs/usr/share/omarchy-iso/orchestrator/archinstall_adapter.py" \
+  || fail "the installer does not read the linux-firmware splits marker"
+
+# --thor stores the live root and the Try layer as xz squashfs (the L4T kernel
+# has SQUASHFS_XZ and no SQUASHFS_ZSTD); every other image keeps zstd.
+image_opts_block=$(sed -n '/^airootfs_zstd_level=19$/,/^fi$/p' "$ROOT/configs/profiledef.sh")
+[[ -n $image_opts_block ]] || fail "profiledef has no airootfs image options block"
+thor_image_opts=$(OMARCHY_THOR=1 OMARCHY_FAST_COMPRESSION=0; eval "$image_opts_block"; printf '%s' "${airootfs_image_tool_options[*]}")
+[[ $thor_image_opts == "-comp xz -b 1M"* ]] || fail "the --thor live root is not xz squashfs: $thor_image_opts"
+[[ $thor_image_opts == *zstd* ]] && fail "the --thor live root still mentions zstd: $thor_image_opts"
+plain_image_opts=$(OMARCHY_FAST_COMPRESSION=0; eval "$image_opts_block"; printf '%s' "${airootfs_image_tool_options[*]}")
+[[ $plain_image_opts == "-comp zstd -Xcompression-level 19"* ]] || fail "the plain live root changed compression: $plain_image_opts"
+grep -Fq 'mksquashfs "$work/sfs" "$output" -comp xz' "$ROOT/builder/build-root-image.sh" \
+  || fail "the --thor root image is not built as xz squashfs"
+grep -Fq 'try_sfs_comp_opts=(-comp xz)' "$ROOT/builder/build-try-layer.sh" \
+  || fail "the --thor Try layer is not built as xz squashfs"
 
 grep -Fq -- '-e "OMARCHY_RUNTIME_PACKAGE=${OMARCHY_RUNTIME_PACKAGE:-}"' "$ROOT/bin/omarchy-iso-make" \
   || fail "the Omarchy package pair cannot be overridden for a --local-source build"
@@ -343,6 +547,10 @@ make_refuses 'cannot be combined' --snapdragon --cix
 make_refuses 'Unknown option: --kernel' --arch aarch64 --edge --kernel linux-aarch64
 make_refuses 'only valid with --arch aarch64' --package-dir /tmp
 make_refuses 'Unknown option: --platform' --arch aarch64 --platform n1x --edge
+make_refuses '--thor builds an aarch64 image' --thor --arch x86_64
+make_refuses '--thor cannot be combined' --arch aarch64 --thor --cix
+make_refuses '--thor cannot be combined' --arch aarch64 --thor --snapdragon
+make_refuses '--local-source is not supported' --arch aarch64 --thor --local-source /nonexistent /nonexistent
 
 # The live UKI that carries the Snapdragon laptops' device trees, since their
 # firmware provides none. Only the Snapdragon image builds one, and only it
@@ -637,6 +845,76 @@ printf 'linux-omarchy-cix\n' >"$fixture/kernel-cix"
 (fw="$fixture/fw-cix" OMARCHY_ISO_KERNEL_FILE="$fixture/kernel-cix"; eval "$arm_fw_block")
 [[ -f "$fixture/fw-cix/arm/mali/arch12.8/mali_csffw.bin" && ! -e "$fixture/fw-cix/arm/other" ]] \
   || fail "--cix live firmware pruning did not preserve arm/mali while dropping other arm/ blobs"
+
+# A --thor live root carries raytone-thor-linux and its raytone-thor-firmware
+# (nvidia/tegra264/vic.bin): the firmware pruning keeps the Tegra firmware there
+# (marker /usr/share/omarchy-iso/linux-firmware-splits) and drops it on plain
+# images.
+fw_prune_block=$(sed -n '/^if \[\[ -d \$fw \]\]; then$/,/^fi$/p' "$ROOT/configs/airootfs/root/customize_airootfs.sh")
+[[ -n $fw_prune_block ]] || fail "could not find the firmware pruning block in customize_airootfs.sh"
+for variant in plain thor; do
+  fw="$fixture/fw-nv-$variant"
+  mkdir -p "$fw/nvidia/tegra264" "$fw/nvidia/gb100/gsp" "$fw/intel/iwlwifi"
+  : >"$fw/nvidia/tegra264/vic.bin"
+  : >"$fw/nvidia/gb100/gsp/gsp.bin"
+  : >"$fw/intel/iwlwifi/iwlwifi.bin"
+  marker="$fixture/splits-marker-$variant"
+  if [[ $variant == thor ]]; then : >"$marker"; fi
+  # shellcheck disable=SC2034 # fw is read by the pruning block run through eval
+  (fw="$fw"; eval "${fw_prune_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$marker}") >/dev/null
+  [[ ! -e "$fw/intel/iwlwifi" && -f "$fw/nvidia/gb100/gsp/gsp.bin" ]] \
+    || fail "firmware pruning ($variant) kept radio firmware or dropped GPU firmware"
+  if [[ $variant == thor ]]; then
+    [[ -f "$fw/nvidia/tegra264/vic.bin" ]] \
+      || fail "--thor live firmware pruning removed raytone-thor-firmware's Tegra firmware"
+  else
+    [[ ! -e "$fw/nvidia/tegra264" ]] || fail "plain live firmware pruning kept Tegra firmware"
+  fi
+done
+
+# The --thor live root cannot install linux-firmware-nvidia next to
+# raytone-thor-firmware (both own nvidia/tegra264/vic.bin), so build-iso.sh
+# stages the package in the live airootfs and customize_airootfs.sh unpacks its
+# NVIDIA firmware there, leaving the Tegra paths to raytone-thor-firmware.
+nvidia_fw_block=$(sed -n '/^if \[\[ -f \/usr\/share\/omarchy-iso\/linux-firmware-splits \]\]; then$/,/^fi$/p' "$ROOT/configs/airootfs/root/customize_airootfs.sh")
+[[ -n $nvidia_fw_block ]] || fail "could not find the --thor NVIDIA firmware unpacking block in customize_airootfs.sh"
+mkdir -p "$fixture/nv-stage" "$fixture/nv-root/usr/lib/firmware/nvidia/tegra264" \
+  "$fixture/nv-src/usr/lib/firmware/nvidia/tegra264" "$fixture/nv-src/usr/lib/firmware/nvidia/gb100/gsp"
+printf 'keep\n' >"$fixture/nv-root/usr/lib/firmware/nvidia/tegra264/vic.bin"
+: >"$fixture/nv-src/usr/lib/firmware/nvidia/tegra264/vic.bin"
+printf 'gsp\n' >"$fixture/nv-src/usr/lib/firmware/nvidia/gb100/gsp/gsp.bin"
+nv_pkg="$fixture/nv-stage/linux-firmware-nvidia-20261124-1-any.pkg.tar.xz"
+tar -cJf "$nv_pkg" -C "$fixture/nv-src" usr/lib/firmware/nvidia
+: >"$fixture/nv-marker"
+nv_block=${nvidia_fw_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$fixture/nv-marker}
+nv_block=${nv_block//\/usr\/share\/omarchy-iso\/linux-firmware-nvidia-/$fixture\/nv-stage\/linux-firmware-nvidia-}
+nv_block=${nv_block//-C \//-C $fixture/nv-root}
+(eval "$nv_block") || fail "the --thor NVIDIA firmware unpacking failed"
+[[ -f "$fixture/nv-root/usr/lib/firmware/nvidia/gb100/gsp/gsp.bin" ]] \
+  || fail "the --thor live root got no nouveau NVIDIA firmware from the staged package"
+[[ $(cat "$fixture/nv-root/usr/lib/firmware/nvidia/tegra264/vic.bin") == keep ]] \
+  || fail "the --thor NVIDIA firmware unpacking overwrote raytone-thor-firmware's Tegra firmware"
+[[ ! -e $nv_pkg ]] || fail "the staged linux-firmware-nvidia package was not removed from the live root"
+mkdir -p "$fixture/nv-empty-stage"
+nv_empty=${nvidia_fw_block//\/usr\/share\/omarchy-iso\/linux-firmware-splits/$fixture/nv-marker}
+nv_empty=${nv_empty//\/usr\/share\/omarchy-iso\/linux-firmware-nvidia-/$fixture\/nv-empty-stage\/linux-firmware-nvidia-}
+nv_empty=${nv_empty//-C \//-C $fixture/nv-root}
+if (eval "$nv_empty") >/dev/null 2>&1; then
+  fail "the --thor NVIDIA firmware unpacking did not fail when no package was staged"
+fi
+
+# build-iso.sh stages the package into the live airootfs after the offline
+# mirror is downloaded and before mkarchiso runs, so both the overlap and the
+# plain mkarchiso path carry it.
+stage_line=$(grep -n '^  install -Dm0644 "\$nvidia_firmware_pkg" "\$build_cache_dir/airootfs/usr/share/omarchy-iso/' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+[[ -n $stage_line ]] || fail "build-iso.sh does not stage linux-firmware-nvidia into the live airootfs"
+overlap_line=$(grep -n '^if (( overlap_mkarchiso )); then$' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+download_line=$(grep -n '^if ! download_offline_packages -Sw; then$' "$ROOT/builder/build-iso.sh" | head -1 | cut -d: -f1)
+[[ -n $overlap_line && -n $download_line ]] || fail "build-iso.sh no longer downloads the offline mirror or runs mkarchiso through overlap_mkarchiso"
+(( download_line < stage_line && stage_line < overlap_line )) \
+  || fail "the linux-firmware-nvidia staging ($stage_line) is not between the offline mirror download ($download_line) and mkarchiso ($overlap_line)"
+grep -Fq 'if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then' <(sed -n "$((stage_line - 8)),$((stage_line))p" "$ROOT/builder/build-iso.sh") \
+  || fail "the linux-firmware-nvidia staging is not limited to --thor aarch64 builds"
 mkdir -p "$fixture/buildroot"
 if [[ -f /usr/lib/initcpio/init_functions ]]; then
   cp /usr/lib/initcpio/init_functions "$fixture/buildroot/init_functions"

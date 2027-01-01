@@ -31,7 +31,7 @@ else
   OMARCHY_KERNEL="${OMARCHY_KERNEL:-linux-omarchy}"
 fi
 # profiledef.sh reads these in the mkarchiso environment.
-export OMARCHY_ARCH OMARCHY_KERNEL OMARCHY_OEM_INSTALL OMARCHY_PRESET OMARCHY_FAST_COMPRESSION
+export OMARCHY_ARCH OMARCHY_KERNEL OMARCHY_OEM_INSTALL OMARCHY_PRESET OMARCHY_FAST_COMPRESSION OMARCHY_THOR
 
 # A step that fails must fail the build wherever it runs: errexit misses it in
 # an `if`, behind `||`, and in a hardware layer the build can do without. What
@@ -176,12 +176,34 @@ done
 # There, every pacman in this container (pacstrap's too) runs with
 # --disable-sandbox, which pacman provides for exactly this. A wrapper rather
 # than DisableSandbox in a config: pacman-offline.conf ships on the ISO.
-if ! grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then
+# The LSM list is only served by securityfs, which a container leaves
+# unmounted: /sys/kernel/security is empty there even when the kernel has
+# Landlock, and every pacman would be wrapped for nothing. The build container
+# is privileged, so mount securityfs when the list is missing before asking.
+pacman_landlock() {
+  local lsm=/sys/kernel/security/lsm
+  if [[ ! -r $lsm ]] && command -v mount >/dev/null 2>&1; then
+    mount -t securityfs securityfs "${lsm%/lsm}" 2>/dev/null || true
+  fi
+  grep -qw landlock "$lsm" 2>/dev/null
+}
+# pacman_sandbox is set while pacman keeps its Landlock sandbox: without it
+# pacman runs a configured XferCommand unprivileged, and curl then cannot
+# write its output (the sync directory), so add_curl_xfer_command is only
+# used with the sandbox.
+pacman_sandbox=1
+if ! pacman_landlock; then
+  pacman_sandbox=
   echo "No Landlock in this kernel: pacman runs with --disable-sandbox in this container"
   printf '#!/bin/sh\nexec /usr/bin/pacman --disable-sandbox "$@"\n' >/usr/local/bin/pacman
   chmod +x /usr/local/bin/pacman
   hash -r
 fi
+# The aarch64 build host's mirror link can stall mid-download, where pacman's
+# own downloader fails the transfer; curl retries and resumes the same file.
+add_curl_xfer_command() {
+  sed -i '/^\[options\]/a XferCommand = /usr/bin/curl --connect-timeout 30 --speed-limit 1000 --speed-time 120 --retry 8 --retry-delay 2 --retry-all-errors -L -C - -f -o %o %u' "$1"
+}
 
 # Packages installed into the Arch container used to build the ISO.
 pacman-key --init
@@ -238,6 +260,12 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # packages come from the same place the ISO's do: Omarchy's mirror of them.
   channel_core_server "$online_pacman_conf" >/etc/pacman.d/mirrorlist || exit 1
   sed -i -E 's/^#?ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 16/' /etc/pacman.conf
+  # The container's own tool install syncs from the same Omarchy mirrors as the
+  # ISO's packages: both download through curl when the sandbox can run it.
+  if [[ -n $pacman_sandbox ]]; then
+    add_curl_xfer_command /etc/pacman.conf
+    add_curl_xfer_command "$online_pacman_conf"
+  fi
   pacman --noconfirm -Sy --needed archlinuxarm-keyring
   pacman-key --populate archlinuxarm
   # Arch Linux ARM does not publish archiso. Install its runtime dependencies
@@ -461,6 +489,11 @@ fi
 # The live kernel's archiso initramfs. x86_64 also keeps linux-t2's, which
 # GRUB boots on a Mac (configs/grub/grub.cfg).
 cp "/builder/${OMARCHY_KERNEL}.preset" "$build_cache_dir/airootfs/etc/mkinitcpio.d/${OMARCHY_KERNEL}.preset"
+if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
+  # Jetson AGX Thor: the unified image also boots raytone-thor-linux (Jetson AGX
+  # Thor) live; its archiso initramfs has a preset and config of its own.
+  cp /builder/raytone-thor-linux.preset "$build_cache_dir/airootfs/etc/mkinitcpio.d/raytone-thor-linux.preset"
+fi
 
 # Architecture overlay on the shared profile: live kernel, initramfs hooks,
 # GRUB entries.
@@ -476,7 +509,14 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   rm -f "$build_cache_dir/airootfs/etc/mkinitcpio.d/linux.preset" "$build_cache_dir/airootfs/etc/mkinitcpio.d/linux-t2.preset"
   # Drops the x86-only microcode/memdisk hooks and adds the Tegra/MediaTek
   # I2C-HID keyboard modules.
+  thor_archiso_conf="$build_cache_dir/airootfs/etc/mkinitcpio.conf.d/archiso-thor.conf"
+  if [[ -n ${OMARCHY_THOR:-} ]]; then
+    cp "$build_cache_dir/airootfs/etc/mkinitcpio.conf.d/archiso.conf" "$thor_archiso_conf"
+  fi
   configure_archiso_aarch64_mkinitcpio "$build_cache_dir/airootfs/etc/mkinitcpio.conf.d/archiso.conf" "$OMARCHY_CIX"
+  if [[ -n ${OMARCHY_THOR:-} ]]; then
+    configure_archiso_aarch64_mkinitcpio "$thor_archiso_conf" "" thor
+  fi
   # The initramfs waits for the live medium only on x86_64 (configs/airootfs/
   # etc/initcpio/hooks/udev); the aarch64 boards keep the full settle, which
   # the Qualcomm firmware staging before media discovery was proven with.
@@ -621,6 +661,14 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # Plymouth stays out of the live initramfs (archiso-aarch64-mkinitcpio.sh);
   # openssh and pciutils serve the recovery entry and remote debugging.
   arch_packages=("$OMARCHY_KERNEL" archlinuxarm-keyring b3sum git gum jq openssl openssh pciutils plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted python kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
+  # Jetson AGX Thor: the unified image boots linux-omarchy on the DGX Spark /
+  # RTX Spark and raytone-thor-linux (the port's L4T kernel) on the Jetson AGX
+  # Thor. Its firmware comes as a dependency, and raytone-thor-core carries the
+  # L4T userspace that loads the display modules (nv-load-display-modules.service,
+  # enabled below) so the installer TUI comes up on Thor's display.
+  if [[ -n ${OMARCHY_THOR:-} ]]; then
+    arch_packages+=(raytone-thor-linux raytone-thor-core)
+  fi
   # For the Snapdragon laptops: ukify builds the live UKI on systemd-stub-omarchy's
   # stub, whose header holds every device tree, its initramfs takes the ADSP
   # firmware from linux-firmware-qcom, and the installer saves a laptop's signed
@@ -646,6 +694,14 @@ printf '%s\n' "${arch_packages[@]}" >> "$live_packages_file"
 #
 # Anchored so linux-omarchy, linux-t2 and linux-firmware are untouched.
 sed -i -E '/^(linux|broadcom-wl)$/d' "$live_packages_file"
+# Jetson AGX Thor: raytone-thor-firmware ships nvidia/tegra264/vic.bin, the same
+# path linux-firmware-nvidia (20261124+) carries. The Thor live root takes the
+# linux-firmware splits without the nvidia one instead of the meta package.
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  mapfile -t _thor_live < <(grep -vx -e linux-firmware -e linux-firmware-nvidia "$live_packages_file")
+  mapfile -t _thor_firmware_splits < <(grep -Ev '^[[:space:]]*(#|$)' /builder/thor/linux-firmware-splits)
+  printf '%s\n' "${_thor_live[@]}" "${_thor_firmware_splits[@]}" | awk '!seen[$0]++' > "$live_packages_file"
+fi
 
 # Seed /tmp/offlinedb/sync from the databases just synced above for
 # omarchy-keyring (same $online_pacman_conf), falling back to pacman -Sy if any
@@ -747,6 +803,48 @@ else
   mise_work=/tmp/omarchy-pkglists/usr/share/omarchy/install/user/mise-work.sh
 fi
 
+# Jetson AGX Thor: inject the Jetson Thor platform list and a detector that
+# classifies Tegra264 boards ahead of the upstream one (see builder/thor/).
+if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
+  install -Dm0644 /builder/thor/omarchy-aarch64-thor.packages \
+    /tmp/omarchy-pkglists/usr/share/omarchy/install/omarchy-aarch64-thor.packages
+  # The installer's base delta reads this list to stand the splits in for the
+  # linux-firmware meta package; plain images keep their original behaviour.
+  install -Dm0644 /builder/thor/linux-firmware-splits \
+    "$build_cache_dir/airootfs/usr/share/omarchy-iso/linux-firmware-splits"
+  thor_detector=/tmp/omarchy-pkglists/usr/bin/omarchy-hw-platform
+  mv "$thor_detector" "$thor_detector-upstream"
+  install -m 0644 /builder/thor/omarchy-hw-platform "$thor_detector"
+
+  # The Thor live console needs the L4T display driver (nvidia-drm/nvidia-modeset
+  # over nv_platform) loaded before getty@tty1 draws the installer TUI.
+  install -d "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants"
+  ln -sf /usr/lib/systemd/system/nv-load-display-modules.service \
+    "$build_cache_dir/airootfs/etc/systemd/system/multi-user.target.wants/nv-load-display-modules.service"
+  # Start the L4T display stack before getty@tty1: kmscon must open the
+  # nvidia-drm card, not the firmware framebuffer that nvidia-drm replaces.
+  install -Dm0644 /builder/thor/nv-load-display-modules-before-getty.conf \
+    "$build_cache_dir/airootfs/etc/systemd/system/nv-load-display-modules.service.d/10-before-getty.conf"
+  # Jetson AGX Thor: make mkinitcpio hooks for modules the L4T kernel lacks
+  # optional, before any kernel package's mkinitcpio alpm hook runs.
+  install -Dm0755 /builder/thor/fix-initcpio-l4t-modules.sh \
+    "$build_cache_dir/airootfs/usr/share/raytone-thor/fix-initcpio-l4t-modules.sh"
+  install -Dm0644 /builder/thor/89-raytone-thor-initcpio-modules.hook \
+    "$build_cache_dir/airootfs/usr/share/libalpm/hooks/89-raytone-thor-initcpio-modules.hook"
+
+  # The shared root and live lists take the linux-firmware splits without the
+  # nvidia one (raytone-thor-firmware owns usr/lib/firmware/nvidia/tegra264/vic.bin),
+  # so the two NVIDIA boards ask for linux-firmware-nvidia on their own lists;
+  # the installer's base delta adds it back on every other non-Thor target.
+  thor_install_dir=/tmp/omarchy-pkglists/usr/share/omarchy/install
+  for gpu_board_list in "$thor_install_dir/omarchy-aarch64-n1x.packages" \
+                       "$thor_install_dir/omarchy-aarch64-gb10.packages"; do
+    [[ -f $gpu_board_list ]] || continue
+    grep -qx 'linux-firmware-nvidia' "$gpu_board_list" ||
+      printf '%s\n' linux-firmware-nvidia >> "$gpu_board_list"
+  done
+fi
+
 # One aarch64 image serves every board, so the runtime it installs has to tell
 # them apart and carry each one's setup and packages. Refuse a runtime from
 # before the platform detector, the Snapdragon setup or a platform's package
@@ -830,6 +928,10 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # The runtime's own detector, which stands alone wherever a copy of it is
   # shipped, and the default set of each platform it can name.
   install -Dm0644 "$hw_platform" "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-hw-platform"
+  if [[ -n ${OMARCHY_THOR:-} ]]; then
+    install -Dm0755 /tmp/omarchy-pkglists/usr/bin/omarchy-hw-platform-upstream \
+      "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-hw-platform-core"
+  fi
   if [[ -f $pkglist_dir/omarchy-other-aarch64.packages ]]; then
     cp "$pkglist_dir/omarchy-other-aarch64.packages" "$build_cache_dir/airootfs/usr/share/omarchy-iso/omarchy-other-aarch64.packages"
     shipped_lists+=(omarchy-other-aarch64.packages)
@@ -847,7 +949,13 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   for shipped_list in "${shipped_lists[@]}"; do
     shipped_path="$build_cache_dir/airootfs/usr/share/omarchy-iso/$shipped_list"
     mapfile -t shipped_packages < <(grep -hv '^#\|^$' "$shipped_path")
-    filter_aarch64_packages "$OMARCHY_KERNEL" "${shipped_packages[@]}" > "$shipped_path"
+    # Jetson AGX Thor: the Thor platform's own set is filtered for its L4T
+    # kernel; the other platforms keep the base kernel's view.
+    shipped_kernel=$OMARCHY_KERNEL
+    if [[ $shipped_list == *aarch64-thor.packages ]]; then
+      shipped_kernel=raytone-thor-linux
+    fi
+    filter_aarch64_packages "$shipped_kernel" "${shipped_packages[@]}" > "$shipped_path"
   done
   # archinstall's list is only read at build time; keep a filtered copy for the
   # resolution below.
@@ -1023,10 +1131,11 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
       done
     )
   fi
-  all_packages+=("$OMARCHY_KERNEL" "$OMARCHY_KERNEL-headers" "${platform_packages[@]}" archlinuxarm-keyring limine limine-mkinitcpio-hook limine-snapper-sync snapper pciutils)
+  kernel_header_names=("$OMARCHY_KERNEL-headers")
+  all_packages+=("$OMARCHY_KERNEL" "${kernel_header_names[@]}" "${platform_packages[@]}" archlinuxarm-keyring limine limine-mkinitcpio-hook limine-snapper-sync snapper pciutils)
   mapfile -t all_packages < <(printf '%s\n' "${all_packages[@]}" | sort -u)
   # An aarch64 install asks for the same ones.
-  target_packages+=("$OMARCHY_KERNEL" "$OMARCHY_KERNEL-headers" "${platform_packages[@]}" archlinuxarm-keyring limine limine-mkinitcpio-hook limine-snapper-sync snapper)
+  target_packages+=("$OMARCHY_KERNEL" "${kernel_header_names[@]}" "${platform_packages[@]}" archlinuxarm-keyring limine limine-mkinitcpio-hook limine-snapper-sync snapper)
   mapfile -t target_packages < <(printf '%s\n' "${target_packages[@]}" | sort -u)
 fi
 
@@ -1168,6 +1277,27 @@ if ! download_offline_packages -Sw; then
   download_offline_packages -Syw
 fi
 
+# Jetson AGX Thor: the Thor bundle's raytone-thor-graphics provides egl-gbm and
+# conflicts with nvidia-utils. With both in the main transaction pacman
+# satisfies the nvidia-utils dependency on egl-gbm through the Thor provider
+# and never pulls the real package, so an NVIDIA board (DGX Spark, RTX Spark)
+# could not install its driver stack from the offline mirror. Fetch the real
+# egl-gbm in a transaction of its own and keep it beside them in the mirror.
+thor_extra_package_files=()
+if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
+  if ! pacman --config "$online_pacman_conf" --noconfirm -Sw egl-gbm \
+      --cachedir "$offline_mirror_dir/" --dbpath /tmp/offlinedb --needed; then
+    echo "ERROR: Jetson AGX Thor: could not download egl-gbm for the NVIDIA boards" >&2
+    exit 1
+  fi
+  thor_extra_package_files=("$(pacman --config "$online_pacman_conf" --dbpath /tmp/offlinedb \
+    -Sddp --print-format '%f' egl-gbm)")
+  if [[ -z ${thor_extra_package_files[0]} || ! -f $offline_mirror_dir/${thor_extra_package_files[0]} ]]; then
+    echo "ERROR: Jetson AGX Thor: egl-gbm package file missing from the offline mirror" >&2
+    exit 1
+  fi
+fi
+
 # mkarchiso expects the mirror at /var/cache/omarchy/mirror/offline inside the
 # container (the airootfs path), and the root image is pacstrapped through the
 # same path; symlink rather than duplicate.
@@ -1201,6 +1331,10 @@ if ! resolved_package_files="$(
   exit 1
 fi
 mapfile -t required_package_files <<< "$resolved_package_files"
+if (( ${#thor_extra_package_files[@]} )); then
+  mapfile -t -O "${#required_package_files[@]}" required_package_files \
+    < <(printf '%s\n' "${thor_extra_package_files[@]}")
+fi
 
 # Fresh UEFI installs boot systemd-boot: the offline mirror ships
 # omarchy-boot-systemd, and the installer swaps Limine's stack for it (BIOS,
@@ -1345,7 +1479,13 @@ image_package_list() {
     if (( ${bake_systemd_boot:-0} )); then
       printf '%s\n' omarchy-boot-systemd
     fi
-  } | if (( ${bake_systemd_boot:-0} )); then
+  } | if [[ -n ${OMARCHY_THOR:-} ]]; then
+    # Jetson AGX Thor: raytone-thor-firmware ships usr/lib/firmware/nvidia/tegra264/vic.bin,
+    # the same path linux-firmware-nvidia (20261124+) carries: the Thor root
+    # image takes the other linux-firmware splits and not the nvidia one.
+    grep -Fxv -e linux-firmware -e linux-firmware-nvidia || true
+    grep -Ev '^[[:space:]]*(#|$)' /builder/thor/linux-firmware-splits
+  elif (( ${bake_systemd_boot:-0} )); then
     grep -Fxv -e limine -e limine-mkinitcpio-hook -e limine-snapper-sync -e omarchy-boot || true
   else
     cat
@@ -1430,6 +1570,11 @@ if ! installable_files="$(
 )"; then
   echo "ERROR: could not resolve the packages an install can ask for" >&2
   exit 1
+fi
+# Jetson AGX Thor: the NVIDIA boards' egl-gbm must ship even though the Thor
+# provider already satisfies that dependency name in the combined target list.
+if (( ${#thor_extra_package_files[@]} )); then
+  installable_files+=$'\n'"${thor_extra_package_files[0]}"
 fi
 # The boot swap package is never in the image, and what it adds to it ships.
 if [[ -n $boot_swap_package ]]; then
@@ -1575,7 +1720,7 @@ run_root_image_build() {
     OMARCHY_TRY_LAYER="$try_layer" OMARCHY_TRY_CHANNEL="$OMARCHY_MIRROR" \
     OMARCHY_TRY_NODE_DIR="$build_cache_dir/airootfs/opt/packages" \
     OMARCHY_RENAMED_PACKAGES="$renamed_list" OMARCHY_UNRESOLVED_PACKAGES="$unresolved_list" \
-    OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}" OMARCHY_CIX="${OMARCHY_CIX:-}" \
+    OMARCHY_SNAPDRAGON="${OMARCHY_SNAPDRAGON:-}" OMARCHY_CIX="${OMARCHY_CIX:-}" OMARCHY_THOR="${OMARCHY_THOR:-}" \
     OMARCHY_HARDWARE_LAYERS="$build_cache_dir/airootfs/usr/share/omarchy-iso/hardware-layers" \
     bash /builder/build-root-image.sh "$image_pacman_conf" "$root_image" "${image_packages[@]}"
   echo "[timing] root image end $(date +%s)"
@@ -1828,6 +1973,21 @@ if grep -Fq '_run_once _prepare_airootfs_image' "$mkarchiso_path" &&
    grep -Fq '_run_once _build_iso_image' "$mkarchiso_path" &&
    grep -Fq '_run_once "_build_buildmode_${buildmode}"' "$mkarchiso_path"; then
   overlap_mkarchiso=1
+fi
+
+# Jetson AGX Thor: the live root cannot install linux-firmware-nvidia next to
+# raytone-thor-firmware (both own usr/lib/firmware/nvidia/tegra264/vic.bin),
+# so stage the package file in the live airootfs for customize_airootfs.sh,
+# which unpacks its NVIDIA firmware (nouveau's GSP files for GB10 / RTX Spark)
+# there before the live root is squashed. Staged here, before mkarchiso runs,
+# so both the overlap and the plain path carry it.
+if [[ -n ${OMARCHY_THOR:-} && $OMARCHY_ARCH == aarch64 ]]; then
+  nvidia_firmware_pkg=$(find "$offline_mirror_dir" -maxdepth 1 -name 'linux-firmware-nvidia-[0-9]*.pkg.tar.*' ! -name '*.sig' | head -1)
+  if [[ -z $nvidia_firmware_pkg ]]; then
+    echo "ERROR: --thor build: linux-firmware-nvidia is missing from the offline mirror" >&2
+    exit 1
+  fi
+  install -Dm0644 "$nvidia_firmware_pkg" "$build_cache_dir/airootfs/usr/share/omarchy-iso/${nvidia_firmware_pkg##*/}"
 fi
 
 # Build the ISO into a fresh staging directory on /out/ (same filesystem, so

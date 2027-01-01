@@ -186,6 +186,56 @@ class VerifyRootImageTest(unittest.TestCase):
         self.assertLess(helper_started[0], 1)
         self.assertLess(finished, 2)
 
+    def test_blocked_progress_sampling_does_not_hold_back_the_verdict(self):
+        # The progress thread reads the mirror's sums and file sizes; on a
+        # medium that stopped answering that read can block. The helper's
+        # failed verdict must still reach the caller within the join timeout,
+        # and a sample that returns after the verdict publishes nothing.
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = (Path(tmp) / "omarchy-root.sfs").resolve()
+            stream.write_bytes(b"\0" * 4096)
+            sampling = threading.Event()
+            release = threading.Event()
+            made = []
+            real_thread = threading.Thread
+
+            class RecordingThread(real_thread):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    made.append(self)
+
+            def stalled_mirror_files():
+                sampling.set()
+                release.wait(10)
+                return []
+
+            helper_saw_sampling = []
+
+            def stalled_helper(cmd, **kwargs):
+                # Let the progress thread reach the blocked sample first.
+                helper_saw_sampling.append(sampling.wait(timeout=2))
+                return CompletedProcess(cmd, 1, stdout="", stderr="install medium stopped responding")
+
+            began = time.monotonic()
+            with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                 mock.patch.object(phases_impl, "_mirror_files", side_effect=stalled_mirror_files), \
+                 mock.patch.object(phases_impl, "PROGRESS_JOIN_TIMEOUT", 0.2), \
+                 mock.patch.object(phases_impl, "_write_phase_progress") as progress_written, \
+                 mock.patch.object(phases_impl.subprocess, "run", side_effect=stalled_helper), \
+                 mock.patch.object(threading, "Thread", RecordingThread):
+                with self.assertRaisesRegex(RuntimeError, "stopped responding"):
+                    phases_impl.verify_install_medium(self.ctx)
+                finished = time.monotonic() - began
+                release.set()
+                for thread in made:
+                    thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+        self.assertEqual(helper_saw_sampling, [True])
+        self.assertLess(finished, 2)
+        progress_written.assert_not_called()
+
     def test_missing_helper_fails_the_install(self):
         with mock.patch.object(phases_impl.subprocess, "run",
                                side_effect=FileNotFoundError("no helper")):
@@ -356,6 +406,72 @@ class PublishVerifyProgressTest(unittest.TestCase):
                 phases_impl._publish_verify_progress(None, done3)
             show.assert_not_called()
 
+    def test_a_sample_returning_after_the_verdict_publishes_nothing(self):
+        # On a medium that stopped answering the sample read itself can block
+        # (_mirror_bytes_hashed / _hasher_read_pos). When it returns after the
+        # helper's verdict, the thread must not write progress and must exit.
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = (Path(tmp) / "omarchy-root.sfs").resolve()
+            stream.write_bytes(b"\0" * 4096)
+            pkg = (Path(tmp) / "a.pkg.tar.zst").resolve()
+            pkg.write_bytes(b"\1" * 1024)
+            for branch in ("mirror", "image"):
+                with self.subTest(branch=branch):
+                    entered = threading.Event()
+                    release = threading.Event()
+                    done = threading.Event()
+
+                    def sample(*_args, _entered=entered, _release=release, **_kwargs):
+                        _entered.set()
+                        _release.wait(10)
+                        return 512
+
+                    sampler = "_mirror_bytes_hashed" if branch == "mirror" else "_hasher_read_pos"
+                    with mock.patch.object(phases_impl, "ROOT_IMAGE", stream), \
+                         mock.patch.object(phases_impl, "_mirror_files",
+                                           return_value=[(pkg, 1024)] if branch == "mirror" else []), \
+                         mock.patch.object(phases_impl, "_verify_unit_property", return_value="activating"), \
+                         mock.patch.object(phases_impl, sampler, side_effect=sample), \
+                         mock.patch.object(phases_impl, "_write_phase_progress") as write:
+                        thread = threading.Thread(
+                            target=phases_impl._publish_verify_progress, args=(None, done), daemon=True,
+                        )
+                        thread.start()
+                        self.assertTrue(entered.wait(timeout=2))
+                        done.set()
+                        release.set()
+                        thread.join(timeout=2)
+                        self.assertFalse(thread.is_alive())
+                        write.assert_not_called()
+
+    def test_a_stat_returning_after_the_verdict_stops_before_the_mirror(self):
+        import threading
+
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        class BlockingStream:
+            def stat(self):
+                entered.set()
+                release.wait(10)
+                return types.SimpleNamespace(st_size=4096)
+
+        with mock.patch.object(phases_impl, "ROOT_IMAGE", BlockingStream()), \
+             mock.patch.object(phases_impl, "_mirror_files") as mirror_files:
+            thread = threading.Thread(
+                target=phases_impl._publish_verify_progress, args=(None, done), daemon=True,
+            )
+            thread.start()
+            self.assertTrue(entered.wait(timeout=2))
+            done.set()
+            release.set()
+            thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+        mirror_files.assert_not_called()
+
 
 class PrepareInstallTargetTest(unittest.TestCase):
     """prepare_install_target wires the checks together per install mode."""
@@ -373,6 +489,11 @@ class PrepareInstallTargetTest(unittest.TestCase):
             phases_impl, "_root_image_target_mounts",
             side_effect=lambda *a: self.calls.append("_root_image_target_mounts") or ([], "/dev/vda2"),
         )
+        patch.start()
+        self.addCleanup(patch.stop)
+        # The Thor package preflight reads the live detector and offline mirror;
+        # test_thor_finalizer covers it, here it stays out of self.calls.
+        patch = mock.patch.object(phases_impl, "verify_thor_target_packages")
         patch.start()
         self.addCleanup(patch.stop)
 

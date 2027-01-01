@@ -641,6 +641,11 @@ fi
 
 try_zstd_level=19
 [[ ${OMARCHY_FAST_COMPRESSION:-} == 1 ]] && try_zstd_level=1
+# Jetson AGX Thor: the L4T kernel mounts xz squashfs, not zstd.
+try_sfs_comp_opts=(-comp zstd -Xcompression-level "$try_zstd_level")
+if [[ -n ${OMARCHY_THOR:-} ]]; then
+  try_sfs_comp_opts=(-comp xz)
+fi
 # Cap mksquashfs threads and cache when Try and its driver layers compress
 # concurrently with the root image copy so 32 GiB CI runners stay below their
 # RAM ceiling while still exceeding mksquashfs -b 1M minimum memory (~32M/proc).
@@ -663,7 +668,7 @@ try_mksquashfs_opts=(-processors "$try_mksquashfs_procs" -mem "$try_mksquashfs_m
 # XFS SGI ACL xattrs, and SELinux labels while keeping trusted.overlay.opaque
 # and capability xattrs.
 try_mksquashfs_opts+=(-xattrs-exclude '^(trusted\.overlay\.(origin|uuid|impure)$|system\.posix_acl_|trusted\.SGI_ACL_|security\.selinux$)')
-mksquashfs "$upper" "$output" -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet &
+mksquashfs "$upper" "$output" "${try_sfs_comp_opts[@]}" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet &
 try_sfs_pid=$!
 try_bg_pids+=("$try_sfs_pid")
 
@@ -735,7 +740,7 @@ driver_layer() { # name, script, lspci line, PCI vendor, device, class
   mapfile -t packages <"$dir/packages"
   rm -f "$dir/upper/var/cache/ldconfig/aux-cache" "$dir/upper/var/log/pacman.log"
   mksquashfs "$dir/upper" "$(dirname "$output")/omarchy-try-$name.sfs" \
-    -comp zstd -Xcompression-level "$try_zstd_level" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet
+    "${try_sfs_comp_opts[@]}" -b 1M "${try_mksquashfs_opts[@]}" -noappend -quiet
   echo "Try $name layer: $(du -h "$(dirname "$output")/omarchy-try-$name.sfs" | cut -f1) (${packages[*]})"
   rm -rf "$dir"
 }

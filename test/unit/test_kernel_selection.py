@@ -95,7 +95,7 @@ class KernelSelectionTest(unittest.TestCase):
         # run, straight after the base delta; and a failure there must still
         # restore the pacman hooks and release the package cache.
         in_image = {"linux-omarchy-headers"}
-        for kernels in (["linux-omarchy"], ["linux-t2"], ["linux-omarchy", "linux-lts"]):
+        for kernels in (["linux-omarchy"], ["linux-t2"], ["linux-omarchy", "linux-lts"], ["raytone-thor-linux"]):
             for fail_headers in (False, True):
                 with self.subTest(kernels=kernels, fail_headers=fail_headers), ExitStack() as stack:
                     events = []
@@ -143,7 +143,8 @@ class KernelSelectionTest(unittest.TestCase):
                     opened = stack.enter_context(mock.patch.object(phases_impl.arch, "open_installer", create=True))
                     opened.return_value.__enter__.return_value = installer
 
-                    missing = [f"{kernel}-headers" for kernel in kernels if f"{kernel}-headers" not in in_image]
+                    missing = [f"{kernel}-headers" for kernel in kernels
+                               if kernel not in phases_impl._KERNELS_WITHOUT_HEADERS and f"{kernel}-headers" not in in_image]
                     if fail_headers and missing:
                         with self.assertRaisesRegex(RuntimeError, "header install failed"):
                             phases_impl.arch_install_system(ctx)
@@ -152,6 +153,29 @@ class KernelSelectionTest(unittest.TestCase):
                     self.assertEqual(events, ["base"] + ([missing] if missing else []))
                     unmask.assert_called_once_with(ctx)
                     unmount.assert_called_once_with(ctx)
+
+    def test_thor_kernel_has_no_headers_package(self):
+        for kernel, accepted in (("raytone-thor-linux", True), ("linux-omarchy", False)):
+            with self.subTest(kernel=kernel), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp)
+                modules = target / "usr/lib/modules/6.8.12-1021-tegra"
+                modules.mkdir(parents=True)
+                (modules / "pkgbase").write_text(kernel + "\n")
+                ctx = types.SimpleNamespace(target=target)
+                if accepted:
+                    phases_impl._validate_kernel_headers(ctx)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "no kernel headers"):
+                        phases_impl._validate_kernel_headers(ctx)
+
+    def test_unattended_kernel_default_is_the_l4t_kernel_on_thor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(context.platform, "machine", return_value="aarch64"), \
+                 mock.patch.object(context, "hw_platform", return_value="aarch64-thor"):
+                self.assertEqual(context._default_kernel(Path(tmp), platform_kernel="linux-omarchy"), "raytone-thor-linux")
+            with mock.patch.object(context.platform, "machine", return_value="aarch64"), \
+                 mock.patch.object(context, "hw_platform", return_value="aarch64"):
+                self.assertEqual(context._default_kernel(Path(tmp), platform_kernel="linux-omarchy"), "linux-omarchy")
 
     def test_validation_rejects_missing_or_mismatched_headers(self):
         for kernel in ("linux-omarchy", "linux-t2"):

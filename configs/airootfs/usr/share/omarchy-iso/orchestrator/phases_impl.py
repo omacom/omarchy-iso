@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -60,7 +61,7 @@ from pathlib import Path
 
 from . import archinstall_adapter as arch
 from .command import capture, capture_identifier, require_text
-from .context import InstallContext, hw_platform, iso_kernel
+from .context import HW_PLATFORM_DETECTOR, InstallContext, hw_platform, iso_kernel
 from .free_space import (
     boot_beside_windows,
     execute_free_space_plan,
@@ -217,6 +218,11 @@ ROOT_IMAGE_VERIFY_UNIT = "omarchy-root-image-verify.service"
 MIRROR_VERIFY_UNIT = "omarchy-mirror-verify.service"
 MIRROR_SUMS = Path("/usr/share/omarchy-iso/offline-mirror.b3")
 OFFLINE_MIRROR = Path("/var/cache/omarchy/mirror/offline")
+# How long verify_install_medium waits for its progress-mirroring thread once
+# the helper has its verdict: a sample stuck reading the mirror's sums or
+# file sizes from a medium that stopped answering must not hold the verdict
+# back (the thread is a daemon and exits on its own if the read returns).
+PROGRESS_JOIN_TIMEOUT = 2.0
 
 
 BOOT_MEDIUM_MOUNT = Path("/run/archiso/bootmnt")
@@ -347,16 +353,182 @@ def _install_disk(ctx: InstallContext) -> str | None:
 # from the target's limine package.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# The target files the Thor system finalizer requires and the offline mirror's
+# raytone-thor-omarchy package must therefore ship: the port's apply-system
+# helper (0.1.0-20+) and the PSEQ RTC blacklist and cmdline drop-in (0.1.0-22+).
+THOR_TARGET_FILES = (
+    "usr/bin/raytone-omarchy-apply-system",
+    "etc/modprobe.d/99-raytone-thor-rtc.conf",
+    "etc/cmdline.d/99-raytone-thor-rtc.conf",
+)
+# Listing the mirror for the Thor package and reading it is done by
+# thor_package_files.py in its own process, with this deadline, together with
+# the platform detection (the detector lives on the install medium too): an
+# install medium that stops answering blocks that worker (killed at the
+# deadline) instead of the installer's main thread.
+THOR_PACKAGE_READER = Path(__file__).resolve().with_name("thor_package_files.py")
+THOR_PACKAGE_READ_TIMEOUT = 30.0
+# Time the installer waits past the worker's own deadline: the worker spends
+# up to THOR_PACKAGE_STOP_GRACE of it exiting after the kill, and Popen itself
+# waits for the child's exec (an uncached interpreter page on a stalled
+# medium can hold it). Both run in a helper thread; the installer's wait is
+# bounded by the sum below whatever the worker does.
+THOR_PACKAGE_SPAWN_GRACE = 5.0
+THOR_PACKAGE_STOP_GRACE = 2.0
+THOR_PLATFORM_DETECTOR = HW_PLATFORM_DETECTOR
+
+
+def _stop_thor_worker(worker: subprocess.Popen[str]) -> None:
+    """Kill the worker and give it a bounded grace to exit; an I/O stuck in
+    the kernel (a dead USB stick) can keep it unkillable, so never wait on it
+    indefinitely."""
+    worker.kill()
+    try:
+        worker.communicate(timeout=THOR_PACKAGE_STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        for pipe in (worker.stdout, worker.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def _thor_package_files(mirror: Path) -> dict[str, object]:
+    """What thor_package_files.py reports: {"platform": <detected>} and, on
+    a Thor, {"archives": [...]} (each raytone-thor-omarchy package with its
+    regular files or an error); {"error": ...} when it could not finish.
+
+    Starting and talking to the worker both run in a daemon thread and the
+    caller waits on its outcome with a deadline: a medium that stopped
+    answering stalls a read in the kernel, whether in Popen's exec or in the
+    worker's own reads, and the dashboard reports the stall instead of
+    freezing. The worker is killed at its deadline and never waited on beyond
+    a short grace."""
+    outcome: queue.Queue = queue.Queue()
+    cancelled = threading.Event()
+
+    def read() -> None:
+        try:
+            worker = subprocess.Popen(
+                [sys.executable, str(THOR_PACKAGE_READER), str(mirror), str(THOR_PLATFORM_DETECTOR)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            outcome.put(("error", f"could not start the Thor package reader: {exc}"))
+            return
+        if cancelled.is_set():
+            # The caller already gave up on the start; do not leave it running.
+            _stop_thor_worker(worker)
+            return
+        try:
+            stdout, stderr = worker.communicate(timeout=THOR_PACKAGE_READ_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _stop_thor_worker(worker)
+            outcome.put(("stalled", None))
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced to the installer
+            _stop_thor_worker(worker)
+            outcome.put(("error", f"the Thor package reader failed: {exc}"))
+            return
+        outcome.put(("done", (worker.returncode, stdout, stderr)))
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        kind, payload = outcome.get(timeout=THOR_PACKAGE_READ_TIMEOUT + THOR_PACKAGE_SPAWN_GRACE)
+    except queue.Empty:
+        cancelled.set()
+        raise RuntimeError(
+            "install medium stopped responding: starting the raytone-thor-omarchy reader made no progress; "
+            "try another USB stick or port"
+        ) from None
+    if kind == "error":
+        raise RuntimeError(str(payload))
+    if kind == "stalled":
+        raise RuntimeError(
+            "install medium stopped responding: reading raytone-thor-omarchy made no progress; "
+            "try another USB stick or port"
+        )
+    returncode, stdout, stderr = payload
+    if returncode != 0:
+        raise RuntimeError(
+            f"the Thor package reader failed ({returncode}): {stderr.strip() or 'no error output'}"
+        )
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"the Thor package reader printed no usable result: {exc}") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("the Thor package reader printed no usable result")
+    return result
+
+
+def verify_thor_target_packages(mirror: Path = OFFLINE_MIRROR) -> None:
+    """Jetson AGX Thor: the image's raytone-thor-omarchy package must carry
+    the target files the system finalizer requires. Checked here, before the
+    disk is touched, rather than only in the finalizer after
+    arch_install_system has repartitioned and written the root image: a
+    bundle whose package lacks them would otherwise stop the install with the
+    disk already wiped. Call it after verify_install_medium: the worker's
+    deadline covers a medium that stops answering, and the read is then
+    served from the page cache the mirror hasher left.
+
+    The platform detection runs in the same worker, so the installer itself
+    never touches the install medium here. Every raytone-thor-omarchy package
+    in the mirror must be readable and complete: the build refuses a mirror
+    with two copies, so passing on one while another (which pacman may pick)
+    lacks the files would hide a broken image."""
+    report = _thor_package_files(mirror)
+    if "error" in report:
+        raise RuntimeError(f"could not inspect the install medium for {mirror}: {report['error']}")
+    platform = report.get("platform")
+    if not isinstance(platform, str):
+        raise RuntimeError("the Thor package reader printed no usable result")
+    if platform != "aarch64-thor":
+        return
+    archives = report.get("archives")
+    if not isinstance(archives, list):
+        raise RuntimeError("the Thor package reader printed no usable result")
+    if not archives:
+        raise RuntimeError(
+            f"Jetson AGX Thor: {mirror} has no raytone-thor-omarchy package; "
+            "install from a --thor image built with a bundle that ships it"
+        )
+    problems: list[str] = []
+    for entry in archives:
+        name = entry.get("name", "?") if isinstance(entry, dict) else "?"
+        files = entry.get("files") if isinstance(entry, dict) else None
+        if not isinstance(files, list):
+            error = entry.get("error") if isinstance(entry, dict) else None
+            raise RuntimeError(f"Jetson AGX Thor: could not read {name}: {error or 'no result'}")
+        missing = [name for name in THOR_TARGET_FILES if name not in files]
+        if missing:
+            problems.append(f"{name} lacks " + ", ".join(f"/{path}" for path in missing))
+    if problems:
+        raise RuntimeError(
+            "Jetson AGX Thor: the image's raytone-thor-omarchy package lacks the target files ("
+            + "; ".join(problems)
+            + "); install from a --thor image built with a raytone-thor-omarchy 0.1.0-22+ bundle "
+            "(its PSEQ RTC blacklist keeps the installed system's clock from resetting to 1970)"
+        )
+
+
 def prepare_install_target(ctx: InstallContext) -> None:
     """Everything that can fail before the disk is touched. The next phase
     partitions, formats and encrypts as its first step, and a failure after
     that leaves a wiped and encrypted disk with no system on it: so the
-    image, its checksum, a layout the image can land on and its encryption
-    are all checked here, where failing costs nothing. The disk is released
+    image, its checksum, a layout the image can land on, its encryption and
+    the Thor target package are all checked here, where failing costs
+    nothing. verify_install_medium runs before the Thor package is read: its
+    helper detects a stalled install medium with a timeout and its hashers
+    leave the mirror files it hashed in the page cache. The disk is released
     last."""
     if free_space_plan(ctx) is not None:
         verify_install_medium(ctx)
         validate_free_space_plan(ctx)
+        verify_thor_target_packages()
         return
     if ctx.is_protected:
         if not _storage_intent(ctx).get("luks_uuid"):
@@ -372,6 +544,7 @@ def prepare_install_target(ctx: InstallContext) -> None:
         verify_root_image_layout(ctx.user_configuration.get("disk_config") or {})
         verify_disk_encryption(ctx)
     verify_install_medium(ctx)
+    verify_thor_target_packages()
     if not ctx.is_protected:
         _release_install_disk(ctx)
 
@@ -541,7 +714,7 @@ def verify_install_medium(ctx: InstallContext) -> None:
         raise RuntimeError(f"could not run {ROOT_IMAGE_VERIFY_HELPER}: {exc}") from exc
     finally:
         helper_done.set()
-        progress.join()
+        progress.join(timeout=PROGRESS_JOIN_TIMEOUT)
 
     for line in result.stdout.splitlines():
         if line.strip():
@@ -563,39 +736,48 @@ def _publish_verify_progress(ctx: InstallContext, helper_done: threading.Event |
     verdict, and any hiccup here (unit already done, hasher between opens,
     /proc gone) just skips a sample. Stops once helper_done is set: the
     helper has its verdict, even if a hasher is still activating."""
-    def hashing(state: str) -> bool:
-        return state == "activating" and not (helper_done and helper_done.is_set())
+    def stopped() -> bool:
+        return helper_done is not None and helper_done.is_set()
 
-    if helper_done and helper_done.is_set():
+    def hashing(state: str) -> bool:
+        return state == "activating" and not stopped()
+
+    if stopped():
         return
     try:
         image = ROOT_IMAGE.stat().st_size
     except OSError:
         return
+    if stopped():
+        return
     mirror = _mirror_files()
+    if stopped():
+        return
     mirror_total = sum(size for _, size in mirror)
     total = image + mirror_total
     if mirror:
         state = _verify_state_when_started(MIRROR_VERIFY_UNIT, helper_done)
         while hashing(state):
             done = _mirror_bytes_hashed(mirror)
-            if done is not None:
+            # A sample can block on the medium; by the time it returns the
+            # helper may have its verdict and the main thread moved on.
+            if done is not None and not stopped():
                 _write_phase_progress(ctx, done / total)
             if _verify_wait(0.5, helper_done):
                 return
             state = _verify_unit_property("ActiveState", MIRROR_VERIFY_UNIT)
-        if helper_done and helper_done.is_set():
+        if stopped():
             return
         # The image's unit starts once the mirror's is done (the mirror's is
         # ordered Before= it).
         image_state = _verify_state_when_started(ROOT_IMAGE_VERIFY_UNIT, helper_done)
     else:
-        if helper_done and helper_done.is_set():
+        if stopped():
             return
         image_state = _verify_unit_property("ActiveState")
     while image and hashing(image_state):
         pos = _hasher_read_pos()
-        if pos is not None:
+        if pos is not None and not stopped():
             _write_phase_progress(ctx, (mirror_total + pos) / total)
         if _verify_wait(0.5, helper_done):
             return
@@ -890,8 +1072,11 @@ def arch_install_system(ctx: InstallContext) -> None:
                 # use the target kernel instead of the live ISO's kernel.
                 # The root image carries the default kernel's headers, so this
                 # is a pacman run only for a kernel the image does not hold (linux-t2).
+                # Jetson AGX Thor: raytone-thor-linux ships no headers package.
                 missing_headers = arch.target_missing_packages(
-                    installer.target, [f"{kernel}-headers" for kernel in config.kernels])
+                    installer.target,
+                    [f"{kernel}-headers" for kernel in config.kernels
+                     if kernel not in _KERNELS_WITHOUT_HEADERS])
                 if missing_headers:
                     with _time_step(f"STEP.kernel_headers ({' '.join(missing_headers)})"):
                         installer.add_additional_packages(missing_headers)
@@ -3975,10 +4160,43 @@ def _prune_xpadneo_for_other_kernels(ctx: InstallContext) -> None:
 
 
 def run_system_finalizer(ctx: InstallContext) -> None:
+    # Jetson AGX Thor: the port layer runs upstream's system setup with its
+    # hash-gated overrides (raytone-omarchy-apply-system). A Thor target without
+    # it would silently fall back to the upstream setup and miss the Thor
+    # hardware units and overrides, so fail before running anything.
+    apply_system = "/usr/bin/omarchy-apply-system"
+    if hw_platform() == "aarch64-thor":
+        if not (ctx.target / "usr/bin/raytone-omarchy-apply-system").is_file():
+            raise RuntimeError(
+                "Jetson AGX Thor target has no /usr/bin/raytone-omarchy-apply-system; "
+                "install from a --thor bundle whose raytone-thor-omarchy ships it (verified with 0.1.0-20)"
+            )
+        # verify_thor_target_packages already refused an image whose package
+        # lacks these before the disk was touched; check the installed target
+        # itself too (the installed system's PSEQ RTC blacklist and cmdline
+        # drop-in come from raytone-thor-omarchy 0.1.0-22; GRUB only covers
+        # the live boot, and without them nvvrs-pseq-rtc resets the installed
+        # clock to 1970).
+        missing_rtc = [
+            path
+            for path in (
+                "etc/modprobe.d/99-raytone-thor-rtc.conf",
+                "etc/cmdline.d/99-raytone-thor-rtc.conf",
+            )
+            if not (ctx.target / path).is_file()
+        ]
+        if missing_rtc:
+            raise RuntimeError(
+                "Jetson AGX Thor target has no " + ", ".join(f"/{path}" for path in missing_rtc)
+                + "; its raytone-thor-omarchy predates 0.1.0-22, whose PSEQ RTC blacklist keeps "
+                "the installed system's clock from resetting to 1970. Install from a --thor "
+                "bundle whose raytone-thor-omarchy ships them (0.1.0-22+)"
+            )
+        apply_system = "/usr/bin/raytone-omarchy-apply-system"
     if ctx.defer_provisioning:
-        cmd = ["/usr/bin/omarchy-apply-system", "--defer-provisioning", "--first-install"]
+        cmd = [apply_system, "--defer-provisioning", "--first-install"]
     else:
-        cmd = ["/usr/bin/omarchy-apply-system", "--install-user", ctx.username, "--first-install"]
+        cmd = [apply_system, "--install-user", ctx.username, "--first-install"]
 
     # When the target carries an older aarch64 runtime that cannot skip its own
     # keyring rebuild via OMARCHY_KEYRING_MANAGED_BY_ISO=1, stop any tmpfs unit
@@ -7078,11 +7296,18 @@ def _kernel_directories(ctx: InstallContext) -> list[tuple[Path, str]]:
     return found
 
 
+# Jetson AGX Thor: the L4T kernel (raytone-thor-linux) has no
+# separate headers package, so the installer does not request or require one.
+_KERNELS_WITHOUT_HEADERS = {"raytone-thor-linux"}
+
+
 def _validate_kernel_headers(ctx: InstallContext) -> None:
     kernels = _kernel_directories(ctx)
     if not kernels:
         raise RuntimeError("no installed kernel found in target")
     for directory, name in kernels:
+        if name in _KERNELS_WITHOUT_HEADERS:
+            continue
         release = directory.name
         header_release = directory / "build/include/config/kernel.release"
         if not header_release.is_file():

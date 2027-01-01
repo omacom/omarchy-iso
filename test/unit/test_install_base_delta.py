@@ -251,5 +251,97 @@ class InstallApplicationsBeforeStrapTest(unittest.TestCase):
                 self.assertEqual(checked, [expected_wanted] if expected_wanted else [])
 
 
+class ThorFirmwareSplitsTest(unittest.TestCase):
+    """Only a --thor image's marker makes linux-firmware's splits stand in for
+    the meta package; plain images keep archinstall's base list. A Thor target
+    leaves out linux-firmware-nvidia, which raytone-thor-firmware conflicts
+    with; every other board installed from the image keeps it."""
+
+    SPLITS = ["linux-firmware-amd", "linux-firmware-intel", "linux-firmware-other"]
+
+    def marker(self, text):
+        path = Path(self.enterContext(TemporaryDirectory())) / "linux-firmware-splits"
+        path.write_text(text)
+        return path
+
+    def run_delta(self, base_packages, marker, installed, platform="aarch64-thor"):
+        arch = self.enterContext(adapter({"archinstall.lib.pacman.config": {"PacmanConfig": PacmanConfig}}, version="4.5"))
+        target = Path(self.enterContext(TemporaryDirectory()))
+        installer = Installer45(target, [])
+        installer._base_packages = list(base_packages)
+        timer = types.SimpleNamespace(_time_step=lambda name: nullcontext())
+        self.enterContext(mock.patch.dict(sys.modules, {"orchestrator.phases_impl": timer}))
+        self.enterContext(mock.patch.object(arch, "FIRMWARE_SPLITS_FILE", marker))
+        self.enterContext(mock.patch.object(arch, "hw_platform", return_value=platform))
+
+        def missing(_target, names):
+            return [name for name in names if name not in installed]
+
+        with mock.patch.object(arch, "target_missing_packages", side_effect=missing):
+            arch.install_base_delta(
+                installer,
+                types.SimpleNamespace(mirror_config=None, pacman_config=None),
+                hostname=None,
+                locale_config=None,
+            )
+        return [call[1] for call in installer.calls if isinstance(call, tuple) and call[0] == "strap"]
+
+    def test_marker_replaces_the_meta_with_its_splits(self):
+        marker = self.marker(
+            "# the splits a --thor image ships\n  " + self.SPLITS[0] + "  \n\n"
+            "  # indented comment\n" + "\n".join(self.SPLITS[1:]) + "\n"
+        )
+        strapped = self.run_delta(["base", "linux-firmware", "linux"], marker, {"base", "linux"})
+        self.assertEqual(strapped, [self.SPLITS])
+
+    def test_non_thor_boards_keep_the_nvidia_firmware_the_meta_brought(self):
+        for platform in ("", "aarch64", "aarch64-n1x", "aarch64-gb10"):
+            with self.subTest(platform=platform):
+                marker = self.marker("\n".join(self.SPLITS) + "\n")
+                strapped = self.run_delta(
+                    ["base", "linux-firmware", "linux"], marker, {"base", "linux"}, platform=platform
+                )
+                self.assertEqual(strapped, [[*self.SPLITS, "linux-firmware-nvidia"]])
+
+    def test_non_thor_board_with_the_nvidia_firmware_installed_adds_nothing(self):
+        marker = self.marker("\n".join(self.SPLITS) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker,
+            {"base", "linux", *self.SPLITS, "linux-firmware-nvidia"}, platform="aarch64-n1x",
+        )
+        self.assertEqual(strapped, [])
+
+    def test_non_thor_board_does_not_list_an_already_present_nvidia_split(self):
+        marker = self.marker("\n".join([*self.SPLITS, "linux-firmware-nvidia"]) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker, {"base", "linux"}, platform="aarch64-n1x"
+        )
+        self.assertEqual(strapped, [[*self.SPLITS, "linux-firmware-nvidia"]])
+
+    def test_without_a_marker_the_meta_stays(self):
+        marker = Path(self.enterContext(TemporaryDirectory())) / "linux-firmware-splits"
+        strapped = self.run_delta(["base", "linux-firmware", "linux"], marker, {"base", "linux"})
+        self.assertEqual(strapped, [["linux-firmware"]])
+
+    def test_marker_keeps_an_installed_meta(self):
+        marker = self.marker("\n".join(self.SPLITS) + "\n")
+        strapped = self.run_delta(["base", "linux-firmware", "linux"], marker, {"base", "linux", "linux-firmware"})
+        self.assertEqual(strapped, [])
+
+    def test_installed_splits_are_not_added_again(self):
+        marker = self.marker("\n".join(self.SPLITS) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker, {"base", "linux", *self.SPLITS}
+        )
+        self.assertEqual(strapped, [])
+
+    def test_only_missing_splits_are_installed(self):
+        marker = self.marker("\n".join(self.SPLITS) + "\n")
+        strapped = self.run_delta(
+            ["base", "linux-firmware", "linux"], marker, {"base", "linux", self.SPLITS[0]}
+        )
+        self.assertEqual(strapped, [self.SPLITS[1:]])
+
+
 if __name__ == "__main__":
     unittest.main()

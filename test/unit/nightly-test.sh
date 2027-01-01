@@ -37,8 +37,8 @@ equal "the cloud-edge lane has the edge version" "$(lane cloud-edge .version "$f
 equal "the cloud-edge path" "$(lane cloud-edge .release "$first")" "cloud-edge/2026.10.09.431"
 equal "the cloud-edge-aarch64 lane has the edge version" "$(lane cloud-edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the cloud-edge-aarch64 path" "$(lane cloud-edge-aarch64 .release "$first")" "cloud-edge-aarch64/2026.10.09.431"
-equal "the cloud-rc lane has the edge version" "$(lane cloud-rc .version "$first")" "2026.10.09.431"
-equal "the cloud-rc path" "$(lane cloud-rc .release "$first")" "cloud-rc/2026.10.09.431"
+equal "the cloud-rc lane has a distinct rc version" "$(lane cloud-rc .version "$first")" "2026.10.09.431-rc"
+equal "the cloud-rc path" "$(lane cloud-rc .release "$first")" "cloud-rc/2026.10.09.431-rc"
 equal "the cloud-stable lane has the release version" "$(lane cloud-stable .version "$first")" "4.0.4"
 equal "the cloud-stable path has the run number" "$(lane cloud-stable .release "$first")" "cloud-stable/4.0.4/431"
 equal "the cloud-stable-aarch64 path has the run number" "$(lane cloud-stable-aarch64 .release "$first")" "cloud-stable-aarch64/4.0.4/431"
@@ -75,6 +75,16 @@ equal "manual --cloud-only builds all six cloud channels even when unchanged" \
   "$(planned --cloud-only --cloud-state "$same_state" 2026.10.09 433 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "cloud-edge,cloud-edge-aarch64,cloud-rc,cloud-rc-aarch64,cloud-stable,cloud-stable-aarch64"
 equal "daily run with unchanged cloud-state still refreshes cloud-edge and skips up-to-date rc/stable" \
   "$(planned --cloud-state "$same_state" 2026.10.09 433 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64"
+
+# When stable packages promote ahead of the GitHub release tag, cloud-stable uses the repo package version.
+promoted_state='{"cloud-edge":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-edge-aarch64":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-rc":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-rc-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable":{"repo":"4.0.5-1","published":"4.0.4-1"},"cloud-stable-aarch64":{"repo":"4.0.5-1","published":"4.0.4-1"}}'
+promoted=$(planned --cloud-only --cloud-state "$promoted_state" 2026.10.09 434 1 schedule v4.0.4 4.0.4)
+equal "cloud-stable version follows the promoted repo package version" "$(lane cloud-stable .version "$promoted")" "4.0.5"
+equal "cloud-stable path uses the promoted repo version" "$(lane cloud-stable .release "$promoted")" "cloud-stable/4.0.5/434"
+
+# Missing repo versions in --cloud-state must fail loudly rather than silently skip.
+missing_state='{"cloud-edge":{"repo":"","published":"4.0.0.r2-1"}}'
+refused "a cloud-state entry with an empty repo version" "$plan" --cloud-only --cloud-state "$missing_state" 2026.10.09 434 1 schedule v4.0.4 4.0.4
 
 refused "a release tag that is not a version" "$plan" 2026.10.09 431 1 schedule nightly ""
 refused "an empty release tag" "$plan" 2026.10.09 431 1 schedule "" ""

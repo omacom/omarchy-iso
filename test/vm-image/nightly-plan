@@ -64,27 +64,42 @@ add_lane() {
 
 should_build_cloud() {
   local ch=$1 track=$2
-  [[ $event != schedule ]] && return 0
   if [[ -n $cloud_state ]]; then
     local repo pub
     repo=$(jq -r --arg c "$ch" '.[$c].repo // ""' <<<"$cloud_state")
     pub=$(jq -r --arg c "$ch" '.[$c].published // ""' <<<"$cloud_state")
+    [[ -n $repo ]] || fail "--cloud-state has no repo version for $ch"
+    [[ $event != schedule ]] && return 0
     if [[ $cloud_only == true ]]; then
       # Hourly cloud refresh: rebuild only when the channel's Omarchy package moved.
-      [[ -n $repo && $repo != "$pub" ]]
+      [[ $repo != "$pub" ]]
       return
     fi
     # Daily full nightly: always refresh cloud-edge (for Arch/kernel updates too),
     # and build cloud-rc / cloud-stable whenever their package version changed.
     [[ $track == edge ]] && return 0
-    [[ -n $repo && $repo != "$pub" ]]
+    [[ $repo != "$pub" ]]
     return
   fi
+  [[ $event != schedule ]] && return 0
   if [[ $track == stable ]]; then
     [[ $published != "$stable" ]]
     return
   fi
   return 0
+}
+
+cloud_stable_version() {
+  local ch=$1 repo ver
+  if [[ -n $cloud_state ]]; then
+    repo=$(jq -r --arg c "$ch" '.[$c].repo // ""' <<<"$cloud_state")
+    ver=${repo%-*}
+    if [[ $ver =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      echo "$ver"
+      return
+    fi
+  fi
+  echo "$stable"
 }
 
 if [[ $cloud_only == false ]]; then
@@ -99,7 +114,10 @@ for track in edge rc stable; do
     [[ $arch == aarch64 ]] && ch+="-aarch64"
     if should_build_cloud "$ch" "$track"; then
       if [[ $track == stable ]]; then
-        add_lane "$ch" "$arch" "$stable" "$ch/$stable/$build"
+        sv=$(cloud_stable_version "$ch")
+        add_lane "$ch" "$arch" "$sv" "$ch/$sv/$build"
+      elif [[ $track == rc ]]; then
+        add_lane "$ch" "$arch" "$v-rc" "$ch/$v-rc"
       else
         add_lane "$ch" "$arch" "$v" "$ch/$v"
       fi

@@ -36,6 +36,8 @@ name: Nightly ISO Build
 #   https://nightly.omarchy.org/cloud-edge/<version>/omarchy-cloud-edge-<version>-x86_64.raw.zst
 #   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.qcow2
 #   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.raw.zst
+#   https://nightly.omarchy.org/cloud-rc/<version>/omarchy-cloud-rc-<version>-{x86_64,aarch64}.{qcow2,raw.zst}
+#   https://nightly.omarchy.org/cloud-stable/<version>/<run>/omarchy-cloud-stable-<version>-{x86_64,aarch64}.{qcow2,raw.zst}
 #
 # Nothing is published unless the ISO installed and the image passed its
 # checks. A version's files are written once and never replaced: the CDN keeps
@@ -93,18 +95,34 @@ jobs:
 
           # Compare each cloud channel's latest Omarchy package version in pkgs.omarchy.org
           # against what is already published in nightly.omarchy.org/<channel>/latest.json.
+          # Fail loudly on repo/CDN errors instead of masking 5xx responses as unchanged or new.
           command -v zstd >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null; }
+          tmp_plan=$(mktemp -d)
+          trap 'rm -rf "$tmp_plan"' EXIT
           cloud_state='{}'
           for track in edge rc stable; do
             pkg=$([[ $track == edge ]] && echo omarchy-dev || echo omarchy)
             for arch in x86_64 aarch64; do
               ch="cloud-$track"
               [[ $arch == aarch64 ]] && ch+="-aarch64"
-              repo_ver=$(curl -fsSL "https://pkgs.omarchy.org/$track/$arch/omarchy.db" 2>/dev/null \
-                | tar --zstd -t 2>/dev/null \
-                | awk -v p="${pkg}-" 'index($0, p) == 1 && substr($0, length($0)) == "/" { v = substr($0, length(p) + 1, length($0) - length(p) - 1); if (v ~ /^[0-9]/) { print v; exit } }' || true)
-              pub_ver=$(curl -fsSL "$SITE/$ch/latest.json?run=$GITHUB_RUN_ID" 2>/dev/null \
-                | jq -r '.omarchy_version // ""' 2>/dev/null || true)
+              db_file="$tmp_plan/$ch.db"
+              curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
+                -o "$db_file" "https://pkgs.omarchy.org/$track/$arch/omarchy.db"
+              repo_ver=$(tar --zstd -tf "$db_file" \
+                | awk -v p="${pkg}-" 'index($0, p) == 1 && substr($0, length($0)) == "/" { v = substr($0, length(p) + 1, length($0) - length(p) - 1); if (v ~ /^[0-9]/) { print v; exit } }')
+              [[ -n $repo_ver ]] || { echo "::error::no $pkg entry found in pkgs.omarchy.org/$track/$arch/omarchy.db"; exit 1; }
+
+              pub_file="$tmp_plan/$ch.latest.json"
+              http_code=$(curl -sSL --retry 3 --retry-all-errors --retry-delay 5 \
+                -o "$pub_file" -w '%{http_code}' "$SITE/$ch/latest.json?run=$GITHUB_RUN_ID")
+              if [[ $http_code == 200 ]]; then
+                pub_ver=$(jq -r '.omarchy_version // ""' "$pub_file")
+              elif [[ $http_code == 404 ]]; then
+                pub_ver=""
+              else
+                echo "::error::unexpected HTTP $http_code fetching $SITE/$ch/latest.json"
+                exit 1
+              fi
               cloud_state=$(jq -c --arg c "$ch" --arg r "$repo_ver" --arg p "$pub_ver" \
                 '. + {($c): {repo: $r, published: $p}}' <<<"$cloud_state")
             done

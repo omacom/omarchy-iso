@@ -112,7 +112,7 @@ trap 'exit 143' TERM INT
 
 pacman-key --init
 local_build_packages=()
-[[ -d /omarchy-source && -d /omarchy-pkgs ]] && local_build_packages+=(git sudo base-devel imagemagick)
+[[ -d /omarchy-source && -d /omarchy-pkgs ]] && local_build_packages+=(git sudo base-devel go rust imagemagick)
 
 channel_pacman_conf="$online_pacman_conf"
 effective_online_conf="$work/pacman-online.conf"

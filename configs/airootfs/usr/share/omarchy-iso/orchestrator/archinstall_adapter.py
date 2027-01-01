@@ -60,7 +60,7 @@ from archinstall.lib.hardware import SysInfo
 from archinstall.lib.installer import Installer
 from archinstall.lib.mirror.mirror_handler import MirrorListHandler
 from archinstall.lib.models import Bootloader
-from archinstall.lib.models.device import DiskLayoutType
+from archinstall.lib.models.device import DiskLayoutType, Unit
 from archinstall.lib.pacman.config import PacmanConfig
 from archinstall.lib.models.users import User
 
@@ -129,12 +129,12 @@ def load_arch_config(config_path: Path, creds_path: Path) -> ArchConfigHandler:
         handler = ArchConfigHandler()
     finally:
         sys.argv = saved_argv
-    _verify_disk_modifications_loaded(config_path, handler.config)
+    _verify_disk_modifications(config_path, handler.config)
     return handler
 
 
-def _verify_disk_modifications_loaded(config_path: Path, arch_config: ArchConfig) -> None:
-    """Refuse to proceed if archinstall silently dropped a configured disk.
+def _verify_disk_modifications(config_path: Path, arch_config: ArchConfig) -> None:
+    """Check the parsed disk layout before the installer wipes any signatures.
 
     archinstall's DiskLayoutConfiguration.parse_arg skips any device_modification
     whose device path is absent from DeviceHandler's map without raising, so
@@ -162,6 +162,26 @@ def _verify_disk_modifications_loaded(config_path: Path, arch_config: ArchConfig
         raise RuntimeError(
             f"archinstall dropped configured install device(s): {', '.join(missing)}"
         )
+
+    # For a wipe, archinstall chooses the new table from the live boot
+    # mode, regardless of the old table. Match its conversion to logical
+    # sectors: MBR has separate 32-bit fields for the start and length.
+    if has_uefi():
+        return
+    for mod in parsed:
+        if not mod.wipe:
+            continue
+        device = mod.device.device_info
+        for part in mod.partitions:
+            if part.exists() or part.is_delete():
+                continue
+            start = part.start.convert(Unit.sectors, device.sector_size).value
+            length = part.length.convert(Unit.sectors, device.sector_size).value
+            if start >= 2**32 or length >= 2**32:
+                raise RuntimeError(
+                    f"The partition layout for {device.path} is too large for legacy BIOS (MBR). "
+                    "Boot the installer in UEFI mode or choose a smaller disk."
+                )
 
 
 def make_mirror_handler(offline: bool = True) -> MirrorListHandler:

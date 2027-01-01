@@ -11,6 +11,7 @@ runs.
 """
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "configs/airootfs/usr/share/omarchy-iso"))
 
 # phases_impl imports the archinstall adapter at module scope, which pulls in
@@ -29,6 +31,7 @@ sys.modules.setdefault(
     types.ModuleType("orchestrator.archinstall_adapter"),
 )
 
+from archinstall_fakes import adapter  # noqa: E402
 from orchestrator import phases_impl  # noqa: E402
 
 FULL_DISK = {
@@ -105,6 +108,33 @@ class InstallDiskReleaseTest(unittest.TestCase):
         self.arch.load_arch_config.side_effect = SystemExit(1)
         with self.assertRaises(SystemExit):
             self.prepare()
+        self.assertFalse(marker.exists())
+
+    def test_oversized_bios_partition_stops_before_wiping_existing_signatures(self):
+        marker = self.bin_dir / "cleanup-ran"
+        self.cleanup_script(f'touch "{marker}"')
+        ctx = self.ctx()
+        ctx.arch_config_path = self.bin_dir / "config.json"
+        ctx.arch_config_path.write_text(json.dumps(ctx.user_configuration))
+
+        root = mock.Mock()
+        root.exists.return_value = root.is_delete.return_value = False
+        root.start.convert.return_value.value = 4196352
+        root.length.convert.return_value.value = 7809837056
+        mod = mock.Mock(wipe=True, partitions=[root])
+        mod.device.device_info.path = Path("/dev/vda")
+        mod.device.device_info.sector_size = 512
+        handler = mock.Mock()
+        handler.return_value.config.disk_config.device_modifications = [mod]
+
+        with adapter({
+            "archinstall.lib.args": {"ArchConfigHandler": handler},
+            "archinstall.lib.mirror.mirror_handler": {"MirrorListHandler": mock.Mock()},
+            "archinstall.lib.hardware": {"SysInfo": types.SimpleNamespace(has_uefi=lambda: False)},
+        }) as arch, mock.patch.object(phases_impl, "arch", arch):
+            with self.assertRaisesRegex(RuntimeError, "/dev/vda.*legacy BIOS.*UEFI"):
+                phases_impl.prepare_live(ctx)
+                phases_impl.prepare_install_target(ctx)
         self.assertFalse(marker.exists())
 
     def test_a_held_disk_stops_with_what_holds_it(self):

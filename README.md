@@ -178,12 +178,14 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
 - **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig`, `.sha256`, and optional `.buildinfo` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
+- **Netboot:** `./bin/omarchy-iso-upload-netboot <release/omarchy-<version>-x86.iso>` checks the embedded live filesystem, root image, and hardware layer checksums, generates `boot.ipxe`, and uploads the HTTP netboot tree write-once to `https://iso.omarchy.org/netboot/<version>/` for direct iPXE and `netboot.xyz` booting. Verify the release ISO before running the publisher and use a release with native HTTP PXE support.
 
 ### What is published, and where
 
 | What | Where | When |
 | --- | --- | --- |
 | Release ISO | `https://iso.omarchy.org/omarchy[-<preset>]-<version>-{x86,aarch64,snapdragon}.iso` (before 4.5.0: `omarchy-<version>.iso`) | Each release |
+| Netboot tree (x86_64) | `https://iso.omarchy.org/netboot/<version>/` (`boot.ipxe` + `arch/`) | Manual (`omarchy-iso-upload-netboot`) |
 | Edge ISO | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.iso`, `.../edge-aarch64/<version>/omarchy-edge-<version>-aarch64.iso` and `.../edge-snapdragon/<version>/omarchy-edge-<version>-snapdragon.iso` | Every night |
 | VM image of edge (x86_64) | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.qcow2` | Every night |
 | VM image of the latest release | `https://nightly.omarchy.org/stable/<version>/<run>/omarchy-<version>.qcow2` | Once per release |

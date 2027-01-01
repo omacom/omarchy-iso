@@ -108,8 +108,8 @@ jobs:
               db_file="$tmp_plan/$ch.db"
               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
                 -o "$db_file" "https://pkgs.omarchy.org/$track/$arch/omarchy.db"
-              repo_ver=$(tar --zstd -tf "$db_file" \
-                | awk -v p="${pkg}-" 'index($0, p) == 1 && substr($0, length($0)) == "/" { v = substr($0, length(p) + 1, length($0) - length(p) - 1); if (v ~ /^[0-9]/) { print v; exit } }')
+              tar --zstd -tf "$db_file" >"$db_file.list"
+              repo_ver=$(awk -v p="${pkg}-" 'index($0, p) == 1 && substr($0, length($0)) == "/" { v = substr($0, length(p) + 1, length($0) - length(p) - 1); if (v ~ /^[0-9]/) { print v; exit } }' "$db_file.list")
               [[ -n $repo_ver ]] || { echo "::error::no $pkg entry found in pkgs.omarchy.org/$track/$arch/omarchy.db"; exit 1; }
 
               pub_file="$tmp_plan/$ch.latest.json"

@@ -422,6 +422,12 @@ desktop_visible() {
 settled_now() {
   local fr_rc=0
   pgrep -f "[o]marchy-provision-first-run" >/dev/null 2>&1 || fr_rc=$?
+  # First run waits for someone to close Welcome. An encrypted install can
+  # autologin before SSH is up, so dismiss the tour once it is on screen.
+  if (( fr_rc == 0 )) && command -v omarchy-launch-welcome >/dev/null 2>&1 &&
+    [[ $(timeout 2 omarchy-shell shell call omarchy.welcome state "" 2>/dev/null) == shown ]]; then
+    timeout 2 omarchy-shell -q shell hide omarchy.welcome >/dev/null 2>&1 || true
+  fi
   (( fr_rc == 1 )) && command -v "omarchy-provision-first-"run >/dev/null 2>&1 &&
     [[ $(timeout 2 omarchy-shell shell call omarchy.menu ping "" 2>/dev/null || true) == ok ]]
 }

@@ -137,7 +137,23 @@ LAY
     OMARCHY_FAST_COMPRESSION=
     prebuilt_async=$parallel
     uname() { echo aarch64; }
+    local target=$root/var/lib/omarchy/image/target
+    if [[ $name == splash-existing ]]; then
+      mkdir -p "${target%/*}"
+      printf 'format=1\nplatform=aarch64-n1x\n' >"$target"
+    fi
     derive_splash_uki_config() {
+      local target=$1/var/lib/omarchy/image/target
+      if [[ $name == splash-ordinary-* ]]; then
+        # A Mac builder would otherwise select its own systemd/Plymouth hooks.
+        [[ -f $target && $(<"$target") == $'format=1\nplatform=aarch64' ]] || return 1
+        (( (8#$(stat -c %a "$target") & 022) == 0 )) || return 1
+        (( (8#$(stat -c %a "${target%/*}") & 022) == 0 )) || return 1
+      elif [[ $name == splash-existing ]]; then
+        [[ $(<"$target") == $'format=1\nplatform=aarch64-n1x' ]] || return 1
+      else
+        [[ ! -e $target ]] || return 1
+      fi
       cat <<'CFG'
 MODULES=(thunderbolt)
 BINARIES=()
@@ -168,7 +184,13 @@ CFG
       echo qualcomm >>"$calls"
     }
     build_n1x_prebuilt_uki() { echo n1x >>"$calls"; }
+    umask 002
     eval "$splash_gate"
+    if [[ $name == splash-existing ]]; then
+      [[ $(<"$target") == $'format=1\nplatform=aarch64-n1x' ]] || fail "builder replaced the existing image target"
+    else
+      [[ ! -e $target ]] || fail "builder left an image target behind"
+    fi
     eval "$uki_launches"
     eval "$uki_branch"
     wait
@@ -199,6 +221,9 @@ grep -Fq -- "-U /var/lib/omarchy-iso/prebuilt-uki.efi" "$work/chroot-ordinary-0.
 [[ $(cat "$work/root-ordinary-0/var/lib/omarchy-iso/prebuilt-uki.efi") == "built-uki" ]] ||
   fail "ordinary build did not write prebuilt-uki.efi"
 echo "ok - Snapdragon builds remove stale generic UKI without calling mkinitcpio, ordinary builds still build it"
+
+run_uki_build splash-existing 1 "" 0
+expect_builds splash-existing "generic n1x"
 
 for parallel in 0 1; do
   run_uki_build "splash-snapdragon-$parallel" 1 1 "$parallel"

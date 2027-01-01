@@ -1364,6 +1364,22 @@ else
   splash_uki=0
   splash_uki_config=""
   if [[ -f $root/etc/initcpio/install/omarchy-splash ]]; then
+    # The generic ARM image can be built on a Mac. Give omarchy-hw-platform
+    # the image target while sourcing the drop-ins, or 00-omarchy-hooks.conf
+    # picks the builder's systemd/Plymouth hooks instead of omarchy-splash.
+    splash_target=$root/var/lib/omarchy/image/target
+    if [[ $(uname -m) == aarch64 && -z ${OMARCHY_SNAPDRAGON:-} && -z ${OMARCHY_CIX:-} &&
+          ! -e $splash_target && ! -L $splash_target ]]; then
+      # The detector rejects group-writable manifests and directories.
+      (
+        umask 022
+        mkdir -p "${splash_target%/*}"
+        printf 'format=1\nplatform=aarch64\n' >"$splash_target"
+      )
+    else
+      splash_target=""
+    fi
+
     if [[ ! -x $root/usr/share/omarchy/default/splash/layouts ]]; then
       prebuilt_ukis=0
       echo "WARNING: omarchy-splash is present without default/splash/layouts; skipping pre-built UKIs" >&2
@@ -1376,6 +1392,9 @@ else
       echo "WARNING: default/splash/layouts failed; skipping pre-built UKIs" >&2
     else
       splash_uki=1
+    fi
+    if [[ -n $splash_target ]]; then
+      rm "$splash_target"
     fi
   fi
   if (( ! splash_uki )); then

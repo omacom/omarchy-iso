@@ -461,11 +461,12 @@ UNIT
 # waits that long (corrupt-image and slow-medium wait for an installer to
 # stop, which on a busy CI runner takes minutes) then screendumps black and
 # every assertion that greps the dashboard fails although the text is there.
-# Shift is the wake-up: it unblanks the VT and no dashboard reads it.
+# Shift wakes a blank VT, but could interrupt a firmware menu countdown.
+# Set OCR_NO_WAKE=1 when testing whether the machine boots without input.
 ocr_screen() {
   local text
   text=$(ocr_screen_once)
-  if [[ -z ${text//[[:space:]]/} ]]; then
+  if [[ -z ${OCR_NO_WAKE:-} && -z ${text//[[:space:]]/} ]]; then
     press shift
     sleep 1
     text=$(ocr_screen_once)

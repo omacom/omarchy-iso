@@ -32,6 +32,34 @@ for harness in bin/omarchy-iso-test test/integration.d/base-test.sh; do
 done
 echo "ok - both harnesses read the Reboot Now button on the finished install"
 
+# Exercise the Try scenario through a blank frame and a visible GRUB menu.
+# A wake-up key would invalidate the no-input boot test.
+# shellcheck disable=SC2329 # The functions loaded by eval call these stubs.
+(
+  eval "$(sed -n '/^wait_for_screen() {$/,/^}$/p' "$ROOT/test/integration.d/base-test.sh")"
+  eval "$(sed -n '/^installer_greets_without_a_key() {$/,/^}$/p' "$ROOT/test/integration.d/try-test.sh")"
+  SERIAL_LOG="$RUN_DIR/serial"
+  echo 'GNU GRUB' >"$SERIAL_LOG"
+  press() { echo "$1" >>"$RUN_DIR/keys"; }
+  sleep() { :; }
+  capture_console() { :; }
+  vm_running() { [[ ! -e "$RUN_DIR/welcome" ]]; }
+  ocr_screen_once() {
+    if [[ ! -e "$RUN_DIR/blank" ]]; then
+      touch "$RUN_DIR/blank"
+    elif [[ ! -e "$RUN_DIR/menu" ]]; then
+      touch "$RUN_DIR/menu"
+      echo 'GNU GRUB'
+    else
+      touch "$RUN_DIR/welcome"
+      echo 'Linux by DHH'
+    fi
+  }
+  installer_greets_without_a_key
+  [[ -e "$RUN_DIR/welcome" && ! -e "$RUN_DIR/keys" ]]
+)
+echo "ok - Try reaches the welcome through a visible GRUB menu without a key"
+
 # Only the installer harness walks the wizard, whose console font draws "w"
 # as a "u" with a 1-px stem. While gum's blinking cursor is off, OCR reads the
 # Password step as "Passuord>", and the free-space install timed out on this

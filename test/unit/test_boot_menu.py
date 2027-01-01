@@ -1,11 +1,9 @@
 """Unit tests for the boot menus: what they offer and how they look.
 
-The x86_64 menus offer Install and nothing else, in GRUB (UEFI, and an ISO
-file booted through loopback.cfg) and in syslinux (BIOS), and boot it without
-a key. They read keys through the firmware, which does not drive every
-keyboard, so the installer asks whether to install or try Omarchy. The GRUB
-theme refers only to files builder/boot-menu-theme.sh
-makes and fonts grub.cfg loads, and its entries keep enough contrast for a
+The x86_64 GRUB menus offer safe graphics alongside Install. All menus boot
+Install without a key. Firmware does not drive every keyboard, so Linux asks
+whether to install or try Omarchy. The GRUB theme refers only to files
+builder/boot-menu-theme.sh makes and fonts grub.cfg loads. Its entries keep enough contrast for a
 person to read them and for test/integration.d's OCR to find them.
 """
 
@@ -53,13 +51,28 @@ def contrast(a, b):
 
 
 class MenuEntries(unittest.TestCase):
-    def test_uefi_menu_offers_install_only(self):
+    def test_x86_direct_boot_keeps_the_firmware_console(self):
         config = configured("grub.cfg", "x86_64")
-        # The device-tree entry is inside `if grub_cpu == arm64`.
-        self.assertEqual([e for e in entries(config) if "device tree" not in e], ["Install"])
+        self.assertRegex(config,
+                         r'if \[ "\${grub_cpu}" == x86_64 -o "\${grub_cpu}" == i386 \]; then'
+                         r'\s+terminal_output console\s+elif loadfont')
 
-    def test_iso_file_menu_offers_install_only(self):
-        self.assertEqual(entries(configured("loopback.cfg", "x86_64")), ["Install"])
+    def test_x86_safe_graphics_keeps_the_boot_medium_and_live_kernel(self):
+        for name in ("grub.cfg", "loopback.cfg"):
+            with self.subTest(cfg=name):
+                config = configured(name, "x86_64")
+                self.assertEqual(entries(config), ["Install", "Safe graphics"])
+                normal, safe = re.findall(r"^menuentry .*?^}", config, re.M | re.S)
+                self.assertIn("--id 'archlinux'", normal)
+                self.assertIn("--id 'safe-graphics'", safe)
+                self.assertNotIn("nomodeset", normal)
+                self.assertIn("%BOOT_SPLASH_KERNEL_OPTIONS%", normal)
+                self.assertNotIn("%BOOT_SPLASH_KERNEL_OPTIONS%", safe)
+                normal_args, safe_args = re.findall(r"^ +linux (.*)$", config, re.M)
+                expected = normal_args.replace("%BOOT_SPLASH_KERNEL_OPTIONS%", "")
+                self.assertEqual(safe_args, expected + " nomodeset disablehooks=plymouth plymouth.enable=0"
+                                                       " systemd.show_status=true")
+                self.assertRegex(safe, r"(?m)^ +live_initrd$")
 
     def test_grub_boots_install_without_a_key(self):
         # A wired Apple Magic Keyboard reaches no firmware menu: a menu that
@@ -69,8 +82,11 @@ class MenuEntries(unittest.TestCase):
                 with self.subTest(cfg=name, arch=arch):
                     config = configured(name, arch)
                     self.assertRegex(config, r"(?m)^default=archlinux$")
-                    self.assertRegex(config, r"(?m)^timeout=0$")
-                    self.assertRegex(config, r"(?m)^timeout_style=hidden$")
+                    x86 = arch == "x86_64"
+                    self.assertEqual(re.findall(r"^timeout=(.*)$", config, re.M)[-1], "3" if x86 else "0")
+                    self.assertEqual(re.findall(r"^timeout_style=(.*)$", config, re.M)[-1], "menu" if x86 else "hidden")
+                    if not x86:
+                        self.assertNotIn("Safe graphics", entries(config))
                     self.assertNotIn("omarchy.try", config)
 
     def test_aarch64_keeps_its_own_entries(self):
@@ -110,10 +126,8 @@ class MenuEntries(unittest.TestCase):
         self.assertLess(row["HELPMSGENDROW"], 30)
         self.assertGreaterEqual(row["HELPMSGENDROW"], row["HELPMSGROW"] + row["VSHIFT"])
 
-    def test_bios_and_uefi_boot_at_once(self):
-        grub_timeout = re.search(r"^timeout=(\d+)$", configured("grub.cfg", "x86_64"), re.M)
+    def test_bios_boots_at_once(self):
         bios_timeout = re.search(r"^TIMEOUT (\d+)$", (SYSLINUX / "archiso_sys.cfg").read_text(), re.M)
-        self.assertEqual(int(grub_timeout.group(1)), 0)
         # syslinux counts tenths of a second, and TIMEOUT 0 waits forever.
         self.assertEqual(int(bios_timeout.group(1)), 1)
 

@@ -30,13 +30,18 @@ refused() { # description, command...: it has to fail and say why
 planned() { "$plan" "$@" 2>/dev/null; }
 
 first=$(planned 2026.10.09 431 1 schedule v4.0.4 "")
-equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
+equal "a first run makes every lane" "$(jq -r 'map(.channel) | join(",")' <<<"$first")" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,cloud-rc,cloud-rc-aarch64,cloud-stable,cloud-stable-aarch64,stable"
 lane() { jq -r --arg c "$1" ".[] | select(.channel == \$c) | $2" <<<"$3"; }
-equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64,aarch64,x86_64"
+equal "each lane says its architecture" "$(jq -r 'map(.arch) | join(",")' <<<"$first")" "x86_64,aarch64,aarch64,x86_64,aarch64,x86_64,aarch64,x86_64,aarch64,x86_64"
 equal "the cloud-edge lane has the edge version" "$(lane cloud-edge .version "$first")" "2026.10.09.431"
 equal "the cloud-edge path" "$(lane cloud-edge .release "$first")" "cloud-edge/2026.10.09.431"
 equal "the cloud-edge-aarch64 lane has the edge version" "$(lane cloud-edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the cloud-edge-aarch64 path" "$(lane cloud-edge-aarch64 .release "$first")" "cloud-edge-aarch64/2026.10.09.431"
+equal "the cloud-rc lane has a distinct rc version" "$(lane cloud-rc .version "$first")" "2026.10.09.431-rc"
+equal "the cloud-rc path" "$(lane cloud-rc .release "$first")" "cloud-rc/2026.10.09.431-rc"
+equal "the cloud-stable lane has the release version" "$(lane cloud-stable .version "$first")" "4.0.4"
+equal "the cloud-stable path has the run number" "$(lane cloud-stable .release "$first")" "cloud-stable/4.0.4/431"
+equal "the cloud-stable-aarch64 path has the run number" "$(lane cloud-stable-aarch64 .release "$first")" "cloud-stable-aarch64/4.0.4/431"
 equal "the aarch64 lane has the edge version" "$(lane edge-aarch64 .version "$first")" "2026.10.09.431"
 equal "the aarch64 path" "$(lane edge-aarch64 .release "$first")" "edge-aarch64/2026.10.09.431"
 equal "the Snapdragon lane has the edge version" "$(lane edge-snapdragon .version "$first")" "2026.10.09.431"
@@ -53,11 +58,33 @@ equal "a run started again has its own stable path" "$(lane stable .release "$ag
   fail "two attempts of one run share a path"
 
 equal "a published release is left out of a scheduled run" \
-  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64"
+  "$(planned 2026.10.09 432 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,cloud-rc,cloud-rc-aarch64"
 equal "a new release is made on the next scheduled run" \
   "$(lane stable .version "$(planned 2026.10.09 432 1 schedule v4.0.5 4.0.4)")" "4.0.5"
 equal "a manual run makes a published release again" \
-  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,stable"
+  "$(planned 2026.10.09 432 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64,cloud-rc,cloud-rc-aarch64,cloud-stable,cloud-stable-aarch64,stable"
+
+# Hourly --cloud-only refresh skips unchanged channels and builds only channels whose package version moved.
+same_state='{"cloud-edge":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-edge-aarch64":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-rc":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-rc-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"}}'
+equal "hourly cloud refresh with no changes plans zero lanes" \
+  "$(planned --cloud-only --cloud-state "$same_state" 2026.10.09 433 1 schedule v4.0.4 4.0.4 | jq -r 'length')" "0"
+changed_state='{"cloud-edge":{"repo":"4.0.0.r3-1","published":"4.0.0.r2-1"},"cloud-edge-aarch64":{"repo":"4.0.0.r3-1","published":"4.0.0.r2-1"},"cloud-rc":{"repo":"4.0.5rc1-1","published":"4.0.4-1"},"cloud-rc-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"}}'
+equal "hourly cloud refresh builds only changed cloud channels" \
+  "$(planned --cloud-only --cloud-state "$changed_state" 2026.10.09 433 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "cloud-edge,cloud-edge-aarch64,cloud-rc"
+equal "manual --cloud-only builds all six cloud channels even when unchanged" \
+  "$(planned --cloud-only --cloud-state "$same_state" 2026.10.09 433 1 workflow_dispatch v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "cloud-edge,cloud-edge-aarch64,cloud-rc,cloud-rc-aarch64,cloud-stable,cloud-stable-aarch64"
+equal "daily run with unchanged cloud-state still refreshes cloud-edge and skips up-to-date rc/stable" \
+  "$(planned --cloud-state "$same_state" 2026.10.09 433 1 schedule v4.0.4 4.0.4 | jq -r 'map(.channel) | join(",")')" "edge,edge-aarch64,edge-snapdragon,cloud-edge,cloud-edge-aarch64"
+
+# When stable packages promote ahead of the GitHub release tag, cloud-stable uses the repo package version.
+promoted_state='{"cloud-edge":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-edge-aarch64":{"repo":"4.0.0.r2-1","published":"4.0.0.r2-1"},"cloud-rc":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-rc-aarch64":{"repo":"4.0.4-1","published":"4.0.4-1"},"cloud-stable":{"repo":"4.0.5-1","published":"4.0.4-1"},"cloud-stable-aarch64":{"repo":"4.0.5-1","published":"4.0.4-1"}}'
+promoted=$(planned --cloud-only --cloud-state "$promoted_state" 2026.10.09 434 1 schedule v4.0.4 4.0.4)
+equal "cloud-stable version follows the promoted repo package version" "$(lane cloud-stable .version "$promoted")" "4.0.5"
+equal "cloud-stable path uses the promoted repo version" "$(lane cloud-stable .release "$promoted")" "cloud-stable/4.0.5/434"
+
+# Missing repo versions in --cloud-state must fail loudly rather than silently skip.
+missing_state='{"cloud-edge":{"repo":"","published":"4.0.0.r2-1"}}'
+refused "a cloud-state entry with an empty repo version" "$plan" --cloud-only --cloud-state "$missing_state" 2026.10.09 434 1 schedule v4.0.4 4.0.4
 
 refused "a release tag that is not a version" "$plan" 2026.10.09 431 1 schedule nightly ""
 refused "an empty release tag" "$plan" 2026.10.09 431 1 schedule "" ""
@@ -222,6 +249,26 @@ json=$tmp/out/cloud-edge-aarch64/latest.json
 equal "cloud-edge-aarch64: arch" "$(field .arch)" "aarch64"
 equal "cloud-edge-aarch64: url" "$(field .url)" "https://nightly.example/cloud-edge-aarch64/2026.10.09.431/omarchy-cloud-edge-2026.10.09.431-aarch64.qcow2"
 equal "cloud-edge-aarch64: raw_zst omitted when absent" "$(field '.cloud | has("raw_zst_url")')" "false"
+
+rm -rf "$tmp/out" "$tmp/cloud-stable"
+mkdir -p "$tmp/cloud-stable"
+echo "cloud stable qcow2" >"$tmp/cloud-stable/omarchy-cloud-4.0.4-x86_64.qcow2"
+printf '%s\n' "omarchy 4.0.4-1" "6.18.71-2-lts" >"$tmp/cloud-stable-packages"
+"$layout" cloud-stable 4.0.4 cloud-stable/4.0.4/431 "$tmp/cloud-stable" - "$tmp/cloud-stable-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-stable/latest.json
+equal "cloud-stable: channel" "$(field .channel)" "cloud-stable"
+equal "cloud-stable: arch" "$(field .arch)" "x86_64"
+equal "cloud-stable: url" "$(field .url)" "https://nightly.example/cloud-stable/4.0.4/431/omarchy-cloud-stable-4.0.4-x86_64.qcow2"
+equal "cloud-stable: omarchy_version" "$(field .omarchy_version)" "4.0.4-1"
+
+rm -rf "$tmp/out" "$tmp/cloud-rc-arm"
+mkdir -p "$tmp/cloud-rc-arm"
+echo "cloud rc arm qcow2" >"$tmp/cloud-rc-arm/omarchy-cloud-2026.10.09.431-aarch64.qcow2"
+"$layout" cloud-rc-aarch64 2026.10.09.431 cloud-rc-aarch64/2026.10.09.431 "$tmp/cloud-rc-arm" - "$tmp/cloud-stable-packages" "$tmp/out" >/dev/null
+json=$tmp/out/cloud-rc-aarch64/latest.json
+equal "cloud-rc-aarch64: channel" "$(field .channel)" "cloud-rc-aarch64"
+equal "cloud-rc-aarch64: arch" "$(field .arch)" "aarch64"
+equal "cloud-rc-aarch64: url" "$(field .url)" "https://nightly.example/cloud-rc-aarch64/2026.10.09.431/omarchy-cloud-rc-2026.10.09.431-aarch64.qcow2"
 mkdir -p "$tmp/cloud-empty"
 refused "a cloud lane without a qcow2" "$layout" cloud-edge 2026.10.09.432 cloud-edge/2026.10.09.432 "$tmp/cloud-empty" - "$tmp/cloud-packages" "$tmp/out10"
 mkdir -p "$tmp/cloud-bad"

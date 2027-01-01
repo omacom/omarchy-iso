@@ -3,8 +3,10 @@
 # each one is published. It decides; the workflow fetches what it needs to
 # know and passes it in, so every case can be tried without a runner.
 #
-#   nightly-plan <date> <run_number> <run_attempt> <event> <release_tag> [published_stable]
+#   nightly-plan [--cloud-only] [--cloud-state <json>] <date> <run_number> <run_attempt> <event> <release_tag> [published_stable]
 #
+#   --cloud-only      plan only cloud lanes (hourly package-change refresh or manual cloud run)
+#   --cloud-state     JSON object mapping each cloud channel to {repo, published} omarchy package versions
 #   date              today, as YYYY.MM.DD
 #   event             what started the run: schedule, workflow_dispatch
 #   release_tag       omacom/omarchy's latest release, such as v4.0.4
@@ -16,36 +18,121 @@
 # edge-aarch64 is the edge ISO for aarch64, under the edge version: built and
 # tested on its own runner and published beside the others, never holding them
 # back. edge-snapdragon is the same for the Snapdragon laptops' own aarch64
-# ISO (--snapdragon). An edge version is the date and the run number. A stable version is the
-# release's own, and on a scheduled run a release already published is left
-# out: it is done once. Two builds are never the same bytes and a published
-# file is never replaced, so no path is used twice: a stable image has the run
-# number in its path, and a run started again adds its attempt to the number.
+# ISO (--snapdragon). An edge or rc version is the date and the run number. A
+# stable version is the release's own, and on a scheduled run a release already
+# published is left out: it is done once. Two builds are never the same bytes
+# and a published file is never replaced, so no path is used twice: a stable
+# image has the run number in its path, and a run started again adds its
+# attempt to the number.
 set -euo pipefail
-[[ $# -eq 5 || $# -eq 6 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
-date=$1 run=$2 attempt=$3 event=$4 tag=$5 published=${6:-}
 fail() { echo "nightly-plan: $*" >&2; exit 1; }
+
+cloud_only=false
+cloud_state=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cloud-only) cloud_only=true; shift ;;
+    --cloud-state)
+      [[ $# -ge 2 ]] || fail "--cloud-state requires a JSON value"
+      cloud_state=$2; shift 2 ;;
+    --*) fail "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+
+[[ $# -eq 5 || $# -eq 6 ]] || { sed -n '2,14p' "$0" >&2; exit 2; }
+date=$1 run=$2 attempt=$3 event=$4 tag=$5 published=${6:-}
 
 [[ $date =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]] || fail "'$date' is not a date like 2026.10.09"
 [[ $run =~ ^[1-9][0-9]*$ ]] || fail "'$run' is not a run number"
 [[ $attempt =~ ^[1-9][0-9]*$ ]] || fail "'$attempt' is not a run attempt"
 stable=${tag#v}
 [[ $stable =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "the latest release is '$tag', not a version"
+if [[ -n $cloud_state ]]; then
+  jq -e 'type == "object"' <<<"$cloud_state" >/dev/null 2>&1 || fail "--cloud-state must be a JSON object"
+fi
 
 build=$run
 [[ $attempt == 1 ]] || build+=.$attempt
+v="$date.$build"
 
-channels=$(jq -cn --arg v "$date.$build" '[
-  {channel: "edge", arch: "x86_64", version: $v, release: "edge/\($v)"},
-  {channel: "edge-aarch64", arch: "aarch64", version: $v, release: "edge-aarch64/\($v)"},
-  {channel: "edge-snapdragon", arch: "aarch64", version: $v, release: "edge-snapdragon/\($v)"},
-  {channel: "cloud-edge", arch: "x86_64", version: $v, release: "cloud-edge/\($v)"},
-  {channel: "cloud-edge-aarch64", arch: "aarch64", version: $v, release: "cloud-edge-aarch64/\($v)"}
-]')
-if [[ $event == schedule && $published == "$stable" ]]; then
-  echo "nightly-plan: stable $stable is already published" >&2
-else
-  channels=$(jq -c --arg v "$stable" --arg build "$build" \
-    '. + [{channel: "stable", arch: "x86_64", version: $v, release: "stable/\($v)/\($build)"}]' <<<"$channels")
+channels='[]'
+add_lane() {
+  channels=$(jq -c --arg channel "$1" --arg arch "$2" --arg version "$3" --arg release "$4" \
+    '. + [{channel: $channel, arch: $arch, version: $version, release: $release}]' <<<"$channels")
+}
+
+should_build_cloud() {
+  local ch=$1 track=$2
+  if [[ -n $cloud_state ]]; then
+    local repo pub
+    repo=$(jq -r --arg c "$ch" '.[$c].repo // ""' <<<"$cloud_state")
+    pub=$(jq -r --arg c "$ch" '.[$c].published // ""' <<<"$cloud_state")
+    [[ -n $repo ]] || fail "--cloud-state has no repo version for $ch"
+    [[ $event != schedule ]] && return 0
+    if [[ $cloud_only == true ]]; then
+      # Hourly cloud refresh: rebuild only when the channel's Omarchy package moved.
+      [[ $repo != "$pub" ]]
+      return
+    fi
+    # Daily full nightly: always refresh cloud-edge (for Arch/kernel updates too),
+    # and build cloud-rc / cloud-stable whenever their package version changed.
+    [[ $track == edge ]] && return 0
+    [[ $repo != "$pub" ]]
+    return
+  fi
+  [[ $event != schedule ]] && return 0
+  if [[ $track == stable ]]; then
+    [[ $published != "$stable" ]]
+    return
+  fi
+  return 0
+}
+
+cloud_stable_version() {
+  local ch=$1 repo ver
+  if [[ -n $cloud_state ]]; then
+    repo=$(jq -r --arg c "$ch" '.[$c].repo // ""' <<<"$cloud_state")
+    ver=${repo%-*}
+    if [[ $ver =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+      echo "$ver"
+      return
+    fi
+  fi
+  echo "$stable"
+}
+
+if [[ $cloud_only == false ]]; then
+  add_lane edge x86_64 "$v" "edge/$v"
+  add_lane edge-aarch64 aarch64 "$v" "edge-aarch64/$v"
+  add_lane edge-snapdragon aarch64 "$v" "edge-snapdragon/$v"
 fi
+
+for track in edge rc stable; do
+  for arch in x86_64 aarch64; do
+    ch="cloud-$track"
+    [[ $arch == aarch64 ]] && ch+="-aarch64"
+    if should_build_cloud "$ch" "$track"; then
+      if [[ $track == stable ]]; then
+        sv=$(cloud_stable_version "$ch")
+        add_lane "$ch" "$arch" "$sv" "$ch/$sv/$build"
+      elif [[ $track == rc ]]; then
+        add_lane "$ch" "$arch" "$v-rc" "$ch/$v-rc"
+      else
+        add_lane "$ch" "$arch" "$v" "$ch/$v"
+      fi
+    else
+      echo "nightly-plan: $ch is already up to date" >&2
+    fi
+  done
+done
+
+if [[ $cloud_only == false ]]; then
+  if [[ $event == schedule && $published == "$stable" ]]; then
+    echo "nightly-plan: stable $stable is already published" >&2
+  else
+    add_lane stable x86_64 "$stable" "stable/$stable/$build"
+  fi
+fi
+
 echo "$channels"

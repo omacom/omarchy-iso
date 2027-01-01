@@ -15,12 +15,11 @@ name: Nightly ISO Build
 #           way: built from the edge channel, booted and installed. QEMU is no
 #           Snapdragon, so this proves the image builds and installs, not that
 #           a laptop boots it. Only the ISO is published.
-#   cloud-edge
-#           the x86_64 Omarchy Cloud disk image built from the edge channel,
-#           hygiene-inspected, exported to qcow2 and raw.zst, and booted under
-#           QEMU UEFI + NoCloud before publishing.
-#   cloud-edge-aarch64
-#           the same for aarch64, built and boot-tested on the ARM KVM runner.
+#   cloud-edge / cloud-rc / cloud-stable (and -aarch64)
+#           the x86_64 and aarch64 Omarchy Cloud disk images built from each
+#           channel, hygiene-inspected, exported to qcow2 and raw.zst, and
+#           booted under QEMU UEFI + NoCloud before publishing. Hourly runs
+#           rebuild only the cloud channels whose Omarchy package moved.
 #   stable  the ISO is the last release: omacom/omarchy's latest release names
 #           the version, iso.omarchy.org has the ISO, its signature is checked.
 #           Done once for each release, skipped on the nights after.
@@ -37,6 +36,8 @@ name: Nightly ISO Build
 #   https://nightly.omarchy.org/cloud-edge/<version>/omarchy-cloud-edge-<version>-x86_64.raw.zst
 #   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.qcow2
 #   https://nightly.omarchy.org/cloud-edge-aarch64/<version>/omarchy-cloud-edge-<version>-aarch64.raw.zst
+#   https://nightly.omarchy.org/cloud-rc/<version>/omarchy-cloud-rc-<version>-{x86_64,aarch64}.{qcow2,raw.zst}
+#   https://nightly.omarchy.org/cloud-stable/<version>/<run>/omarchy-cloud-stable-<version>-{x86_64,aarch64}.{qcow2,raw.zst}
 #
 # Nothing is published unless the ISO installed and the image passed its
 # checks. A version's files are written once and never replaced: the CDN keeps
@@ -48,11 +49,16 @@ name: Nightly ISO Build
 
 on:
   schedule:
-    - cron: "1 0 * * *" # Daily at 00:01 UTC
+    - cron: "1 0 * * *"   # Daily at 00:01 UTC (full nightly)
+    - cron: "17 * * * *"  # Hourly (cloud channels only, when Omarchy packages change)
   workflow_dispatch:
     inputs:
       publish:
         description: "Publish to nightly.omarchy.org (only from quattro)"
+        type: boolean
+        default: false
+      cloud_only:
+        description: "Only build cloud channels"
         type: boolean
         default: false
 
@@ -75,6 +81,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       channels: ${{ steps.plan.outputs.channels }}
+      has_channels: ${{ steps.plan.outputs.has_channels }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -85,13 +92,57 @@ jobs:
           set -euo pipefail
           release=$(gh api repos/omacom/omarchy/releases/latest --jq .tag_name)
           published=$(curl -fsL "$SITE/stable/latest.json?run=$GITHUB_RUN_ID" | jq -r .version || true)
-          channels=$(./test/vm-image/nightly-plan "$(date -u +%Y.%m.%d)" "${{ github.run_number }}" "${{ github.run_attempt }}" \
+
+          # Compare each cloud channel's latest Omarchy package version in pkgs.omarchy.org
+          # against what is already published in nightly.omarchy.org/<channel>/latest.json.
+          # Fail loudly on repo/CDN errors instead of masking 5xx responses as unchanged or new.
+          command -v zstd >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zstd >/dev/null; }
+          tmp_plan=$(mktemp -d)
+          trap 'rm -rf "$tmp_plan"' EXIT
+          cloud_state='{}'
+          for track in edge rc stable; do
+            pkg=$([[ $track == edge ]] && echo omarchy-dev || echo omarchy)
+            for arch in x86_64 aarch64; do
+              ch="cloud-$track"
+              [[ $arch == aarch64 ]] && ch+="-aarch64"
+              db_file="$tmp_plan/$ch.db"
+              curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 \
+                -o "$db_file" "https://pkgs.omarchy.org/$track/$arch/omarchy.db"
+              repo_ver=$(tar --zstd -tf "$db_file" \
+                | awk -v p="${pkg}-" 'index($0, p) == 1 && substr($0, length($0)) == "/" { v = substr($0, length(p) + 1, length($0) - length(p) - 1); if (v ~ /^[0-9]/) { print v; exit } }')
+              [[ -n $repo_ver ]] || { echo "::error::no $pkg entry found in pkgs.omarchy.org/$track/$arch/omarchy.db"; exit 1; }
+
+              pub_file="$tmp_plan/$ch.latest.json"
+              http_code=$(curl -sSL --retry 3 --retry-all-errors --retry-delay 5 \
+                -o "$pub_file" -w '%{http_code}' "$SITE/$ch/latest.json?run=$GITHUB_RUN_ID")
+              if [[ $http_code == 200 ]]; then
+                pub_ver=$(jq -r '.omarchy_version // ""' "$pub_file")
+              elif [[ $http_code == 404 ]]; then
+                pub_ver=""
+              else
+                echo "::error::unexpected HTTP $http_code fetching $SITE/$ch/latest.json"
+                exit 1
+              fi
+              cloud_state=$(jq -c --arg c "$ch" --arg r "$repo_ver" --arg p "$pub_ver" \
+                '. + {($c): {repo: $r, published: $p}}' <<<"$cloud_state")
+            done
+          done
+
+          plan_args=(--cloud-state "$cloud_state")
+          if [[ "${{ github.event.schedule }}" == "17 * * * *" || "${{ inputs.cloud_only }}" == "true" ]]; then
+            plan_args+=(--cloud-only)
+          fi
+
+          channels=$(./test/vm-image/nightly-plan "${plan_args[@]}" "$(date -u +%Y.%m.%d)" "${{ github.run_number }}" "${{ github.run_attempt }}" \
             "$GITHUB_EVENT_NAME" "$release" "$published")
+          has_channels=$(jq -r 'length > 0' <<<"$channels")
           echo "channels=$channels" | tee -a "$GITHUB_OUTPUT"
+          echo "has_channels=$has_channels" | tee -a "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.channel }} ${{ matrix.version }}
     needs: plan
+    if: needs.plan.outputs.has_channels == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -138,9 +189,15 @@ jobs:
         if: matrix.channel == 'edge-snapdragon'
         run: ./bin/omarchy-iso-make --snapdragon --edge --no-boot-offer
 
-      - name: Build the edge Cloud image
+      - name: Build the Cloud image
         if: startsWith(matrix.channel, 'cloud-')
-        run: ./bin/omarchy-cloud-make --arch "${{ matrix.arch }}" --edge --version "$VERSION" --no-cache --output-dir release
+        run: |
+          args=(--arch "${{ matrix.arch }}" --version "$VERSION" --no-cache --output-dir release)
+          case "$CHANNEL" in
+            cloud-edge|cloud-edge-aarch64) args+=(--edge) ;;
+            cloud-rc|cloud-rc-aarch64)     args+=(--rc) ;;
+          esac
+          ./bin/omarchy-cloud-make "${args[@]}"
 
       # Good only if the signature is the release key's, the one in this repo.
       - name: Download the released ISO and check its signature
@@ -290,7 +347,7 @@ jobs:
           ISO_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ $CHANNEL == cloud-edge || $CHANNEL == cloud-edge-aarch64 ]]; then
+          if [[ $CHANNEL == cloud-* ]]; then
             ./test/vm-image/nightly-layout "$CHANNEL" "$VERSION" "$RELEASE" release - cloud-packages.txt out
           elif [[ $CHANNEL == edge-aarch64 || $CHANNEL == edge-snapdragon ]]; then
             ./test/vm-image/nightly-layout "$CHANNEL" "$VERSION" "$RELEASE" release/*.iso - test-runs/aarch64-integration/packages.txt out
@@ -369,7 +426,7 @@ jobs:
   publish:
     name: Publish ${{ matrix.channel }}
     needs: [plan, build]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/quattro' && (github.event_name == 'schedule' || inputs.publish) }}
+    if: ${{ !cancelled() && needs.plan.outputs.has_channels == 'true' && github.ref == 'refs/heads/quattro' && (github.event_name == 'schedule' || inputs.publish) }}
     strategy:
       fail-fast: false
       matrix:

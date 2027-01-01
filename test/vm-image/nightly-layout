@@ -42,10 +42,12 @@ iso_commit=${ISO_COMMIT:-$(git -C "$here" rev-parse HEAD)}
 fail() { echo "nightly-layout: $*" >&2; exit 1; }
 
 case $channel in
-  edge | stable) iso_only='' cloud_arch='' ;;
-  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} cloud_arch='' ;;
-  cloud-edge) iso_only='' cloud_arch=x86_64 ;;
-  cloud-edge-aarch64) iso_only='' cloud_arch=aarch64 ;;
+  edge | stable) iso_only='' cloud_arch='' cloud_track='' ;;
+  edge-aarch64 | edge-snapdragon) iso_only=${channel#edge-} cloud_arch='' cloud_track='' ;;
+  cloud-stable | cloud-rc | cloud-edge) iso_only='' cloud_arch=x86_64 cloud_track=${channel#cloud-} ;;
+  cloud-stable-aarch64 | cloud-rc-aarch64 | cloud-edge-aarch64)
+    iso_only='' cloud_arch=aarch64 cloud_track=${channel#cloud-}
+    cloud_track=${cloud_track%-aarch64} ;;
   *) fail "'$channel' is not a channel" ;;
 esac
 if [[ -n $cloud_arch ]]; then
@@ -81,7 +83,7 @@ if [[ -n $cloud_arch ]]; then
   (( ${#qcow2_matches[@]} == 1 )) || fail "$channel expects one .qcow2 in $iso_file (found ${#qcow2_matches[@]})"
   (( ${#raw_zst_matches[@]} <= 1 )) || fail "$channel expects at most one .raw.zst in $iso_file (found ${#raw_zst_matches[@]})"
 
-  image="omarchy-cloud-edge-$version-$cloud_arch.qcow2"
+  image="omarchy-cloud-$cloud_track-$version-$cloud_arch.qcow2"
   mv "${qcow2_matches[0]}" "$dir/$image"
   (cd "$dir" && sha256sum "$image" >"$image.sha256")
   qcow2_url="$site/$release/$image"
@@ -90,7 +92,7 @@ if [[ -n $cloud_arch ]]; then
 
   raw_zst_url="" raw_zst_sha="" raw_zst_size=0
   if (( ${#raw_zst_matches[@]} == 1 )); then
-    raw_zst="omarchy-cloud-edge-$version-$cloud_arch.raw.zst"
+    raw_zst="omarchy-cloud-$cloud_track-$version-$cloud_arch.raw.zst"
     mv "${raw_zst_matches[0]}" "$dir/$raw_zst"
     (cd "$dir" && sha256sum "$raw_zst" >"$raw_zst.sha256")
     raw_zst_url="$site/$release/$raw_zst"

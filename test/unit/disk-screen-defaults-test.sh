@@ -161,6 +161,27 @@ media_choice() (
 )
 
 LSBLK_DISKS='/dev/sda disk 64000000000 1 usb'
+# When the USB stick is the only disk, a failed lookup must not let
+# the one-disk shortcut select the installer itself.
+mount_result() (
+  local rc=$1 row=$2 diagnostic=${3:-}
+  findmnt() {
+    printf '%s' "$row"
+    printf '%s' "$diagnostic" >&2
+    return "$rc"
+  }
+  abort() { echo "$1"; exit 0; }
+  disk="" only_disk=false
+  disk_form
+  echo "$disk $only_disk"
+)
+check "an absent mount still permits selection" "/dev/sda true" "$(mount_result 1 '')"
+check "a lookup error stops selection" "disk.none" "$(mount_result 1 '' 'cannot read mount table')"
+check "a failed lookup with partial output stops selection" "disk.none" "$(mount_result 1 'nfs server:/export')"
+check "a silent command failure stops selection" "disk.none" "$(mount_result 2 '')"
+check "empty output on success stops selection" "disk.none" "$(mount_result 0 '')"
+check "NFS without a source stops selection" "disk.none" "$(mount_result 0 'nfs ')"
+
 check "a loop-backed installer alone has no target" "disk.none" "$(media_choice /dev/loop0 8:2)"
 LSBLK_DISKS+=$'\n/dev/nvme0n1 disk 1000204886016 0 nvme'
 check "the other disk is the only target" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 8:2)"

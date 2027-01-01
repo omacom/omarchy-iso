@@ -99,6 +99,17 @@ check "the only disk, and no free-space mode: a single choice the picker skips" 
   "full_disk" \
   "$(install_mode_choices false false | paste -sd'|' -)"
 
+echo "==> what is on a disk"
+# TYPE,NAME,FSTYPE,MOUNTPOINT, as lsblk -nr prints it.
+eval "$(sed -n '/^get_disk_info() {$/,/^}$/p' "$CONFIGURATOR")"
+on_disk() { (lsblk() { [[ $1 == "-nro" ]] && printf '%s\n' "$ROWS"; }; get_disk_info /dev/sda); }
+ROWS=$'disk sda ext4 '
+check "a disk formatted whole shows its filesystem" "/dev/sda [ext4]" "$(on_disk)"
+ROWS=$'disk sda iso9660 \npart sda1 iso9660 \npart sda2  '
+check "a partitioned disk shows its partitions" "/dev/sda [iso9660, unknown]" "$(on_disk)"
+ROWS=$'disk sda  '
+check "an empty disk shows nothing" "/dev/sda" "$(on_disk)"
+
 echo "==> one disk is no choice"
 # disk_form as the configurator defines it, with the screen it would draw
 # recorded instead of shown.

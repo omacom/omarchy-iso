@@ -762,10 +762,14 @@ get_disk_info() {
   [[ -n $size ]] && display="$display ($size)"
   [[ -n $label ]] && display="$display - $label"
 
-  # Append compact partition summary
+  # Append compact partition summary. A disk formatted whole, with no
+  # partitions, shows its own filesystem: it would read as an empty disk.
   local part_summary
   part_summary=$(lsblk -nro TYPE,NAME,FSTYPE,MOUNTPOINT "$device" 2>/dev/null | \
-    awk '$1=="part" { printf "%s%s%s", s, ($3==""?"unknown":$3), ($4==""?"":"("$4")"); s=", " }')
+    awk '
+      $1=="disk" && $3!="" { whole=$3 ($4==""?"":"("$4")") }
+      $1=="part" { printf "%s%s%s", s, ($3==""?"unknown":$3), ($4==""?"":"("$4")"); s=", " }
+      END { if (s=="") printf "%s", whole }')
   [[ -n $part_summary ]] && display+=" [$part_summary]"
 
   echo "$display"

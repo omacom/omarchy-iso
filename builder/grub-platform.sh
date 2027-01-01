@@ -6,8 +6,10 @@
 # while non-CIX images strip ${orion_kernel_options} from the Install entry.
 #
 # Only an x86_64 image picks its live kernel at boot: linux-t2 on a Mac,
-# %KERNEL% everywhere else. An aarch64 image has no linux-t2, so it drops that
-# choice and its entries name %KERNEL% outright. Ventoy boots an ISO by
+# %KERNEL% everywhere else and on a MacBook8,1, which also gets
+# ${macbook81_kernel_options}. An aarch64 image has no linux-t2, so it drops
+# that choice, strips that variable from the Install entry, and its entries
+# name %KERNEL% outright. Ventoy boots an ISO by
 # hooking the initramfs it finds by literal path in grub.cfg; given
 # initramfs-${live_kernel}.img it hooks nothing, and the live system can't find
 # the ISO on the stick. So an x86_64 entry loads its initramfs through
@@ -26,6 +28,7 @@ configure_grub_platform() {
           -e '/^%CIX_ONLY_BEGIN%$/d' \
           -e '/^%CIX_ONLY_END%$/d' \
           -e '/^%X86_ONLY_BEGIN%$/,/^%X86_ONLY_END%$/d' \
+          -e 's/ \${macbook81_kernel_options}//g' \
           -e 's/%LIVE_KERNEL%/%KERNEL%/g' \
           -e 's|%LIVE_INITRD%|initrd /%INSTALL_DIR%/boot/%ARCH%/initramfs-%KERNEL%.img|g' \
           "$config"
@@ -37,6 +40,7 @@ configure_grub_platform() {
           -e '/^%N1X_ONLY_END%$/d' \
           -e '/^%CIX_ONLY_BEGIN%$/,/^%CIX_ONLY_END%$/d' \
           -e '/^%X86_ONLY_BEGIN%$/,/^%X86_ONLY_END%$/d' \
+          -e 's/ \${macbook81_kernel_options}//g' \
           -e 's/ \${orion_kernel_options}//g' \
           -e 's/%LIVE_KERNEL%/%KERNEL%/g' \
           -e 's|%LIVE_INITRD%|initrd /%INSTALL_DIR%/boot/%ARCH%/initramfs-%KERNEL%.img|g' \

@@ -219,10 +219,17 @@ verify_universal_clipboard_shortcuts() {
     return 1
   fi
 
-  press ctrl-l
-  type_text "$copy_token"
-  press ctrl-a
-  press meta_l-c
+  # A browser busy opening its suggestions can lose typed keys, so type again
+  # until the token arrives whole.
+  local attempt
+  for attempt in 1 2 3; do
+    press ctrl-l
+    type_text "$copy_token"
+    press ctrl-a
+    press meta_l-c
+    sleep 2
+    ssh_session "[[ \$(wl-paste --no-newline) == '$copy_token' ]]" && break
+  done
   if ! wait_for_guest_state "universal copy uses the active GUI application" 15 \
     ssh_session "[[ \$(wl-paste --no-newline) == '$copy_token' ]]"; then
     capture_console "failure-shortcut-universal-copy"

@@ -208,7 +208,7 @@ jobs:
             *) echo "::error::unsupported channel: $CHANNEL"; exit 1 ;;
           esac
           [[ -z $PRESET ]] || args+=(--preset "$PRESET")
-          ./bin/omarchy-iso-make "${args[@]}"
+          ./builder/run-ci.sh "${args[@]}"
 
           hash_repo_dbs > "$db_work/dbs.after"
           if ! diff -u "$db_work/dbs.before" "$db_work/dbs.after"; then

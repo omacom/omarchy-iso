@@ -24,9 +24,7 @@ OMARCHY_CLOUD_FS="${OMARCHY_CLOUD_FS:-ext4}"
 OMARCHY_ISO_COMMIT="${OMARCHY_ISO_COMMIT:-unknown}"
 HOST_UID="${HOST_UID:-}"
 HOST_GID="${HOST_GID:-}"
-if [[ -z ${OMARCHY_CLOUD_KERNEL:-} ]]; then
-  [[ $OMARCHY_ARCH == aarch64 ]] && OMARCHY_CLOUD_KERNEL="linux-omarchy" || OMARCHY_CLOUD_KERNEL="linux-lts"
-fi
+OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-linux-omarchy}"
 
 case "$OMARCHY_ARCH" in
 x86_64)

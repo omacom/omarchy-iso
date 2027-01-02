@@ -16,7 +16,7 @@ Options:
   --version VERSION            Explicit version string (default: YYYY.MM.DD[-channel])
   --disk-size SIZE             Raw disk size, >= 6G, 1 MiB aligned (default: 12G)
   --fs ext4|btrfs              Root filesystem type (default: ext4)
-  --kernel PKG                 Override kernel (default: linux-lts on x86_64, linux-omarchy on aarch64)
+  --kernel PKG                 Override kernel (default: linux-omarchy)
   --package-dir DIR            Optional aarch64 package override directory with SHA256SUMS
   --output-dir DIR             Output directory (default: release/)
   --no-cache                   Disable persistent package cache and pull fresh container
@@ -34,7 +34,7 @@ OMARCHY_CLOUD_REF=""
 OMARCHY_CLOUD_VERSION=""
 OMARCHY_CLOUD_DISK_SIZE="${OMARCHY_CLOUD_DISK_SIZE:-12G}"
 OMARCHY_CLOUD_FS="${OMARCHY_CLOUD_FS:-ext4}"
-OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-}"
+OMARCHY_CLOUD_KERNEL="${OMARCHY_CLOUD_KERNEL:-linux-omarchy}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,10 +73,6 @@ else
   die "--disk-size must be <N>G or <N>M (got '$OMARCHY_CLOUD_DISK_SIZE')"
 fi
 (( DISK_SIZE_MIB >= 6144 )) || die "--disk-size must be at least 6G / 6144M"
-
-if [[ -z $OMARCHY_CLOUD_KERNEL ]]; then
-  [[ $OMARCHY_ARCH == aarch64 ]] && OMARCHY_CLOUD_KERNEL="linux-omarchy" || OMARCHY_CLOUD_KERNEL="linux-lts"
-fi
 
 if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
   [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH must be a non-negative integer"

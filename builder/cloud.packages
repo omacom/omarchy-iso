@@ -10,7 +10,7 @@
 # from this manifest; desktop-only services (greetd, NetworkManager, bluetooth,
 # cups, avahi-daemon, ufw) are also disabled at build time even if any package
 # is pulled transitively by the upstream omarchy runtime package.
-#   - Kernel (linux-lts on x86_64, linux-omarchy on aarch64), browser
+#   - Kernel (linux-omarchy), browser
 #     (google-chrome on x86_64, chromium on aarch64), Omarchy runtime
 #     (omarchy or omarchy-dev), and Omarchy settings (omarchy-settings or
 #     omarchy-settings-dev) are added by builder/build-cloud-image.sh.

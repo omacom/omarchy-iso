@@ -140,7 +140,7 @@ class VerifyRootImageTest(unittest.TestCase):
 
     def test_corrupt_medium_raises_with_the_helpers_message(self):
         stderr = ("install medium is corrupt: re-flash it\n"
-                  "sha256 mismatch on the root image\n"
+                  "blake3 mismatch on the root image\n"
                   "omarchy-root.sfs: FAILED")
         with self.helper_returns(1, stdout="boot medium: /dev/sda1 ...\n", stderr=stderr):
             with self.assertRaises(RuntimeError) as raised:
@@ -196,7 +196,7 @@ class VerifyRootImageTest(unittest.TestCase):
 class PublishVerifyProgressTest(unittest.TestCase):
     """_publish_verify_progress mirrors the hasher's fdinfo read position into
     phase_progress while the unit is activating. Our own unbuffered fd on a
-    temp stream stands in for sha256sum's, with MainPID pointed at this
+    temp stream stands in for b3sum's, with MainPID pointed at this
     process."""
 
     def test_mirrors_hasher_read_position(self):
@@ -235,7 +235,7 @@ class PublishVerifyProgressTest(unittest.TestCase):
             mirror.mkdir()
             for name in ("a.pkg.tar.zst", "b.pkg.tar.zst"):
                 (mirror / name).write_bytes(b"\1" * 1000)
-            sums = tmp / "offline-mirror.sha256"
+            sums = tmp / "offline-mirror.b3"
             sums.write_text("00  a.pkg.tar.zst\n00  b.pkg.tar.zst\n")
             mirror_states = iter(["activating", "active"])
             image_states = iter(["inactive", "activating", "active"])
@@ -630,7 +630,7 @@ class TargetKeyringUnitTest(unittest.TestCase):
         staged = self.state_dir / "target-gnupg"
         self.assertEqual(
             cmd[8],
-            f"rm -rf {staged} && mkdir -m 700 -p {staged} && "
+            f"rm -rf {staged} && mkdir -m 755 -p {staged} && "
             f"pacman-key --gpgdir {staged} --init && "
             f"pacman-key --gpgdir {staged} "
             f"--populate-from {self.target}/usr/share/pacman/keyrings --populate archlinux omarchy",
@@ -717,9 +717,11 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
     def test_join_installs_staged_keyring_replacing_existing_and_skipping_sockets(self):
         staged = self.state_dir / "target-gnupg"
-        (staged / "private-keys-v1.d").mkdir(parents=True)
+        private_dir = staged / "private-keys-v1.d"
+        private_dir.mkdir(parents=True)
+        private_dir.chmod(0o700)
         (staged / "pubring.gpg").write_bytes(b"pubring")
-        key_file = staged / "private-keys-v1.d" / "master.key"
+        key_file = private_dir / "master.key"
         key_file.write_bytes(b"secret")
         key_file.chmod(0o600)
         sock_path = staged / "S.gpg-agent"
@@ -738,7 +740,9 @@ class TargetKeyringUnitTest(unittest.TestCase):
 
         self.assertEqual((existing / "pubring.gpg").read_bytes(), b"pubring")
         self.assertEqual((existing / "private-keys-v1.d" / "master.key").read_bytes(), b"secret")
-        self.assertEqual(existing.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(existing.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((existing / "private-keys-v1.d").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((existing / "private-keys-v1.d" / "master.key").stat().st_mode & 0o777, 0o600)
         self.assertFalse((existing / "stale.txt").exists())
         self.assertFalse((existing / "S.gpg-agent").exists())
         self.assertFalse(staged.exists())

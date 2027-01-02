@@ -1,13 +1,17 @@
 """Tests for reproducible release ISO metadata in build-release-isos.yml."""
 
 from pathlib import Path
+import hashlib
 import re
+import shlex
+import tempfile
 import subprocess
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/build-release-isos.yml"
+REPRO_WORKFLOW = ROOT / ".github/workflows/reproducibility-check.yml"
 
 
 def extract_bash_function(text: str, name: str) -> str:
@@ -27,7 +31,7 @@ def extract_bash_function(text: str, name: str) -> str:
             out.append(stripped)
             if stripped == "}":
                 return "\n".join(out)
-    raise AssertionError(f"bash function {name}() not found in {WORKFLOW.name}")
+    raise AssertionError(f"bash function {name}() not found")
 
 
 class ReleaseWorkflowReproTest(unittest.TestCase):
@@ -106,8 +110,6 @@ class ReleaseWorkflowReproTest(unittest.TestCase):
 
 
     def test_hash_repo_dbs_writes_digests_and_fails_on_curl_error(self) -> None:
-        import tempfile
-
         urls_fn = extract_bash_function(self.text, "repo_db_urls")
         hash_fn = extract_bash_function(self.text, "hash_repo_dbs")
         with tempfile.TemporaryDirectory() as td:
@@ -162,6 +164,93 @@ hash_repo_dbs
         self.assertNotEqual(bad.returncode, 0, "repo_db_urls must reject unknown arch")
         self.assertIn("unsupported arch: riscv64", bad.stderr)
 
+
+    def test_resolve_epoch_uses_max_of_lastsync_and_omarchy_db(self) -> None:
+        for wf in (WORKFLOW, REPRO_WORKFLOW):
+            with self.subTest(workflow=wf.name):
+                fn_src = extract_bash_function(wf.read_text(), "resolve_epoch")
+                with tempfile.TemporaryDirectory() as td:
+                    td_path = Path(td)
+                    db_dir = td_path / "db"
+                    (db_dir / "omarchy-keyring-20261203-2").mkdir(parents=True)
+                    (db_dir / "omarchy-keyring-20261203-2" / "desc").write_text(
+                        "%NAME%\nomarchy-keyring\n\n%BUILDDATE%\n1796772088\n"
+                    )
+                    (db_dir / "omarchy-settings-1-1").mkdir(parents=True)
+                    (db_dir / "omarchy-settings-1-1" / "desc").write_text(
+                        "%NAME%\nomarchy-settings\n\n%BUILDDATE%\n1797323950\n"
+                    )
+                    db_zst = td_path / "omarchy.db"
+                    subprocess.run(
+                        ["tar", "--zstd", "-cf", str(db_zst), "-C", str(db_dir), "."],
+                        check=True,
+                    )
+
+                    def run_resolve(lastsync_text: str, db_path: Path, curl_rc: int = 0) -> subprocess.CompletedProcess:
+                        script = f"""
+set -euo pipefail
+curl() {{
+  local out="" url=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -o) out=$2; shift 2 ;;
+      --retry) shift 2 ;;
+      -*) shift ;;
+      *) url=$1; shift ;;
+    esac
+  done
+  if (( {curl_rc} != 0 )); then return {curl_rc}; fi
+  case "$url" in
+    */lastsync) printf %s {shlex.quote(lastsync_text)} >"$out" ;;
+    */omarchy.db) cp {shlex.quote(str(db_path))} "$out" ;;
+    *) echo "unexpected url: $url" >&2; return 99 ;;
+  esac
+}}
+{fn_src}
+resolve_epoch stable aarch64 arm-stable-mirror.omarchy.org
+"""
+                        return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+                    db_sha = hashlib.sha256(db_zst.read_bytes()).hexdigest()
+
+                    # Frozen mirror older than omarchy.db: omarchy.db wins and returns db sha.
+                    res = run_resolve("1796220287\n", db_zst)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stdout.strip(), f"1797323950 {db_sha}")
+
+                    # Mirror newer than omarchy.db: /lastsync wins and returns db sha.
+                    res = run_resolve("1798000000\n", db_zst)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stdout.strip(), f"1798000000 {db_sha}")
+
+                    # Build job pins the prepare omarchy.db digest against pre-build drift.
+                    self.assertIn("EXPECTED_OMARCHY_DB_SHA", wf.read_text())
+
+                    # Curl failure propagates.
+                    bad = run_resolve("1796220287\n", db_zst, curl_rc=22)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertEqual(bad.stdout.strip(), "")
+
+                    # Corrupt omarchy.db fails.
+                    corrupt = td_path / "corrupt.db"
+                    corrupt.write_bytes(b"not a tar archive")
+                    bad = run_resolve("1796220287\n", corrupt)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertEqual(bad.stdout.strip(), "")
+
+                    # Malformed %BUILDDATE% fails even after a valid entry.
+                    (db_dir / "zzz-bad-1-1").mkdir(parents=True)
+                    (db_dir / "zzz-bad-1-1" / "desc").write_text(
+                        "%NAME%\nzzz-bad\n\n%BUILDDATE%\nnot-a-number\n"
+                    )
+                    bad_db = td_path / "bad.db"
+                    subprocess.run(
+                        ["tar", "--zstd", "-cf", str(bad_db), "-C", str(db_dir), "."],
+                        check=True,
+                    )
+                    bad = run_resolve("1796220287\n", bad_db)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertEqual(bad.stdout.strip(), "")
 
 if __name__ == "__main__":
     unittest.main()

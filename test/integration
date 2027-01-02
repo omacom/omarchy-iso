@@ -80,14 +80,20 @@ else
   done
 fi
 
-extra_pkgs=()
+need_swtpm=false
+need_corrupt=false
 for scenario in "${SCENARIOS[@]}"; do
-  if [[ $(basename "$scenario") == "boot-switch-test.sh" || $(basename "$scenario") == "secure-boot-test.sh" ]]; then
-    extra_pkgs+=(swtpm)
-    break
-  fi
+  case "$(basename "$scenario")" in
+    boot-switch-test.sh|secure-boot-test.sh) need_swtpm=true ;;
+    corrupt-image-test.sh) need_corrupt=true ;;
+  esac
 done
+extra_pkgs=()
+$need_swtpm && extra_pkgs+=(swtpm)
 omarchy-pkg-add qemu-full edk2-ovmf socat imagemagick tesseract tesseract-data-eng mtools libisoburn "${extra_pkgs[@]}"
+if $need_corrupt && grep -q 'omarchy-root.sfs.b3' < <(xorriso -indev "$ISO" -find /arch -name 'omarchy-root.sfs.b3' 2>/dev/null); then
+  omarchy-pkg-add b3sum
+fi
 
 export OMARCHY_INTEGRATION_ISO
 OMARCHY_INTEGRATION_ISO=$(realpath "$ISO")

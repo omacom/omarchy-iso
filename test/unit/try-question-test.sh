@@ -741,13 +741,16 @@ ACTION=="add|bind|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", \
 ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="0329", \
   ATTR{power/control}="auto"
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="04b4|05ac", ATTR{power/control}="auto"
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1107", \
+  TEST=="link/l1_aspm", ATTR{link/l1_aspm}="0"
+ACTION=="add", SUBSYSTEM=="pci", ATTRS{vendor}=="0x1234", ATTR{device}=="0xabcd|0xef01", ATTR{power/control}="auto"
 RULES
 EOF
 chmod +x "$hw/omarchy/bin/omarchy-apply-hardware-multi"
 mv "$hw/omarchy/bin/omarchy-apply-hardware" "$hw/omarchy/bin/omarchy-apply-hardware.orig"
 mv "$hw/omarchy/bin/omarchy-apply-hardware-multi" "$hw/omarchy/bin/omarchy-apply-hardware"
 run_hardware bash "$LAYER_SCRIPTS/omarchy-try-hardware" --system 2>"$hw/err" ||
-  fail "the session's hardware setup failed on multi-line USB/platform rules"
+  fail "the session's hardware setup failed on multi-line USB, PCI and platform rules"
 mv "$hw/omarchy/bin/omarchy-apply-hardware.orig" "$hw/omarchy/bin/omarchy-apply-hardware"
 [[ ! -s $hw/err ]] || fail "multi-line udev rules printed unexpected warnings: $(cat "$hw/err")"
 [[ $(grep -c '^udevadm trigger --action=add --subsystem-match=platform$' "$hw/calls") == 1 ]] ||
@@ -756,6 +759,10 @@ grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVend
   fail "USB rule was not scoped by idVendor/idProduct: $(cat "$hw/calls")"
 grep -qx 'udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=04b4 --attr-match=idVendor=05ac' "$hw/calls" ||
   fail "pipe-separated idVendor values were not split: $(cat "$hw/calls")"
+[[ $(grep '^udevadm trigger --action=add --subsystem-match=pci' "$hw/calls") == \
+"udevadm trigger --action=add --subsystem-match=pci --attr-match=vendor=0x17cb --attr-match=device=0x1107
+udevadm trigger --action=add --subsystem-match=pci --attr-match=device=0xabcd --attr-match=device=0xef01" ]] ||
+  fail "PCI replay lost a device match or applied a parent match to the device: $(cat "$hw/calls")"
 rm -f "$hw/root/etc/udev/rules.d/90-multiline.rules"
 # Pure GOTO/LABEL flow-control guards (such as 90-asus-zenbook-14-ux3480qa-power.rules)
 # are skipped silently, while action-bearing rules without SUBSYSTEM/KERNEL still warn.
@@ -766,6 +773,7 @@ cat >"$HW/root/etc/udev/rules.d/90-goto.rules" <<'RULES'
 ATTR{[dmi/id]sys_vendor}=="ASUS*", ATTR{[dmi/id]board_name}=="UX3480QA*", GOTO="ux_start"
 GOTO = "ux_end", ENV{FOO}=="1"
 SUBSYSTEM=="pci", ENV{FOO}==i"bar", GOTO="ux_end"
+DRIVER=="snd_hda_intel", GOTO="ux_end"
 LABEL="ux_start"
 ACTION=="add|change", SUBSYSTEM=="pci", ATTR{power/control}="auto"
 LABEL="ux_end"

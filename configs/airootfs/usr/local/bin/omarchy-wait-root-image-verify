@@ -21,12 +21,12 @@ set -uo pipefail
 
 UNIT=omarchy-root-image-verify.service
 MIRROR_UNIT=omarchy-mirror-verify.service
-MIRROR_SUMS=/usr/share/omarchy-iso/offline-mirror.sha256
+MIRROR_SUMS=/usr/share/omarchy-iso/offline-mirror.b3
 MIRROR_DIR=/var/cache/omarchy/mirror/offline
 BOOT_MEDIUM_MOUNT=/run/archiso/bootmnt
 # archiso names the directory after the architecture, as uname -m does.
 IMAGE="$BOOT_MEDIUM_MOUNT/arch/$(uname -m)/omarchy-root.sfs"
-CHECKSUM="$IMAGE.sha256"
+CHECKSUM="$IMAGE.b3"
 # A platform layer beside the image (the RTX Spark's) is in the same sums file, read
 # right after the image, in this glob's order.
 LAYER_GLOB="${IMAGE%/*}/omarchy-layer.*.tar.zst"
@@ -53,7 +53,7 @@ unit_prop() {
 
 # Where the unit's hasher is: the file it has open on the medium (the image,
 # a platform layer, or a mirror package) and its byte offset in it, from the fdinfo of the
-# unit's MainPID (sha256sum while it runs; the same source the orchestrator
+# unit's MainPID (b3sum while it runs; the same source the orchestrator
 # mirrors into the dashboard). Fails silently between opens or once the unit
 # is done; callers just skip that sample.
 hash_where() {
@@ -139,16 +139,16 @@ await_verdict() {
         # The dashboard centres each line in ~80 columns, so the action comes
         # first and on its own line; the journal tail (the hasher's own output)
         # follows for debugging.
-        msg="install medium is corrupt: re-flash it"$'\n'"sha256 mismatch on $what"
-        # sha256sum's lines reach the journal through journald's stream and can
+        msg="install medium is corrupt: re-flash it"$'\n'"blake3 mismatch on $what"
+        # b3sum's lines reach the journal through journald's stream and can
         # land a moment after systemd reports the unit failed. Its last line is
         # the "WARNING: ..." summary (did NOT match, could not be read), so read
         # again until that is there: for up to 10 s, which only a failed
         # install waits, because journald can be slow when the hash has filled
         # a small machine's memory with page cache. The lines are matched by
-        # the unit's cgroup, not by _COMM=sha256sum: journald fills _COMM from
+        # the unit's cgroup, not by _COMM=b3sum: journald fills _COMM from
         # its cached view of the stream's writer, which can be the pre-exec
-        # "(sha256sum)".
+        # "(b3sum)".
         journalctl --sync >/dev/null 2>&1 || true
         for _ in {1..50}; do
           tail=$(journalctl -b _SYSTEMD_UNIT="$UNIT" --no-pager -o cat 2>/dev/null)

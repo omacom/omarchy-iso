@@ -19,8 +19,8 @@ configure_archiso_aarch64_mkinitcpio() {
   # DSP driver stays out (see grub.cfg).
   local -a snapdragon_platform_modules=(
     gcc-x1e80100? tcsrcc-x1e80100? dispcc-x1e80100? gpucc-x1e80100?
-    # The X2 (Glymur) chips. The Surface Laptop 8's panel also waits for the
-    # USB-C mux that thunderbolt registers.
+    # The Qualcomm live hook separately bundles the split X2 USB-C mux
+    # driver. Keep it out of this unconditional preload list.
     gcc-glymur? tcsrcc-glymur? dispcc-glymur? gpucc-glymur?
     pinctrl-glymur? qnoc-glymur? thunderbolt?
     pinctrl-x1e80100? qnoc-x1e80100? qcom-rpmh-regulator? fixed? spmi-pmic-arb?
@@ -31,12 +31,16 @@ configure_archiso_aarch64_mkinitcpio() {
     phy-qcom-qmp-pcie? phy-qcom-qmp-combo? phy-qcom-eusb2-repeater? phy-nxp-ptn3222?
     phy-qcom-qmp-usb? phy-qcom-m31-eusb2?
     phy-snps-eusb2? phy-qcom-edp? dwc3-qcom? xhci-plat-hcd? ps883x? pmic_glink?
+    # Samsung Galaxy Book4 Edge 14/16 route USB-C through the S2MM006 EC
+    # controller rather than pmic_glink; without samsung-emuec, ps883x powers
+    # both Type-C retimers off at probe and the USB-C boot stick disappears.
+    samsung-emuec? aux-hpd-bridge?
     # The chips before the X1 (sc7180, sc8180x, sc8280xp, sdm845, msm8998)
     # still describe USB the old way, with the controller as a child node,
     # and only this driver binds that. Without it the image never finds the
     # stick it started from.
     dwc3-qcom-legacy?
-    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn?
+    pmic_glink_altmode? pci-pwrctrl-pwrseq? pwrseq-qcom-wcn? pwrseq-pcie-m2?
     # Boards without retimers (the X13s, the Zenbook 14 UX3480QA) switch their
     # USB-C SBU lines with GPIO muxes. When the early start brings up UCSI,
     # the Type-C ports and pmic_glink_altmode wait for them; without the

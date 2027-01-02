@@ -36,7 +36,7 @@ run_helper() { # loadstate, active_seq, start_rc, [result]  ->  sets RC and OUT
   local box; box=$(mktemp -d)
   mkdir -p "$box/bin" "$box/medium/arch/x86_64" "$box/sys/block/sdz/queue"
   : >"$box/medium/arch/x86_64/omarchy-root.sfs"
-  : >"$box/medium/arch/x86_64/omarchy-root.sfs.sha256"
+  : >"$box/medium/arch/x86_64/omarchy-root.sfs.b3"
 
   # WITH_HASHER_PROC=1: a fake hasher (pid 4242) holds the image at pos 512
   # of 1024 bytes. The shim rewrites /proc to the sandbox, so hash_where reads
@@ -84,7 +84,7 @@ EOF
 #!/bin/bash
 echo sdz
 EOF
-  # sha256sum's summary line reaches the journal JOURNAL_LATE reads late (0:
+  # b3sum's summary line reaches the journal JOURNAL_LATE reads late (0:
   # on the first read), as it can on a real system right after the unit fails.
   printf '%s\n' "${JOURNAL_LATE:-0}" >"$box/journal_late"
   cat >"$box/bin/journalctl" <<EOF
@@ -93,12 +93,12 @@ EOF
 late=\$(cat "$box/journal_late")
 if [[ \$* == *omarchy-mirror-verify* ]]; then
   echo "linux-t2.pkg.tar.zst: FAILED"
-  echo "sha256sum: WARNING: 1 computed checksum did NOT match"
+  echo "b3sum: WARNING: 1 computed checksum did NOT match"
   exit 0
 fi
 echo "omarchy-root.sfs: FAILED"
 if ((late > 0)); then echo \$((late - 1)) >"$box/journal_late"; exit 0; fi
-echo "sha256sum: WARNING: 1 computed checksum did NOT match"
+echo "b3sum: WARNING: 1 computed checksum did NOT match"
 EOF
   # systemctl show -p LoadState|ActiveState --value ; systemctl start ...
   cat >"$box/bin/systemctl" <<EOF
@@ -148,7 +148,7 @@ EOF
   sed -e "s#/run/archiso/bootmnt#$box/medium#g" \
       -e "s#/sys/block#$box/sys/block#g" \
       -e "s#/proc/#$box/proc/#g" \
-      -e "s#/usr/share/omarchy-iso/offline-mirror.sha256#$box/sums#g" \
+      -e "s#/usr/share/omarchy-iso/offline-mirror.b3#$box/sums#g" \
       -e "s#/var/cache/omarchy/mirror/offline#$box/mirror#g" \
       "$HELPER" >"$shim"
   chmod +x "$shim"
@@ -173,7 +173,7 @@ check "waits for a running unit then passes" 0 "$RC" "waiting for" "$OUT"
 run_helper loaded "failed" 0
 check "failed unit is a corrupt medium" 1 "$RC" "install medium is corrupt: re-flash it" "$OUT"
 
-# The failed hash's verdict is in the message even when sha256sum's summary
+# The failed hash's verdict is in the message even when b3sum's summary
 # line reaches the journal after the unit is already reported failed (seen
 # in CI under low memory: the message lacked "did NOT match" while the
 # journal collected afterwards had it).
@@ -240,7 +240,7 @@ check "waits for the mirror hash" 0 "$RC" \
 
 # A corrupt package fails the gate before any disk is touched, and says which.
 MIRROR_SEQ=failed run_helper loaded "active" 0
-check "a corrupt mirror package is a corrupt medium" 1 "$RC" "sha256 mismatch on the package mirror" "$OUT"
+check "a corrupt mirror package is a corrupt medium" 1 "$RC" "blake3 mismatch on the package mirror" "$OUT"
 [[ $OUT == *"linux-t2.pkg.tar.zst: FAILED"* ]] && echo "ok: the failing package is named" ||
   { echo "FAIL: the failing package is not named: $OUT"; fails=1; }
 
@@ -268,11 +268,73 @@ check "a stalled read of the platform layer is reported" 1 "$RC" "install medium
 # The mirror's verdict comes first: a corrupt package fails the gate before
 # the image's verdict is waited for (the image unit here never finishes).
 MIRROR_SEQ=failed run_helper loaded "activating" 0
-check "a corrupt mirror fails before the image is waited for" 1 "$RC" "sha256 mismatch on the package mirror" "$OUT"
+check "a corrupt mirror fails before the image is waited for" 1 "$RC" "blake3 mismatch on the package mirror" "$OUT"
 
 # Mirror verified, image corrupt: the image's verdict.
 MIRROR_SEQ=active run_helper loaded "failed" 0
-check "a verified mirror and a corrupt image is a corrupt image" 1 "$RC" "sha256 mismatch on the root image" "$OUT"
+check "a verified mirror and a corrupt image is a corrupt image" 1 "$RC" "blake3 mismatch on the root image" "$OUT"
+
+# --- real ExecStart contract on both verify units ---------------------------
+# Run each unit's actual ExecStart body against intact, corrupt, and 0-byte
+# checkfiles: b3sum --check exits 0 on an empty file, so the unit must fail
+# closed itself, and --no-mmap --num-threads 1 must keep sequential reads intact.
+test_verify_unit_exec() {
+  local unit_file=$1 work_dir=$2 path_old=$3 path_new=$4 sums_file=$5 target_file=$6 label=$7
+  local exec_line stripped cmd body run_body rc out
+  exec_line=$(grep -E '^ExecStart=' "$unit_file" || true)
+  [[ -n $exec_line ]] || { echo "FAIL: $label missing ExecStart"; fails=1; return; }
+  stripped=${exec_line//\$\$/}
+  [[ $stripped != *\$* ]] || { echo "FAIL: $label ExecStart has unescaped \$: $exec_line"; fails=1; return; }
+  cmd=${exec_line#ExecStart=}
+  cmd=${cmd//\$\$/\$}
+  [[ $cmd == "/bin/sh -c '"*"'" ]] || { echo "FAIL: $label ExecStart must wrap /bin/sh -c: $cmd"; fails=1; return; }
+  body=${cmd#"/bin/sh -c '"}
+  body=${body%"'"}
+  [[ $body == *"exec /usr/bin/b3sum --no-mmap --num-threads 1 --check --quiet "* ]] ||
+    { echo "FAIL: $label ExecStart must exec single-threaded non-mmap b3sum: $body"; fails=1; return; }
+  run_body=${body//"$path_old"/"$path_new"}
+
+  set +e
+  out=$(cd "$work_dir" && /bin/sh -c "$run_body" 2>&1); rc=$?
+  set -e
+  check "$label ExecStart passes on intact file" 0 "$rc" "" "$out"
+
+  printf 'corrupt\n' >"$target_file"
+  set +e
+  out=$(cd "$work_dir" && /bin/sh -c "$run_body" 2>&1); rc=$?
+  set -e
+  check "$label ExecStart fails on corrupt file" 1 "$rc" "did NOT match" "$out"
+
+  : >"$sums_file"
+  set +e
+  out=$(cd "$work_dir" && /bin/sh -c "$run_body" 2>&1); rc=$?
+  set -e
+  check "$label ExecStart fails closed on empty checksum file" 1 "$rc" "" "$out"
+}
+
+exec_box=$(mktemp -d)
+trap 'rm -rf "$exec_box"' EXIT
+mkdir -p "$exec_box/medium/arch/$(uname -m)" "$exec_box/mirror" "$exec_box/sums"
+printf 'root-image-bytes\n' >"$exec_box/medium/arch/$(uname -m)/omarchy-root.sfs"
+(cd "$exec_box/medium/arch/$(uname -m)" && b3sum omarchy-root.sfs >omarchy-root.sfs.b3)
+test_verify_unit_exec \
+  "$ROOT/configs/airootfs/etc/systemd/system/omarchy-root-image-verify.service" \
+  "$exec_box" \
+  "/run/archiso/bootmnt" "$exec_box/medium" \
+  "$exec_box/medium/arch/$(uname -m)/omarchy-root.sfs.b3" \
+  "$exec_box/medium/arch/$(uname -m)/omarchy-root.sfs" \
+  "omarchy-root-image-verify.service"
+
+printf 'mirror-pkg-bytes\n' >"$exec_box/mirror/foo.pkg.tar.zst"
+(cd "$exec_box/mirror" && b3sum foo.pkg.tar.zst >"$exec_box/sums/offline-mirror.b3")
+test_verify_unit_exec \
+  "$ROOT/configs/airootfs/etc/systemd/system/omarchy-mirror-verify.service" \
+  "$exec_box/mirror" \
+  "/usr/share/omarchy-iso/offline-mirror.b3" "$exec_box/sums/offline-mirror.b3" \
+  "$exec_box/sums/offline-mirror.b3" \
+  "$exec_box/mirror/foo.pkg.tar.zst" \
+  "omarchy-mirror-verify.service"
+rm -rf "$exec_box"
 
 [[ $fails -eq 0 ]] && echo "ok: omarchy-wait-root-image-verify gate behaves"
 exit "$fails"

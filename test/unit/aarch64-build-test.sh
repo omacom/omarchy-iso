@@ -123,7 +123,7 @@ for cfg in grub.cfg loopback.cfg; do
     # A placeholder nothing fills reaches the kernel's command line as
     # literal text. mkarchiso fills %INSTALL_DIR%, %ARCH% and %ARCHISO_UUID%;
     # build-iso.sh's sed fills the rest.
-    for placeholder in $(grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" | sort -u); do
+    for placeholder in $(LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" | sort -u); do
       case $placeholder in %INSTALL_DIR% | %ARCH% | %ARCHISO_UUID%) continue ;; esac
       grep -Fq -- "-e \"s|$placeholder|" "$ROOT/builder/build-iso.sh" ||
         fail "$cfg ($platform) has $placeholder, which build-iso.sh does not fill"
@@ -131,9 +131,11 @@ for cfg in grub.cfg loopback.cfg; do
     sed -i -e 's|%KERNEL%|linux-omarchy|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
       -e 's|%KERNEL_OPTIONS%|console=tty0|g' \
       -e 's|%INSTALL_DIR%|arch|g' -e "s|%ARCH%|$platform|g" -e 's|%ARCHISO_UUID%|x|g' "$fixture/$platform-$cfg"
-    grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
+    LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/$platform-$cfg" && fail "$cfg ($platform) keeps a placeholder the fixture does not fill"
     if command -v grub-script-check >/dev/null; then
       grub-script-check "$fixture/$platform-$cfg" || fail "$cfg ($platform) is not valid GRUB script"
+    else
+      echo "SKIP: $cfg ($platform) syntax check needs grub-script-check"
     fi
     if [[ $platform == aarch64 ]]; then
       grep -Fq 'n1x-recovery' "$fixture/$platform-$cfg" || fail "the aarch64 menu lost the RTX Spark recovery entry in $cfg"
@@ -185,9 +187,11 @@ for cfg in grub.cfg loopback.cfg; do
   sed -i -e 's|%KERNEL%|linux-omarchy-cix|g' -e 's|%BOOT_SPLASH_KERNEL_OPTIONS%|quiet |g' \
     -e 's|%KERNEL_OPTIONS%|console=tty0 acpi=nospcr initramfs_async=0|g' \
     -e 's|%INSTALL_DIR%|arch|g' -e 's|%ARCH%|aarch64|g' -e 's|%ARCHISO_UUID%|x|g' "$fixture/cix-$cfg"
-  grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
+  LC_ALL=C grep -Eo '%[A-Z_]+%' "$fixture/cix-$cfg" && fail "$cfg (cix) keeps an unfilled placeholder"
   if command -v grub-script-check >/dev/null; then
     grub-script-check "$fixture/cix-$cfg" || fail "$cfg (cix) is not valid GRUB script"
+  else
+    echo "SKIP: $cfg (cix) syntax check needs grub-script-check"
   fi
   grep -Fq 'orion-serial-debug' "$fixture/cix-$cfg" || fail "the --cix $cfg lost the Orion serial debug entry"
   grep -Fq 'clk_ignore_unused cma=512M fbcon=nodefer earlymodules=pwm_bl,linlon_dp,trilin_dpsub' "$fixture/cix-$cfg" \
@@ -304,11 +308,11 @@ printf '%s\n' archlinuxarm-keyring-20240419-1-any.pkg.tar.xz linux-firmware-1-1-
   eval "$sums_block"
   write_mirror_checksums "$shipped_mirror" >/dev/null
 ) || fail "the builder's mirror checksum list did not run"
-shipped_sums=$fixture/sums-cache/airootfs/usr/share/omarchy-iso/offline-mirror.sha256
-(cd "$shipped_mirror" && sha256sum --check --strict --quiet "$shipped_sums") \
+shipped_sums=$fixture/sums-cache/airootfs/usr/share/omarchy-iso/offline-mirror.b3
+(cd "$shipped_mirror" && b3sum --no-mmap --num-threads 1 --check --quiet "$shipped_sums") \
   || fail "an intact shipped mirror fails its own checksums"
 echo damaged >>"$shipped_mirror/archlinuxarm-keyring-20240419-1-any.pkg.tar.xz.sig"
-(cd "$shipped_mirror" && sha256sum --check --strict --quiet "$shipped_sums") >/dev/null 2>&1 \
+(cd "$shipped_mirror" && b3sum --no-mmap --num-threads 1 --check --quiet "$shipped_sums") >/dev/null 2>&1 \
   && fail "a damaged archlinuxarm-keyring signature passes the boot-time mirror check"
 
 # --- one image for every board ------------------------------------------------
@@ -488,6 +492,7 @@ printf '%s\n' '# x86_64 only' gliff superwhisper-bin >"$fixture/lists/omarchy-x8
 printf '%s\n' '# n1x' linux-omarchy rtkit >"$fixture/lists/omarchy-aarch64-n1x.packages"
 printf '%s\n' '# qualcomm' vulkan-freedreno >"$fixture/lists/omarchy-aarch64-qualcomm.packages"
 printf '%s\n' '# apple' asahi-audio >"$fixture/lists/omarchy-aarch64-apple.packages"
+printf '%s\n' '# googlebook' omarchy-googlebook-boot >"$fixture/lists/omarchy-aarch64-googlebook.packages"
 # shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists
 composed=$(
   base_pkg_lists=("$fixture/lists/omarchy-base.packages")
@@ -504,7 +509,7 @@ composed=$(
   printf '%s\n' "${platform_lists[@]##*/}"
 )
 [[ $composed == $'base-one\nbase-two\nzram-generator\nrtkit\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nlinux-omarchy\n--\nbase-one\nbase-two\nzram-generator\nrtkit\nvulkan-freedreno\n--\nomarchy-base.aarch64-n1x.packages\nomarchy-base.aarch64-qualcomm.packages\n--\nomarchy-aarch64-n1x.packages\nomarchy-aarch64-qualcomm.packages' ]] \
-  || fail "aarch64 does not get the base list plus its architecture's additions, and one set per platform apart from Apple Silicon: $composed"
+  || fail "aarch64 does not get the base list plus its architecture's additions, and one set per platform apart from Apple Silicon and Googlebooks: $composed"
 # The plain aarch64 image installs no Snapdragon laptop, so it carries no
 # Qualcomm set and none of the firmware that set pulls into the mirror.
 composed=$(
@@ -516,7 +521,7 @@ composed=$(
   printf '%s\n' "${platform_lists[@]##*/}"
 )
 [[ $composed == $'omarchy-base.aarch64-n1x.packages\n--\nomarchy-aarch64-n1x.packages' ]] \
-  || fail "the plain aarch64 image carries the Snapdragon set: $composed"
+  || fail "the plain aarch64 image carries the Snapdragon or Googlebook set: $composed"
 # The --cix image installs CIX Sky1 boards only, so it omits N1x/GB10/Qualcomm
 # platform sets while keeping omarchy-aarch64.packages and omarchy-other-aarch64.packages.
 # shellcheck disable=SC2034,SC2154 # the builder lines run through eval read these and set platform_base_dir and platform_lists
@@ -577,7 +582,7 @@ grep -q '^MODULES=(loop i2c_mt65xx i2c_tegra i2c_hid i2c_hid_acpi hid_generic hi
 # A Snapdragon laptop's platform drivers, for a kernel that builds them as
 # modules. Each is optional, so a kernel without one still gets its image.
 live_modules=$(sed -n 's/^MODULES=(\(.*\))$/\1/p' "$fixture/archiso.conf")
-for module in gcc-x1e80100 pinctrl-x1e80100 qnoc-x1e80100 gcc-glymur tcsrcc-glymur dispcc-glymur gpucc-glymur pinctrl-glymur qnoc-glymur thunderbolt phy-qcom-qmp-usb phy-qcom-m31-eusb2 spmi-pmic-arb i2c-qcom-geni i2c-hid-of dwc3-qcom dwc3-qcom-legacy phy-qcom-qmp-combo phy-nxp-ptn3222 gpio-sbu-mux; do
+for module in gcc-x1e80100 pinctrl-x1e80100 qnoc-x1e80100 gcc-glymur tcsrcc-glymur dispcc-glymur gpucc-glymur pinctrl-glymur qnoc-glymur thunderbolt phy-qcom-qmp-usb phy-qcom-m31-eusb2 spmi-pmic-arb i2c-qcom-geni i2c-hid-of dwc3-qcom dwc3-qcom-legacy phy-qcom-qmp-combo phy-nxp-ptn3222 samsung-emuec aux-hpd-bridge gpio-sbu-mux pwrseq-pcie-m2; do
   [[ " $live_modules " == *" $module? "* ]] || fail "the live initramfs lacks the Snapdragon platform driver $module"
 done
 [[ " $live_modules " != *" qcom_q6v5_pas"* ]] || fail "the live initramfs loads the DSP driver"

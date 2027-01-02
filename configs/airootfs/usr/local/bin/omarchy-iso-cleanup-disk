@@ -119,7 +119,8 @@ disk_has_state() {
 }
 
 release_and_wipe() {
-  local part
+  local part part_type
+  local -a filter
   unuse "$disk"
   release_holders "$disk_name"
 
@@ -127,8 +128,16 @@ release_and_wipe() {
   # back when the table is re-read. The disk's own signatures go too (an md 0.90
   # member keeps its superblock near the end), all but the partition table.
   for part in $(partitions); do
-    if has_signatures "/dev/$part"; then
-      wipefs --all --force "/dev/$part" >/dev/null || true
+    # An MBR extended partition starts with the first EBR. Wiping its
+    # signature drops the logical partitions archinstall already listed.
+    part_type=$(blkid -p -s PART_ENTRY_TYPE -o value "/dev/$part" 2>/dev/null) || part_type=""
+    case $part_type in
+      0x5 | 0xf | 0x85) continue ;;
+      "") filter=(--types nodos) ;;
+      *) filter=() ;;
+    esac
+    if has_signatures "${filter[@]}" "/dev/$part"; then
+      wipefs --all --force "${filter[@]}" "/dev/$part" >/dev/null || true
     fi
   done
   if has_signatures --types nogpt,PMBR,dos "$disk"; then

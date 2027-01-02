@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # A corrupt install medium is refused before the disk is touched. The root
-# image ships on the ISO with its sha256 beside it; omarchy-root-image-verify
+# image ships on the ISO with its BLAKE3 digest beside it; omarchy-root-image-verify
 # checks it at boot and the installer's pre-flight phase takes that verdict.
 # Flip one byte inside the root image on a copy of the ISO (a badly
 # flashed stick's damage, for real), autoinstall from it, and assert: the
@@ -70,12 +70,18 @@ corrupt_iso() {
   # implicitly, but --reuse-base skips the install and this scenario runs
   # standalone, and in those modes nothing else would catch a build that
   # hashed the wrong or a stale file.
-  local recorded computed
-  recorded=$(xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.sha256" "$BASE_DIR/image.sha256" 2>/dev/null &&
-    awk '{print $1; exit}' "$BASE_DIR/image.sha256") || true
+  local recorded computed hasher=b3sum
+  if xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.b3" "$BASE_DIR/image.b3" >/dev/null 2>&1; then
+    command -v b3sum >/dev/null ||
+      { echo "b3sum is required on the host to verify $IMAGE_PATH.b3" >&2; return 1; }
+    recorded=$(awk '{print $1; exit}' "$BASE_DIR/image.b3") || true
+  elif xorriso -osirrox on -indev "$ISO" -extract "/$IMAGE_PATH.sha256" "$BASE_DIR/image.sha256" >/dev/null 2>&1; then
+    hasher=sha256sum
+    recorded=$(awk '{print $1; exit}' "$BASE_DIR/image.sha256") || true
+  fi
   [[ ${recorded:-} =~ ^[0-9a-f]{64}$ ]] ||
     { echo "could not read the recorded digest for $IMAGE_PATH" >&2; return 1; }
-  computed=$(dd if="$ISO" bs=1M iflag=skip_bytes,count_bytes skip="$start" count="$size" status=none | sha256sum | cut -d' ' -f1)
+  computed=$(dd if="$ISO" bs=1M iflag=skip_bytes,count_bytes skip="$start" count="$size" status=none | "$hasher" | cut -d' ' -f1)
   [[ $computed == "$recorded" ]] ||
     { echo "pristine image does not match its recorded digest (recorded ${recorded:0:8}..., shipped ${computed:0:8}...)" >&2; return 1; }
   log "Pristine image matches its recorded digest (${recorded:0:8}...)"
@@ -165,7 +171,7 @@ assert_refused() {
     ssh_live_root "jq -e '[.phases[] | select(.status == \"failed\") | .name] == [\"Preparing install target\"]' $STATE"
   check "the error tells the user to re-flash the medium" \
     ssh_live_root "jq -r '.phases[] | select(.status == \"failed\") | .error' $STATE | grep -q 'install medium is corrupt: re-flash it'"
-  check "the error carries sha256sum's verdict" \
+  check "the error carries b3sum's verdict" \
     ssh_live_root "jq -r '.phases[] | select(.status == \"failed\") | .error' $STATE | grep -q 'did NOT match'"
   check "nothing ran after the pre-flight phase" \
     ssh_live_root "jq -e '[.phases[] | select(.status == \"ok\") | .name] == [\"Preparing live environment\"]' $STATE"

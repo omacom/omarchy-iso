@@ -107,7 +107,7 @@ step() { shown=true; }
 gum() { shown=true; printf '%s\n' "$CHOSEN"; }
 t() { printf '%s' "$1"; }
 get_disk_info() { printf '%s 1TB\n' "$1"; }
-findmnt() { :; }
+findmnt() { [[ -n ${BOOT_DISK:-} ]] && echo "iso9660 $BOOT_DISK"; }
 get_root_disk() { printf '%s' "${BOOT_DISK:-}"; }
 
 LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
@@ -127,6 +127,57 @@ status=0
 ( BOOT_DISK=/dev/sda; abort() { printf '%s' "$1" >"$SYSFS_BLOCK/aborted"; exit 3; }; disk_form ) || status=$?
 check "no disk but the boot medium ends the install, saying why" "3 disk.none" \
   "$status $(cat "$SYSFS_BLOCK/aborted" 2>/dev/null)"
+
+# With img_loop, lsblk can't see the filesystem behind the live ISO.
+# Exercise the real parent walk before the one-disk shortcut runs.
+media_choice() (
+  local boot=$1 loop_id=$2 fstype=${3:-iso9660}
+  eval "$(awk '/^get_root_disk\(\) \{/,/^\}/' "$CONFIGURATOR")"
+  findmnt() { echo "$fstype $boot"; }
+  readlink() {
+    case "${!#}" in
+      /dev/block/8:2) echo /dev/sda2 ;;
+      /dev/block/254:0 | /dev/mapper/ventoy) echo /dev/dm-0 ;;
+      /dev/mapper/raid) echo /dev/dm-1 ;;
+      *) echo "${!#}" ;;
+    esac
+  }
+  losetup() { [[ $* == *BACK-MAJ:MIN* ]] && echo "$loop_id"; }
+  lsblk() {
+    case "$*" in
+      "-dbpno NAME,TYPE,SIZE,RM,TRAN") printf '%s\n' "$LSBLK_DISKS" ;;
+      "-srno TYPE,PATH -- /dev/loop0") echo "loop /dev/loop0" ;;
+      "-srno TYPE,PATH -- /dev/sda2") printf 'part /dev/sda2\ndisk /dev/sda\n' ;;
+      "-srno TYPE,PATH -- /dev/dm-0") printf 'dm /dev/mapper/ventoy\npart /dev/sda1\ndisk /dev/sda\n' ;;
+      "-srno TYPE,PATH -- /dev/dm-1") printf 'dm /dev/mapper/raid\npart /dev/sda1\ndisk /dev/sda\npart /dev/sdb1\ndisk /dev/sdb\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  abort() { echo "$1"; exit 0; }
+  step() { echo unexpected-menu; exit 1; }
+  disk="" only_disk=false
+  disk_form
+  echo "$disk $only_disk"
+)
+
+LSBLK_DISKS='/dev/sda disk 64000000000 1 usb'
+check "a loop-backed installer alone has no target" "disk.none" "$(media_choice /dev/loop0 8:2)"
+LSBLK_DISKS+=$'\n/dev/nvme0n1 disk 1000204886016 0 nvme'
+check "the other disk is the only target" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 8:2)"
+check "an unresolved loop stops selection" "disk.none" "$(media_choice /dev/loop0 '')"
+check "direct boot still excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/sda2 '')"
+check "Ventoy device-mapper boot excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/mapper/ventoy '')"
+check "loop backed by device-mapper excludes the USB disk" "/dev/nvme0n1 true" "$(media_choice /dev/loop0 254:0)"
+check "multi-disk device-mapper stops selection" "disk.none" "$(media_choice /dev/mapper/raid '')"
+
+LSBLK_DISKS='/dev/nvme0n1 disk 1000204886016 0 nvme'
+for fs in nfs nfs4; do
+  check "$fs boot has no local disk to exclude" "/dev/nvme0n1 true" \
+    "$(media_choice server:/run/archiso/bootmnt '' "$fs")"
+done
+check "an unknown local source still stops selection" "disk.none" "$(media_choice /dev/missing '')"
+check "multiple mounts cannot hide a local source" "disk.none" \
+  "$(media_choice $'server:/export\niso9660 /dev/sda2' '' nfs)"
 
 echo "==> the configurator calls them"
 check "disk list from install_disk_candidates" "1" \

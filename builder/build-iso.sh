@@ -198,10 +198,10 @@ channel_core_server() {
 }
 
 # Only --local-source builds packages inside the container; normal builds skip
-# makepkg, imagemagick and the neovim/node/tree-sitter toolchain.
+# makepkg, go, imagemagick and the neovim/node/tree-sitter toolchain.
 local_build_packages=()
 if [[ -d /omarchy-source && -d /omarchy-pkgs ]]; then
-  local_build_packages+=(git sudo base-devel imagemagick)
+  local_build_packages+=(git sudo base-devel go imagemagick)
   if [[ " $OMARCHY_LOCAL_PACKAGES " == *" $OMARCHY_NVIM_PACKAGE "* ]]; then
     local_build_packages+=(neovim nodejs npm tree-sitter-cli)
   fi
@@ -246,7 +246,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # avoids reinstalling already-current packages like e2fsprogs.
   pacman --noconfirm -Su --needed \
     arch-install-scripts dosfstools e2fsprogs libarchive libisoburn \
-    mtools squashfs-tools gcc xxhash diffutils patch jq grub btrfs-progs python \
+    mtools squashfs-tools gcc xxhash b3sum diffutils patch jq grub btrfs-progs python \
     "${local_build_packages[@]}"
   mkarchiso_command=/tmp/mkarchiso-aarch64
   cp /archiso/archiso/mkarchiso "$mkarchiso_command"
@@ -266,7 +266,7 @@ else
   # Full upgrade, not just -Sy: the pinned container can fall behind the mirror
   # it installs from. A plain -Sy install is then a partial upgrade — new packages
   # can link against a glibc the container doesn't have yet.
-  pacman --noconfirm -Syu archiso gcc xxhash diffutils jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
+  pacman --noconfirm -Syu archiso gcc xxhash b3sum diffutils jq grub imagemagick terminus-font btrfs-progs python patch "${local_build_packages[@]}"
   # The x86_64 ISO gets a valid GPT, as the aarch64 one has
   # (builder/archiso-valid-gpt.patch says why).
   mkarchiso_command=/tmp/mkarchiso-x86_64
@@ -315,39 +315,47 @@ pacman --config "$online_pacman_conf" --noconfirm -Sy omarchy-keyring
 wait "$image_write_gcc_pid"
 
 # Probe whether a mkfs.btrfs binary builds byte-identical --rootdir --subvol
-# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1 (requires upstream
-# kdave/btrfs-progs commit c0cf3e3d, not yet in Arch's btrfs-progs 7.3-1).
+# images under SOURCE_DATE_EPOCH and DETERMINISTIC_SEED=1, including
+# multi-extent zstd compression and fallocate() unwritten extents. The first
+# image is built on 1 CPU, where zra_start() starts no workers, and the two
+# parallel ones have to match it.
 mkfs_btrfs_subvol_reproducible() {
-  local bin=$1 d img1 img2 rc=1
-  d=$(mktemp -d /tmp/omarchy-mkfs-btrfs-probe.XXXXXX) || return 1
+  local bin=$1 d affinity rc=1
+  local -a args=(
+    -q -U 00000000-0000-5000-8000-000000000001
+    --shrink --subvol rw:sub --compress zstd:1
+  )
+  # Match zra_start()'s sched_getaffinity() check rather than quota-capped nproc.
+  affinity=$(taskset -cp "$$" 2>/dev/null) || return 1
+  affinity=${affinity##*: }
+  [[ $affinity =~ ^[0-9]+([-,][0-9]+)*$ ]] || return 1
+  if [[ $affinity != *[-,]* ]]; then
+    echo "Note: CPU affinity is single-CPU ($affinity); parallel zstd is inactive, probing serial reproducibility only" >&2
+  fi
+  d=$(mktemp -d "${TMPDIR:-/tmp}/omarchy-mkfs-btrfs-probe.XXXXXX") || return 1
   [[ -n $d ]] || return 1
-  img1="$d/a.img"
-  img2="$d/b.img"
   if mkdir -p "$d/root/sub" \
      && printf 'probe\n' >"$d/root/sub/f" \
-     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub" "$d/root" \
-     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
-       -U 00000000-0000-5000-8000-000000000001 \
-       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img1" >/dev/null 2>&1 \
-     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" -q \
-       -U 00000000-0000-5000-8000-000000000001 \
-       --rootdir "$d/root" --shrink --subvol rw:sub --compress zstd:1 "$img2" >/dev/null 2>&1 \
-     && cmp -s "$img1" "$img2"; then
+     && printf '%262144s' '' >"$d/root/sub/compressible" \
+     && fallocate -l 2M "$d/root/sub/prealloc" \
+     && touch -d '@1700000000' "$d/root/sub/f" "$d/root/sub/compressible" "$d/root/sub/prealloc" "$d/root/sub" "$d/root" \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 taskset -c "${affinity%%[-,]*}" "$bin" --rootdir "$d/root" "${args[@]}" "$d/serial.img" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel1.img" >/dev/null 2>&1 \
+     && SOURCE_DATE_EPOCH=1700000000 DETERMINISTIC_SEED=1 "$bin" --rootdir "$d/root" "${args[@]}" "$d/parallel2.img" >/dev/null 2>&1 \
+     && cmp -s "$d/serial.img" "$d/parallel1.img" \
+     && cmp -s "$d/serial.img" "$d/parallel2.img"; then
     rc=0
   fi
   rm -rf "$d" || return 1
   return "$rc"
 }
 
-# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d only while
-# the channel's btrfs-progs lacks reproducible --subvol support. Used solely
-# inside this builder container; never shipped in the ISO.
+# Build a temporary mkfs.btrfs carrying upstream commit c0cf3e3d, for
+# reproducible --subvol support, and the parallel zstd compression no
+# btrfs-progs release has. Used solely inside this builder container; never
+# shipped in the ISO.
 ensure_reproducible_mkfs_btrfs() {
-  if mkfs_btrfs_subvol_reproducible mkfs.btrfs; then
-    export OMARCHY_MKFS_BTRFS=mkfs.btrfs
-    return 0
-  fi
-  echo "Installed mkfs.btrfs lacks reproducible --subvol; building v7.3 + c0cf3e3d for this ISO build"
+  echo "Building mkfs.btrfs v7.3 + c0cf3e3d + parallel zstd for this ISO build"
   pacman --noconfirm -S --needed make pkgconf
   local build_dir tarball_url tarball_sha256
   tarball_url="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v7.3.tar.xz"
@@ -362,6 +370,7 @@ ensure_reproducible_mkfs_btrfs() {
     tar -xf btrfs-progs.tar.xz
     cd btrfs-progs-v7.3
     patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-reproducible-subvol.patch
+    patch -p1 --batch --forward --fuzz=0 </builder/btrfs-progs-v7.3-parallel-zstd.patch
     # Autoconf probes optional commands (hostname, sh) that are absent in the
     # container; keep those feature probes out of OMARCHY_SWALLOWED_ERRORS.
     unset -f command_not_found_handle
@@ -435,9 +444,8 @@ fi
 if [[ -f /preset.json ]]; then
   cp /preset.json "$build_cache_dir/airootfs/usr/share/omarchy-iso/preset.json"
 fi
-# The OEM's own bundle (--oem-config, --oem-script), as builder/oem-bundle.py
-# checked and laid it out: the installer hands its branding and agreement to
-# first-boot setup and runs its scripts in the new system.
+# The OEM's own bundle (--oem-config), as builder/oem-bundle.py checked and laid
+# it out: the installer hands its agreement to first-boot setup.
 rm -rf "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
 if [[ -d /oem ]]; then
   cp -R /oem "$build_cache_dir/airootfs/usr/share/omarchy-iso/oem"
@@ -612,7 +620,7 @@ fi
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   # Plymouth stays out of the live initramfs (archiso-aarch64-mkinitcpio.sh);
   # openssh and pciutils serve the recovery entry and remote debugging.
-  arch_packages=("$OMARCHY_KERNEL" archlinuxarm-keyring git gum jq openssl openssh pciutils plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted python kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
+  arch_packages=("$OMARCHY_KERNEL" archlinuxarm-keyring b3sum git gum jq openssl openssh pciutils plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted python kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
   # For the Snapdragon laptops: ukify builds the live UKI on systemd-stub-omarchy's
   # stub, whose header holds every device tree, its initramfs takes the ADSP
   # firmware from linux-firmware-qcom, and the installer saves a laptop's signed
@@ -622,7 +630,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   fi
 else
   # linux-t2 is the live kernel on a Mac (configs/grub/grub.cfg).
-  arch_packages=("$OMARCHY_KERNEL" linux-t2 git gum jq openssl plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
+  arch_packages=("$OMARCHY_KERNEL" linux-t2 b3sum git gum jq openssl plymouth ttfx terminus-font tzupdate omarchy-keyring "$OMARCHY_SETTINGS_PACKAGE" lvm2 cryptsetup parted kmscon noto-fonts-cjk ttf-jetbrains-mono-nerd-basic)
 fi
 live_packages_file="$build_cache_dir/packages.$OMARCHY_ARCH"
 printf '%s\n' "${arch_packages[@]}" >> "$live_packages_file"
@@ -781,7 +789,8 @@ fi
 # machine which platform it is on and installs that platform's set, so the image
 # carries one list per platform and the plain aarch64 one for every other
 # machine. Apple Silicon is installed from macOS, never from this image, and a
-# Snapdragon laptop only from the Snapdragon one.
+# Snapdragon laptop only from the Snapdragon one. A Googlebook has no UEFI and
+# cannot boot any of these images, so none carries its set.
 if [[ $OMARCHY_ARCH == aarch64 ]]; then
   pkglist_dir=$(dirname "${base_pkg_lists[0]}")
   aarch64_default_set() {
@@ -798,6 +807,7 @@ if [[ $OMARCHY_ARCH == aarch64 ]]; then
   mkdir -p "$platform_base_dir"
   for platform_list in "$pkglist_dir"/omarchy-aarch64-*.packages; do
     [[ -f $platform_list && $platform_list != */omarchy-aarch64-apple.packages ]] || continue
+    [[ $platform_list != */omarchy-aarch64-googlebook.packages ]] || continue
     [[ -z ${OMARCHY_CIX:-} ]] || continue
     [[ -n ${OMARCHY_SNAPDRAGON:-} || $platform_list != */omarchy-aarch64-qualcomm.packages ]] || continue
     platform_lists+=("$platform_list")
@@ -1080,7 +1090,10 @@ fi
 qcom_oem_firmware=()
 if [[ -n $OMARCHY_SNAPDRAGON ]]; then
   source /builder/qcom-oem-firmware.sh
-  mapfile -t qcom_oem_firmware < <(qcom_oem_firmware_packages /tmp/offlinedb/sync/*.db)
+  qcom_oem_firmware_output=$(qcom_oem_firmware_packages /tmp/offlinedb/sync/*.db)
+  if [[ -n $qcom_oem_firmware_output ]]; then
+    mapfile -t qcom_oem_firmware <<<"$qcom_oem_firmware_output"
+  fi
   echo "aarch64: adding ${#qcom_oem_firmware[@]} Snapdragon OEM firmware packages: ${qcom_oem_firmware[*]}" >&2
   mapfile -t all_packages < <(printf '%s\n' "${all_packages[@]}" "${qcom_oem_firmware[@]}" | sort -u)
   mapfile -t target_packages < <(printf '%s\n' "${target_packages[@]}" "${qcom_oem_firmware[@]}" | sort -u)
@@ -1488,9 +1501,9 @@ write_mirror_checksums() {
   local mirror_dir=${1:-$offline_mirror_dir}
   local target_airootfs=${2:-$build_cache_dir/airootfs}
   local mirror_sums mirror_bytes mirror_dropin_dir
-  mirror_sums="$target_airootfs/usr/share/omarchy-iso/offline-mirror.sha256"
+  mirror_sums="$target_airootfs/usr/share/omarchy-iso/offline-mirror.b3"
   mkdir -p "${mirror_sums%/*}"
-  (cd "$mirror_dir" && mirror_files | xargs -d '\n' sha256sum) >"$mirror_sums"
+  (cd "$mirror_dir" && mirror_files | xargs -d '\n' b3sum) >"$mirror_sums"
   mirror_bytes=$(cd "$mirror_dir" && mirror_files | xargs -d '\n' stat -L -c %s | awk '{ s += $1 } END { print s }')
   mirror_dropin_dir="$target_airootfs/etc/systemd/system/omarchy-mirror-verify.service.d"
   mkdir -p "$mirror_dropin_dir"
@@ -1526,7 +1539,7 @@ sed -i "/^\[options\]/a HookDir = $live_hooks_dir/" "$build_cache_dir/pacman-off
 # copying the entire 4.5-5.4 GB build cache and deleting ~1,000 packages later.
 # Recompress low-level zstd packages in the staged copy (leaving the persistent
 # build cache untouched), verify completeness, then compute
-# offline-mirror.sha256 over the final staged bytes.
+# offline-mirror.b3 over the final staged bytes.
 stage_shipped_mirror() {
   local dst=${1:-$build_cache_dir/airootfs/var/cache/omarchy/mirror/offline}
   local meta_root=${2:-$build_cache_dir/airootfs}
@@ -1623,17 +1636,17 @@ resolve_expected_packages() {
   echo $(( image_count + $(printf '%s\n' "$resolved" | sort -u | grep -c .) ))
 }
 
-write_root_image_sha256() {
+write_root_image_checksum() {
   # The installer verifies the image against this before it touches the disk
   # (orchestrator prepare_install_target), so a truncated copy on a badly
   # flashed USB fails the install while it is still free to fail. Next to the
   # image, so it ships on the ISO beside it. A platform layer next to the image
   # (the RTX Spark's, build-root-image.sh) is listed in the same file, so the same
-  # boot-time `sha256sum --check` covers it.
+  # boot-time `b3sum --check` covers it.
   (
     cd "$root_image_dir"
     shopt -s nullglob
-    sha256sum "${root_image##*/}" omarchy-layer.*.tar.zst >"$root_image.sha256"
+    b3sum "${root_image##*/}" omarchy-layer.*.tar.zst >"$root_image.b3"
   )
 }
 
@@ -1673,16 +1686,24 @@ stage_snapdragon_firmware() {
     # Include shipped omarchy-platform-qualcomm board-support packages as well:
     # they can carry provided.d lists for boot-firmware-loaded blobs (e.g.
     # Glymur SOCCP) without providing qcom-firmware-<folder>.
-    mapfile -t qcom_provided_files < <(
+    local qcom_platform_files qcom_provided_output
+    qcom_platform_files=$(qcom_shipped_platform_package_files \
+      "$offline_mirror_dir/offline.db.tar.gz" "$shipped_list" "$offline_mirror_dir") || return
+    qcom_provided_output=$(
+      set -o pipefail
       {
-        (( ${#qcom_firmware_files[@]} )) && printf '%s\n' "${qcom_firmware_files[@]}"
-        while IFS= read -r file; do
-          [[ -n $file ]] && printf '%s\n' "$offline_mirror_dir/$file"
-        done < <(comm -12 \
-          <(qcom_platform_package_files "$offline_mirror_dir/offline.db.tar.gz") \
-          <(LC_ALL=C sort -u "$shipped_list"))
+        if (( ${#qcom_firmware_files[@]} )); then
+          printf '%s\n' "${qcom_firmware_files[@]}"
+        fi
+        if [[ -n $qcom_platform_files ]]; then
+          printf '%s\n' "$qcom_platform_files"
+        fi
       } | LC_ALL=C sort -u
-    )
+    ) || return
+    qcom_provided_files=()
+    if [[ -n $qcom_provided_output ]]; then
+      mapfile -t qcom_provided_files <<<"$qcom_provided_output"
+    fi
     stage_live_qcom_provided_lists "$provided_root" "${qcom_provided_files[@]}"
   fi
 }
@@ -1690,7 +1711,7 @@ stage_snapdragon_firmware() {
 finalize_root_image_metadata() {
   # $1: airootfs tree where post-image files go (profile airootfs before
   # mkarchiso, or work/<arch>/airootfs between pass 1 and pass 2).
-  # $2: optional --skip-sha256-and-qcom when the overlap path already runs both
+  # $2: optional --skip-checksum-and-qcom when the overlap path already runs both
   # concurrently with mkarchiso.
   local target_airootfs=$1
   local skip_async=${2:-}
@@ -1705,8 +1726,8 @@ finalize_root_image_metadata() {
     exit 1
   fi
 
-  if [[ $skip_async != "--skip-sha256-and-qcom" ]]; then
-    write_root_image_sha256
+  if [[ $skip_async != "--skip-checksum-and-qcom" ]]; then
+    write_root_image_checksum
     stage_snapdragon_firmware "$target_airootfs"
   fi
 
@@ -1864,19 +1885,19 @@ if (( overlap_mkarchiso )); then
     mkarchiso_prep_status=$?
   fi
 
-  # Join the root image first so its sha256 and metadata finalization can
+  # Join the root image first so its checksum and metadata finalization can
   # overlap with any remaining mirror recompression.
   root_image_status=0
   wait "$root_image_pid" || root_image_status=$?
   cat "$root_image_log"
 
   pacstrap_airootfs="$build_cache_dir/work/$OMARCHY_ARCH/airootfs"
-  root_sha256_pid=""
+  root_checksum_pid=""
   finalize_status=0
   if (( root_image_status == 0 && mkarchiso_prep_status == 0 )); then
-    write_root_image_sha256 &
-    root_sha256_pid=$!
-    ( finalize_root_image_metadata "$pacstrap_airootfs" --skip-sha256-and-qcom ) || finalize_status=$?
+    write_root_image_checksum &
+    root_checksum_pid=$!
+    ( finalize_root_image_metadata "$pacstrap_airootfs" --skip-checksum-and-qcom ) || finalize_status=$?
   fi
 
   stage_mirror_status=0
@@ -1890,7 +1911,7 @@ if (( overlap_mkarchiso )); then
   fi
 
   if (( root_image_status != 0 || mkarchiso_prep_status != 0 || finalize_status != 0 || stage_mirror_status != 0 || qcom_fw_status != 0 )); then
-    [[ -n $root_sha256_pid ]] && wait "$root_sha256_pid" 2>/dev/null || true
+    [[ -n $root_checksum_pid ]] && wait "$root_checksum_pid" 2>/dev/null || true
     (( root_image_status == 0 )) || exit "$root_image_status"
     (( finalize_status == 0 )) || exit "$finalize_status"
     (( stage_mirror_status == 0 )) || exit "$stage_mirror_status"
@@ -1907,8 +1928,8 @@ if (( overlap_mkarchiso )); then
   mv "$staged_mirror_dir" "$pacstrap_airootfs/var/cache/omarchy/mirror/offline"
   chown -fhR 0:0 "$pacstrap_airootfs/var/cache/omarchy/mirror/offline"
   chmod -fhR 775 "$pacstrap_airootfs/var/cache/omarchy/mirror/offline"
-  install -Dm644 "$staged_mirror_meta/usr/share/omarchy-iso/offline-mirror.sha256" \
-    "$pacstrap_airootfs/usr/share/omarchy-iso/offline-mirror.sha256"
+  install -Dm644 "$staged_mirror_meta/usr/share/omarchy-iso/offline-mirror.b3" \
+    "$pacstrap_airootfs/usr/share/omarchy-iso/offline-mirror.b3"
   install -Dm644 "$staged_mirror_meta/etc/systemd/system/omarchy-mirror-verify.service.d/50-size-timeout.conf" \
     "$pacstrap_airootfs/etc/systemd/system/omarchy-mirror-verify.service.d/50-size-timeout.conf"
   rm -rf "$staged_mirror_meta"
@@ -1941,12 +1962,12 @@ if (( overlap_mkarchiso )); then
   OMARCHY_ROOT_IMAGE="$root_image" PATH="/builder/mksquashfs-shim:$PATH" \
     "$mkarchiso_command" -v -w "$build_cache_dir/work/" -o "$iso_staging/" "$build_cache_dir/" || mkarchiso_pack_status=$?
 
-  root_sha256_status=0
-  wait "$root_sha256_pid" || root_sha256_status=$?
+  root_checksum_status=0
+  wait "$root_checksum_pid" || root_checksum_status=$?
   (( mkarchiso_pack_status == 0 )) || exit "$mkarchiso_pack_status"
-  (( root_sha256_status == 0 )) || exit "$root_sha256_status"
+  (( root_checksum_status == 0 )) || exit "$root_checksum_status"
 
-  # Pass 2b: xorriso ISO assembly once omarchy-root.sfs.sha256 is in work/iso/.
+  # Pass 2b: xorriso ISO assembly once omarchy-root.sfs.b3 is in work/iso/.
   rm -f "$build_cache_dir/work/iso._build_iso_image" \
         "$build_cache_dir/work/build._build_buildmode_iso"
   "$mkarchiso_command" -v -w "$build_cache_dir/work/" -o "$iso_staging/" "$build_cache_dir/"

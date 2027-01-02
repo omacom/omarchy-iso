@@ -16,7 +16,7 @@ The install takes seconds on fast modern hardware and up to 5 minutes on an olde
 
 ### Verify the download
 
-Verify the ISO before you write it to the stick. The live ISO checks the SHA-256 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
+Verify the ISO before you write it to the stick. The live ISO checks the BLAKE3 checksums of its bundled mirror and root image at boot and refuses a corrupt medium before touching the disk; verifying upfront saves flashing a bad stick and catches corruption in the live boot files too.
 
 Every release ISO has a `.sha256` file and a `.sig` file next to it. Run these commands to download and verify the ISO of the latest release of [omacom/omarchy](https://github.com/omacom/omarchy/releases):
 
@@ -103,7 +103,7 @@ All aarch64 images default to the stable channel (`--rc` or `--edge` selects ano
 
 ## Testing the ISO
 
-- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
+- **Unit tests:** `./test/all` runs the fast, VM-free suite under `test/unit/` (cidata autoinstall, orchestrator phases, ISO builds, OEM bundles, boot/UKI setup, LUKS calibration, release tooling). Pass `--strict-skips` (enabled automatically when `CI` is set) to fail on any skipped test. CI runs the full suite with zero skips under both `LC_ALL=C.UTF-8` and `LC_ALL=tr_TR.UTF-8`. Requires `shellcheck` (`test/unit/shellcheck-test.sh`) and `aria2` (`test/unit/test_nsc_iso_artifact.py`).
 - **Interactive VM boot:** `./bin/omarchy-iso-boot [release/omarchy.iso]`.
 - **Dual-boot fixture:** `./bin/omarchy-iso-test-windows-disk [release/omarchy.iso]` builds a synthetic `/tmp` disk with an ESP, data partition, and unallocated space (no Windows) to exercise partition preservation.
 
@@ -174,7 +174,7 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 
 ## Releasing and publishing
 
-- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
+- **Build all 6 release ISOs in CI:** Run **Build release ISOs** (`gh workflow run build-release-isos.yml -R omacom/omarchy-iso --ref <branch> -f channel=rc -f version=4.6.0rc2`) to resolve `SOURCE_DATE_EPOCH` from `/lastsync` and `omarchy.db`, build `x86_64`, `aarch64`, and Snapdragon (global + `--preset cn`) natively in parallel on Namespace, record `<iso>.buildinfo` alongside `<iso>.sha256`, and store them privately in the workspace (`nsc artifact download --namespace github --resume --unpack ...`).
 - **Full release:** `./bin/omarchy-iso-release VERSION` builds, signs, checksums, and uploads an x86_64 ISO (does not run tests). Pass `--arch aarch64`, `--snapdragon`, `--preset cn`, `--rc`, or `--no-make` (publishes the latest existing build).
 - **Sign:** `./bin/omarchy-iso-sign <release/omarchy.iso> [iso...]` writes `<iso>.sig` for each ISO using a single read of the signing key from the shared Omarchy 1Password vault.
 - **Upload:** `./bin/omarchy-iso-upload <release/omarchy.iso>` uploads the ISO plus adjacent `.sig`, `.sha256`, and optional `.buildinfo` sidecars to R2 (configure rclone first via `./bin/omarchy-iso-rclone-config`). Uploads are write-once: re-uploading the same bytes succeeds and keeps the first published signature, while different bytes under an existing name are refused so CDN-cached images and checksums cannot drift.
@@ -187,13 +187,14 @@ Finish the fresh `rc` install and upgrade runs before publishing the next candid
 | Edge ISO | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.iso`, `.../edge-aarch64/<version>/omarchy-edge-<version>-aarch64.iso` and `.../edge-snapdragon/<version>/omarchy-edge-<version>-snapdragon.iso` | Every night |
 | VM image of edge (x86_64) | `https://nightly.omarchy.org/edge/<version>/omarchy-edge-<version>.qcow2` | Every night |
 | VM image of the latest release | `https://nightly.omarchy.org/stable/<version>/<run>/omarchy-<version>.qcow2` | Once per release |
-| `latest.json` | `https://nightly.omarchy.org/<channel>/latest.json` (`edge`, `edge-aarch64`, `edge-snapdragon`, `stable`) | With each nightly build |
+| Cloud images (`edge`, `rc`, `stable`) | `https://nightly.omarchy.org/cloud-<track>[-aarch64]/<release>/omarchy-cloud-<track>-<version>-<arch>.{qcow2,raw.zst}` | Nightly + hourly when `omarchy` / `omarchy-dev` changes |
+| `latest.json` | `https://nightly.omarchy.org/<channel>/latest.json` (`edge`, `edge-aarch64`, `edge-snapdragon`, `stable`, `cloud-edge{,-aarch64}`, `cloud-rc{,-aarch64}`, `cloud-stable{,-aarch64}`) | With each published build |
 
-Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.sig` and optional `.buildinfo`; VM images have an `unpacked/` folder). On `nightly.omarchy.org`, published files are immutable; only `latest.json` updates, written last after CDN readback verification.
+Every ISO and VM image ships with a `.sha256` sidecar (release ISOs also have `.sig` and optional `.buildinfo`; sealed VM images have an `unpacked/` folder). On `nightly.omarchy.org`, published files are immutable; only `latest.json` updates, written last after CDN readback verification.
 
 ### Nightly builds and `latest.json`
 
-`.github/workflows/nightly-build.yml` runs nightly for four channels: `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus RTX Spark install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), and `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image; scheduled runs skip already-published releases while manual runs rebuild).
+`.github/workflows/nightly-build.yml` runs daily at `00:01 UTC` across ten lanes — `edge` (x86_64 ISO + VM image from `omarchy-dev`), `edge-aarch64` (`--arch aarch64 --edge`, ISO only, plus RTX Spark install test), `edge-snapdragon` (`--snapdragon --edge`, ISO only), `stable` (downloads and GPG-verifies the latest release ISO from `iso.omarchy.org` to seal a VM image), and six cloud lanes (`cloud-edge`, `cloud-rc`, and `cloud-stable`, each for `x86_64` and `aarch64`). An hourly `*:17` schedule (and the `cloud_only` manual dispatch input) checks `pkgs.omarchy.org/{edge,rc,stable}/{x86_64,aarch64}/omarchy.db` against each channel's `latest.json` and rebuilds only the cloud lanes whose Omarchy package version changed.
 
 Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-image/vm-seal` and `test/vm-image/vm-verify` before publishing. The image's disk is encrypted, the installer's default, and `vm-seal` turns on Passwordless Login so it boots without a prompt; its passphrase and key are public, so that encryption protects nothing. Only the separate publish job holds the bucket key, and it runs only on `quattro` (on schedule, or manually when `publish` is enabled; default `false`). `test/vm-image/nightly-plan` and `test/vm-image/nightly-layout` drive the layout and `latest.json`, tested by `test/unit/nightly-test.sh`.
 
@@ -217,7 +218,7 @@ Every ISO passes the PR install test, and x86_64 channels also pass `test/vm-ima
 - [USB boot](docs/usb-boot.md) — the ISO's partition layout, which firmware offers a fixed-disk stick, and what to do when a stick doesn't boot.
 - [VM images](docs/vm-images.md) — booting nightly and release `.qcow2` images with QEMU, `vm-boot`, or libvirt, and injecting SSH keys via SMBIOS credentials.
 - [Autoinstall](docs/autoinstall.md) — unattended installs from a `cidata` drive, SSH and Tailscale provisioning, region selection, and Proxmox setup.
-- [OEM ISO](docs/oem.md) — factory installation media, OEM branding/logo/EULA bundles, and post-install setup scripts.
+- [OEM ISO](docs/oem.md) — factory installation media, and the OEM's license agreement.
 - [Translations](docs/translations.md) — installer language catalogs, `kmscon` XKB/CJK rendering, and Terminus console fallbacks.
 - [NVIDIA RTX Spark laptops](docs/n1x.md) — normal and dev-SSH aarch64 builds, platform differences, and hardware notes for RTX Spark laptops.
 - [Radxa Orion O6 / O6N](docs/radxa.md) — CIX Sky1 `--cix` image builds on `linux-omarchy-cix`, firmware/BIOS settings, and serial debug notes.

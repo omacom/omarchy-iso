@@ -1,0 +1,19 @@
+# Fallback DHCP profile for cloud Ethernet interfaces not already configured by
+# cloud-init (which writes higher-priority 10-cloud-init-*.network units).
+[Match]
+Type=ether
+Kind=!*
+
+[Network]
+DHCP=yes
+IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=yes
+UseDomains=yes
+UseMTU=yes
+RouteMetric=2048
+
+[IPv6AcceptRA]
+UseDNS=yes
+RouteMetric=2048

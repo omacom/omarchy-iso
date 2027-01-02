@@ -80,7 +80,7 @@
     },
     {
       "id": "offline-install-and-integrity",
-      "rule": "Standard runtime installs must run fully offline from the ISO bundled mirror and root image (build-time fetching during ISO creation and operator-supplied --oem-script hooks are expected). Flag any standard runtime install path that downloads packages, keys, or binaries from the network, or installs a package not bundled in the offline mirror. Integrity checks on consumed artifacts (omarchy-wait-root-image-verify, SHA256SUMS, release .sig/.sha256, and symlink rejection during firmware extraction) must fail closed on error, mismatch, or missing required files; documented fallback paths (such as Qualcomm legacy startup) are fine when they preserve safety invariants.",
+      "rule": "Standard runtime installs must run fully offline from the ISO bundled mirror and root image (build-time fetching during ISO creation is expected). Flag any standard runtime install path that downloads packages, keys, or binaries from the network, or installs a package not bundled in the offline mirror. Integrity checks on consumed artifacts (omarchy-wait-root-image-verify, SHA256SUMS, release .sig/.sha256, and symlink rejection during firmware extraction) must fail closed on error, mismatch, or missing required files; documented fallback paths (such as Qualcomm legacy startup) are fine when they preserve safety invariants.",
       "scope": [
         "builder/**",
         "configs/airootfs/**",

@@ -374,8 +374,8 @@ ssh_guest_timed() {
 # per-poll SSH jitter. The first login's omarchy-provision-first-run runs beside
 # startup and its Superwhisper step (omacom/omarchy#17286) reloads shell plugins,
 # dropping open menus; settlement waits for that command to finish and the menu
-# ping to answer ok together. Visual detection is observational and never blocks
-# or delays settlement.
+# ping to answer ok together. Bar visibility and startup-cover exit are required
+# for the desktop startup check.
 observe_desktop_startup() {
   local t0="${1:-}"
   ssh_guest_timed 270 "LOGIN_T0=${t0@Q} bash -s" <<'GUEST'
@@ -496,7 +496,7 @@ while true; do
 done
 
 if (( settled_seen )) && [[ -n $vis_pid && ! -s $vis_file ]]; then
-  vis_wait=$((SECONDS + 2))
+  vis_wait=$((SECONDS + 10))
   while [[ ! -s $vis_file ]] && kill -0 "$vis_pid" 2>/dev/null && (( SECONDS < vis_wait )); do
     sleep 0.1
   done
@@ -570,23 +570,30 @@ check_desktop_startup() {
     printf 'not ok - %s\n' "the session unlocks for the owner"
     ((FAILURES += 1)); return 1
   fi
+  local failed=0
   if [[ $desktop_seen == 1 ]]; then
     printf 'ok - %s\n' "the desktop bar is visible and the startup cover is gone"
   else
-    log "Warning: desktop bar visibility was not observed; login_to_desktop_s left null"
+    printf 'not ok - %s\n' "the desktop bar is visible and the startup cover is gone"
+    ((FAILURES += 1))
+    failed=1
+    capture_console "failure-desktop-visible"
+    ssh_guest_timed 15 'pgrep -af "[s]tartup-cover.qml|[h]yprlock"; timeout 5 hyprctl -i 0 -j layers' \
+      </dev/null >"$RUN_DIR/desktop-visible.txt" 2>&1 || true
   fi
   if [[ $settled_seen == 1 ]]; then
     printf 'ok - %s\n' "the desktop settles after the first login's setup"
   else
     printf 'not ok - %s\n' "the desktop settles after the first login's setup"
     ((FAILURES += 1))
+    failed=1
     capture_console "failure-desktop-settle"
     ssh_guest "cat ~/.local/state/omarchy/first-run.log" >"$RUN_DIR/first-run.txt" 2>&1 || true
     ssh_session 'pgrep -af "[o]marchy-provision-first-run"; omarchy-shell shell call omarchy.menu ping ""' \
       >"$RUN_DIR/desktop-settle.txt" 2>&1 || true
     ssh_sudo 'journalctl -b -t omarchy-shell --no-pager' >>"$RUN_DIR/desktop-settle.txt" 2>&1 || true
-    return 1
   fi
+  (( failed == 0 ))
 }
 # --- end desktop startup observer ---
 

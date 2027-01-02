@@ -108,5 +108,21 @@ class EncryptedCmdlineTest(unittest.TestCase):
         self.assertIn(phases_impl.CONSOLE_NO_ANSI_QUERY, (target / "etc" / "kernel" / "cmdline").read_text())
 
 
+class UnencryptedPreMountedCmdlineTest(unittest.TestCase):
+    def test_root_is_the_partition_by_filesystem_uuid_with_no_crypttab(self):
+        target = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (target / "etc").mkdir()
+        ctx = types.SimpleNamespace(
+            target=target, encrypt=False,
+            omarchy_install={"storage": {"root_device": "/dev/sda2", "root_mapper": "/dev/sda2"}},
+        )
+        with mock.patch.object(phases_impl, "_blkid_uuid", lambda device: UUID if device == "/dev/sda2" else None):
+            cmdline = phases_impl._build_pre_mounted_cmdline(ctx)
+        self.assertIn(f"root=UUID={UUID} ", cmdline)
+        self.assertNotIn("cryptdevice=", cmdline)
+        phases_impl._write_pre_mounted_crypttab(ctx)
+        self.assertFalse((target / "etc" / "crypttab.initramfs").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
